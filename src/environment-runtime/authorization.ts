@@ -2,9 +2,10 @@ import {
   DEFAULT_KIVIO_LINK_PUBLIC_URL,
   KivioLinkHttpError,
   kivioLinkCloudApi,
+  primaryLocalProof,
   type ExecutionEnvironmentDescriptor,
-  type KivioLinkManagedEndpoint,
 } from '../api/environmentContracts'
+import type { CredentialVault, StoredRelayDpopToken } from './clientStore'
 import { recordServerClock } from './clock'
 import {
   connectDeviceVerificationCode,
@@ -41,54 +42,16 @@ const DEFAULT_HTTP_TIMEOUT_MS = 10_000
 const CACHED_SOCKET_TICKET_TIMEOUT_MS = 3_000
 
 export interface CloudSessionIdentity {
+  readonly generation?: number
   readonly accountId: string
   readonly email: string
   readonly accessToken: string
   readonly relayUrl: string
 }
 
-export interface StoredRelayDpopToken {
-  readonly environmentId: EnvironmentId
-  readonly accountId: string
-  readonly label: string
-  readonly endpoint: KivioLinkManagedEndpoint
-  readonly accessToken: string
-  readonly expiresAtEpochMs: number
-  readonly dpopThumbprint: string
-}
-
-export interface CredentialVault {
-  getDirect(connectionId: string): Promise<ConnectionCredential | null>
-  putDirect(connectionId: string, credential: ConnectionCredential): Promise<void>
-  removeDirect(connectionId: string): Promise<void>
-  getRelayToken(environmentId: EnvironmentId): Promise<StoredRelayDpopToken | null>
-  putRelayToken(token: StoredRelayDpopToken): Promise<void>
-  removeRelayToken(environmentId: EnvironmentId): Promise<void>
-}
-
-export function createMemoryCredentialVault(): CredentialVault {
-  const direct = new Map<string, ConnectionCredential>()
-  const relay = new Map<EnvironmentId, StoredRelayDpopToken>()
-  return {
-    async getDirect(id) {
-      return direct.get(id) ?? null
-    },
-    async putDirect(id, cred) {
-      direct.set(id, cred)
-    },
-    async removeDirect(id) {
-      direct.delete(id)
-    },
-    async getRelayToken(envId) {
-      return relay.get(envId) ?? null
-    },
-    async putRelayToken(token) {
-      relay.set(token.environmentId, token)
-    },
-    async removeRelayToken(envId) {
-      relay.delete(envId)
-    },
-  }
+function sameCloudSession(a: CloudSessionIdentity, b: CloudSessionIdentity | null): boolean {
+  return !!b && a.accountId === b.accountId && a.relayUrl === b.relayUrl &&
+    a.accessToken === b.accessToken && a.generation === b.generation
 }
 
 export interface AuthorizedEndpointResult {
@@ -121,6 +84,7 @@ async function fetchWithTimeout(
 ): Promise<Response> {
   const controller = new AbortController()
   const externalSignal = init.signal
+  externalSignal?.throwIfAborted()
   const onExternalAbort = () => controller.abort()
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -459,11 +423,11 @@ export class EnvironmentAuthorizationService {
     string,
     { readonly descriptor: ExecutionEnvironmentDescriptor; readonly checkedAtMs: number }
   >()
-  private readonly directRenewalInFlight = new Map<string, Promise<ConnectionCredential>>()
-  private readonly relayMintInFlight = new Map<EnvironmentId, Promise<{
-    token: StoredRelayDpopToken
-    descriptor: ExecutionEnvironmentDescriptor
-  }>>()
+  private readonly directRenewalInFlight = new WeakMap<ConnectionCredential, Promise<Extract<ConnectionCredential, { kind: 'DpopCredential' }>>>()
+  private readonly relayMintInFlight = new Map<EnvironmentId, {
+    cloud: CloudSessionIdentity
+    promise: Promise<{ token: StoredRelayDpopToken; descriptor: ExecutionEnvironmentDescriptor }>
+  }>()
 
   constructor(options: EnvironmentAuthorizationOptions) {
     this.vault = options.vault
@@ -539,6 +503,7 @@ export class EnvironmentAuthorizationService {
   async exchangeDirectPairingCode(input: {
     readonly httpBaseUrl: string
     readonly pairingCode: string
+    readonly clientLabel?: string
     readonly expectedEnvironmentId?: EnvironmentId
     readonly signal?: AbortSignal
   }): Promise<{
@@ -573,6 +538,7 @@ export class EnvironmentAuthorizationService {
       nowMs: this.now(),
     })
 
+    const clientLabel = input.clientLabel?.trim() || this.clientLabel
     const requestedAtMs = this.now()
     const res = await fetchWithTimeout(
       tokenUrl,
@@ -588,7 +554,7 @@ export class EnvironmentAuthorizationService {
           subject_token: input.pairingCode.trim(),
           subject_token_type: OAUTH_BOOTSTRAP_TOKEN_TYPE,
           requested_token_type: OAUTH_ACCESS_TOKEN_TYPE,
-          ...(this.clientLabel ? { client_label: this.clientLabel } : {}),
+          ...(clientLabel ? { client_label: clientLabel } : {}),
           ...(this.clientDeviceType ? { client_device_type: this.clientDeviceType } : {}),
           ...(this.clientOs ? { client_os: this.clientOs } : {}),
         }),
@@ -641,31 +607,27 @@ export class EnvironmentAuthorizationService {
     expectedEnvironmentId: EnvironmentId,
     rejectedAccessToken?: string,
   ): Promise<Extract<ConnectionCredential, { kind: 'DpopCredential' }>> {
-    const existingFlight = this.directRenewalInFlight.get(connection.connectionId)
-    if (existingFlight) {
-      const resolved = await existingFlight
-      if (resolved.kind === 'DpopCredential') return resolved
+    const stored = await this.vault.getDirect(connection.connectionId)
+    if (!stored || stored.kind !== 'DpopCredential') {
+      throw new ConnectionBlockedError({
+        reason: 'authentication',
+        detail: 'Missing saved credential for direct environment route.',
+        hop: 'device',
+        via: 'direct',
+        failureCause: 'missing_credential',
+      })
     }
+    const now = this.now()
+    if (
+      stored.accessToken !== rejectedAccessToken &&
+      stored.expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS > now
+    ) {
+      return stored
+    }
+    const existingFlight = this.directRenewalInFlight.get(stored)
+    if (existingFlight) return existingFlight
 
     const run = (async (): Promise<Extract<ConnectionCredential, { kind: 'DpopCredential' }>> => {
-      const stored = await this.vault.getDirect(connection.connectionId)
-      if (!stored || stored.kind !== 'DpopCredential') {
-        throw new ConnectionBlockedError({
-          reason: 'authentication',
-          detail: 'Missing saved credential for direct environment route.',
-          hop: 'device',
-          via: 'direct',
-          failureCause: 'missing_credential',
-        })
-      }
-      const now = this.now()
-      if (
-        stored.accessToken !== rejectedAccessToken &&
-        stored.expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS > now
-      ) {
-        return stored
-      }
-
       const key = await this.getProofKey()
       const tokenUrl = joinBaseUrlPath(connection.httpBaseUrl, '/oauth/token')
       const proof = await createDpopProof({
@@ -725,16 +687,16 @@ export class EnvironmentAuthorizationService {
         expiresAtEpochMs: this.now() + expiresIn * 1000,
         dpopThumbprint: key.thumbprint,
       }
-      await this.vault.putDirect(connection.connectionId, renewed)
+      await this.vault.putDirect(connection.connectionId, renewed, stored)
       return renewed
     })()
 
-    this.directRenewalInFlight.set(connection.connectionId, run)
+    this.directRenewalInFlight.set(stored, run)
     try {
       return await run
     } finally {
-      if (this.directRenewalInFlight.get(connection.connectionId) === run) {
-        this.directRenewalInFlight.delete(connection.connectionId)
+      if (this.directRenewalInFlight.get(stored) === run) {
+        this.directRenewalInFlight.delete(stored)
       }
     }
   }
@@ -767,6 +729,7 @@ export class EnvironmentAuthorizationService {
                 input.directConnection,
                 input.environmentId,
               )
+              if (input.signal.aborted) return
               nextExpiry = renewed.expiresAtEpochMs
               input.onRenewed?.({
                 kind: 'Dpop',
@@ -779,7 +742,9 @@ export class EnvironmentAuthorizationService {
               const minted = await this.obtainOrReuseRelayToken({
                 expectedEnvironmentId: input.environmentId,
                 forceRefresh: true,
+                signal: input.signal,
               })
+              if (input.signal.aborted) return
               nextExpiry = minted.token.expiresAtEpochMs
               input.onRenewed?.({
                 kind: 'Dpop',
@@ -897,11 +862,11 @@ export class EnvironmentAuthorizationService {
     return wsUrl.toString()
   }
 
-  async authorizeBearer(input: {
+  async authorizeDesktop(input: {
     readonly expectedEnvironmentId: EnvironmentId
     readonly httpBaseUrl: string
     readonly wsBaseUrl?: string
-    readonly bearerToken: string
+    readonly authorization: Extract<PreparedHttpAuthorization, { kind: 'Bearer' | 'LocalDaemon' }>
     readonly signal?: AbortSignal
   }): Promise<AuthorizedEndpointResult> {
     const httpBaseUrl = normalizeBaseUrl(input.httpBaseUrl)
@@ -919,10 +884,8 @@ export class EnvironmentAuthorizationService {
       ticketUrl,
       {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${input.bearerToken}`,
-          'X-Remote-Client': '1',
-        },
+        headers: await this.buildAuthorizedHttpHeaders(ticketUrl, 'POST', input.authorization),
+        redirect: 'error',
         signal: input.signal,
       },
       DEFAULT_HTTP_TIMEOUT_MS,
@@ -943,7 +906,7 @@ export class EnvironmentAuthorizationService {
       httpBaseUrl,
       socketUrl: wsUrl.toString(),
       descriptor,
-      httpAuthorization: { kind: 'Bearer', token: input.bearerToken },
+      httpAuthorization: input.authorization,
     }
   }
 
@@ -1024,6 +987,13 @@ export class EnvironmentAuthorizationService {
     }
   }
 
+  private assertCloudSession(expected: CloudSessionIdentity | null, signal?: AbortSignal): void {
+    signal?.throwIfAborted()
+    if (!expected || !sameCloudSession(expected, this.getCloudSession())) {
+      throw new DOMException('Account changed', 'AbortError')
+    }
+  }
+
   private async obtainOrReuseRelayToken(input: {
     readonly expectedEnvironmentId: EnvironmentId
     readonly rejectedAccessToken?: string
@@ -1043,15 +1013,19 @@ export class EnvironmentAuthorizationService {
         via: 'relay',
       })
     }
+    const checkSession = () => this.assertCloudSession(cloud, input.signal)
     const key = await this.getProofKey()
+    checkSession()
     const now = this.now()
 
     if (!input.forceRefresh) {
       const cached = await this.vault.getRelayToken(input.expectedEnvironmentId)
+      checkSession()
       if (
         cached &&
         cached.environmentId === input.expectedEnvironmentId &&
         cached.accountId === cloud.accountId &&
+        (cached.relayUrl ?? DEFAULT_KIVIO_LINK_PUBLIC_URL) === (cloud.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL) &&
         cached.dpopThumbprint === key.thumbprint &&
         cached.expiresAtEpochMs > now + DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS &&
         cached.accessToken !== input.rejectedAccessToken
@@ -1062,14 +1036,17 @@ export class EnvironmentAuthorizationService {
 
     if (input.rejectedAccessToken) {
       const cached = await this.vault.getRelayToken(input.expectedEnvironmentId)
+      checkSession()
       if (cached?.accessToken === input.rejectedAccessToken) {
-        await this.vault.removeRelayToken(input.expectedEnvironmentId)
+        await this.vault.removeRelayToken(input.expectedEnvironmentId, cached)
+        checkSession()
       }
     }
 
     const inFlight = this.relayMintInFlight.get(input.expectedEnvironmentId)
-    if (inFlight) {
-      const minted = await inFlight
+    if (inFlight && sameCloudSession(inFlight.cloud, cloud)) {
+      const minted = await inFlight.promise
+      checkSession()
       return { ...minted, fromCache: false }
     }
 
@@ -1086,6 +1063,7 @@ export class EnvironmentAuthorizationService {
         nowMs: this.now(),
       })
 
+      checkSession()
       let bootstrap
       try {
         bootstrap = await kivioLinkCloudApi.connectEnvironment(
@@ -1102,6 +1080,7 @@ export class EnvironmentAuthorizationService {
         throw mapRelayCloudError(cloudErr)
       }
 
+      checkSession()
       if (bootstrap.environmentId !== input.expectedEnvironmentId) {
         throw new ConnectionBlockedError({
           reason: 'configuration',
@@ -1134,6 +1113,7 @@ export class EnvironmentAuthorizationService {
         throw err
       })
 
+      checkSession()
       if (descriptor.environmentId !== input.expectedEnvironmentId) {
         throw new ConnectionBlockedError({
           reason: 'configuration',
@@ -1199,19 +1179,11 @@ export class EnvironmentAuthorizationService {
         })
       }
 
-      const latestCloud = this.getCloudSession()
-      if (!latestCloud || latestCloud.accountId !== cloud.accountId) {
-        throw new ConnectionBlockedError({
-          reason: 'authentication',
-          detail: 'Kivio Link account changed during bootstrap.',
-          hop: 'device',
-          via: 'relay',
-        })
-      }
-
+      checkSession()
       const token: StoredRelayDpopToken = {
         environmentId: descriptor.environmentId,
         accountId: cloud.accountId,
+        relayUrl: relayBase,
         label: descriptor.label,
         endpoint: {
           httpBaseUrl: tunnelHttpBase,
@@ -1226,12 +1198,13 @@ export class EnvironmentAuthorizationService {
       return { token, descriptor }
     })()
 
-    this.relayMintInFlight.set(input.expectedEnvironmentId, mintPromise)
+    this.relayMintInFlight.set(input.expectedEnvironmentId, { cloud, promise: mintPromise })
     try {
       const minted = await mintPromise
+      checkSession()
       return { ...minted, fromCache: false }
     } finally {
-      if (this.relayMintInFlight.get(input.expectedEnvironmentId) === mintPromise) {
+      if (this.relayMintInFlight.get(input.expectedEnvironmentId)?.promise === mintPromise) {
         this.relayMintInFlight.delete(input.expectedEnvironmentId)
       }
     }
@@ -1247,6 +1220,8 @@ export class EnvironmentAuthorizationService {
     readonly signal?: AbortSignal
   }): Promise<AuthorizedEndpointResult> {
     const via: 'relay' | 'direct' = input.directEndpoint ? 'direct' : 'relay'
+    const owner = this.getCloudSession()
+    const checkOwner = () => this.assertCloudSession(owner, input.signal)
     const directDescriptor = input.directEndpoint
       ? await this.verifyDirectEndpoint({
           expectedEnvironmentId: input.expectedEnvironmentId,
@@ -1255,6 +1230,7 @@ export class EnvironmentAuthorizationService {
         })
       : undefined
 
+    if (owner) checkOwner()
     let selected = await this.obtainOrReuseRelayToken({
       expectedEnvironmentId: input.expectedEnvironmentId,
       signal: input.signal,
@@ -1265,6 +1241,7 @@ export class EnvironmentAuthorizationService {
       knownDescriptor: ExecutionEnvironmentDescriptor | undefined,
       timeoutMs?: number,
     ): Promise<AuthorizedEndpointResult> => {
+      checkOwner()
       const httpBaseUrl = normalizeBaseUrl(
         input.directEndpoint?.httpBaseUrl ?? token.endpoint.httpBaseUrl,
       )
@@ -1295,6 +1272,7 @@ export class EnvironmentAuthorizationService {
         descriptorPromise,
       ])
 
+      checkOwner()
       if (descriptor.environmentId !== input.expectedEnvironmentId) {
         throw new ConnectionBlockedError({
           reason: 'configuration',
@@ -1326,6 +1304,7 @@ export class EnvironmentAuthorizationService {
           CACHED_SOCKET_TICKET_TIMEOUT_MS,
         )
       } catch (cachedErr) {
+        checkOwner()
         if (cachedErr instanceof ConnectionBlockedError && cachedErr.reason === 'configuration') {
           throw cachedErr
         }
@@ -1349,8 +1328,9 @@ export class EnvironmentAuthorizationService {
     try {
       return await tryOpen(selected.token, directDescriptor ?? selected.descriptor)
     } catch (err) {
+      checkOwner()
       if (!input.directEndpoint || err instanceof ConnectionBlockedError) {
-        await this.vault.removeRelayToken(input.expectedEnvironmentId)
+        await this.vault.removeRelayToken(input.expectedEnvironmentId, selected.token)
       }
       throw err
     }
@@ -1366,6 +1346,11 @@ export class EnvironmentAuthorizationService {
     auth: PreparedHttpAuthorization,
   ): Promise<Record<string, string>> {
     switch (auth.kind) {
+      case 'LocalDaemon':
+        return {
+          Authorization: await primaryLocalProof(method, url),
+          'X-Remote-Client': '1',
+        }
       case 'SameOriginCookie':
         return { 'X-Remote-Client': '1' }
       case 'Bearer':

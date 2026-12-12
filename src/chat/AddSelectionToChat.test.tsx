@@ -27,12 +27,12 @@ function selectText(element: HTMLElement, start = 0, end = element.textContent!.
   fireEvent(document, new Event('selectionchange'))
 }
 
-function Harness({ grouped = false }: { grouped?: boolean }) {
+function Harness({ grouped = false, sideAskAvailable = true }: { grouped?: boolean; sideAskAvailable?: boolean }) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
   const [quote, setQuote] = useState('')
   const [sideAsk, setSideAsk] = useState<DockSideAskPayload | null>(null)
   useEffect(() => onComposerInsert(setQuote), [])
-  useEffect(() => onDockSideAskRequest(setSideAsk), [])
+  useEffect(() => sideAskAvailable ? onDockSideAskRequest(setSideAsk) : undefined, [sideAskAvailable])
   return <>
     <div ref={setContainer} data-testid="viewport">
       {grouped ? <MessageGroup groupId="g" messages={[
@@ -59,6 +59,18 @@ afterEach(() => {
 })
 
 describe('AddSelectionToChat', () => {
+  it('keeps the selection and shortcut available to the window when the side dock is absent', async () => {
+    render(<Harness sideAskAvailable={false} />)
+    selectText(screen.getByText('Single answer text'))
+    await waitFor(() => expect(quoteBtn()).not.toBeNull())
+    expect(sideAskBtn()).toBeNull()
+
+    const shortcut = new KeyboardEvent('keydown', { key: 'e', ctrlKey: true, metaKey: true, cancelable: true })
+    window.dispatchEvent(shortcut)
+    expect(shortcut.defaultPrevented).toBe(false)
+    expect(window.getSelection()?.toString()).toBe('Single answer text')
+  })
+
   it.each(['tabs', 'columns'] as const)('quotes text from a grouped answer in %s mode', async mode => {
     setMode(mode)
     render(<Harness grouped />)

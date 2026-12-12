@@ -1,3 +1,4 @@
+import { environmentView, requireCurrentView } from '../api/environmentView'
 import { hasEstablishedRuntime, isPlainBlankConversation } from './conversationFields'
 import { resolveProviderWebSearchMode } from '../api/tauri'
 import { agentRuntimesEqual, chatApi, normalizeAgentRuntime } from './api'
@@ -64,6 +65,7 @@ export async function prepareConversationForSend(
   onProgress: OnProgress,
   onCreating?: () => void,
 ): Promise<SendPreparationResult> {
+  const target = environmentView()
   let conversation = intent.override ? intent.conversation : intent.forceNew ? null : intent.conversation
   let created = false
   if (
@@ -80,6 +82,7 @@ export async function prepareConversationForSend(
   if (!conversation) {
     try {
       onCreating?.()
+      requireCurrentView(target)
       conversation = await persistence.createConversation(
         intent.providerId || undefined,
         intent.model || undefined,
@@ -88,6 +91,7 @@ export async function prepareConversationForSend(
         undefined,
         intent.setId,
       )
+      requireCurrentView(target)
       created = true
       if (onProgress('created', conversation) === false) {
         return failed('reservation', new Error('该对话正在发送中，请稍后再试'))
@@ -99,7 +103,9 @@ export async function prepareConversationForSend(
 
   const apply = async (stage: Stage, update: () => Promise<Conversation>): Promise<SendPreparationResult | null> => {
     try {
+      requireCurrentView(target)
       conversation = await update()
+      requireCurrentView(target)
       onProgress('updated', conversation)
       return null
     } catch (error) {

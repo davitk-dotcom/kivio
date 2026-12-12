@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { BarChart3, RefreshCw } from 'lucide-react'
 import { api, isTauriRuntime } from '../../api/tauri'
 import type { BotUsageReport } from '../../api/botContracts'
@@ -36,44 +36,27 @@ export function BotUsageSection({
 }) {
   const zh = lang === 'zh'
   const [days, setDays] = useState<7 | 30>(7)
-  const [report, setReport] = useState<BotUsageReport | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-
-  const load = useCallback(async () => {
-    if (!isTauriRuntime()) return
-    setLoading(true)
-    setError('')
-    try {
-      const data = await api.botsGetUsage(botId, days)
-      setReport(data)
-    } catch (err) {
-      setError(botErrorMessage(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [botId, days])
+  const key = `${botId}:${days}`
+  const [refresh, setRefresh] = useState(0)
+  const [result, setResult] = useState<
+    | { key: string; refresh: number; report: BotUsageReport }
+    | { key: string; refresh: number; error: string }
+    | null
+  >(null)
+  const current = result?.key === key && result.refresh === refresh ? result : null
+  const report = current && 'report' in current ? current.report : null
+  const error = current && 'error' in current ? current.error : ''
+  const loading = active && isTauriRuntime() && current === null
 
   useEffect(() => {
     if (!active || !isTauriRuntime()) return
     let cancelled = false
-    setLoading(true)
-    setError('')
-    void api
-      .botsGetUsage(botId, days)
-      .then((data) => {
-        if (!cancelled) setReport(data)
-      })
-      .catch((err) => {
-        if (!cancelled) setError(botErrorMessage(err))
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [active, botId, days])
+    void api.botsGetUsage(botId, days).then(
+      report => { if (!cancelled) setResult({ key, refresh, report }) },
+      err => { if (!cancelled) setResult({ key, refresh, error: botErrorMessage(err) }) },
+    )
+    return () => { cancelled = true }
+  }, [active, botId, days, key, refresh])
 
   const hitRate = report?.total.cacheHitRate
   const hitPercent =
@@ -123,7 +106,7 @@ export function BotUsageSection({
             variant="ghost"
             label={zh ? '刷新用量' : 'Refresh usage'}
             disabled={loading}
-            onClick={() => void load()}
+            onClick={() => setRefresh(value => value + 1)}
           >
             <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
           </IconButton>

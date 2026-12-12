@@ -95,8 +95,8 @@ export function remoteWebCreatePairing(preferredBaseUrl?: string, options?: { bi
   })
 }
 
-export function remoteWebRevealMasterToken() {
-  return invoke<string>('remote_web_reveal_master_token')
+export function remoteWebCopyMasterToken() {
+  return invoke<void>('remote_web_copy_master_token')
 }
 
 export function remoteWebRevokeSession(sessionId: string) {

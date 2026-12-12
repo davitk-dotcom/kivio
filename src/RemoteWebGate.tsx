@@ -1,12 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Cloud, KeyRound, LogOut } from 'lucide-react'
+import { ClientStorageError } from './api/environmentContracts'
 import {
   checkRemoteSession,
   installRemoteTauriBridge,
+  loginRemote,
   logoutRemote,
   RemoteHttpError,
   type RemoteConnectionStatus,
 } from './api/remoteBridge'
+import { deviceLabels } from './components/deviceLabels'
+import { DeviceGlyph } from './components/DeviceGlyph'
 import { Button, IconButton } from './components/Button'
 import {
   ConnectionBlockedError,
@@ -14,26 +18,31 @@ import {
   consumeWindowPairingFragment,
   createRegistrySessionSource,
   getSharedEnvironmentRegistry,
+  isPrivateNetworkHost,
   isConnectionAttemptError,
+  openEnvironmentRoute,
   presentConnectionDiagnosis,
+  useEnvironmentNavigation,
   useEnvironmentRuntimeSnapshot,
 } from './environment-runtime/public/index'
 import { Input } from './settings/public/controls'
+import { KivioLinkSignIn } from './settings/public/kivioLink'
 
 const labels = {
   zh: {
     heading: '远程访问',
-    description: '使用宿主机上的主口令、一次性配对码，或登录 Kivio Link 云账号连接远端主机。',
+    description: '在目标设备的「远程访问」中生成配对码，或使用访问口令。',
+    lanCode: '一次性配对码',
+    lanInfo: '当前局域网连接未加密。请仅在可信网络使用本机的一次性配对码。跨设备连接和云登录需要 HTTPS。',
+    secureRequired: '请通过 HTTPS 打开 Kivio，或在目标设备的局域网页面使用一次性配对码。',
+    invalidTarget: '请填写有效的宿主机 HTTP 或 HTTPS 地址。',
     modeDirect: '口令 / 配对码直连',
     modeCloud: 'Kivio Link 账号',
     credential: '访问口令或配对码',
     hostUrl: '目标主机地址（跨源选填）',
     device: '设备名称（可选）',
     defaultDevice: '浏览器',
-    email: '邮箱',
-    password: '密码',
     signIn: '登录',
-    signInCloud: '登录 Kivio Link',
     signOut: '退出远程会话',
     verify: '正在检查会话…',
     signingIn: '正在连接…',
@@ -44,25 +53,32 @@ const labels = {
     failed: '无法加载工作台。请确认宿主机上的 Kivio 服务正在运行。',
     retry: '重新加载',
     logoutFailed: '退出失败，请重试。',
+    revoked: '此设备的授权已失效，请重新配对或选择其他设备。',
+    offlineLogout: '已从此浏览器退出。部分设备未确认撤销，请在对应宿主的远程访问设置里检查已授权会话。',
+    storageFailed: '浏览器无法保存或清除登录状态。请检查站点存储权限和可用空间。',
     connecting: '正在连接',
     connected: '已连接',
     reconnecting: '正在重连',
-    pickHost: '选择要连接的远程主机：',
+    pickHost: '选择要连接的远程主机',
+    noHosts: '这个账号还没有关联设备。请在目标设备上登录 Kivio Link，然后刷新列表。',
+    refresh: '刷新设备',
+    leaveAccount: '退出 Kivio Link',
     connectHost: '进入工作台',
   },
   en: {
     heading: 'Remote access',
-    description: 'Sign in with a host token, a 5-minute pairing code, or your Kivio Link account.',
+    description: 'Enter a host token or generate a pairing code in Remote Access on the other device.',
+    lanCode: 'One-time pairing code',
+    lanInfo: 'This LAN connection is unencrypted. Use a one-time code for this host only on a trusted network. Other hosts and cloud sign-in require HTTPS.',
+    secureRequired: 'Open Kivio over HTTPS or use a one-time code on the target host’s LAN page.',
+    invalidTarget: 'Enter a valid HTTP or HTTPS host address.',
     modeDirect: 'Direct token / code',
     modeCloud: 'Kivio Link account',
     credential: 'Access credential or pairing code',
     hostUrl: 'Host URL (optional for cross-origin)',
     device: 'Device name (optional)',
     defaultDevice: 'Browser',
-    email: 'Email',
-    password: 'Password',
     signIn: 'Sign in',
-    signInCloud: 'Sign in to Kivio Link',
     signOut: 'Sign out of Remote Web',
     verify: 'Checking your session…',
     signingIn: 'Connecting…',
@@ -73,17 +89,33 @@ const labels = {
     failed: 'Could not load the workbench. Check that Kivio is running on the host.',
     retry: 'Reload',
     logoutFailed: 'Could not sign out. Try again.',
+    revoked: 'Access to this host has ended. Pair again or choose another host.',
+    offlineLogout: 'Signed out locally. Some sessions could not be confirmed revoked. Check remote access on those hosts.',
+    storageFailed: 'Could not save or clear sign-in data. Check browser storage permissions and available space.',
     connecting: 'Connecting',
     connected: 'Connected',
     reconnecting: 'Reconnecting',
-    pickHost: 'Choose an environment to open:',
+    pickHost: 'Choose an environment',
+    noHosts: 'No devices are linked to this account yet. Sign in to Kivio Link on the host, then refresh this list.',
+    refresh: 'Refresh devices',
+    leaveAccount: 'Sign out of Kivio Link',
     connectHost: 'Open workbench',
   },
 }
 
 type Stage = 'verify' | 'sign-in' | 'pick-env' | 'loading' | 'ready' | 'failed' | 'ended'
 
+class PairingInputError extends Error {}
+
+function clearRemoteRoute() {
+  const url = new URL(window.location.href)
+  url.searchParams.delete('env')
+  window.history.replaceState(null, '', url.pathname + url.search)
+}
+
 function describePairingError(cause: unknown, t: (typeof labels)['en']): string {
+  if (cause instanceof PairingInputError) return cause.message
+  if (cause instanceof ClientStorageError) return t.storageFailed
   if (cause instanceof RemoteHttpError) {
     return cause.status === 401 ? t.denied : cause.status === 429 ? t.limited : t.unavailable
   }
@@ -106,19 +138,20 @@ export function RemoteWebGate({
   const registry = getSharedEnvironmentRegistry()
   const runtimeSnap = useEnvironmentRuntimeSnapshot(registry)
 
+  // Choose the protocol before sending the first request. A failed DPoP exchange
+  // must never fall through to cookie authentication.
+  const insecure = window.isSecureContext === false
   const [pairedFragment] = useState(() => consumeWindowPairingFragment())
   const [stage, setStage] = useState<Stage>('verify')
   const [authTab, setAuthTab] = useState<'direct' | 'cloud'>('direct')
   const [status, setStatus] = useState<RemoteConnectionStatus>('connecting')
   const [credential, setCredential] = useState('')
   const [hostUrl, setHostUrl] = useState(() =>
-    pairedFragment?.hostUrl && pairedFragment.hostUrl !== window.location.origin
+    !insecure && pairedFragment?.hostUrl && pairedFragment.hostUrl !== window.location.origin
       ? pairedFragment.hostUrl
       : '',
   )
   const [device, setDevice] = useState('')
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
   const [useRegistryTransport, setUseRegistryTransport] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -128,29 +161,54 @@ export function RemoteWebGate({
     [registry, useRegistryTransport],
   )
 
+  const pair = useCallback(async (address: string, code: string, deviceLabel: string, signal?: AbortSignal) => {
+    let url: URL
+    try {
+      url = new URL(address)
+    } catch {
+      throw new PairingInputError(t.invalidTarget)
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new PairingInputError(t.invalidTarget)
+    }
+    if (insecure) {
+      // The existing cookie endpoint accepts master tokens too. Keep them off plain HTTP.
+      if (url.protocol !== 'http:' || url.origin !== location.origin || url.pathname !== '/'
+          || !isPrivateNetworkHost(url.hostname) || !/^[A-Za-z0-9_-]{16}$/.test(code)) {
+        throw new PairingInputError(t.secureRequired)
+      }
+      await loginRemote(code, deviceLabel, signal)
+      if (!await checkRemoteSession(signal)) throw new PairingInputError(t.denied)
+      clearRemoteRoute()
+      return false
+    }
+    if (!window.crypto?.subtle) throw new PairingInputError(t.secureRequired)
+    const entry = await registry.pairDirectEnvironment({
+      httpBaseUrl: url.href, pairingCode: code, clientLabel: deviceLabel,
+    })
+    if (!signal?.aborted) openEnvironmentRoute(registry, entry.target.environmentId, '#chat')
+    return true
+  }, [insecure, registry, t])
+
   useEffect(() => {
     const lifetime = new AbortController()
     lifecycle.current = lifetime
     const signal = lifetime.signal
     void (async () => {
       try {
-        await registry.start()
+        if (!insecure) await registry.start()
         if (signal.aborted) return
 
         if (pairedFragment?.secret) {
           const targetHost = pairedFragment.hostUrl || window.location.origin
-          const entry = await registry.pairDirectEnvironment({
-            httpBaseUrl: targetHost,
-            pairingCode: pairedFragment.secret,
-          })
+          const useRegistry = await pair(targetHost, pairedFragment.secret, t.defaultDevice, signal)
           if (signal.aborted) return
-          registry.setActiveEnvironment(entry.target.environmentId)
-          setUseRegistryTransport(true)
+          setUseRegistryTransport(useRegistry)
           setStage('loading')
           return
         }
 
-        if (registry.getSnapshot().entries.length > 0) {
+        if (!insecure && registry.getSnapshot().entries.length > 0) {
           setUseRegistryTransport(true)
           setStage('loading')
           return
@@ -159,7 +217,9 @@ export function RemoteWebGate({
         const valid = await checkRemoteSession(signal)
         if (signal.aborted) return
         setUseRegistryTransport(false)
-        setStage(valid ? 'loading' : 'sign-in')
+        if (valid) setStage('loading')
+        else if (!insecure && registry.getSnapshot().cloudUser) setStage('pick-env')
+        else setStage('sign-in')
       } catch (cause) {
         if (!signal.aborted) {
           setError(describePairingError(cause, t))
@@ -168,15 +228,33 @@ export function RemoteWebGate({
       }
     })()
     return () => lifetime.abort()
-  }, [pairedFragment, registry, t])
+  }, [insecure, pair, pairedFragment, registry, t])
 
   const authenticated = stage === 'loading' || stage === 'ready' || stage === 'failed'
+  useEnvironmentNavigation(registry, authenticated && useRegistryTransport)
+  useEffect(() => {
+    if (!authenticated || !useRegistryTransport || busy) return
+    const state = runtimeSnap.states[runtimeSnap.activeEnvironmentId]
+    if (runtimeSnap.entries.length &&
+      !(state?.phase === 'blocked' && state.lastFailure?.failureCause === 'session_revoked')) return
+    clearRemoteRoute()
+    setError(t.revoked)
+    setAuthTab('direct')
+    setStage(runtimeSnap.entries.length > 1 || runtimeSnap.cloudUser ? 'pick-env' : 'sign-in')
+  }, [authenticated, busy, runtimeSnap, t, useRegistryTransport])
+  useEffect(() => registry.onBrowserSignOut(() => {
+    lifecycle.current?.abort()
+    clearRemoteRoute()
+    setStage('ended')
+    window.location.reload()
+  }), [registry])
   useEffect(() => {
     if (!authenticated) return
     let active = true
     const stopBridge = installRemoteTauriBridge({
       onStatusChange: setStatus,
       onRevoked: () => {
+        clearRemoteRoute()
         setStage('ended')
         window.location.reload()
       },
@@ -209,12 +287,8 @@ export function RemoteWebGate({
     setError('')
     try {
       const targetOrigin = hostUrl.trim() || window.location.origin
-      const entry = await registry.pairDirectEnvironment({
-        httpBaseUrl: targetOrigin,
-        pairingCode: credential.trim(),
-      })
-      registry.setActiveEnvironment(entry.target.environmentId)
-      setUseRegistryTransport(true)
+      const useRegistry = await pair(targetOrigin, credential.trim(), device.trim() || t.defaultDevice)
+      setUseRegistryTransport(useRegistry)
       setCredential('')
       setStage('loading')
     } catch (cause) {
@@ -224,24 +298,26 @@ export function RemoteWebGate({
     }
   }
 
-  async function signInCloud(event: FormEvent) {
-    event.preventDefault()
-    if (busy || !email.trim() || !password) return
+  async function updateCloudAccount(action: 'refresh' | 'sign-out') {
     setBusy(true)
     setError('')
     try {
-      await registry.signInKivioLink({ email: email.trim(), password })
-      setPassword('')
-      setStage('pick-env')
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t.denied)
+      if (action === 'refresh') {
+        await registry.refreshCloudEnvironments()
+      } else {
+        await registry.signOutKivioLink()
+        clearRemoteRoute()
+        setStage('sign-in')
+      }
+    } catch {
+      setError(action === 'refresh' ? t.unavailable : t.logoutFailed)
     } finally {
       setBusy(false)
     }
   }
 
   function openEnvironmentFromPicker(environmentId: string) {
-    registry.setActiveEnvironment(environmentId)
+    openEnvironmentRoute(registry, environmentId, '#chat')
     const supState = registry.getSupervisor(environmentId)?.getState()
     if (supState?.phase !== 'connected' && supState?.phase !== 'connecting') {
       registry.retryEnvironment(environmentId)
@@ -255,21 +331,31 @@ export function RemoteWebGate({
     setError('')
     try {
       if (useRegistryTransport) {
-        for (const entry of [...registry.getSnapshot().entries]) {
-          await registry.removeEnvironment(entry.target.environmentId).catch(() => {})
+        const { unconfirmed } = await registry.signOutRemoteWeb()
+        if (unconfirmed) {
+          clearRemoteRoute()
+          setStage('ended')
+          setError(t.offlineLogout)
+          setBusy(false)
+          return
         }
-        await registry.signOutKivioLink().catch(() => {})
       } else {
         await logoutRemote()
       }
+      clearRemoteRoute()
       setStage('ended')
       window.location.reload()
-    } catch {
-      setError(t.logoutFailed)
+    } catch (cause) {
+      if (useRegistryTransport) {
+        clearRemoteRoute()
+        setStage('ended')
+      }
+      setError(cause instanceof ClientStorageError ? t.storageFailed : t.logoutFailed)
       setBusy(false)
     }
   }
 
+  const displayName = deviceLabels(runtimeSnap.entries)
   return (
     <>
       {stage === 'ready' ? (
@@ -286,21 +372,25 @@ export function RemoteWebGate({
 
             {stage === 'sign-in' ? (
               <div className="space-y-3">
-                <div className="flex gap-2" role="tablist">
+                <div className="remote-auth-modes" role="group" aria-label={zh ? '连接方式' : 'Connection method'}>
                   <Button
                     size="sm"
-                    variant={authTab === 'direct' ? 'primary' : 'default'}
+                    fullWidth
+                    aria-pressed={authTab === 'direct'}
+                    variant={authTab === 'direct' ? 'default' : 'ghost'}
                     onClick={() => {
                       setAuthTab('direct')
                       setError('')
                     }}
                   >
                     <KeyRound size={13} aria-hidden="true" />
-                    {t.modeDirect}
+                    {insecure ? t.lanCode : t.modeDirect}
                   </Button>
                   <Button
                     size="sm"
-                    variant={authTab === 'cloud' ? 'primary' : 'default'}
+                    fullWidth
+                    aria-pressed={authTab === 'cloud'}
+                    variant={authTab === 'cloud' ? 'default' : 'ghost'}
                     onClick={() => {
                       setAuthTab('cloud')
                       setError('')
@@ -313,19 +403,19 @@ export function RemoteWebGate({
 
                 {authTab === 'direct' ? (
                   <form onSubmit={signInDirect}>
-                    <p>{t.description}</p>
+                    <p>{insecure ? t.lanInfo : t.description}</p>
                     <label>
-                      {t.credential}
+                      {insecure ? t.lanCode : t.credential}
                       <Input
                         type="password"
-                        autoComplete="current-password"
+                        autoComplete={insecure ? 'one-time-code' : 'current-password'}
                         required
                         value={credential}
                         onChange={setCredential}
                         disabled={busy}
                       />
                     </label>
-                    <label>
+                    {!insecure && <label>
                       {t.hostUrl}
                       <Input
                         autoComplete="url"
@@ -334,7 +424,7 @@ export function RemoteWebGate({
                         onChange={setHostUrl}
                         disabled={busy}
                       />
-                    </label>
+                    </label>}
                     <label>
                       {t.device}
                       <Input
@@ -360,49 +450,20 @@ export function RemoteWebGate({
                     </Button>
                   </form>
                 ) : (
-                  <form onSubmit={signInCloud}>
-                    <p>{t.description}</p>
-                    <label>
-                      {t.email}
-                      <Input
-                        type="email"
-                        autoComplete="email"
-                        required
-                        value={email}
-                        onChange={setEmail}
-                        disabled={busy}
-                      />
-                    </label>
-                    <label>
-                      {t.password}
-                      <Input
-                        type="password"
-                        autoComplete="current-password"
-                        required
-                        value={password}
-                        onChange={setPassword}
-                        disabled={busy}
-                      />
-                    </label>
-                    {error && (
-                      <p role="alert" className="remote-web-error">
-                        {error}
-                      </p>
-                    )}
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      fullWidth
-                      disabled={busy || !email.trim() || !password}
-                    >
-                      {busy ? t.signingIn : t.signInCloud}
-                    </Button>
-                  </form>
+                  <KivioLinkSignIn
+                    zh={zh}
+                    initialRelayUrl={runtimeSnap.cloudRelayUrl}
+                    onSignedIn={() => {
+                      setError('')
+                      setStage('pick-env')
+                    }}
+                  />
                 )}
               </div>
             ) : stage === 'pick-env' ? (
               <div className="space-y-3">
-                <p className="text-xs text-[var(--text-muted)]">{t.pickHost}</p>
+                <p>{runtimeSnap.entries.length ? t.pickHost : t.noHosts}</p>
+                {error && <p role="alert" className="remote-web-error">{error}</p>}
                 {runtimeSnap.entries.map((entry) => {
                   const envId = entry.target.environmentId
                   const envState = runtimeSnap.states[envId]
@@ -421,13 +482,15 @@ export function RemoteWebGate({
                   return (
                     <div
                       key={envId}
-                      className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] p-3"
+                      className="space-y-2 border-b border-[var(--theme-surface-border)] pb-3"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-[var(--text)]">{entry.target.label}</span>
+                        <DeviceGlyph kind={entry.target.kind} size={21} />
+                        <span className="min-w-0 flex-1 truncate font-medium text-[var(--text)]" title={displayName(entry)}>{displayName(entry)}</span>
                         <Button
                           size="sm"
                           variant="primary"
+                          disabled={busy || !entry.enabled}
                           onClick={() => openEnvironmentFromPicker(envId)}
                         >
                           {t.connectHost}
@@ -444,6 +507,25 @@ export function RemoteWebGate({
                     </div>
                   )
                 })}
+                {runtimeSnap.cloudUser && (
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" disabled={busy} onClick={() => void updateCloudAccount('refresh')}>
+                      {t.refresh}
+                    </Button>
+                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => void updateCloudAccount('sign-out')}>
+                      {t.leaveAccount}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : stage === 'ended' && error ? (
+              <div className="space-y-3">
+                <p role="alert">{error}</p>
+                {error === t.offlineLogout ? (
+                  <Button onClick={() => window.location.reload()}>{t.retry}</Button>
+                ) : (
+                  <Button disabled={busy} onClick={() => void signOut()}>{t.signOut}</Button>
+                )}
               </div>
             ) : stage === 'failed' ? (
               <div className="remote-web-login-retry">

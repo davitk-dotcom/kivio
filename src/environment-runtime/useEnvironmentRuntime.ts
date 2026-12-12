@@ -9,7 +9,9 @@ export function useEnvironmentRuntimeSnapshot(
   registry: EnvironmentRegistry = getSharedEnvironmentRegistry(),
 ): EnvironmentRuntimeSnapshot {
   useEffect(() => {
-    void registry.start()
+    // The desktop/Web boot entry reports startup failures. A passive snapshot
+    // subscription must not turn the same failure into an unhandled rejection.
+    void registry.start().catch(() => {})
   }, [registry])
   return useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot)
 }

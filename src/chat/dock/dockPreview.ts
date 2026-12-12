@@ -94,6 +94,10 @@ export function onDockSideAskRequest(cb: SideAskListener): () => void {
   }
 }
 
+export function canRequestDockSideAsk(): boolean {
+  return sideAskListener !== null
+}
+
 export function requestDockSideAsk(payload: DockSideAskPayload = {}): void {
   sideAskListener?.(payload)
 }

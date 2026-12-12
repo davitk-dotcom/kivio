@@ -80,7 +80,6 @@ export {
 } from '../hostClassification'
 
 export {
-  createMemoryCredentialVault,
   EnvironmentAuthorizationService,
   fetchEnvironmentDescriptor,
   OAUTH_ACCESS_TOKEN_TYPE,
@@ -88,9 +87,8 @@ export {
   OAUTH_DPOP_RENEWAL_GRANT,
   OAUTH_TOKEN_EXCHANGE_GRANT,
   type CloudSessionIdentity,
-  type CredentialVault,
-  type StoredRelayDpopToken,
 } from '../authorization'
+export { createMemoryCredentialVault, type CredentialVault, type StoredRelayDpopToken } from '../clientStore'
 
 export {
   canRemoveRoute,
@@ -267,6 +265,8 @@ export {
 } from '../projectGrouping'
 
 export { useEnvironmentRuntimeSnapshot } from '../useEnvironmentRuntime'
+export { invokeOnEnvironment } from '../targetedCommand'
+export { useEnvironmentNavigation, installEnvironmentNavigation, openEnvironmentRoute } from '../navigation'
 
 export {
   createRegistrySessionSource,

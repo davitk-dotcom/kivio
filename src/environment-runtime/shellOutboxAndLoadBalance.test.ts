@@ -286,6 +286,7 @@ describe('3-Tier ShellStream, OpeningSession Pipelining, Partial-Snapshot Guard,
     expect(outbox.getEntries()).toHaveLength(1)
 
     const sessionA = {
+      prepared: { environmentId: 'env-1' },
       invokeRpc: vi.fn(async (_cmd, _args, opts?: { commandId?: string }) => {
         expect(opts?.commandId).toBe('cmd-idem-1')
         return { sequence: 99 }
@@ -334,6 +335,42 @@ describe('3-Tier ShellStream, OpeningSession Pipelining, Partial-Snapshot Guard,
       },
     })
     expect(outbox.getEntries()[0]?.status).toBe('queued')
+    const check = vi.fn(async () => ({ id: 'already-created' }))
+    const resumed = {
+      prepared: { environmentId: 'env-1', descriptor: { capabilities: { commandStatusLookup: true } } },
+      invokeRpc: check,
+    } as unknown as EnvironmentRpcSession
+    await outbox.flushEnvironment({
+      environmentId: 'env-1', session: resumed,
+      snapshot: makeSnapshot(40), removedAt: new Map(), shellStatus: 'live',
+    })
+    expect(check).toHaveBeenCalledWith('kivio_command_status', {
+      cmd: first.cmd, args: first.args, commandId: first.commandId,
+    }, undefined)
+    expect(outbox.getEntries()).toHaveLength(0)
+  })
+
+  it('rejects a changed payload and never retries a write on a legacy or mismatched session', async () => {
+    const outbox = new ThreadOutboxStore()
+    const item = {
+      commandId: 'id', environmentId: 'A', isCreation: true,
+      threadId: 'new', cmd: 'chat_create_conversation', args: { folder: 'first' },
+    }
+    const frozen = outbox.enqueue(item)
+    item.args.folder = 'second'
+    expect(frozen.args.folder).toBe('first')
+    expect(() => outbox.enqueue(item)).toThrow()
+    const invokeRpc = vi.fn(async () => { throw new Error('network disconnected') })
+    const flush = (environmentId: string) => outbox.flushEnvironment({
+      environmentId: 'A', session: { prepared: { environmentId }, invokeRpc } as unknown as EnvironmentRpcSession,
+      snapshot: makeSnapshot(40), removedAt: new Map(), shellStatus: 'live',
+    })
+    await flush('B')
+    expect(invokeRpc).not.toHaveBeenCalled()
+    await Promise.all([flush('A'), flush('A')])
+    await flush('A')
+    expect(invokeRpc).toHaveBeenCalledTimes(1)
+    expect(outbox.getEntries()[0]?.status).toBe('failed')
   })
 
   it('clusters cross-machine Git repositories (upstream > origin, monorepo ::subpath) and computes load-balancing score', () => {

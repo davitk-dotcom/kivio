@@ -1855,7 +1855,7 @@ export function normalizeSettings(settings: Settings): Settings {
   return settings
 }
 
-function normalizeSettingsSnapshot(snapshot: SettingsSnapshot): SettingsSnapshot {
+export function normalizeSettingsSnapshot(snapshot: SettingsSnapshot): SettingsSnapshot {
   return {
     settings: normalizeSettings(snapshot.settings),
     version: snapshot.version,
@@ -2932,13 +2932,16 @@ export const api = {
   botsVaultDelete: (id: string) => invoke<void>('bots_vault_delete', { id }),
   botsListPages: (botId: string) => invoke<BotPageSummary[]>('bots_list_pages', { botId }),
   botsOpenPagePreview: (botId: string, pageId: string) =>
-    invoke<BotPagePreview>('bots_open_page_preview', { botId, pageId }),
+    invoke<BotPagePreview>('bots_open_page_preview', { botId, pageId }).then(preview => ({
+      ...preview,
+      url: convertFileSrc(preview.id, 'kivio-preview'),
+    })),
   botsOpenPageInBrowser: (botId: string, pageId: string, themeCss: string) =>
     invoke<void>('bots_open_page_in_browser', { botId, pageId, themeCss }),
   botsDeletePage: (botId: string, pageId: string) =>
     invoke<void>('bots_delete_page', { botId, pageId }),
-  onBotsChanged: (listener: (snapshot: BotsSnapshot) => void) =>
-    on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
+  onBotsChanged: (listener: (snapshot: BotsSnapshot | null) => void) =>
+    on<BotsSnapshot | null>('bots-changed', (payload) => listener(payload)),
 
   // ========== 消息渠道（IM Gateway） ==========
   imSnapshot: () => invoke<ImSnapshot>('im_snapshot'),

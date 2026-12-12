@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
+import { createMemoryCredentialVault } from './clientStore'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { clientPrivateStoreRead, clientPrivateStoreWrite, getPrimaryLocalBootstrap } from '../api/environmentContracts'
 import {
   buildKivioLinkOAuthStartUrl,
+  ClientStorageError,
   kivioLinkCloudApi,
   KivioLinkHttpError,
 } from '../api/environmentContracts'
 import {
-  createMemoryCredentialVault,
   EnvironmentAuthorizationService,
   OAUTH_DPOP_RENEWAL_GRANT,
   OAUTH_TOKEN_EXCHANGE_GRANT,
@@ -39,6 +41,96 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
 
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('never falls back to browser storage on desktop private-store failures', async () => {
+    const invoke = vi.fn().mockRejectedValue(new Error('desktop unavailable'))
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke })
+    const store = { getItem: vi.fn(() => 'stale'), setItem: vi.fn() }
+    vi.stubGlobal('localStorage', store)
+    await expect(clientPrivateStoreRead('credentials')).rejects.toThrow('desktop unavailable')
+    await expect(clientPrivateStoreWrite('cloud_session', 'stub')).rejects.toThrow('desktop unavailable')
+    await expect(loadOrCreateDpopProofKey()).rejects.toThrow('desktop unavailable')
+    expect(store.getItem).not.toHaveBeenCalled()
+    expect(store.setItem).not.toHaveBeenCalled()
+    invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(undefined)
+    await expect(loadOrCreateDpopProofKey()).resolves.toHaveProperty('thumbprint')
+  })
+
+  it('propagates browser storage failures without including values in errors', async () => {
+    const fail = () => { throw new DOMException('private value', 'QuotaExceededError') }
+    vi.stubGlobal('localStorage', { getItem: fail, setItem: fail, removeItem: fail })
+    await expect(clientPrivateStoreRead('credentials')).rejects.toBeInstanceOf(ClientStorageError)
+    await expect(clientPrivateStoreWrite('credentials', 'private value')).rejects.toBeInstanceOf(ClientStorageError)
+    await expect(clientPrivateStoreWrite('catalog', null)).rejects.toThrow('Browser storage for Kivio is unavailable')
+  })
+
+  it('rejects incomplete device responses instead of treating them as confirmed unlinks', async () => {
+    const options = { accessToken: 'test', relayUrl: 'https://relay.example.org' }
+    for (const value of [{}, { environments: [{}] }, { environments: [], hasMore: true }]) {
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json(value)))
+      await expect(kivioLinkCloudApi.listEnvironments(options)).rejects.toThrow('Incomplete')
+    }
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ environments: [] })))
+    await expect(kivioLinkCloudApi.listEnvironments(options)).resolves.toEqual([])
+  })
+
+  it('does not turn failed or legacy daemon discovery into an embedded host', async () => {
+    const invoke = vi.fn()
+      .mockRejectedValueOnce(new Error('Host unavailable'))
+      .mockResolvedValueOnce({ environmentId: 'owner', reusedDaemon: true, bearerToken: 'legacy' })
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke })
+    await expect(getPrimaryLocalBootstrap()).rejects.toThrow('Host unavailable')
+    await expect(getPrimaryLocalBootstrap()).rejects.toThrow('版本不兼容')
+  })
+
+  it('uses one-use desktop IPC proofs for daemon reconnects and HTTP without storing them', async () => {
+    const base = 'http://127.0.0.1:3773'
+    let issued = 0
+    const invoke = vi.fn(async () => `KivioLocal proof-${++issued}`)
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke })
+    const headers: Array<string | null> = []
+    const auth = new EnvironmentAuthorizationService({
+      vault: createMemoryCredentialVault(),
+      fetchImpl: async (input, init) => {
+        if (String(input).endsWith('/descriptor')) {
+          return Response.json({
+            environmentId: 'daemon-a',
+            label: 'Host',
+            serverVersion: '4.1.0',
+            protocolVersion: 1,
+            capabilities: {},
+          })
+        }
+        headers.push(new Headers(init?.headers).get('Authorization'))
+        return Response.json({ ticket: `ws-${issued}` })
+      },
+    })
+    const local = {
+      expectedEnvironmentId: 'daemon-a',
+      httpBaseUrl: base,
+      authorization: { kind: 'LocalDaemon' as const },
+    }
+    const first = await auth.authorizeDesktop(local)
+    const second = await auth.authorizeDesktop(local)
+    expect(headers).toEqual(['KivioLocal proof-1', 'KivioLocal proof-2'])
+    expect(first.socketUrl).not.toBe(second.socketUrl)
+    expect(second.httpAuthorization).toEqual({ kind: 'LocalDaemon' })
+    expect(JSON.stringify(second)).not.toContain('proof-')
+    const next = await auth.buildAuthorizedHttpHeaders(
+      `${base}/api/v1/shell?resumeFrom=2`,
+      'GET',
+      second.httpAuthorization,
+    )
+    expect(next.Authorization).toBe('KivioLocal proof-3')
+    expect(invoke).toHaveBeenLastCalledWith('kivio_primary_local_proof', {
+      method: 'GET',
+      url: `${base}/api/v1/shell`,
+    }, undefined)
+    invoke.mockRejectedValueOnce(new Error('daemon stopped'))
+    await expect(auth.authorizeDesktop(local)).rejects.toThrow('daemon stopped')
+    expect(headers).toHaveLength(2)
   })
 
   it('generates P-256 DPoP keypair, RFC 7638 thumbprint, XXXX-XXXX code, and preserves sub-path htu', async () => {
@@ -382,5 +474,58 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
       registry.getSnapshot().entries.some((e) => e.target.environmentId === 'env-oauth-adopted'),
     ).toBe(true)
     registry.dispose()
+  })
+})
+
+describe('connection credentials during route changes', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    resetDpopKeyCacheForTest()
+  })
+
+  it.each(['remove', 'replace'])('ignores a renewal that completes after %s', async action => {
+    const vault = createMemoryCredentialVault()
+    const credential = { kind: 'DpopCredential', accessToken: 'first', expiresAtEpochMs: 1 } as const
+    await vault.putDirect('machine', credential)
+    const updated = { ...credential, accessToken: 'new-pair', expiresAtEpochMs: Date.now() + 100_000 }
+    const auth = new EnvironmentAuthorizationService({
+      vault,
+      fetchImpl: async () => {
+        if (action === 'remove') await vault.removeDirect('machine')
+        else await vault.putDirect('machine', updated)
+        return Response.json({ access_token: 'old-renewal', expires_in: 3600 })
+      },
+    })
+    const route = { connectionId: 'machine', httpBaseUrl: 'https://mac.example.com' }
+    await expect(auth.ensureFreshDirectDpopToken(route, 'mac')).rejects.toMatchObject({ name: 'AbortError' })
+    expect(await vault.getDirect('machine')).toEqual(action === 'remove' ? null : updated)
+  })
+
+  it('never silently replaces an unreadable desktop device identity', async () => {
+    const invoke = vi.fn().mockResolvedValueOnce('{bad key')
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke })
+    await expect(loadOrCreateDpopProofKey()).rejects.toThrow('设备身份')
+    expect(invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not open the previous account’s cached route after a delayed credential read', async () => {
+    const key = await loadOrCreateDpopProofKey()
+    const vault = createMemoryCredentialVault()
+    let cloud = { accountId: 'user', email: '', accessToken: 'before', relayUrl: 'https://relay.example.com' }
+    vi.spyOn(vault, 'getRelayToken').mockImplementation(async () => {
+      cloud = { ...cloud, accessToken: 'after' }
+      return {
+        environmentId: 'mac', label: 'Mac', accountId: 'user', dpopThumbprint: key.thumbprint,
+        endpoint: { httpBaseUrl: 'https://old.example.com', wsBaseUrl: 'wss://old.example.com' },
+        accessToken: 'old', expiresAtEpochMs: Date.now() + 1_000_000,
+      }
+    })
+    const fetchImpl = vi.fn(async () => Response.json({ ticket: 'ticket', environmentId: 'mac' }))
+    const auth = new EnvironmentAuthorizationService({ vault, getCloudSession: () => cloud, fetchImpl })
+    vi.spyOn(kivioLinkCloudApi, 'connectEnvironment').mockRejectedValue(new Error('unexpected relay request'))
+    await expect(auth.authorizeKivioLinkDpop({ expectedEnvironmentId: 'mac' })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(kivioLinkCloudApi.connectEnvironment).not.toHaveBeenCalled()
   })
 })

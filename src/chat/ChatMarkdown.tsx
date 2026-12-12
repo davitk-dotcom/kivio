@@ -43,10 +43,7 @@ import { requestDockPreview } from './dock/dockPreview'
 import { SiteIcon } from './linkSiteIcon'
 import { loadArtifactDataUrl, loadAttachmentDataUrl, loadWorkspaceImagePreview } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
-import {
-  decodeCodexFollowupPrompt,
-  normalizeCodexDirectivesForMarkdown,
-} from './codexMarkdownDirectives'
+import { decodeCodexFollowupPrompt } from './codexMarkdownDirectives'
 import { citationKey, citationMapsEqual, remarkCitations, type CitationKey, type CitationView } from './citations'
 import { citationPopoverPosition, type CitationPopoverPosition } from './citationPopover'
 import { isWebCitation } from './webSearchCitations'
@@ -2230,7 +2227,7 @@ function ChatMarkdownComponent({
     () => (variant === 'reasoning'
       ? visibleContent
       : normalizePluginMentionsForMarkdown(
-          normalizeBotMentionsForMarkdown(normalizeCodexDirectivesForMarkdown(visibleContent), bots),
+          normalizeBotMentionsForMarkdown(visibleContent, bots),
           plugins,
         )),
     [bots, plugins, variant, visibleContent],

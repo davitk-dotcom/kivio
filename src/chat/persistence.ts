@@ -1,4 +1,5 @@
 import type { Window } from '@tauri-apps/api/window'
+import { environmentView } from '../api/environmentView'
 import { api } from '../api/tauri'
 import { isWindows } from './platform'
 import { hashPath } from './browserRoute'
@@ -142,6 +143,8 @@ export function normalizeStoredChatRoute(value: string | null): string | null {
  */
 // undefined means legacy storage has not been adopted; null is an explicit clear.
 let lastRouteCache: string | null | undefined
+// Remote routes must never become the next desktop launch's local route.
+const remoteRoutes = new Map<string, string>()
 let routeWriteRevision = 0
 let routeWriteTail: Promise<void> = Promise.resolve()
 
@@ -170,12 +173,19 @@ export function rememberCurrentChatRoute() {
   const path = hashPath()
   if (!isRememberableChatRoute(path)) return
   const route = window.location.hash || '#chat'
+  const view = environmentView()
+  if (!view.primaryLocal) {
+    remoteRoutes.set(view.environmentId, route)
+    return Promise.resolve()
+  }
   lastRouteCache = route
   return persistRememberedChatRoute(route)
 }
 
 
 export function getRememberedChatRoute(): string | null {
+  const view = environmentView()
+  if (!view.primaryLocal) return remoteRoutes.get(view.environmentId) ?? null
   if (lastRouteCache !== undefined) return lastRouteCache
   
   // Failed migrations release the cache so the next read can retry.
@@ -190,6 +200,11 @@ export function getRememberedChatRoute(): string | null {
 
 
 export function forgetRememberedChatRoute() {
+  const view = environmentView()
+  if (!view.primaryLocal) {
+    remoteRoutes.delete(view.environmentId)
+    return Promise.resolve()
+  }
   lastRouteCache = null
   return persistRememberedChatRoute(null)
 }

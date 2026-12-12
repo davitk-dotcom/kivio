@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { BotRuntimeSelection, BotsSnapshot, BotSummary } from '../../api/botContracts'
@@ -191,7 +192,7 @@ export function markBotActivitySeen(botId: string, seenEventId?: number) {
   if (!isTauriRuntime() || typeof api.botsMarkItemsSeen !== 'function') return
   const explicitSeen = seenEventId && seenEventId > 0 ? seenEventId : undefined
   void Promise.resolve(api.botsMarkItemsSeen(botId, explicitSeen)).catch(() => {
-    void refreshBotsSnapshot()
+    void refreshBotsSnapshot().catch(() => {})
   })
 }
 
@@ -203,6 +204,7 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
     refreshQueued = true
     return loadingPromise
   }
+  const view = environmentView()
   const runFetch = (): Promise<BotsSnapshot> => {
     refreshQueued = false
     const startEpoch = snapshotEpoch
@@ -214,8 +216,12 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
         return currentSnapshot
       })
       .finally(() => {
+        if (view !== environmentView()) return
         if (refreshQueued) {
           loadingPromise = runFetch()
+          // The original callers only await the first read. This follow-up
+          // can be cancelled independently when the user switches hosts.
+          void loadingPromise.catch(() => {})
         } else {
           loadingPromise = null
         }
@@ -229,11 +235,13 @@ export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
 function ensureInitialized() {
   if (!isTauriRuntime()) return
   if (!snapshotReady) {
+    const view = environmentView()
     void refreshBotsSnapshot()
       .then(() => {
-        snapshotReady = true
+        if (view === environmentView()) snapshotReady = true
       })
       .catch((err) => {
+        if (view !== environmentView()) return
         // 首次加载失败不能静默：否则侧栏会错误地渲染成「创建第一位数字员工」
         notifyError(botErrorMessage(err))
       })
@@ -246,6 +254,8 @@ function ensureInitialized() {
         if (snapshot && Array.isArray(snapshot.bots)) {
           snapshotReady = true
           setBotsSnapshotLocal(snapshot)
+        } else if (!snapshot && listeners.size) {
+          void refreshBotsSnapshot().catch(() => {})
         }
       }),
     ).catch((err) => {
@@ -268,15 +278,26 @@ function getSnapshot(): BotsSnapshot {
 
 const pendingRuntimeWrites = new Map<string, { runtime: BotRuntimeSelection; saved: Promise<void> }>()
 
+subscribeEnvironmentView(() => {
+  pendingRuntimeWrites.clear()
+  loadingPromise = null
+  refreshQueued = false
+  snapshotReady = false
+  setBotsSnapshotLocal({ bots: [] })
+})
+
 export function usePendingBotRuntime(botId: string): BotRuntimeSelection | undefined {
   const read = () => pendingRuntimeWrites.get(botId)?.runtime
   return useSyncExternalStore(subscribe, read, read)
 }
 
 export async function saveBotRuntime(botId: string, runtime: BotRuntimeSelection) {
+  const view = environmentView()
   const previous = pendingRuntimeWrites.get(botId)
   const saved = (previous?.saved ?? Promise.resolve()).then(async () => {
+    requireCurrentView(view)
     const updated = await api.botsUpdate(botId, { runtime })
+    requireCurrentView(view)
     setBotsSnapshotLocal({
       bots: currentSnapshot.bots.map(bot => bot.id === botId ? { ...bot, runtime: updated.runtime } : bot),
     })
@@ -302,6 +323,7 @@ export function useBotsSnapshot(): BotsSnapshot {
 }
 
 export async function confirmAndDeleteBot(bot: BotSummary, zh: boolean): Promise<boolean> {
+  const view = environmentView()
   const confirmed = await confirmDialog({
     message: zh
       ? `永久删除数字员工「${bot.name}」？家目录及其文件、事项和双方私聊窗口中的记录将永久删除。它的工作对话将归档，已写入工作对话的消息会随聊天保留。`
@@ -309,6 +331,7 @@ export async function confirmAndDeleteBot(bot: BotSummary, zh: boolean): Promise
     confirmLabel: zh ? '永久删除' : 'Delete permanently',
     danger: true,
   })
+  if (environmentView() !== view) return false
   if (confirmed) await api.botsDelete(bot.id)
   return confirmed
 }

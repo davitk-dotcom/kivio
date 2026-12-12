@@ -1,5 +1,6 @@
 import { useEffect, useReducer, useState, useSyncExternalStore } from 'react'
 import { api, isTauriRuntime } from '../../api/tauri'
+import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import type { BotSummary } from '../../api/botContracts'
 import type { ImChannelStatus, ImChannelSummary, ImPairingRequest, ImSnapshot } from '../../api/imContracts'
 
@@ -87,15 +88,16 @@ export async function refreshImSnapshot(): Promise<ImSnapshot> {
   }
   ensureEventSubscription()
   if (inFlight) return inFlight
+  const view = environmentView()
   const beforeRefresh = currentSnapshot
   inFlight = api
     .imSnapshot()
     .then((snap) => {
-      if (currentSnapshot === beforeRefresh) publishImSnapshot(snap)
+      if (environmentView() === view && currentSnapshot === beforeRefresh) publishImSnapshot(snap)
       return currentSnapshot
     })
     .finally(() => {
-      inFlight = null
+      if (environmentView() === view) inFlight = null
     })
   return inFlight
 }
@@ -131,8 +133,23 @@ const botListeners = new Set<() => void>()
 let botList: { bots: BotSummary[]; loading: boolean } = { bots: [], loading: isTauriRuntime() }
 let botsInFlight: Promise<void> | null = null
 let botsSubscribed = false
+let botsLoadedOnce = false
+let invalidated = false
+
+subscribeEnvironmentView(() => {
+  inFlight = null
+  loadedOnce = false
+  currentSnapshot = EMPTY_SNAPSHOT
+  botsInFlight = null
+  botsLoadedOnce = false
+  invalidated = false
+  botList = { bots: [], loading: isTauriRuntime() }
+  for (const fn of listeners) fn()
+  for (const fn of botListeners) fn()
+})
 
 function publishBots(bots: BotSummary[]) {
+  botsLoadedOnce = true
   botList = { bots, loading: false }
   for (const listener of botListeners) listener()
 }
@@ -141,22 +158,38 @@ function refreshBots(): Promise<void> {
   if (!isTauriRuntime()) return Promise.resolve()
   if (!botsSubscribed) {
     botsSubscribed = true
-    void api.onBotsChanged((snapshot) => publishBots(snapshot.bots)).catch(() => {
+    void api.onBotsChanged((snapshot) => {
+      if (snapshot) return publishBots(snapshot.bots)
+      // Shell deltas carry an invalidation, not the full IM configuration.
+      botsLoadedOnce = false
+      if (!botListeners.size) return
+      if (botsInFlight) invalidated = true
+      else void refreshBots().catch(() => {})
+    }).catch(() => {
       botsSubscribed = false
     })
   }
   if (botsInFlight) return botsInFlight
+  const view = environmentView()
   const beforeRefresh = botList
   botsInFlight = api.botsGetSnapshot().then(
     (snapshot) => {
       if (botList === beforeRefresh) publishBots(snapshot.bots)
     },
     (err: unknown) => {
-      if (botList === beforeRefresh && botList.loading) publishBots(botList.bots)
+      if (botList === beforeRefresh && botList.loading) {
+        botList = { ...botList, loading: false }
+        for (const listener of botListeners) listener()
+      }
       throw err
     },
   ).finally(() => {
+    if (environmentView() !== view) return
     botsInFlight = null
+    if (invalidated) {
+      invalidated = false
+      void refreshBots().catch(() => {})
+    }
   })
   return botsInFlight
 }
@@ -173,7 +206,7 @@ function getBotList() {
 export function useImBotsList() {
   const list = useSyncExternalStore(subscribeBots, getBotList, getBotList)
   useEffect(() => {
-    if (getBotList().loading) void refreshBots().catch(() => {})
+    if (!botsLoadedOnce) void refreshBots().catch(() => {})
   }, [])
   return { ...list, refreshBots }
 }

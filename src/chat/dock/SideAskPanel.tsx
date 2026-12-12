@@ -20,6 +20,7 @@ import { Button, IconButton } from '../../components/Button'
 import { copyToClipboard } from '../../utils/clipboard'
 import { chatApi, type SideAskTurnInput } from '../api'
 import { ChatMarkdown } from '../ChatMarkdown'
+import { MarkdownStreamingContext } from '../markdownStreaming'
 import { insertIntoComposer } from '../composerInsert'
 import { ModelSelector } from '../ModelSelector'
 import { isMac } from '../platform'
@@ -71,7 +72,9 @@ function ReasoningBlock({
   streaming,
   hasContent,
   lang,
+  conversationId,
 }: {
+  conversationId: string | null
   reasoning: string
   streaming?: boolean
   hasContent: boolean
@@ -96,7 +99,7 @@ function ReasoningBlock({
       </button>
       {expanded && (
         <div className="kv-side-ask__reasoning-body">
-          <ChatMarkdown content={reasoning} variant="reasoning" />
+          <ChatMarkdown content={reasoning} variant="reasoning" conversationId={conversationId} />
         </div>
       )}
     </div>
@@ -493,75 +496,78 @@ export const SideAskPanel = memo(function SideAskPanel({
               }
 
               return (
-                <div key={msg.id} className="kv-side-ask__assistant">
-                  {msg.reasoning && (
-                    <ReasoningBlock
-                      reasoning={msg.reasoning}
-                      streaming={msg.streaming}
-                      hasContent={msg.content.length > 0}
-                      lang={lang}
-                    />
-                  )}
-                  {msg.content ? (
-                    <ChatMarkdown content={msg.content} variant="lens" />
-                  ) : msg.streaming ? (
-                    <div className="kv-side-ask__thinking">
-                      <span className="kv-side-ask__pulse-dots" aria-hidden="true">
-                        <span />
-                        <span />
-                        <span />
-                      </span>
-                      <span className="reasoning-shimmer-text">{t.sideAskThinking}</span>
-                    </div>
-                  ) : null}
-                  {msg.cancelled && (
-                    <p className="kv-side-ask__stopped">{t.sideAskStopped}</p>
-                  )}
-                  {msg.error && (
-                    <div className="kv-side-ask__error">
-                      <span className="min-w-0 flex-1 break-words">{msg.error}</span>
-                      {isLastAssistant && !isStreaming && (
-                        <Button size="sm" variant="ghost" onClick={handleRetryLast}>
-                          {t.sideAskRetry}
-                        </Button>
-                      )}
-                    </div>
-                  )}
-                  {!msg.streaming && (msg.content || (msg.cancelled && isLastAssistant && !isStreaming && !msg.error)) && (
-                    <div className="kv-side-ask__actions">
-                      {msg.content && (
-                        <IconButton
-                          label={copiedId === msg.id ? t.sideAskCopied : t.sideAskCopy}
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => void handleCopy(msg)}
-                        >
-                          {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
-                        </IconButton>
-                      )}
-                      {isLastAssistant && !isStreaming && !msg.error && (
-                        <IconButton
-                          label={t.sideAskRetry}
-                          size="xs"
-                          variant="ghost"
-                          onClick={handleRetryLast}
-                        >
-                          <RotateCcw size={12} />
-                        </IconButton>
-                      )}
-                      {msg.content && (
-                        <button
-                          type="button"
-                          onClick={() => handleQuoteToMainChat(msg.content)}
-                          className="kv-side-ask__quote-back"
-                        >
-                          <CornerDownLeft size={11} strokeWidth={2} aria-hidden="true" />
-                          <span>{t.sideAskQuoteToMain}</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
+                <MarkdownStreamingContext.Provider key={msg.id} value={Boolean(msg.streaming)}>
+                  <div className="kv-side-ask__assistant">
+                    {msg.reasoning && (
+                      <ReasoningBlock
+                        reasoning={msg.reasoning}
+                        conversationId={conversationId}
+                        streaming={msg.streaming}
+                        hasContent={msg.content.length > 0}
+                        lang={lang}
+                      />
+                    )}
+                    {msg.content ? (
+                      <ChatMarkdown content={msg.content} variant="lens" conversationId={conversationId} />
+                    ) : msg.streaming ? (
+                      <div className="kv-side-ask__thinking">
+                        <span className="kv-side-ask__pulse-dots" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                        <span className="reasoning-shimmer-text">{t.sideAskThinking}</span>
+                      </div>
+                    ) : null}
+                    {msg.cancelled && (
+                      <p className="kv-side-ask__stopped">{t.sideAskStopped}</p>
+                    )}
+                    {msg.error && (
+                      <div className="kv-side-ask__error">
+                        <span className="min-w-0 flex-1 break-words">{msg.error}</span>
+                        {isLastAssistant && !isStreaming && (
+                          <Button size="sm" variant="ghost" onClick={handleRetryLast}>
+                            {t.sideAskRetry}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    {!msg.streaming && (msg.content || (msg.cancelled && isLastAssistant && !isStreaming && !msg.error)) && (
+                      <div className="kv-side-ask__actions">
+                        {msg.content && (
+                          <IconButton
+                            label={copiedId === msg.id ? t.sideAskCopied : t.sideAskCopy}
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => void handleCopy(msg)}
+                          >
+                            {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
+                          </IconButton>
+                        )}
+                        {isLastAssistant && !isStreaming && !msg.error && (
+                          <IconButton
+                            label={t.sideAskRetry}
+                            size="xs"
+                            variant="ghost"
+                            onClick={handleRetryLast}
+                          >
+                            <RotateCcw size={12} />
+                          </IconButton>
+                        )}
+                        {msg.content && (
+                          <button
+                            type="button"
+                            onClick={() => handleQuoteToMainChat(msg.content)}
+                            className="kv-side-ask__quote-back"
+                          >
+                            <CornerDownLeft size={11} strokeWidth={2} aria-hidden="true" />
+                            <span>{t.sideAskQuoteToMain}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </MarkdownStreamingContext.Provider>
               )
             })}
           </div>

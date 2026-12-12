@@ -121,6 +121,7 @@ export function canResumeShellFromCache(
 }
 
 export interface ShellCacheStorage {
+  remove?(environmentId: EnvironmentId): void
   load(environmentId: EnvironmentId): Promise<{
     snapshot: ShellSnapshot
     origin?: ShellCacheOrigin
@@ -129,11 +130,19 @@ export interface ShellCacheStorage {
     environmentId: EnvironmentId,
     snapshot: ShellSnapshot,
     origin?: ShellCacheOrigin,
+    signal?: AbortSignal,
   ): Promise<void>
 }
 
 export function createBrowserShellCacheStorage(prefix = 'kivio:shell-cache:'): ShellCacheStorage {
   return {
+    remove(environmentId) {
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.removeItem(`${prefix}${environmentId}`)
+      } catch {
+        // Blocked browser storage must not stop credential revocation.
+      }
+    },
     async load(environmentId) {
       try {
         if (typeof localStorage === 'undefined') return null
@@ -150,15 +159,17 @@ export function createBrowserShellCacheStorage(prefix = 'kivio:shell-cache:'): S
         return null
       }
     },
-    async save(environmentId, snapshot, origin) {
-      await waitUntilScrollIdle()
+    async save(environmentId, snapshot, origin, signal) {
+      await waitUntilScrollIdle(signal)
+      if (signal?.aborted) return
       const encoded = JSON.stringify({
         schemaVersion: 1,
         environmentId,
         snapshot,
         ...(origin ? { origin } : {}),
       })
-      await waitUntilScrollIdle()
+      await waitUntilScrollIdle(signal)
+      if (signal?.aborted) return
       try {
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem(`${prefix}${environmentId}`, encoded)
@@ -205,14 +216,15 @@ export class EnvironmentShellController {
   private verifiedSession: EnvironmentRpcSession | null = null
   private bufferedOpeningItems: ShellStreamItem[] = []
   private awaitingSynchronized = false
-  private receivedAuthoritativeSnapshot = false
-  private lastConfirmedResumes = 0
+  private awaitingSnapshot = false
+  private httpSync: AbortController | null = null
   private attemptId = 0
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null
   private unsubSessionFrame: (() => void) | null = null
   private unsubSupervisor: Array<() => void> = []
   private disposed = false
 
+  private readonly cacheLifetime = new AbortController()
   private persistInFlight = false
   private pendingPersist: { snapshot: ShellSnapshot; origin?: ShellCacheOrigin } | null = null
   private readonly listeners = new Set<(state: EnvironmentShellState) => void>()
@@ -244,21 +256,13 @@ export class EnvironmentShellController {
     this.unsubSupervisor.push(
       this.supervisor.subscribeOpeningSession((opening) => {
         if (opening) this.attachPipelinedSession(opening, false)
+        else if (!this.supervisor.getSession()) this.handleDisconnected()
       }),
       this.supervisor.subscribeSession((live) => {
         if (live) {
           this.attachPipelinedSession(live, true)
         } else if (!this.supervisor.getOpeningSession()) {
           this.handleDisconnected()
-        }
-      }),
-      this.supervisor.subscribeState((supState) => {
-        if (
-          supState.confirmedResumes !== undefined &&
-          supState.confirmedResumes > this.lastConfirmedResumes
-        ) {
-          // Confirmed 3-way resume on the live TCP socket: zero missed frames, zero resubscribe!
-          this.lastConfirmedResumes = supState.confirmedResumes
         }
       }),
     )
@@ -274,6 +278,10 @@ export class EnvironmentShellController {
 
   getState = (): EnvironmentShellState => this.state
 
+  getSnapshotTime(): number | undefined {
+    return this.origin?.snapshotAt
+  }
+
   subscribe = (listener: (state: EnvironmentShellState) => void): (() => void) => {
     this.listeners.add(listener)
     return () => {
@@ -288,7 +296,7 @@ export class EnvironmentShellController {
   }
 
   private publish(next: EnvironmentShellState): void {
-    if (next === this.state) return
+    if (this.disposed || next === this.state) return
     const snapshotChanged = next.snapshot !== this.state.snapshot
     this.state = next
     for (const listener of this.listeners) listener(next)
@@ -306,7 +314,11 @@ export class EnvironmentShellController {
         while (this.pendingPersist && !this.disposed) {
           const item = this.pendingPersist
           this.pendingPersist = null
-          await this.cache.save(this.environmentId, item.snapshot, item.origin)
+          try {
+            await this.cache.save(this.environmentId, item.snapshot, item.origin, this.cacheLifetime.signal)
+          } catch {
+            // Cancellation or unavailable storage cannot invalidate live state.
+          }
         }
       } finally {
         this.persistInFlight = false
@@ -316,6 +328,7 @@ export class EnvironmentShellController {
 
   private handleDisconnected(): void {
     this.attemptId += 1
+    this.httpSync?.abort()
     this.clearWatchdog()
     this.unsubSessionFrame?.()
     this.unsubSessionFrame = null
@@ -342,11 +355,12 @@ export class EnvironmentShellController {
     }
 
     this.unsubSessionFrame?.()
+    this.httpSync?.abort()
     this.clearWatchdog()
     this.activeSession = session
     this.verifiedSession = alreadyReady ? session : null
     this.bufferedOpeningItems = []
-    this.receivedAuthoritativeSnapshot = false
+    this.awaitingSnapshot = false
     this.awaitingSynchronized = true
     const currentAttempt = ++this.attemptId
 
@@ -372,7 +386,7 @@ export class EnvironmentShellController {
         this.bufferedOpeningItems.push(...items)
         return
       }
-      this.applyItems(items, identity, session, resumeSequence !== undefined)
+      this.applyItems(items, identity, session)
     })
 
     // Pipeline `subscribe_shell` immediately over the socket without waiting for `hello` RTT!
@@ -397,7 +411,7 @@ export class EnvironmentShellController {
             this.handleDisconnected()
             return
           }
-          this.promoteVerifiedSession(session, resumeSequence !== undefined)
+          this.promoteVerifiedSession(session)
         },
         () => {
           if (this.activeSession === session && this.attemptId === currentAttempt) {
@@ -408,14 +422,14 @@ export class EnvironmentShellController {
     }
   }
 
-  private promoteVerifiedSession(session: EnvironmentRpcSession, allowThroughSequence = false): void {
+  private promoteVerifiedSession(session: EnvironmentRpcSession): void {
     if (this.verifiedSession === session) return
     this.verifiedSession = session
     const identity = deriveShellIdentity(session.prepared.descriptor)
     const buffered = this.bufferedOpeningItems
     this.bufferedOpeningItems = []
     if (buffered.length > 0) {
-      this.applyItems(buffered, identity, session, allowThroughSequence)
+      this.applyItems(buffered, identity, session)
     }
     if (this.awaitingSynchronized) {
       this.armWatchdog(session, this.attemptId)
@@ -467,6 +481,7 @@ export class EnvironmentShellController {
       const deltas = rawEvents
         .map(normalizeShellStoredEvent)
         .filter((ev): ev is ShellStreamDeltaEvent => ev !== null)
+      if (deltas.length !== rawEvents.length) return [{ kind: 'snapshot-required' }]
       const maxEventSeq = deltas.reduce((acc, d) => Math.max(acc, d.sequence), 0)
       const throughSequence =
         typeof frame.throughSequence === 'number'
@@ -492,6 +507,10 @@ export class EnvironmentShellController {
       const changes = rawRows
         .map(normalizeShellResolvedChangeRow)
         .filter((row): row is ShellDirtyAggregateChange => row !== null)
+      if (changes.length !== rawRows.length ||
+          (Array.isArray(frame.changes) && rawRows.length !== frame.changes.length)) {
+        return [{ kind: 'snapshot-required' }]
+      }
       const maxRowSeq = rawRows.reduce<number>((acc, r) => {
         if (isRecord(r) && typeof r.sequence === 'number') return Math.max(acc, r.sequence)
         return acc
@@ -522,19 +541,22 @@ export class EnvironmentShellController {
 
     if (frame.type === 'shell_ancestor_backfill') {
       const ancestors = Array.isArray(frame.ancestors) ? frame.ancestors : []
-      const baseSeq =
+      const sequence =
         typeof frame.sequence === 'number'
           ? frame.sequence
           : (this.state.snapshot?.snapshotSequence ?? 0) + 1
-      return ancestors.filter(isRecord).map((anc, idx) => {
-        const thread = normalizeShellThreadRow(anc)
-        return {
-          kind: 'thread.updated',
-          sequence: baseSeq + idx,
-          location: thread.archived ? 'archived' : 'active',
-          thread,
-        }
-      })
+      const threads = ancestors.filter(isRecord).map(normalizeShellThreadRow)
+      if (frame.wokenConversationId !== undefined) {
+        return [{ kind: 'thread.ancestors', sequence, threads }]
+      }
+      // Legacy standalone backfills consume a single sequence for the whole batch.
+      return [{
+        kind: 'changes',
+        sequence,
+        changes: threads.map(row => ({
+          entity: 'thread', id: row.id, location: row.archived ? 'archived' : 'active', row,
+        })),
+      }]
     }
 
     return []
@@ -547,104 +569,49 @@ export class EnvironmentShellController {
    */
   async syncViaHttp(session?: EnvironmentRpcSession): Promise<void> {
     const targetSession = session ?? this.supervisor.getSession()
-    if (!targetSession) return
+    if (this.disposed || !targetSession || targetSession !== this.verifiedSession) return
+    this.httpSync?.abort()
+    const request = new AbortController()
+    this.httpSync = request
     const identity = deriveShellIdentity(targetSession.prepared.descriptor)
     const resumeFrom =
       this.state.snapshot && canResumeShellFromCache(this.origin, identity, this.now())
         ? this.state.snapshot.snapshotSequence
         : undefined
     const query = resumeFrom !== undefined ? `?resumeFrom=${resumeFrom}` : ''
-    const res = await targetSession.fetchAuthorized(`/api/v1/shell${query}`)
-    if (!res.ok) {
-      throw new Error(`Shell HTTP sync failed (${res.status})`)
-    }
-    const body = (await res.json()) as {
-      mode: 'events' | 'changes' | 'snapshot'
-      sequence?: number
-      throughSequence?: number
-      items?: unknown[]
-      events?: unknown[]
-      changes?: unknown[]
-      rows?: unknown[]
-      snapshot?: unknown
-      environmentId?: string
-      serverVersion?: string
-      dbMigration?: string | number | null
-    }
-    if (body.environmentId && body.environmentId !== this.environmentId) {
-      throw new Error(`Mismatched shell environmentId ${body.environmentId}`)
-    }
+    try {
+      const res = await targetSession.fetchAuthorized(`/api/v1/shell${query}`, { signal: request.signal })
+      if (request.signal.aborted) return
+      if (!res.ok) throw new Error(`Shell HTTP sync failed (${res.status})`)
+      const body: unknown = await res.json()
+      if (request.signal.aborted) return
+      if (!isRecord(body) ||
+          (body.mode !== 'events' && body.mode !== 'changes' && body.mode !== 'snapshot') ||
+          (body.mode === 'snapshot' && !isRecord(body.snapshot))) {
+        throw new Error('Invalid shell response')
+      }
+      if (body.environmentId && body.environmentId !== this.environmentId) {
+        throw new Error('Mismatched shell environment')
+      }
 
-    const effectiveIdentity: ShellOriginIdentity | null =
-      body.serverVersion !== undefined
+      const effectiveIdentity = typeof body.serverVersion === 'string'
         ? {
             serverVersion: body.serverVersion,
-            databaseMigration: body.dbMigration ?? null,
+            databaseMigration: typeof body.dbMigration === 'string' || typeof body.dbMigration === 'number'
+              ? body.dbMigration : null,
             omitIdleSubagents: identity?.omitIdleSubagents ?? true,
             omitOlderSettled: identity?.omitOlderSettled ?? true,
           }
         : identity
-
-    const streamItems: ShellStreamItem[] = []
-    if (body.mode === 'snapshot' && body.snapshot) {
-      const snapshot = normalizeShellSnapshot(body.snapshot)
-      const throughSeq = body.throughSequence ?? body.sequence ?? snapshot.snapshotSequence
-      streamItems.push({ kind: 'snapshot', snapshot })
-      streamItems.push({
-        kind: 'synchronized',
-        throughSequence: throughSeq,
-      })
-    } else if (body.mode === 'changes') {
-      const rawRows = Array.isArray(body.changes)
-        ? body.changes
-        : Array.isArray(body.rows)
-          ? body.rows
-          : []
-      const changes = rawRows
-        .map(normalizeShellResolvedChangeRow)
-        .filter((r): r is ShellDirtyAggregateChange => r !== null)
-      const maxRowSeq = rawRows.reduce<number>((acc, r) => {
-        if (isRecord(r) && typeof r.sequence === 'number') return Math.max(acc, r.sequence)
-        return acc
-      }, 0)
-      const throughSeq = body.throughSequence ?? body.sequence ?? maxRowSeq
-      streamItems.push({
-        kind: 'changes',
-        sequence: Math.max(1, throughSeq),
-        changes,
-      })
-      streamItems.push({
-        kind: 'synchronized',
-        throughSequence: throughSeq,
-      })
-    } else if (body.mode === 'events') {
-      const rawEvents = Array.isArray(body.items)
-        ? body.items
-        : Array.isArray(body.events)
-          ? body.events
-          : []
-      const deltas = rawEvents
-        .map((ev) =>
-          isRecord(ev) && typeof ev.kind === 'string'
-            ? (ev as unknown as ShellStreamItem)
-            : normalizeShellStoredEvent(ev),
-        )
-        .filter((ev): ev is ShellStreamItem => ev !== null)
-      const maxEventSeq = deltas.reduce<number>((acc, d) => {
-        return 'sequence' in d && typeof d.sequence === 'number'
-          ? Math.max(acc, d.sequence)
-          : acc
-      }, 0)
-      const throughSeq = body.throughSequence ?? body.sequence ?? maxEventSeq
-      streamItems.push(...deltas)
-      streamItems.push({
-        kind: 'synchronized',
-        throughSequence: throughSeq,
-      })
-    }
-
-    if (streamItems.length > 0) {
-      this.applyItems(streamItems, effectiveIdentity, targetSession, resumeFrom !== undefined)
+      // HTTP and WebSocket use the same host payload. In particular "changes"
+      // describes dirty keys, while "rows" contains the actual replacement data.
+      const items = this.extractShellStreamItems({ ...body, type: `shell_${body.mode}` })
+      this.httpSync = null
+      this.applyItems(items, effectiveIdentity, targetSession)
+    } catch (err) {
+      if (!request.signal.aborted) throw err
+    } finally {
+      if (this.httpSync === request) this.httpSync = null
     }
   }
 
@@ -653,8 +620,15 @@ export class EnvironmentShellController {
     items: ReadonlyArray<ShellStreamItem>,
     identity: ShellOriginIdentity | null,
     session?: EnvironmentRpcSession,
-    allowThroughSequence = false,
   ): void {
+    if (this.disposed || (session && session !== this.verifiedSession)) return
+    if (this.awaitingSnapshot) {
+      // Old deltas can already be in transit when a full resubscribe is sent.
+      const full = items.findIndex(item => item.kind === 'snapshot' && !item.resolvedRepositoryIdentityRoots)
+      if (full === -1) return
+      items = items.slice(full)
+      this.awaitingSnapshot = false
+    }
     const initial = this.state
     let next = initial
     let waiting = this.awaitingSynchronized
@@ -663,9 +637,10 @@ export class EnvironmentShellController {
     const receivedAtMs = this.now()
 
     const flushDeltas = () => {
+      if (deltas.length > 0 && !next.snapshot) snapshotRequired = true
       if (deltas.length > 0 && next.snapshot) {
         const applied = applyShellStreamEventsWithStatus(next.snapshot, deltas)
-        if (applied.missingPatchTarget) {
+        if (applied.missingPatchTarget || applied.sequenceGap) {
           snapshotRequired = true
           deltas = []
           return
@@ -673,21 +648,29 @@ export class EnvironmentShellController {
         let seq = next.snapshot.snapshotSequence
         const appliedSeq = applied.snapshot.snapshotSequence
         let removedAt: Map<string, number> | undefined
+        const restore = (id: string) => {
+          if ((removedAt ?? next.removedAt).has(id)) {
+            removedAt ??= new Map(next.removedAt)
+            removedAt.delete(id)
+          }
+        }
 
         for (const delta of deltas) {
-          if (delta.sequence <= seq || delta.sequence > appliedSeq) continue
+          if (delta.kind === 'thread.ancestors' || delta.sequence <= seq || delta.sequence > appliedSeq) continue
           if (delta.kind === 'thread.removed') {
             removedAt ??= new Map(next.removedAt)
             removedAt.set(delta.threadId, delta.sequence)
           } else if (delta.kind === 'changes') {
             for (const ch of delta.changes) {
-              if (ch.entity === 'thread' && ch.row === null) {
+              if (ch.entity !== 'thread') continue
+              if (ch.row === null) {
                 removedAt ??= new Map(next.removedAt)
                 removedAt.set(ch.id, delta.sequence)
-              }
+              } else restore(ch.id)
             }
-          } else if (delta.kind === 'thread.updated' && !waiting) {
-            const ts = toTimestampMs(delta.thread.updatedAt)
+          } else if (delta.kind === 'thread.updated') {
+            restore(delta.thread.id)
+            const ts = waiting ? null : toTimestampMs(delta.thread.updatedAt)
             if (ts !== null) observeServerTime(this.environmentId, ts, receivedAtMs)
           } else if (delta.kind === 'thread.patched' && !waiting) {
             const ts = toTimestampMs(delta.patch.updatedAt)
@@ -725,21 +708,13 @@ export class EnvironmentShellController {
           snapshotRequired = true
           break
         }
-        const wasWaiting = waiting
+        if (item.throughSequence !== undefined && item.throughSequence > next.snapshot.snapshotSequence) {
+          snapshotRequired = true
+          break
+        }
         waiting = false
-        const curSnap = next.snapshot
-        const advancedSnap =
-          wasWaiting &&
-          allowThroughSequence &&
-          !this.receivedAuthoritativeSnapshot &&
-          item.throughSequence !== undefined &&
-          item.throughSequence > curSnap.snapshotSequence
-            ? { ...curSnap, snapshotSequence: item.throughSequence }
-            : curSnap
-
         next = {
           ...next,
-          snapshot: advancedSnap,
           status: 'live',
           error: null,
           generation: next.generation === 0 ? ++globalShellGeneration : next.generation,
@@ -752,6 +727,10 @@ export class EnvironmentShellController {
 
       // `item.kind === 'snapshot'`
       const authoritative = item.resolvedRepositoryIdentityRoots === undefined
+      // A late WS bootstrap can trail its successful HTTP fallback. A fresh
+      // connection, by contrast, may legitimately report a restored database.
+      if (authoritative && session && !waiting && next.snapshot &&
+          item.snapshot.snapshotSequence < next.snapshot.snapshotSequence) continue
       const reused = authoritative
         ? reuseUnchangedThreadShells(next.snapshot, item.snapshot)
         : item.snapshot
@@ -763,7 +742,6 @@ export class EnvironmentShellController {
           : undefined,
       )
       if (authoritative) {
-        this.receivedAuthoritativeSnapshot = true
         this.origin = identity ? { ...identity, snapshotAt: receivedAtMs } : undefined
       }
       const nextGen = authoritative ? ++globalShellGeneration : next.generation
@@ -794,19 +772,23 @@ export class EnvironmentShellController {
     }
 
     flushDeltas()
-    this.awaitingSynchronized = waiting
-    if (!waiting) {
-      this.clearWatchdog()
-    }
-
     if (snapshotRequired) {
       this.origin = undefined
+      this.httpSync?.abort()
       if (session && this.activeSession === session) {
-        // Request full Tier 3 snapshot without `afterSequence`
         this.awaitingSynchronized = true
+        this.awaitingSnapshot = true
+        this.publish({ ...initial, status: 'synchronizing', error: null })
+        this.armWatchdog(session, this.attemptId)
         session.sendFrame({ type: 'subscribe_shell' })
       }
       return
+    }
+
+    this.awaitingSynchronized = waiting
+    if (!waiting) {
+      this.clearWatchdog()
+      this.httpSync?.abort()
     }
 
     const prevAckedSeq = initial.snapshot?.snapshotSequence ?? 0
@@ -835,7 +817,7 @@ export class EnvironmentShellController {
       }
       // Fallback to HTTP `/api/v1/shell` if WS `subscribe_shell` stalled
       void this.syncViaHttp(session).catch((err) => {
-        if (this.activeSession === session && this.attemptId === attemptId) {
+        if (this.awaitingSynchronized && this.activeSession === session && this.attemptId === attemptId) {
           this.awaitingSynchronized = false
           this.publish({
             ...this.state,
@@ -854,12 +836,18 @@ export class EnvironmentShellController {
     }
   }
 
-  dispose(): void {
+  dispose(options?: { forgetCache?: boolean }): void {
     if (this.disposed) return
     this.disposed = true
-    this.clearWatchdog()
-    this.unsubSessionFrame?.()
-    this.unsubSessionFrame = null
+    this.handleDisconnected()
+    this.cacheLifetime.abort()
+    this.pendingPersist = null
+    // Remove synchronously after aborting any deferred saves, before a new
+    // authorization can reuse the same environment ID. Ordinary shutdown keeps it.
+    if (options?.forgetCache) {
+      this.state = EMPTY_SHELL_STATE
+      this.cache.remove?.(this.environmentId)
+    }
     for (const unsub of this.unsubSupervisor) unsub()
     this.unsubSupervisor = []
     this.listeners.clear()

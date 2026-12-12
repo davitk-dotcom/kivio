@@ -132,6 +132,12 @@ export type ShellStreamDeltaEvent =
     }
   | { readonly kind: 'thread.removed'; readonly sequence: number; readonly threadId: string }
   | {
+      /** Supplemental rows delivered just before the event at this same sequence. */
+      readonly kind: 'thread.ancestors'
+      readonly sequence: number
+      readonly threads: ReadonlyArray<ShellThreadRow>
+    }
+  | {
       /** Tier 2 (`ShellChangeLog` <= 50 dirty aggregate rows) catch-up batch. */
       readonly kind: 'changes'
       readonly sequence: number
@@ -292,6 +298,7 @@ export function applyShellStreamEventsWithStatus(
 ): {
   readonly snapshot: ShellSnapshot
   readonly missingPatchTarget: boolean
+  readonly sequenceGap?: boolean
 } {
   const projects = batchCollection(snapshot.projects ?? [])
   const sets = batchCollection(snapshot.sets ?? [])
@@ -301,9 +308,14 @@ export function applyShellStreamEventsWithStatus(
 
   let sequence = snapshot.snapshotSequence
   let missingPatchTarget = false
+  let backfilled = false
 
   for (const event of events) {
     if (event.sequence <= sequence) continue
+    // Only a resolved Tier 2 batch can represent more than one journal entry.
+    if (!Number.isSafeInteger(event.sequence) || (event.kind !== 'changes' && event.sequence !== sequence + 1)) {
+      return { snapshot, missingPatchTarget: false, sequenceGap: true }
+    }
 
     switch (event.kind) {
       case 'cursor':
@@ -356,6 +368,12 @@ export function applyShellStreamEventsWithStatus(
         threads.remove(event.threadId)
         archivedThreads.remove(event.threadId)
         break
+      case 'thread.ancestors':
+        for (const thread of event.threads) {
+          if (!thread.archived && !threads.get(thread.id)) threads.set(thread)
+        }
+        backfilled = true
+        continue
       case 'changes': {
         for (const change of event.changes) {
           switch (change.entity) {
@@ -390,7 +408,7 @@ export function applyShellStreamEventsWithStatus(
     sequence = event.sequence
   }
 
-  if (sequence === snapshot.snapshotSequence) {
+  if (sequence === snapshot.snapshotSequence && !backfilled) {
     return { snapshot, missingPatchTarget }
   }
 
@@ -633,7 +651,9 @@ export function normalizeShellResolvedChangeRow(raw: unknown): ShellDirtyAggrega
   const kind = typeof raw.aggregateKind === 'string' ? raw.aggregateKind : ''
   const id = typeof raw.aggregateId === 'string' ? raw.aggregateId : ''
   if (!id) return null
-  const deleted = raw.deleted === true || raw.row === null || raw.row === undefined
+  // ShellAggregateChange has no row. Only a resolved record can prove deletion.
+  const deleted = raw.deleted === true || raw.row === null
+  if (!deleted && !isPlainRecord(raw.row)) return null
   const rowRec = !deleted && isPlainRecord(raw.row) ? raw.row : null
 
   switch (kind) {

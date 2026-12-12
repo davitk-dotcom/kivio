@@ -83,7 +83,7 @@ export function deriveLogicalProjectKey(
   project: GroupableEnvironmentProject,
   mode: ProjectGroupingMode = 'repository-subpath',
 ): string {
-  const physicalKey = `${project.environmentId}:${normalizeProjectPath(project.workspaceRoot)}`
+  const physicalKey = JSON.stringify([project.environmentId, project.id])
   if (mode === 'separate' || !project.repositoryIdentity) {
     return physicalKey
   }
@@ -91,7 +91,8 @@ export function deriveLogicalProjectKey(
   if (!canonical || canonical.includes('\0')) return physicalKey
   if (mode === 'repository') return canonical
   const rel = deriveRepositoryRelativePath(project)
-  if (!rel) return canonical
+  if (rel === null) return physicalKey
+  if (rel === '') return canonical
   return `${canonical}::${rel}`
 }
 

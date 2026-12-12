@@ -6,6 +6,7 @@ import {
   type SettingsSnapshot,
   type SettingsVersion,
 } from './tauri'
+import { environmentView, requireCurrentView, subscribeEnvironmentView } from './environmentView'
 
 /**
  * Per-webview cache of the backend-owned canonical settings snapshot.
@@ -18,6 +19,13 @@ let cached: SettingsSnapshot | null = null
 let inflight: Promise<SettingsSnapshot> | null = null
 let nextRequestSequence = 0
 let lastAcceptedRequestSequence = 0
+let firstViewRequestSequence = 0
+
+subscribeEnvironmentView(() => {
+  cached = null
+  inflight = null
+  firstViewRequestSequence = nextRequestSequence + 1
+})
 
 type SettingsListener = (settings: Settings) => void
 type SettingsSnapshotListener = (snapshot: SettingsSnapshot) => void
@@ -61,6 +69,9 @@ function acceptSnapshot(
   requestSequence: number,
   notify: boolean,
 ): SettingsSnapshot {
+  if (requestSequence < firstViewRequestSequence) {
+    throw new DOMException('Settings target changed', 'AbortError')
+  }
   const current = cached
   let accept = current === null
   if (current) {
@@ -218,13 +229,16 @@ export async function updateSettingsCached(
   mutate: (current: Settings) => Settings,
   options: UpdateSettingsCachedOptions = {},
 ): Promise<Settings> {
+  const view = environmentView()
   const maxConflictRetries = Math.max(0, options.maxConflictRetries ?? 1)
   let base = await refreshSettingsSnapshot()
   for (let conflicts = 0; conflicts <= maxConflictRetries; conflicts += 1) {
+    requireCurrentView(view)
     const next = mutate(base.settings)
     try {
       return await saveSettingsCached(next, base.version)
     } catch (error) {
+      requireCurrentView(view)
       if (!isSettingsVersionConflict(error) || conflicts >= maxConflictRetries) throw error
       base = await refreshSettingsSnapshot()
     }
@@ -257,6 +271,7 @@ export async function setTranslateCardSizeCached(width: number): Promise<void> {
 export function __resetSettingsCacheForTest(): void {
   cached = null
   inflight = null
+  firstViewRequestSequence = 0
   nextRequestSequence = 0
   lastAcceptedRequestSequence = 0
   listeners.clear()

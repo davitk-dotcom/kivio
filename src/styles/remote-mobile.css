@@ -1,7 +1,6 @@
 /*
  * Remote Web shell & mobile responsive layout (<= 767px).
- * Desktop viewports (>= 768px) keep their original layout untouched.
- * Uses light semantic tokens and never overrides shared control visual skins.
+ * On desktop the connection bar shares the lower left corner with the account menu.
  */
 
 /* ===== 远程 Web 基础外壳 ===== */
@@ -18,15 +17,6 @@
 }
 
 .remote-web-login {
-  --theme-surface: #fdfcfa;
-  --theme-surface-soft: #f9f8f6;
-  --theme-surface-border: #e2e1df;
-  --theme-surface-border-strong: #d2d1cf;
-  --text: #1d1d1f;
-  --text-muted: #62626a;
-  --accent: #2f6ff0;
-  --accent-hover: #2960d8;
-  --danger: #c4341c;
   position: fixed;
   inset: 0;
   display: grid;
@@ -35,12 +25,12 @@
   padding: 24px;
   background: var(--theme-surface-soft);
   color: var(--text);
-  color-scheme: light;
 }
 
 .remote-web-login-card {
-  width: min(100%, 380px);
-  padding: 24px;
+  width: min(100%, 430px);
+  padding: 28px;
+  box-shadow: var(--shadow-sm);
   border: 1px solid var(--theme-surface-border);
   border-radius: 12px;
   background: var(--theme-surface);
@@ -50,7 +40,7 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 22px;
 }
 
 .remote-web-login-card h1 {
@@ -58,10 +48,20 @@
   font-weight: 600;
 }
 
+.remote-auth-modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  padding: 4px;
+  gap: 4px;
+  background: var(--theme-surface-muted);
+  border-radius: 10px;
+}
+
 .remote-web-login-card form,
 .remote-web-login-retry {
   display: grid;
-  gap: 14px;
+  gap: 16px;
 }
 
 .remote-web-login-card p,
@@ -109,7 +109,23 @@
 }
 
 .remote-web-status i[data-status="connected"] {
-  background: #16a34a;
+  background: var(--success);
+}
+
+@media (min-width: 768px) {
+  [data-remote-web="1"]:has(.remote-web-status) .chat-sidebar-footer {
+    margin-bottom: 40px;
+  }
+
+  .remote-web-status {
+    inset-block-end: max(4px, env(safe-area-inset-bottom));
+    max-width: calc(100vw - 16px);
+  }
+
+  [data-remote-web="1"]:has(.chat-sidebar-shell:not(.is-collapsed)) .remote-web-status:not(:has(.remote-web-error)) {
+    background: transparent;
+    border-color: transparent;
+  }
 }
 
 /* ===== 移动端抽屉遮罩层 ===== */
@@ -223,7 +239,7 @@
   }
 
   /* 通知浮条在手机上贴合左右安全边距，不贴边截断 */
-  .kv-notice-host {
+  .kv-notices {
     inset-inline: 12px !important;
     width: auto !important;
     max-width: calc(100vw - 24px) !important;

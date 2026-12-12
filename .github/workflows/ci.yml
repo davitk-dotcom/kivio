@@ -23,6 +23,56 @@ permissions:
   contents: read
 
 jobs:
+  host-core:
+    name: Standalone host core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/kivio-host-core -> target
+      - name: Verify that host services run without desktop libraries
+        working-directory: crates/kivio-host-core
+        run: |
+          tree=$(cargo tree --locked --prefix none --edges normal,build)
+          if grep -E '^(tauri(-[^ ]+)?|wry|gtk|webkit2gtk) v' <<< "$tree"; then
+            echo 'Host core must compile without desktop dependencies.'
+            exit 1
+          fi
+          cargo test --locked
+
+  standalone-host:
+    name: Kivio up without a display
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          cache-workspace-crates: false
+      - name: Reject desktop dependencies in the server
+        working-directory: src-tauri
+        run: |
+          tree=$(cargo tree --locked --no-default-features --prefix none --edges normal,build)
+          if grep -E '^(tauri(-[^ ]+)?|wry|gtk|webkit2gtk|keyring|enigo|arboard) v' <<< "$tree"; then
+            echo 'The standalone executable must build without desktop libraries.'
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run build:host
+      - run: npx --no-install playwright install --with-deps chromium
+      - run: env -u DISPLAY -u WAYLAND_DISPLAY npm run test:host -- src-tauri/target/host/kivio --browser
+
   frontend-tests:
     runs-on: macos-latest
     steps:
@@ -132,7 +182,7 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.sidecar.outcome == 'success' }}
         shell: bash
         run: |
-          TAURI_CONFIG="$(cat src-tauri/tauri.test.conf.json)" cargo build --locked --config profile.dev.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --no-default-features --bin kivio
+          TAURI_CONFIG="$(cat src-tauri/tauri.test.conf.json)" cargo build --locked --config profile.dev.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --features desktop --bin kivio
           python3 scripts/probe-antigravity-recovery.py src-tauri/target/debug/kivio
       - name: Rust Clippy
         if: ${{ !cancelled() && steps.sidecar.outcome == 'success' }}

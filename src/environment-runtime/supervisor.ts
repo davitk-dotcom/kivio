@@ -15,7 +15,6 @@ import {
   connectionRouteId,
   connectionRouteKind,
   connectionRoutes,
-  entryWithLabel,
   entryWithRoutes,
   usableRoutes,
   type ConnectionRouteKind,
@@ -130,7 +129,6 @@ export class EnvironmentSupervisor {
   private currentPrepared: PreparedConnection | null = null
   private activeLease: (EnvironmentConnectionLease & { activeRoute?: ConnectionRoute }) | null = null
 
-  private preferredRouteId: string | null = null
   private refusedRouteIds: ReadonlyArray<string> = NO_REFUSED_ROUTES
   private readonly routeCooldowns = new Map<string, number>()
   private silentRoutesGeneration = 0
@@ -139,7 +137,8 @@ export class EnvironmentSupervisor {
   private attemptAbort: AbortController | null = null
   private backoffTimer: ReturnType<typeof setTimeout> | null = null
   private betterRouteTimer: ReturnType<typeof setInterval> | null = null
-  private betterRouteChecking = false
+  private betterRouteAbort: AbortController | null = null
+  private resumeAbort: AbortController | null = null
   private resumeInFlight: Promise<void> | null = null
 
   private readonly stateListeners = new Set<(state: SupervisorConnectionState) => void>()
@@ -294,12 +293,22 @@ export class EnvironmentSupervisor {
   }
 
   updateEntry(nextEntry: ConnectionCatalogEntry): void {
-    if (this.disposed) return
+    if (this.disposed || nextEntry === this.currentEntry) return
+    const remaining = new Set(usableRoutes(nextEntry).map((r) => connectionRouteId(r.target)))
+    const removed = usableRoutes(this.currentEntry).some((r) => !remaining.has(connectionRouteId(r.target)))
     this.currentEntry = nextEntry
+    this.cancelBetterRouteCheck()
     if (!nextEntry.enabled && this.desired) {
       this.disconnect()
     } else if (nextEntry.enabled && !this.desired && nextEntry.unsupportedReason === undefined) {
       this.connect()
+    } else if (removed && this.desired) {
+      // An in-flight dial (including a resume replacement) can still be using
+      // any route from the previous catalog, even before reporting progress.
+      this.cancelResume()
+      if (this.activeLease && remaining.has(connectionRouteId(this.activeLease.prepared.target))) return
+      this.teardownActiveLease()
+      this.retryNow()
     }
   }
 
@@ -332,8 +341,7 @@ export class EnvironmentSupervisor {
     if (this.disposed) return
     this.desired = false
     this.clearTimers()
-    this.attemptAbort?.abort()
-    this.attemptAbort = null
+    this.cancelAttempt()
     this.teardownActiveLease()
     this.publishState({
       desired: false,
@@ -359,10 +367,8 @@ export class EnvironmentSupervisor {
       void this.wakeup('application-active-probe')
       return
     }
-    this.clearTimers()
-    this.attemptAbort?.abort()
-    this.attemptAbort = null
-    void this.startConnectAttempt()
+    this.cancelAttempt()
+    this.connect()
   }
 
   setNetworkStatus(status: NetworkStatus): void {
@@ -378,6 +384,10 @@ export class EnvironmentSupervisor {
       return
     }
     if (this.activeLease) {
+      if (next === 'offline') {
+        this.cancelResume()
+        this.cancelBetterRouteCheck()
+      }
       this.publishState({ ...this.currentState, network: next })
       if (next !== 'offline') {
         void this.checkBetterRoutes()
@@ -387,8 +397,7 @@ export class EnvironmentSupervisor {
     }
     if (next === 'offline') {
       this.clearTimers()
-      this.attemptAbort?.abort()
-      this.attemptAbort = null
+      this.cancelAttempt()
       this.publishState({
         desired: true,
         network: next,
@@ -424,17 +433,18 @@ export class EnvironmentSupervisor {
     if (this.disposed || !this.desired) return
 
     if (reason === 'credentials-changed') {
-      const usesRelay = this.activeLease?.prepared.target.kind === 'KivioLink'
+      const profile = this.activeLease?.activeRoute?.profile
+      const usesRelay = this.activeLease?.prepared.target.kind === 'KivioLink' ||
+        (profile?.kind === 'DirectProfile' && profile.authorization === 'kivio-link')
       if (usesRelay || !this.activeLease) {
         this.teardownActiveLease()
-        this.clearTimers()
-        this.attemptAbort?.abort()
-        this.attemptAbort = null
-        void this.startConnectAttempt()
+        this.cancelAttempt()
+        this.connect()
       }
       return
     }
 
+    if (this.network === 'offline') return
     if (!this.activeLease) {
       if (this.currentState.phase === 'backoff' || this.currentState.phase === 'blocked') {
         this.failureCount = 0
@@ -445,9 +455,12 @@ export class EnvironmentSupervisor {
     }
 
     if (this.resumeInFlight) return this.resumeInFlight
-    const promise = this.runThreeWayResumeRace(this.activeLease, reason).finally(() => {
+    const abort = new AbortController()
+    this.resumeAbort = abort
+    const promise = this.runThreeWayResumeRace(this.activeLease, reason, abort).finally(() => {
       if (this.resumeInFlight === promise) {
         this.resumeInFlight = null
+        this.resumeAbort = null
       }
     })
     this.resumeInFlight = promise
@@ -457,6 +470,7 @@ export class EnvironmentSupervisor {
   private async runThreeWayResumeRace(
     lease: EnvironmentConnectionLease & { activeRoute?: ConnectionRoute },
     reason: WakeupReason,
+    raceAbort: AbortController,
   ): Promise<void> {
     const mobileResume =
       reason === 'application-active-probe' || reason === 'application-active-long'
@@ -473,7 +487,6 @@ export class EnvironmentSupervisor {
     const hostCheckEveryMs = this.options.resumeHostCheckEveryMs ?? RESUME_HOST_CHECK_EVERY_MS
     const silentAfterMs = this.options.silentSocketCheckAfterMs ?? SILENT_SOCKET_CHECK_AFTER_MS
 
-    const raceAbort = new AbortController()
     let replacementLease: EnvironmentConnectionLease | null = null
     let settled = false
 
@@ -491,6 +504,7 @@ export class EnvironmentSupervisor {
       | { kind: 'socket_silent' }
       | { kind: 'replacement_ready'; lease: EnvironmentConnectionLease }
       | { kind: 'timeout' }
+      | { kind: 'cancelled' }
 
     // Arm 1 (0ms): Immediate live socket probe
     const armProbe = lease.session
@@ -498,9 +512,10 @@ export class EnvironmentSupervisor {
       .then((): RaceWinner => ({ kind: 'probe_ok' }))
       .catch((): RaceWinner => ({ kind: 'probe_failed' }))
 
-    // Arm 2 (150ms on mobileResume): Staggered 3x300ms HTTP pool-flush + silent background replacement dial
+    // The online event can arrive before visibilitychange. The two wakeups
+    // share one race, so both must arm the replacement for a frozen socket.
     const armReplacement = new Promise<RaceWinner>((resolve) => {
-      if (!mobileResume) return
+      if (!mobileResume && reason !== 'network-changed') return
       const startTimer = setTimeout(() => {
         if (raceAbort.signal.aborted) return
         void (async () => {
@@ -509,7 +524,7 @@ export class EnvironmentSupervisor {
           if (raceAbort.signal.aborted) return
           try {
             const connected = await this.driver.connect(
-              this.buildAttemptEntry(),
+              this.currentEntry,
               () => {
                 // Silent progress: keep existing live session on screen with zero flicker!
               },
@@ -544,7 +559,7 @@ export class EnvironmentSupervisor {
             if (remaining > 0) {
               await new Promise<void>((r) => {
                 const t = setTimeout(r, remaining)
-                raceAbort.signal.addEventListener('abort', () => clearTimeout(t), { once: true })
+                raceAbort.signal.addEventListener('abort', () => { clearTimeout(t); r() }, { once: true })
               })
             }
           }
@@ -559,7 +574,10 @@ export class EnvironmentSupervisor {
 
     const armTimeout = new Promise<RaceWinner>((resolve) => {
       const timer = setTimeout(() => resolve({ kind: 'timeout' }), probeTimeoutMs)
-      raceAbort.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+      raceAbort.signal.addEventListener('abort', () => {
+        clearTimeout(timer)
+        resolve({ kind: 'cancelled' })
+      }, { once: true })
     })
 
     try {
@@ -567,7 +585,7 @@ export class EnvironmentSupervisor {
       settled = true
       raceAbort.abort()
 
-      if (this.disposed || this.activeLease !== lease) {
+      if (winner.kind === 'cancelled' || this.resumeAbort !== raceAbort || this.activeLease !== lease) {
         cleanupReplacement()
         return
       }
@@ -639,11 +657,8 @@ export class EnvironmentSupervisor {
     })
   }
 
-  private buildAttemptEntry(): ConnectionCatalogEntry {
-    const preferred = this.preferredRouteId
-    this.preferredRouteId = null
-    if (!preferred) return this.currentEntry
-    const routes = connectionRoutes(this.currentEntry)
+  private entryForUpgrade(preferred: string): ConnectionCatalogEntry {
+    const routes = usableRoutes(this.currentEntry)
     const matched = routes.find((r) => connectionRouteId(r.target) === preferred)
     if (!matched) return this.currentEntry
     return entryWithRoutes(this.currentEntry, [
@@ -654,9 +669,8 @@ export class EnvironmentSupervisor {
 
   private async startConnectAttempt(): Promise<void> {
     if (this.disposed || !this.desired || this.network === 'offline') return
-    if (this.attemptAbort) return
+    if (this.attemptAbort || this.activeLease) return
 
-    const switchingToRouteId = this.preferredRouteId
     const attemptNumber = this.failureCount + 1
     const nextGen = this.generation + 1
     const abort = new AbortController()
@@ -677,9 +691,8 @@ export class EnvironmentSupervisor {
     })
 
     try {
-      const entryForAttempt = this.buildAttemptEntry()
       const lease = await this.driver.connect(
-        entryForAttempt,
+        this.currentEntry,
         (progress) => {
           if (abort.signal.aborted || this.disposed) return
           if ('prepared' in progress) {
@@ -714,13 +727,6 @@ export class EnvironmentSupervisor {
       }
       this.attemptAbort = null
 
-      if (switchingToRouteId) {
-        const landedId = connectionRouteId(lease.prepared.target)
-        if (landedId !== switchingToRouteId) {
-          this.routeCooldowns.set(switchingToRouteId, this.now() + BETTER_ROUTE_COOLDOWN_MS)
-        }
-      }
-
       this.installConnectedLease(lease, attemptNumber)
     } catch (rawErr) {
       if (abort.signal.aborted || this.disposed || !this.desired) {
@@ -729,10 +735,7 @@ export class EnvironmentSupervisor {
       }
       this.attemptAbort = null
       this.publishOpeningSession(null)
-
-      if (switchingToRouteId) {
-        this.routeCooldowns.set(switchingToRouteId, this.now() + BETTER_ROUTE_COOLDOWN_MS)
-      }
+      this.publishPrepared(null)
 
       const error: ConnectionAttemptError = isConnectionAttemptError(rawErr)
         ? rawErr
@@ -741,23 +744,14 @@ export class EnvironmentSupervisor {
             detail: rawErr instanceof Error ? rawErr.message : String(rawErr),
           })
 
-      if (error._tag === 'ConnectionBlockedError') {
-        this.publishState({
-          desired: true,
-          network: this.network,
-          phase: 'blocked',
-          stage: null,
-          attempt: attemptNumber,
-          generation: nextGen,
-          lastFailure: error,
-          retryAt: null,
-          activeRouteId: null,
-          refusedRouteIds: this.refusedRouteIds,
-          quietOffline: this.isQuietOfflineCandidate(),
-        })
-        return
-      }
+      this.handleFailure(error, attemptNumber, nextGen)
+    }
+  }
 
+  private handleFailure(error: ConnectionAttemptError, attempt: number, generation: number): void {
+    const blocked = error._tag === 'ConnectionBlockedError'
+    let retryAt: number | null = null
+    if (!blocked) {
       this.failureCount += 1
       let delayMs: number
       if (
@@ -769,30 +763,31 @@ export class EnvironmentSupervisor {
       } else {
         delayMs = computeRetryDelayMs(this.failureCount, this.random())
       }
-
-      const retryAt = this.now() + delayMs
-      this.publishState({
-        desired: true,
-        network: this.network,
-        phase: 'backoff',
-        stage: null,
-        attempt: attemptNumber,
-        generation: nextGen,
-        lastFailure: error,
-        retryAt,
-        activeRouteId: null,
-        refusedRouteIds: this.refusedRouteIds,
-        quietOffline: this.isQuietOfflineCandidate(),
-      })
-
+      retryAt = this.now() + delayMs
       this.backoffTimer = setTimeout(() => {
         this.backoffTimer = null
         void this.startConnectAttempt()
       }, delayMs)
     }
+
+    this.publishState({
+      desired: true,
+      network: this.network,
+      phase: blocked ? 'blocked' : 'backoff',
+      stage: null,
+      attempt,
+      generation,
+      lastFailure: error,
+      retryAt,
+      activeRouteId: null,
+      refusedRouteIds: this.refusedRouteIds,
+      quietOffline: this.isQuietOfflineCandidate(),
+    })
   }
 
   private installConnectedLease(lease: EnvironmentConnectionLease, attemptNumber: number): void {
+    this.cancelResume()
+    this.cancelBetterRouteCheck()
     const nextGen = ++this.generation
     const connectedAtMs = this.now()
     const routes = connectionRoutes(this.currentEntry)
@@ -828,11 +823,11 @@ export class EnvironmentSupervisor {
 
     // Learn reported directEndpoints from descriptor + live WS events
     if (lease.prepared.descriptor?.directEndpoints?.length && activeRoute) {
-      void this.handleReportedEndpoints(activeRoute, lease.prepared.descriptor.directEndpoints)
+      void this.handleReportedEndpoints(enrichedLease, activeRoute, lease.prepared.descriptor.directEndpoints)
     }
     const unsubEndpoints = lease.session.onEndpointsReported((endpoints) => {
       if (this.activeLease === enrichedLease && activeRoute) {
-        void this.handleReportedEndpoints(activeRoute, endpoints)
+        void this.handleReportedEndpoints(enrichedLease, activeRoute, endpoints)
       }
     })
 
@@ -841,7 +836,7 @@ export class EnvironmentSupervisor {
       lease.prepared.descriptor?.label &&
       lease.prepared.descriptor.label !== this.currentEntry.target.label
     ) {
-      void this.handleServerLabel(lease.prepared.descriptor.label)
+      void this.handleServerLabel(enrichedLease, lease.prepared.descriptor.label)
     }
 
     // Start 60s background preflight loop to hot-switch back to LAN/Tailscale when available!
@@ -856,32 +851,27 @@ export class EnvironmentSupervisor {
     void lease.session.closed.then((closeErr) => {
       unsubEndpoints()
       if (this.disposed || this.activeLease !== enrichedLease) return
-      const stable = this.now() - connectedAtMs >= BACKOFF_RESET_AFTER_MS
-      if (stable) this.failureCount = 0
+      if (this.now() - connectedAtMs >= BACKOFF_RESET_AFTER_MS) this.failureCount = 0
       this.teardownActiveLease()
       if (!this.desired) return
-
-      if (closeErr._tag === 'ConnectionBlockedError') {
-        this.publishState({
-          desired: true,
-          network: this.network,
-          phase: 'blocked',
-          stage: null,
-          attempt: this.failureCount + 1,
-          generation: this.generation,
-          lastFailure: closeErr,
-          retryAt: null,
-          activeRouteId: null,
-          refusedRouteIds: this.refusedRouteIds,
-          quietOffline: this.isQuietOfflineCandidate(),
-        })
+      if (this.network === 'offline') {
+        this.setNetworkStatus('offline')
         return
       }
-      void this.startConnectAttempt()
+
+      // Recover the first drop immediately. A peer can complete the handshake
+      // then disconnect every time, so only a stable session resets backoff.
+      if (closeErr._tag === 'ConnectionTransientError' && this.failureCount === 0) {
+        this.failureCount = 1
+        void this.startConnectAttempt()
+        return
+      }
+      this.handleFailure(closeErr, this.failureCount + 1, this.generation)
     })
   }
 
   private async handleReportedEndpoints(
+    lease: EnvironmentConnectionLease,
     activeRoute: ConnectionRoute,
     reported: ReadonlyArray<ReportedDirectEndpoint>,
   ): Promise<void> {
@@ -889,17 +879,17 @@ export class EnvironmentSupervisor {
     const updated = await this.options
       .onLearnRoutes({ activeRoute, reported })
       .catch(() => null)
-    if (updated && !this.disposed) {
+    if (updated && this.activeLease === lease) {
       this.currentEntry = updated
       void this.checkBetterRoutes()
     }
   }
 
-  private async handleServerLabel(label: string): Promise<void> {
+  private async handleServerLabel(lease: EnvironmentConnectionLease, label: string): Promise<void> {
     if (!this.options.onFollowLabel) return
     const updated = await this.options.onFollowLabel(label).catch(() => null)
-    if (updated && !this.disposed) {
-      this.currentEntry = entryWithLabel(this.currentEntry, label)
+    if (updated && this.activeLease === lease) {
+      this.currentEntry = updated
     }
   }
 
@@ -909,14 +899,15 @@ export class EnvironmentSupervisor {
    * - If a better route preflights `'ready'`, seamlessly hot-switches to it!
    */
   async checkBetterRoutes(): Promise<void> {
-    if (this.disposed || !this.activeLease || this.betterRouteChecking) return
+    if (this.disposed || !this.activeLease || this.betterRouteAbort || this.network === 'offline') return
     const lease = this.activeLease
-    const routes = connectionRoutes(this.currentEntry)
+    const routes = usableRoutes(this.currentEntry)
     const activeId = connectionRouteId(lease.prepared.target)
     const currentIndex = routes.findIndex((r) => connectionRouteId(r.target) === activeId)
     if (currentIndex <= 0) return
 
-    this.betterRouteChecking = true
+    const abort = new AbortController()
+    this.betterRouteAbort = abort
     const silentGen = this.silentRoutesGeneration
     const now = this.now()
 
@@ -925,14 +916,16 @@ export class EnvironmentSupervisor {
         const id = connectionRouteId(route.target)
         const cooldownUntil = this.routeCooldowns.get(id) ?? 0
         const silentUntil = this.silentRoutes.get(id)?.untilMs ?? 0
-        return cooldownUntil <= now && silentUntil <= now && usableRoutes(this.currentEntry).some((u) => connectionRouteId(u.target) === id)
+        return cooldownUntil <= now && silentUntil <= now
       })
       if (candidates.length === 0) return
 
       const results: RoutePreflight[] = await Promise.all(
-        candidates.map((route) => this.driver.preflight(this.currentEntry, route)),
+        candidates.map((route) => this.driver.preflight(this.currentEntry, route, abort.signal)
+          .catch((): RoutePreflight => 'silent')),
       )
 
+      if (abort.signal.aborted || this.activeLease !== lease) return
       if (this.silentRoutesGeneration === silentGen) {
         const baseInterval =
           this.options.betterRouteCheckIntervalMs ?? BETTER_ROUTE_CHECK_INTERVAL_MS
@@ -947,8 +940,6 @@ export class EnvironmentSupervisor {
           }
         }
       }
-
-      if (this.disposed || this.activeLease !== lease) return
 
       const newlyRefused = candidates
         .filter((_r, idx) => results[idx] === 'refused')
@@ -968,34 +959,39 @@ export class EnvironmentSupervisor {
       if (readyIndex === -1) return
 
       const betterRouteId = connectionRouteId(candidates[readyIndex]!.target)
-      await this.hotSwitchToBetterRoute(lease, betterRouteId)
+      await this.hotSwitchToBetterRoute(lease, betterRouteId, abort.signal)
     } finally {
-      this.betterRouteChecking = false
+      if (this.betterRouteAbort === abort) this.betterRouteAbort = null
     }
   }
 
   private async hotSwitchToBetterRoute(
     currentLease: EnvironmentConnectionLease,
     betterRouteId: string,
+    signal: AbortSignal,
   ): Promise<void> {
-    this.preferredRouteId = betterRouteId
-    const entryForUpgrade = this.buildAttemptEntry()
+    const entryForUpgrade = this.entryForUpgrade(betterRouteId)
     try {
       // Dial the better route silently BEFORE closing the active fallback lease so there is zero UI drop!
-      const upgradedLease = await this.driver.connect(entryForUpgrade, () => {})
-      if (this.disposed || !this.desired || this.activeLease !== currentLease) {
+      const upgradedLease = await this.driver.connect(entryForUpgrade, () => {}, signal)
+      if (signal.aborted || this.activeLease !== currentLease) {
         upgradedLease.cleanup()
         return
       }
       const landedId = connectionRouteId(upgradedLease.prepared.target)
       if (landedId !== betterRouteId) {
+        // A successful fallback dial is not an upgrade. Keep the live
+        // subscriptions and in-flight requests on the original route.
+        upgradedLease.cleanup()
         this.routeCooldowns.set(betterRouteId, this.now() + BETTER_ROUTE_COOLDOWN_MS)
+        return
       }
       const previous = this.activeLease
       this.activeLease = null
       previous?.cleanup()
       this.installConnectedLease(upgradedLease, 1)
     } catch {
+      if (signal.aborted) return
       // Flaky better route: cool down for 5 minutes and keep existing working connection untouched!
       this.routeCooldowns.set(betterRouteId, this.now() + BETTER_ROUTE_COOLDOWN_MS)
     }
@@ -1006,7 +1002,28 @@ export class EnvironmentSupervisor {
     this.silentRoutes.clear()
   }
 
+  private cancelAttempt(): void {
+    if (!this.attemptAbort) return
+    this.attemptAbort.abort()
+    this.attemptAbort = null
+    this.publishOpeningSession(null)
+    this.publishPrepared(null)
+  }
+
+  private cancelResume(): void {
+    this.resumeAbort?.abort()
+    this.resumeAbort = null
+    this.resumeInFlight = null
+  }
+
+  private cancelBetterRouteCheck(): void {
+    this.betterRouteAbort?.abort()
+    this.betterRouteAbort = null
+  }
+
   private teardownActiveLease(): void {
+    this.cancelResume()
+    this.cancelBetterRouteCheck()
     if (this.betterRouteTimer !== null) {
       clearInterval(this.betterRouteTimer)
       this.betterRouteTimer = null
@@ -1034,8 +1051,7 @@ export class EnvironmentSupervisor {
     if (this.disposed) return
     this.disposed = true
     this.clearTimers()
-    this.attemptAbort?.abort()
-    this.attemptAbort = null
+    this.cancelAttempt()
     this.teardownActiveLease()
     this.stateListeners.clear()
     this.sessionListeners.clear()

@@ -242,7 +242,7 @@ describe('Bot Upgrades UI', () => {
       updatedAt: Math.floor(Date.now() / 1000) - 30,
     })
 
-    render(<BotPagesPanel botId="bot_alpha" active lang="zh" onSendPrompt={onSendPrompt} />)
+    const { rerender } = render(<BotPagesPanel botId="bot_alpha" active lang="zh" onSendPrompt={onSendPrompt} />)
 
     await waitFor(() => {
       expect(screen.getByTestId('html-frame')).toHaveAttribute(
@@ -254,6 +254,13 @@ describe('Bot Upgrades UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Trigger prompt' }))
     expect(onSendPrompt).toHaveBeenCalledWith('refresh page')
+
+    fireEvent.click(screen.getByRole('button', { name: '刷新看板' }))
+    await waitFor(() => expect(api.botsListPages).toHaveBeenCalledTimes(2))
+    expect(api.botsOpenPagePreview).toHaveBeenCalledTimes(1)
+
+    rerender(<BotPagesPanel botId="bot_alpha" active={false} lang="zh" />)
+    await waitFor(() => expect(api.releaseHtmlPreview).toHaveBeenCalledWith('prev_1'))
   })
 
   it('releases stale preview responses when switching Bot pages rapidly', async () => {

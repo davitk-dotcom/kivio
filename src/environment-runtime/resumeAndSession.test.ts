@@ -1,5 +1,8 @@
+import { createMemoryCredentialVault } from './clientStore'
+import { invokeEnvironmentRpc, type ActiveEnvironmentSessionSource } from '../api/remoteBridge'
+import { selectEnvironmentView } from '../api/environmentView'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createMemoryCredentialVault, EnvironmentAuthorizationService } from './authorization'
+import { EnvironmentAuthorizationService } from './authorization'
 import {
   getServerClockOffset,
   observeServerTime,
@@ -144,7 +147,11 @@ describe('Freeze-Safe Idle Pings, Sliding-Window ACK, Server Clock & 3-Way Mobil
     })
     session.subscribeFrames((f) => receivedFrames.push(f))
 
+    session.sendFrame({ type: 'subscribe_shell', resumeFrom: 5 })
+    session.sendFrame({ type: 'subscribe_shell', resumeFrom: 10 })
+    expect(mockWs.sent).toEqual([])
     mockWs.open()
+    expect(mockWs.sent.map(s => JSON.parse(s))).toEqual([{ type: 'subscribe_shell', resumeFrom: 10 }])
     mockWs.receive({
       type: 'hello',
       protocolVersion: 1,
@@ -260,5 +267,156 @@ describe('Freeze-Safe Idle Pings, Sliding-Window ACK, Server Clock & 3-Way Mobil
     expect(supervisor.getState().phase).toBe('connected')
 
     supervisor.dispose()
+  })
+})
+
+describe('mutation receipt recovery', () => {
+  function connect(fetchImpl: typeof fetch, lookup: boolean, ws = new MockWebSocket(), handshake = true) {
+    const session = openEnvironmentRpcSession({
+      prepared: {
+        environmentId: 'env-receipts',
+        label: 'Host',
+        target: { kind: 'Direct', environmentId: 'env-receipts', label: 'Host', connectionId: 'c1' },
+        httpBaseUrl: 'https://host.example.com',
+        socketUrl: 'wss://host.example.com/ws/v1',
+        httpAuthorization: { kind: 'Bearer', token: 'tok-1' },
+        descriptor: {
+          environmentId: 'env-receipts',
+          label: 'Host',
+          serverVersion: 'test',
+          platform: { os: 'linux', arch: 'x64' },
+          capabilities: lookup ? { commandStatusLookup: true } : { commandReceipts: true },
+        },
+      },
+      auth: new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() }),
+      createWebSocket: () => ws,
+      fetchImpl,
+    })
+    ws.open()
+    if (handshake) ws.receive({ type: 'hello', protocolVersion: 1, environmentId: 'env-receipts' })
+    return session
+  }
+
+  it.each(['disconnect', 'truncated', 'gateway', 'proxy-page'])('queries the same command once after %s', async (failure) => {
+    const requests: unknown[] = []
+    const session = connect(async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)))
+      if (requests.length === 1) {
+        if (failure === 'disconnect') throw new TypeError('fetch failed')
+        if (failure === 'proxy-page') return new Response('<html>Offline</html>', { headers: { 'Content-Type': 'text/html' } })
+        if (failure === 'gateway') return new Response('', { status: 502 })
+        return new Response('{"id":', { headers: { 'Content-Type': 'application/json' } })
+      }
+      expect(new Headers(init?.headers).has('X-Kivio-Command-Id')).toBe(false)
+      return Response.json({ id: 'created' })
+    }, true)
+    const request = { cmd: 'chat_create_conversation', args: { folder: 'original' }, commandId: 'one' }
+    try {
+      await expect(session.invokeRpc(request.cmd, request.args, { commandId: 'one' })).resolves.toEqual({ id: 'created' })
+      expect(requests).toEqual([request, { cmd: 'kivio_command_status', args: request }])
+    } finally {
+      session.close()
+    }
+  })
+
+  it('never resubmits to an older server when delivery is uncertain', async () => {
+    const fetchImpl = vi.fn(async () => { throw new TypeError('network disconnected') })
+    const session = connect(fetchImpl, false)
+    try {
+      await expect(session.invokeRpc('chat_send_message', {}, { commandId: 'msg' })).rejects.toThrow('待确认')
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      session.close()
+    }
+  })
+  it('sends the resume cursor as a query and keeps authenticated calls on the selected host', async () => {
+    const fetchImpl = vi.fn(async () => Response.json({}))
+    const session = connect(fetchImpl, true)
+    try {
+      await session.fetchAuthorized('/api/v1/shell?resumeFrom=41')
+      expect(fetchImpl).toHaveBeenCalledWith('https://host.example.com/api/v1/shell?resumeFrom=41', expect.anything())
+      await expect(session.fetchAuthorized('https://different.invalid/api/v1/shell')).rejects.toThrow()
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      session.close()
+    }
+  })
+
+  it('does not dispatch after signing if the user switched away and back', async () => {
+    const fetchImpl = vi.fn(async () => Response.json({}))
+    const session = connect(fetchImpl, true)
+    const source: ActiveEnvironmentSessionSource = {
+      getActiveEnvironmentId: () => 'env-receipts',
+      getActiveSession: () => ({
+        ...session, environmentId: 'env-receipts', httpBaseUrl: session.prepared.httpBaseUrl,
+      }),
+      waitForActiveSession: vi.fn(),
+      resolveAssetUrl: () => null,
+      subscribeActiveSession: vi.fn(),
+    }
+    selectEnvironmentView('env-receipts')
+    try {
+      const pending = invokeEnvironmentRpc(source, 'bots_update', { id: 'same' }, new AbortController().signal)
+      selectEnvironmentView('other')
+      selectEnvironmentView('env-receipts')
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      expect(fetchImpl).not.toHaveBeenCalled()
+    } finally {
+      session.close()
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('settles handshake and closure once and cannot dispatch through a retired session', async () => {
+    const fetchImpl = vi.fn(async () => Response.json({}))
+    const session = connect(fetchImpl, true, new MockWebSocket(), false)
+    const onClose = vi.fn()
+    const onFailure = vi.fn()
+    void session.closed.then(onClose)
+    void session.ready.catch(onFailure)
+    session.close()
+    session.close()
+    await Promise.resolve()
+    expect.soft(onClose).toHaveBeenCalledTimes(1)
+    expect.soft(onFailure).toHaveBeenCalledTimes(1)
+    await expect(session.invokeRpc('bots_update', {}, { commandId: 'write' })).rejects.toThrow()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('ignores stale probe replies and never confirms a probe with a background ping', async () => {
+    const ws = new MockWebSocket()
+    const session = connect(vi.fn(), false, ws)
+    const canceled = new AbortController()
+    canceled.abort()
+    const probe = session.probe().then(() => true, () => false)
+    const [sent] = ws.sent
+    const observed = vi.fn()
+    void probe.then(observed)
+    ws.receive({ type: 'probe_ack', probeId: 'previous' })
+    ws.receive({ type: 'pong' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect.soft(observed).not.toHaveBeenCalled()
+    ws.receive({ type: 'probe_ack', probeId: JSON.parse(sent!).probeId })
+    expect(await probe).toBe(true)
+    const aborted = session.probe(canceled.signal)
+    session.close()
+    await expect(aborted).rejects.toMatchObject({ name: 'AbortError' })
+    expect(ws.sent).toHaveLength(1)
+  })
+
+  it('acknowledges a wakeup only when its event arrives after the ancestor backfill', () => {
+    const ws = new MockWebSocket()
+    const session = connect(vi.fn(), false, ws)
+    try {
+      ws.receive({ type: 'shell_ancestor_backfill', sequence: 88, ancestors: [] })
+      expect(ws.sent).toEqual([])
+      ws.receive({ type: 'shell_event', sequence: 88 })
+      expect(ws.sent).toEqual([])
+      session.sendFrame({ type: 'shell_ack', sequence: 88 })
+      expect(ws.sent.map(s => JSON.parse(s))).toMatchObject([{ type: 'shell_ack', sequence: 88 }])
+    } finally {
+      session.close()
+    }
   })
 })

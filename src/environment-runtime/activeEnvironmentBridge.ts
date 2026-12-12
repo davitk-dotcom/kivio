@@ -1,10 +1,14 @@
+import { bindEmbeddedHost } from './embeddedHost'
+import { matchesTarget } from './targetedCommand'
 import { SERIALIZE_TO_IPC_FN } from '@tauri-apps/api/core'
 import {
   generateRpcCommandId,
+  invokeEnvironmentRpc,
   isMutatingRpcCommand,
   type ActiveEnvironmentBoundSession,
   type ActiveEnvironmentSessionSource,
 } from '../api/remoteBridge'
+import { environmentView, requireCurrentView, selectEnvironmentView } from '../api/environmentView'
 import { refreshSettingsSnapshot } from '../api/settingsCache'
 import { joinBaseUrlPath } from './hostClassification'
 import { ConnectionBlockedError, isConnectionAttemptError } from './model'
@@ -29,15 +33,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function buildAssetCacheKey(
-  environmentId: string,
-  httpBaseUrl: string,
-  signPath: string,
-  download: boolean,
-): string {
-  return `${environmentId}\u0000${httpBaseUrl.replace(/\/+$/, '')}\u0000${download ? 'dl' : 'in'}\u0000${signPath}`
-}
-
 function toSignPath(path: string, protocol?: string): string {
   if (protocol === 'kivio-preview') {
     return path.startsWith('preview:') || path.startsWith('kivio-preview:')
@@ -58,7 +53,7 @@ class SignedEnvironmentAssetCache {
   ): Promise<string> {
     const signPath = toSignPath(path, options?.protocol)
     const download = options?.download === true
-    const key = buildAssetCacheKey(session.environmentId, session.httpBaseUrl, signPath, download)
+    const key = (download ? 'dl:' : 'in:') + signPath
     const now = Date.now()
     const cached = this.entries.get(key)
     if (cached && cached.expiresAt > now + SIGNED_ASSET_REFRESH_SKEW_MS) {
@@ -95,7 +90,7 @@ class SignedEnvironmentAssetCache {
     protocol?: string,
   ): string | null {
     const signPath = toSignPath(path, protocol)
-    const key = buildAssetCacheKey(session.environmentId, session.httpBaseUrl, signPath, false)
+    const key = 'in:' + signPath
     const now = Date.now()
     const cached = this.entries.get(key)
     if (cached && cached.expiresAt > now + SIGNED_ASSET_REFRESH_SKEW_MS) {
@@ -186,33 +181,65 @@ class SignedEnvironmentAssetCache {
     }
   }
 
-  clear(): void {
-    this.entries.clear()
-    this.inflight.clear()
-  }
 }
 
-const sharedAssetCache = new SignedEnvironmentAssetCache()
+// Signatures are bound to the connection which requested them. Reusing an
+// environment ID after logout must never reuse the old account's signed URLs.
+let wrappers = new WeakMap<EnvironmentRpcSession, ActiveEnvironmentBoundSession>()
+let caches = new WeakMap<ActiveEnvironmentBoundSession, SignedEnvironmentAssetCache>()
+
+function assetCache(session: ActiveEnvironmentBoundSession): SignedEnvironmentAssetCache {
+  let cache = caches.get(session)
+  if (!cache) {
+    cache = new SignedEnvironmentAssetCache()
+    caches.set(session, cache)
+  }
+  return cache
+}
 
 export function resetSignedEnvironmentAssetCacheForTest(): void {
-  sharedAssetCache.clear()
+  caches = new WeakMap()
+  wrappers = new WeakMap()
 }
 
 function wrapRpcSession(
+  registry: EnvironmentRegistry,
   environmentId: string,
   session: EnvironmentRpcSession,
-): ActiveEnvironmentBoundSession {
-  return {
+): ActiveEnvironmentBoundSession | null {
+  if (!matchesTarget(environmentId, session)) return null
+  const existing = wrappers.get(session)
+  if (existing) return existing
+  const bound: ActiveEnvironmentBoundSession = {
     environmentId,
     httpBaseUrl: session.prepared.httpBaseUrl,
     serverVersion: session.prepared.descriptor?.serverVersion,
     invokeRpc: (cmd, args, options) => session.invokeRpc(cmd, args, options),
     sendFrame: (frame) => session.sendFrame(frame),
-    subscribeFrames: (listener) =>
-      session.subscribeFrames((frame) => {
-        if (isRecord(frame)) listener(frame)
-      }),
+    subscribeFrames(listener) {
+      // Both bridges refresh their lists via RPC. A recovery snapshot or HTTP
+      // fallback can replace both lists without another live shell_event.
+      const shell = registry.getShellController(environmentId)
+      let live = shell?.getState().status === 'live'
+      const stopShell = shell?.subscribe(state => {
+        const wasLive = live
+        live = state.status === 'live'
+        if (!live || wasLive || state.commandHistory?.synchronizedSession !== session ||
+            registry.getSupervisor(environmentId)?.getSession() !== session) return
+        listener({ type: 'tauri_event', event: 'chat-conversations-changed', payload: null })
+        listener({ type: 'tauri_event', event: 'bots-changed', payload: null })
+      })
+      const stopFrames = session.subscribeFrames(frame => {
+        if (isRecord(frame) && (frame.type !== 'shell_event' || !shell || live)) listener(frame)
+      })
+      return () => {
+        stopFrames()
+        stopShell?.()
+      }
+    },
   }
+  wrappers.set(session, bound)
+  return bound
 }
 
 /**
@@ -232,10 +259,15 @@ export async function resolveSignedEnvironmentAssetUrl(
   if (registry.isEmbeddedPrimaryLocal(activeId)) return null
   const session = registry.getSupervisor(activeId)?.getSession()
   if (!session) return null
-  return sharedAssetCache.sign(wrapRpcSession(activeId, session), path, {
+  const bound = wrapRpcSession(registry, activeId, session)
+  if (!bound) return null
+  const target = environmentView()
+  const url = await assetCache(bound).sign(bound, path, {
     protocol: options?.protocol,
     download: options?.download,
   })
+  if (target !== environmentView() || registry.getSnapshot().activeEnvironmentId !== activeId) return null
+  return registry.getSupervisor(activeId)?.getSession() === session ? url : null
 }
 
 /**
@@ -246,8 +278,9 @@ export function createRegistrySessionSource(
   registry: EnvironmentRegistry = getSharedEnvironmentRegistry(),
 ): ActiveEnvironmentSessionSource {
   const listeners = new Set<() => void>()
-  const wrappedByRaw = new WeakMap<EnvironmentRpcSession, ActiveEnvironmentBoundSession>()
+  let watchedSupervisor: ReturnType<EnvironmentRegistry['getSupervisor']>
   let watchedEnvId: string | null = null
+  let unsubRegistry: (() => void) | null = null
   let unsubSupervisorSession: (() => void) | null = null
   let unsubSupervisorState: (() => void) | null = null
 
@@ -260,14 +293,16 @@ export function createRegistrySessionSource(
   function syncSupervisorSubscription() {
     const activeId = registry.getSnapshot().activeEnvironmentId
     const sup = registry.getSupervisor(activeId)
-    if (watchedEnvId === activeId && unsubSupervisorSession) return
+    if (watchedEnvId === activeId && watchedSupervisor === sup && (!sup || unsubSupervisorSession)) return
+    const replaced = watchedEnvId === activeId && watchedSupervisor !== sup
+    watchedSupervisor = sup
     const envSwitched = watchedEnvId !== null && watchedEnvId !== activeId
     watchedEnvId = activeId
     unsubSupervisorSession?.()
     unsubSupervisorSession = null
     unsubSupervisorState?.()
     unsubSupervisorState = null
-    if (sup) {
+    if (sup && listeners.size) {
       unsubSupervisorSession = sup.subscribeSession(() => {
         emitChange()
       })
@@ -275,16 +310,11 @@ export function createRegistrySessionSource(
         emitChange()
       })
     }
-    if (envSwitched) {
+    if (envSwitched || replaced) {
       emitChange()
       void refreshSettingsSnapshot().catch(() => {})
     }
   }
-
-  registry.subscribe(() => {
-    syncSupervisorSubscription()
-  })
-  syncSupervisorSubscription()
 
   function getActiveSession(): ActiveEnvironmentBoundSession | null {
     syncSupervisorSubscription()
@@ -292,17 +322,14 @@ export function createRegistrySessionSource(
     if (registry.isEmbeddedPrimaryLocal(activeId)) return null
     const raw = registry.getSupervisor(activeId)?.getSession() ?? null
     if (!raw) return null
-    let wrapped = wrappedByRaw.get(raw)
-    if (!wrapped) {
-      wrapped = wrapRpcSession(activeId, raw)
-      wrappedByRaw.set(raw, wrapped)
-    }
-    return wrapped
+    return wrapRpcSession(registry, activeId, raw)
   }
 
   return {
+    getActiveEnvironmentId: () => registry.getSnapshot().activeEnvironmentId,
     getActiveSession,
     waitForActiveSession(signal: AbortSignal): Promise<ActiveEnvironmentBoundSession> {
+      const targetId = registry.getSnapshot().activeEnvironmentId
       const immediate = getActiveSession()
       if (immediate) return Promise.resolve(immediate)
       if (signal.aborted) {
@@ -322,6 +349,12 @@ export function createRegistrySessionSource(
         }
         const check = () => {
           if (settled) return
+          if (targetId !== registry.getSnapshot().activeEnvironmentId) {
+            settled = true
+            cleanup()
+            reject(new DOMException('已切换设备，未发送此次请求。', 'AbortError'))
+            return
+          }
           const session = getActiveSession()
           if (session) {
             settled = true
@@ -330,7 +363,15 @@ export function createRegistrySessionSource(
             return
           }
           const activeId = registry.getSnapshot().activeEnvironmentId
-          const state = registry.getSupervisor(activeId)?.getState()
+          const supervisor = registry.getSupervisor(activeId)
+          const bound = supervisor?.getSession()
+          if (bound && !matchesTarget(targetId, bound)) {
+            settled = true
+            cleanup()
+            reject(new Error('设备身份不匹配，已取消请求。'))
+            return
+          }
+          const state = supervisor?.getState()
           if (
             state?.phase === 'blocked' &&
             state.lastFailure &&
@@ -349,43 +390,63 @@ export function createRegistrySessionSource(
     },
     subscribeActiveSession(listener: () => void): () => void {
       listeners.add(listener)
+      if (!unsubRegistry) {
+        unsubRegistry = registry.subscribe(syncSupervisorSubscription)
+        syncSupervisorSubscription()
+      }
       return () => {
         listeners.delete(listener)
+        if (!listeners.size) {
+          unsubRegistry?.()
+          unsubRegistry = null
+          unsubSupervisorSession?.()
+          unsubSupervisorSession = null
+          unsubSupervisorState?.()
+          unsubSupervisorState = null
+          watchedEnvId = null
+          watchedSupervisor = undefined
+        }
       }
     },
     resolveAssetUrl(path: string, protocol?: string): string | null {
       const session = getActiveSession()
       if (!session) return null
-      return sharedAssetCache.peekOrPrefetch(session, path, protocol)
+      return assetCache(session).peekOrPrefetch(session, path, protocol)
     },
     prewarmRpcAssets(cmd, args, result, session) {
-      return sharedAssetCache.prewarmForRpc(cmd, args, result, session)
+      return assetCache(session).prewarmForRpc(cmd, args, result, session)
     },
   }
 }
 
 // ---- Desktop Multi-Environment Tauri Bridge ----
 
-const DESKTOP_LOCAL_ONLY_EXACT = new Set([
-  'kivio_client_store_read',
-  'kivio_client_store_write',
-  'kivio_primary_local_info',
+// Local administration and the primary device resource sample stay on the primary host.
+const PRIMARY_HOST_COMMANDS = new Set([
+  'host_resources_snapshot',
   'kivio_link_host_snapshot',
   'kivio_link_host_update',
   'kivio_link_approve_device',
   'kivio_link_revoke_device',
+  'remote_web_snapshot',
+  'remote_web_update_config',
+  'remote_web_create_pairing',
+  'remote_web_revoke_session',
+  'remote_web_reset_master_token',
+])
+
+const DESKTOP_LOCAL_ONLY_EXACT = new Set([
+  'remote_web_copy_master_token',
+  'kivio_client_store_read',
+  'kivio_client_store_write',
+  'kivio_primary_local_info',
+  'kivio_primary_local_proof',
   'kivio_ssh_environments_list',
   'kivio_ssh_environment_connect',
   'kivio_ssh_environment_disconnect',
   'kivio_preview_tunnels_list',
   'kivio_preview_tunnel_open',
   'kivio_preview_tunnel_close',
-  'remote_web_snapshot',
-  'remote_web_update_config',
-  'remote_web_create_pairing',
-  'remote_web_reveal_master_token',
-  'remote_web_revoke_session',
-  'remote_web_reset_master_token',
   'open_external',
   'start_dragging',
   'chat_write_clipboard_text',
@@ -481,6 +542,7 @@ export function installDesktopMultiEnvironmentBridge(
   if (!internals || internals.__kivioMultiEnvInstalled) return () => {}
 
   const nativeInvoke = internals.invoke.bind(internals)
+  const unbindEmbedded = bindEmbeddedHost(registry, nativeInvoke)
   const nativeConvertFileSrc = internals.convertFileSrc.bind(internals)
   const nativeTransformCallback = internals.transformCallback.bind(internals)
   const nativeUnregisterCallback = internals.unregisterCallback.bind(internals)
@@ -488,7 +550,8 @@ export function installDesktopMultiEnvironmentBridge(
   const sessionSource = createRegistrySessionSource(registry)
   const lifetime = new AbortController()
   const callbackFns = new Map<number, { fn: (payload: unknown) => void; once: boolean }>()
-  const eventSubscribers = new Map<string, Set<number>>()
+  // Native listener IDs and JS callback IDs have different lifetimes.
+  const eventSubscribers = new Map<string, Map<number, number>>()
   const remoteChannels = new Map<
     number,
     { id: number; index: number; conversationId: string | null }
@@ -512,18 +575,20 @@ export function installDesktopMultiEnvironmentBridge(
   }
 
   function dispatchSyntheticEvent(event: string, payload: unknown) {
-    for (const handlerId of eventSubscribers.get(event) ?? []) {
-      invokeCallback(handlerId, { event, id: handlerId, payload })
+    for (const [id, handlerId] of eventSubscribers.get(event) ?? []) {
+      invokeCallback(handlerId, { event, id, payload })
     }
   }
 
   function syncActiveEnvironment() {
     const snap = registry.getSnapshot()
     const currentEnvId = snap.activeEnvironmentId
+    selectEnvironmentView(currentEnvId, snap.primaryLocalEnvironmentId === currentEnvId)
     const isLocal = registry.isEmbeddedPrimaryLocal(currentEnvId)
     const nextSession = isLocal ? null : sessionSource.getActiveSession()
 
     const envChanged = lastActiveEnvId !== null && lastActiveEnvId !== currentEnvId
+    const sessionReady = lastActiveEnvId !== null && nextSession !== null && nextSession !== attachedSession
     lastActiveEnvId = currentEnvId
 
     if (nextSession !== attachedSession) {
@@ -536,8 +601,9 @@ export function installDesktopMultiEnvironmentBridge(
             nextSession.sendFrame({ type: 'listen', event })
           }
         }
+        const target = environmentView()
         unsubFrames = nextSession.subscribeFrames((frame) => {
-          if (registry.isEmbeddedPrimaryLocal()) return
+          if (target !== environmentView() || nextSession !== attachedSession || registry.isEmbeddedPrimaryLocal() || lifetime.signal.aborted) return
           switch (frame.type) {
             case 'tauri_event':
               if (typeof frame.event === 'string' && !isDesktopAlwaysLocalEvent(frame.event)) {
@@ -572,12 +638,11 @@ export function installDesktopMultiEnvironmentBridge(
       }
     }
 
-    if (envChanged) {
+    if (envChanged || sessionReady) {
       remoteChannels.clear()
       dispatchSyntheticEvent('chat-protocol-channel-reset', null)
       dispatchSyntheticEvent('chat-conversations-changed', null)
       dispatchSyntheticEvent('bots-changed', null)
-      void refreshSettingsSnapshot().catch(() => {})
     }
   }
 
@@ -619,25 +684,26 @@ export function installDesktopMultiEnvironmentBridge(
     if (cmd === 'plugin:event|listen') {
       const event = typeof args.event === 'string' ? args.event : null
       const handler = typeof args.handler === 'number' ? args.handler : null
-      if (event && handler !== null) {
-        const set = eventSubscribers.get(event) ?? new Set<number>()
-        const wasEmpty = set.size === 0
-        set.add(handler)
-        eventSubscribers.set(event, set)
+      const eventId = await nativeInvoke(cmd, rawArgs, options)
+      if (event && handler !== null && typeof eventId === 'number' && !lifetime.signal.aborted) {
+        const subscribers = eventSubscribers.get(event) ?? new Map<number, number>()
+        const wasEmpty = subscribers.size === 0
+        subscribers.set(eventId, handler)
+        eventSubscribers.set(event, subscribers)
         if (wasEmpty && attachedSession && !isDesktopAlwaysLocalEvent(event)) {
           attachedSession.sendFrame({ type: 'listen', event })
         }
       }
-      return nativeInvoke(cmd, rawArgs, options)
+      return eventId
     }
 
     if (cmd === 'plugin:event|unlisten') {
-      const event = typeof args.event === 'string' ? args.event : null
-      const eventId = typeof args.eventId === 'number' ? args.eventId : null
-      if (event && eventId !== null) {
-        const set = eventSubscribers.get(event)
-        set?.delete(eventId)
-        if (set && set.size === 0) {
+      const { event, eventId } = args
+      if (typeof event === 'string' && typeof eventId === 'number') {
+        const subscribers = eventSubscribers.get(event)
+        const handler = subscribers?.get(eventId)
+        if (handler !== undefined) callbackFns.delete(handler)
+        if (subscribers?.delete(eventId) && subscribers.size === 0) {
           eventSubscribers.delete(event)
           if (attachedSession && !isDesktopAlwaysLocalEvent(event)) {
             attachedSession.sendFrame({ type: 'unlisten', event })
@@ -647,8 +713,33 @@ export function installDesktopMultiEnvironmentBridge(
       return nativeInvoke(cmd, rawArgs, options)
     }
 
-    if (registry.isEmbeddedPrimaryLocal() || isDesktopLocalOnlyCommand(cmd)) {
+    if (PRIMARY_HOST_COMMANDS.has(cmd)) {
+      const primary = registry.getSnapshot().primaryLocalEnvironmentId
+      if (primary && registry.isEmbeddedPrimaryLocal(primary)) return nativeInvoke(cmd, rawArgs, options)
+      const local = primary && registry.getSupervisor(primary)?.getSession()
+      if (!primary || !local || !matchesTarget(primary, local)) {
+        throw new Error('本机后台服务尚未连接，请稍后重试。')
+      }
+      return local.invokeRpc(cmd, args, {
+        ...(isMutatingRpcCommand(cmd, args) ? { commandId: generateRpcCommandId() } : {}),
+        signal: lifetime.signal,
+      })
+    }
+
+    if (isDesktopLocalOnlyCommand(cmd)) {
       return nativeInvoke(cmd, rawArgs, options)
+    }
+
+    const target = environmentView()
+    if (registry.isEmbeddedPrimaryLocal()) {
+      try {
+        const result = await nativeInvoke(cmd, rawArgs, options)
+        requireCurrentView(target)
+        return result
+      } catch (error) {
+        requireCurrentView(target)
+        throw error
+      }
     }
 
     if (cmd.startsWith('plugin:dialog|')) {
@@ -660,11 +751,14 @@ export function installDesktopMultiEnvironmentBridge(
         const activeSess =
           sessionSource.getActiveSession() ??
           (await sessionSource.waitForActiveSession(lifetime.signal))
-        const url = await sharedAssetCache.sign(
+        requireCurrentView(target, activeSess.environmentId)
+        const url = await assetCache(activeSess).sign(
           activeSess,
           `render/${args.conversationId}/${args.attachmentId}`,
           { protocol: 'kivio-preview' },
         )
+        requireCurrentView(target)
+        if (sessionSource.getActiveSession() !== activeSess) throw new DOMException('连接已更换。', 'AbortError')
         return nativeInvoke('open_external', { url })
       }
       return null
@@ -685,23 +779,14 @@ export function installDesktopMultiEnvironmentBridge(
       return null
     }
 
-    const commandId = isMutatingRpcCommand(cmd) ? generateRpcCommandId() : undefined
-    const activeSess =
-      sessionSource.getActiveSession() ??
-      (await sessionSource.waitForActiveSession(lifetime.signal))
-    const result = await activeSess.invokeRpc(cmd, args, {
-      ...(commandId ? { commandId } : {}),
-      signal: lifetime.signal,
-    })
-    await sharedAssetCache.prewarmForRpc(cmd, args, result, activeSess)
-    return result
+    return invokeEnvironmentRpc(sessionSource, cmd, args, lifetime.signal)
   }
 
   internals.convertFileSrc = (filePath: string, protocol?: string): string => {
     if (registry.isEmbeddedPrimaryLocal()) {
       return nativeConvertFileSrc(filePath, protocol)
     }
-    return sessionSource.resolveAssetUrl(filePath, protocol) ?? nativeConvertFileSrc(filePath, protocol)
+    return sessionSource.resolveAssetUrl(filePath, protocol) ?? ''
   }
 
   internals.__kivioMultiEnvInstalled = true
@@ -711,6 +796,7 @@ export function installDesktopMultiEnvironmentBridge(
     unsubFrames?.()
     unsubSource()
     unsubRegistry()
+    unbindEmbedded()
     internals.invoke = nativeInvoke
     internals.convertFileSrc = nativeConvertFileSrc
     internals.transformCallback = nativeTransformCallback

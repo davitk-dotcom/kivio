@@ -1,3 +1,4 @@
+import { selectEnvironmentView } from '../api/environmentView'
 import { describe, expect, it, vi } from 'vitest'
 import { createChatSendReservations } from './chatSendReservations'
 import { prepareConversationForSend } from './prepareConversationForSend'
@@ -37,6 +38,25 @@ function intent(overrides: Record<string, unknown> = {}) {
 }
 
 describe('prepare conversation for send', () => {
+  it('stops a compound first send before changing the runtime or worktree on another host', async ({ onTestFinished }) => {
+    onTestFinished(() => selectEnvironmentView('', true))
+    selectEnvironmentView('A')
+    const persistence = {
+      createConversation: vi.fn().mockResolvedValue(conversation('shared')),
+      setAgentRuntime: vi.fn(), updateConversation: vi.fn(), createConversationWorktree: vi.fn(),
+    }
+    const progress = vi.fn()
+    const result = prepareConversationForSend(intent({
+      projectId: 'p1', draft: { ...intent().draft, worktree: true },
+    }), persistence, progress)
+    selectEnvironmentView('B')
+    await expect(result).resolves.toMatchObject({ ok: false, stage: 'create' })
+    expect(progress).not.toHaveBeenCalled()
+    expect(persistence.createConversationWorktree).not.toHaveBeenCalled()
+    expect(persistence.updateConversation).not.toHaveBeenCalled()
+    expect(persistence.setAgentRuntime).not.toHaveBeenCalled()
+  })
+
   it('creates the chosen worktree for a new project chat before the first message', async () => {
     const created = conversation('new-wt')
     const withWorktree = { ...created, worktree: { path: '/repo-worktrees/kivio-wt', branch: 'kivio/wt' } }

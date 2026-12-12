@@ -115,7 +115,7 @@ export function createChatNavigationController(ports: NavigationPorts) {
     permit: ReturnType<typeof beginConversationCreation>, conversation: Conversation,
   ): boolean => {
     if (!isConversationCreationCurrent(permit)) return false
-    if (permit.startingConversationId === null) migrateNewChatDraft(draftKey(null), conversation.id)
+    if (permit.startingConversationId === null) migrateNewChatDraft(draftKey(null), draftKey(conversation.id))
     ports.showConversation(conversation, { renderRequestId: 0, selection: true })
     syncConversationRoute(conversation.id)
     return true

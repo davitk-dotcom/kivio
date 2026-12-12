@@ -187,8 +187,8 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
         label={zh ? '生成本机持久 Peer 配对码（5 分钟有效）' : 'Generate persistent Peer pairing code (5m TTL)'}
         description={
           zh
-            ? '生成供另一台 Kivio 主机建立 30 天跨机链接的一次性配对码与本机可达地址。'
-            : 'Mint a 5-minute pairing code and reachable URLs so another Kivio host can establish a 30-day peer link.'
+            ? '配对码 5 分钟内有效。授予完全访问后，对端 Bot 可以直接向本机 Bot 提问和委派任务，无需逐次确认。'
+            : 'The code expires in 5 minutes. Full access lets Bots on the other host contact and delegate to your Bots without per-request review.'
         }
       >
         <div className="flex flex-wrap items-center gap-2">
@@ -258,8 +258,8 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
         label={zh ? '添加持久跨机 Peer 链接（30 天滑动有效期）' : 'Add persistent Peer Link (30-day sliding TTL)'}
         description={
           zh
-            ? '支持 HTTPS、Kivio Link /t/<envId> 隧道或 Tailscale 地址；支持跨机委派、实时观流与连代码热迁移。'
-            : 'Supports HTTPS, Kivio Link /t/<envId> tunnels, or Tailscale addresses for delegation, live SSE relay, and Git bundle handoff.'
+            ? '支持 HTTPS、Kivio Link 隧道和 Tailscale。完全访问下，本机 Bot 可直接联系对端 Bot，答复自动回到发起话题。'
+            : 'Use HTTPS, Kivio Link or Tailscale. With full access, Bots can contact remote Bots and receive replies in the original topic.'
         }
       >
         <div className="flex flex-wrap items-center gap-2">

@@ -1,13 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import {
   ArrowDown,
   ArrowUp,
   Check,
   Cloud,
   Copy,
-  ExternalLink,
   GripVertical,
-  Laptop,
+  ChevronRight,
   Link2,
   Network,
   Plus,
@@ -18,8 +17,6 @@ import {
   Trash2,
 } from 'lucide-react'
 import {
-  buildKivioLinkOAuthStartUrl,
-  DEFAULT_KIVIO_LINK_PUBLIC_URL,
   desktopPreviewTunnelApi,
   hostKivioLinkApi,
   kivioLinkCloudApi,
@@ -27,10 +24,10 @@ import {
   type DesktopPreviewTunnelInfo,
   type KivioLinkHostRequest,
   type KivioLinkHostSnapshot,
-  type KivioLinkOAuthProviderId,
-  type KivioLinkOAuthProviderStatus,
 } from '../../api/environmentContracts'
 import { api } from '../../api/tauri'
+import { DeviceGlyph } from '../../components/DeviceGlyph'
+import { deviceLabels } from '../../components/deviceLabels'
 import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
@@ -42,6 +39,7 @@ import {
   connectionRouteLabelText,
   connectionRoutes,
   getSharedEnvironmentRegistry,
+  hasKivioLinkRoute,
   isRelayLearnedRoute,
   joinBaseUrlPath,
   LOAD_BALANCING_PRESET_WEIGHTS,
@@ -56,6 +54,7 @@ import {
   type LoadBalancingWeightPreset,
 } from '../../environment-runtime/public/index'
 import { SettingRow, SettingsGroup } from '../components'
+import { KivioLinkSignIn } from './KivioLinkSignIn'
 import { Input, Select, Toggle } from '../public/controls'
 
 function PillBadge({ active, children }: { active: boolean; children: string }) {
@@ -76,70 +75,14 @@ function PillBadge({ active, children }: { active: boolean; children: string }) 
   )
 }
 
-function GoogleMarkIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M21.35 11.1H12v2.98h5.36c-.24 1.38-1.02 2.55-2.19 3.33v2.77h3.55c2.08-1.91 3.28-4.73 3.28-8.1 0-.65-.06-1.32-.19-1.98zM12 22c2.97 0 5.46-.98 7.28-2.66l-3.55-2.77c-.98.66-2.24 1.06-3.73 1.06-2.87 0-5.3-1.94-6.17-4.54H2.18v2.85A9.996 9.996 0 0 0 12 22zm-6.17-8.91A6.01 6.01 0 0 1 5.51 11c0-.69.12-1.36.32-1.99V6.16H2.18A9.996 9.996 0 0 0 1 11c0 1.61.39 3.14 1.18 4.49l3.65-2.4zM12 4.98c1.62 0 3.07.56 4.21 1.65l3.15-3.15C17.45 1.69 14.97.6 12 .6 7.7.6 3.98 3.07 2.18 6.66l3.65 2.85C6.7 6.91 9.13 4.98 12 4.98z" />
-    </svg>
-  )
-}
-
-function GitHubMarkIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M12 .5A11.5 11.5 0 0 0 .5 12.3c0 5.22 3.29 9.64 7.86 11.2.58.11.79-.26.79-.57v-2.02c-3.2.71-3.88-1.58-3.88-1.58-.52-1.36-1.28-1.72-1.28-1.72-1.05-.73.08-.72.08-.72 1.16.08 1.77 1.22 1.77 1.22 1.03 1.81 2.7 1.29 3.36.98.1-.76.4-1.29.73-1.59-2.56-.3-5.25-1.31-5.25-5.84 0-1.29.45-2.34 1.19-3.17-.12-.3-.52-1.51.11-3.15 0 0 .97-.32 3.18 1.21a10.8 10.8 0 0 1 5.8 0c2.2-1.53 3.17-1.21 3.17-1.21.63 1.64.23 2.85.11 3.15.74.83 1.19 1.88 1.19 3.17 0 4.54-2.7 5.54-5.27 5.83.41.37.78 1.09.78 2.2v3.26c0 .31.21.68.8.57A11.52 11.52 0 0 0 23.5 12.3 11.5 11.5 0 0 0 12 .5z" />
-    </svg>
-  )
-}
-
-async function openSystemBrowserUrl(url: string): Promise<void> {
-  if (safeIsTauriRuntime()) {
-    await api.openExternal(url)
-    return
-  }
-  if (typeof window !== 'undefined' && typeof window.open === 'function') {
-    window.open(url, '_blank', 'noopener,noreferrer')
-  }
-}
-
-async function copyTextToClipboard(text: string): Promise<void> {
-  if (safeIsTauriRuntime()) {
-    await api.chatWriteClipboardText(text)
-    return
-  }
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text)
-    return
-  }
-  await api.chatWriteClipboardText(text)
-}
-
-interface PendingDeviceAuthState {
-  readonly sessionId: number
-  readonly provider: KivioLinkOAuthProviderId
-  readonly relayUrl: string
-  readonly deviceCode: string
-  readonly userCode: string
-  readonly launchUrl: string
-  readonly intervalSeconds: number
-  readonly expiresAtMs: number
-}
-
 export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const zh = lang === 'zh'
   const isDesktop = safeIsTauriRuntime()
   const registry = getSharedEnvironmentRegistry()
   const runtime = useEnvironmentRuntimeSnapshot(registry)
+  const displayName = deviceLabels(runtime.entries)
 
   const [busy, setBusy] = useState(false)
-  const [relayUrlDraft, setRelayUrlDraft] = useState(
-    runtime.cloudRelayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL,
-  )
-  const [oauthProviders, setOauthProviders] = useState<KivioLinkOAuthProviderStatus[] | null>(null)
-  const [pendingDeviceAuth, setPendingDeviceAuth] = useState<PendingDeviceAuthState | null>(null)
-  const [copiedDeviceLink, setCopiedDeviceLink] = useState(false)
-  const deviceSessionSeqRef = useRef(0)
-
   const [hostSnap, setHostSnap] = useState<KivioLinkHostSnapshot | null>(null)
   const [hostRequests, setHostRequests] = useState<KivioLinkHostRequest[]>([])
   const [manualDeviceCode, setManualDeviceCode] = useState('')
@@ -210,124 +153,6 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
     }
   }, [registry, runtime.cloudRelayUrl, runtime.cloudUser])
 
-  const effectiveRelayUrl = (relayUrlDraft.trim() || DEFAULT_KIVIO_LINK_PUBLIC_URL).replace(
-    /\/+$/,
-    '',
-  )
-
-  useEffect(() => {
-    if (runtime.cloudUser) {
-      setOauthProviders(null)
-      setPendingDeviceAuth(null)
-      return
-    }
-    if (!/^https?:\/\//i.test(effectiveRelayUrl)) {
-      setOauthProviders(null)
-      return
-    }
-    const controller = new AbortController()
-    setOauthProviders(null)
-    void kivioLinkCloudApi
-      .status(effectiveRelayUrl, controller.signal)
-      .then((status) => {
-        if (!controller.signal.aborted) {
-          setOauthProviders(status.oauthProviders ?? null)
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setOauthProviders(null)
-        }
-      })
-    return () => {
-      controller.abort()
-    }
-  }, [effectiveRelayUrl, runtime.cloudUser])
-
-  useEffect(() => {
-    if (!pendingDeviceAuth) return
-    const currentAuth = pendingDeviceAuth
-    const controller = new AbortController()
-    let timerId: number | null = null
-    let pollDelayMs =
-      currentAuth.intervalSeconds <= 0
-        ? 30
-        : Math.max(30, Math.round(currentAuth.intervalSeconds * 1000))
-
-    const scheduleNext = () => {
-      if (controller.signal.aborted) return
-      timerId = window.setTimeout(() => {
-        void tick()
-      }, pollDelayMs)
-    }
-
-    const tick = async () => {
-      if (controller.signal.aborted) return
-      if (Date.now() >= currentAuth.expiresAtMs) {
-        setPendingDeviceAuth((prev) =>
-          prev?.sessionId === currentAuth.sessionId ? null : prev,
-        )
-        notifyError(
-          zh
-            ? '设备授权码已过期，请重新发起登录。'
-            : 'Device verification code expired. Please sign in again.',
-        )
-        return
-      }
-      try {
-        const outcome = await kivioLinkCloudApi.pollDeviceToken(
-          {
-            relayUrl: currentAuth.relayUrl,
-            deviceCode: currentAuth.deviceCode,
-          },
-          controller.signal,
-        )
-        if (controller.signal.aborted) return
-        if (outcome.status === 'pending') {
-          if (outcome.slowDown) {
-            pollDelayMs += 5000
-          }
-          scheduleNext()
-          return
-        }
-        const user = await kivioLinkCloudApi.me(
-          {
-            relayUrl: currentAuth.relayUrl,
-            accessToken: outcome.accessToken,
-          },
-          controller.signal,
-        )
-        if (controller.signal.aborted) return
-        const expiresAt =
-          outcome.expiresIn > 0 ? Date.now() + outcome.expiresIn * 1000 : null
-        await registry.setCloudSession({
-          user,
-          accessToken: outcome.accessToken,
-          relayUrl: currentAuth.relayUrl,
-          expiresAt,
-        })
-        setPendingDeviceAuth((prev) =>
-          prev?.sessionId === currentAuth.sessionId ? null : prev,
-        )
-      } catch (err) {
-        if (controller.signal.aborted) return
-        setPendingDeviceAuth((prev) =>
-          prev?.sessionId === currentAuth.sessionId ? null : prev,
-        )
-        notifyError(err instanceof Error ? err.message : String(err))
-      }
-    }
-
-    scheduleNext()
-
-    return () => {
-      controller.abort()
-      if (timerId !== null) {
-        window.clearTimeout(timerId)
-      }
-    }
-  }, [pendingDeviceAuth, registry, zh])
-
   async function runAction(task: () => Promise<void>) {
     if (busy) return
     setBusy(true)
@@ -338,40 +163,6 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
     } finally {
       setBusy(false)
     }
-  }
-
-  async function handleStartOAuthSignIn(provider: KivioLinkOAuthProviderId) {
-    await runAction(async () => {
-      const relayUrl = effectiveRelayUrl
-      const grant = await kivioLinkCloudApi.startDeviceAuth({
-        relayUrl,
-        clientId: 'kivio-desktop',
-        scope: 'environments:all',
-      })
-      const launchUrl = buildKivioLinkOAuthStartUrl({
-        relayUrl,
-        provider,
-        userCode: grant.userCode,
-      })
-      deviceSessionSeqRef.current += 1
-      const sessionId = deviceSessionSeqRef.current
-      setCopiedDeviceLink(false)
-      setPendingDeviceAuth({
-        sessionId,
-        provider,
-        relayUrl,
-        deviceCode: grant.deviceCode,
-        userCode: grant.userCode,
-        launchUrl,
-        intervalSeconds: grant.interval,
-        expiresAtMs: Date.now() + Math.max(30, grant.expiresIn) * 1000,
-      })
-      try {
-        await openSystemBrowserUrl(launchUrl)
-      } catch (err) {
-        notifyError(err instanceof Error ? err.message : String(err))
-      }
-    })
   }
 
   async function handleAddDirect(e: FormEvent) {
@@ -429,25 +220,6 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   ]
 
   const remoteEntries = runtime.entries.filter((e) => e.target.kind !== 'PrimaryLocal')
-  const googleProviderEntry = oauthProviders?.find((p) => p.id === 'google')
-  const githubProviderEntry = oauthProviders?.find((p) => p.id === 'github')
-  const googleEnabled = googleProviderEntry ? googleProviderEntry.enabled : true
-  const githubEnabled = githubProviderEntry ? githubProviderEntry.enabled : true
-  const providerAvailabilityNotice =
-    !googleEnabled && !githubEnabled
-      ? zh
-        ? '当前服务暂未启用 Google 与 GitHub OAuth 登录（服务端待配置凭据）。'
-        : 'Google and GitHub OAuth are not enabled on this server yet.'
-      : !googleEnabled
-        ? zh
-          ? '当前服务暂未启用 Google 登录。'
-          : 'Google sign-in is not enabled on this server.'
-        : !githubEnabled
-          ? zh
-            ? '当前服务暂未启用 GitHub 登录。'
-            : 'GitHub sign-in is not enabled on this server.'
-          : null
-
   return (
     <div className="space-y-4">
       {/* 1. Kivio Link 云账号与跨网穿透控制 */}
@@ -569,100 +341,11 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
             label={zh ? '登录 Kivio Link' : 'Sign in to Kivio Link'}
             description={
               zh
-                ? '通过系统默认浏览器完成 Google 或 GitHub 账号登录，自动发现家里台式机、随身笔记本或 Linux VPS，支持 ES256 DPoP 零信任穿透与回家自动切回局域网千兆直连。'
-                : 'Sign in with Google or GitHub in your system browser to discover your desktop, laptop, or Linux VPS with zero-trust ES256 DPoP tunneling and seamless LAN hot-switching.'
+                ? '在浏览器中授权，登录后即可查看此账号关联的设备。'
+                : 'Sign in through your browser to see devices linked to this account.'
             }
           >
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <Input
-                  className="w-72 max-w-full"
-                  mono
-                  aria-label={zh ? 'Kivio Link 服务地址' : 'Kivio Link server URL'}
-                  value={relayUrlDraft}
-                  onChange={setRelayUrlDraft}
-                  disabled={busy || Boolean(pendingDeviceAuth)}
-                />
-                <Button
-                  variant="primary"
-                  disabled={busy || !googleEnabled || Boolean(pendingDeviceAuth)}
-                  onClick={() => void handleStartOAuthSignIn('google')}
-                >
-                  <GoogleMarkIcon />
-                  {zh ? '使用 Google 登录' : 'Continue with Google'}
-                </Button>
-                <Button
-                  variant="primary"
-                  disabled={busy || !githubEnabled || Boolean(pendingDeviceAuth)}
-                  onClick={() => void handleStartOAuthSignIn('github')}
-                >
-                  <GitHubMarkIcon />
-                  {zh ? '使用 GitHub 登录' : 'Continue with GitHub'}
-                </Button>
-              </div>
-
-              {providerAvailabilityNotice && (
-                <p className="text-xs text-[var(--text-muted)]">{providerAvailabilityNotice}</p>
-              )}
-
-              {pendingDeviceAuth && (
-                <div className="space-y-2.5 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs text-[var(--text-muted)]">
-                      {zh
-                        ? `请在系统浏览器中完成 ${pendingDeviceAuth.provider === 'google' ? 'Google' : 'GitHub'} 授权，并核对以下设备验证码：`
-                        : `Complete ${pendingDeviceAuth.provider === 'google' ? 'Google' : 'GitHub'} sign-in in your browser and confirm this device code:`}
-                    </span>
-                    <code className="select-all rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 font-mono text-sm font-semibold tracking-wider text-[var(--text)]">
-                      {pendingDeviceAuth.userCode}
-                    </code>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        void openSystemBrowserUrl(pendingDeviceAuth.launchUrl).catch((err) => {
-                          notifyError(err instanceof Error ? err.message : String(err))
-                        })
-                      }}
-                    >
-                      <ExternalLink size={13} aria-hidden="true" />
-                      {zh ? '重新打开浏览器' : 'Reopen browser'}
-                    </Button>
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        void copyTextToClipboard(pendingDeviceAuth.launchUrl)
-                          .then(() => {
-                            setCopiedDeviceLink(true)
-                            window.setTimeout(() => setCopiedDeviceLink(false), 1500)
-                          })
-                          .catch((err) => {
-                            notifyError(err instanceof Error ? err.message : String(err))
-                          })
-                      }}
-                    >
-                      {copiedDeviceLink ? (
-                        <Check size={13} aria-hidden="true" />
-                      ) : (
-                        <Copy size={13} aria-hidden="true" />
-                      )}
-                      {zh ? '复制链接' : 'Copy link'}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        setPendingDeviceAuth(null)
-                        setCopiedDeviceLink(false)
-                      }}
-                    >
-                      {zh ? '取消' : 'Cancel'}
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </div>
+            <KivioLinkSignIn zh={zh} initialRelayUrl={runtime.cloudRelayUrl} disabled={busy} />
           </SettingRow>
         )}
 
@@ -899,12 +582,12 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
       </SettingsGroup>
 
       {/* 2. 多环境注册表、路由拖拽排序、一键直连升级与算力负载均衡 */}
-      <SettingsGroup title={zh ? '已挂载的计算环境与路由策略' : 'Environments, Routes & Load Balancing'}>
+      <SettingsGroup title={zh ? '设备与连接' : 'Environments, Routes & Load Balancing'}>
         <SettingRow
-          label={zh ? '跨机器新建对话自动负载均衡' : 'Auto-balance new drafts across machines'}
+          label={zh ? '新对话自动负载均衡' : 'Auto-balance new drafts across machines'}
           description={
             zh
-              ? '开启后，在多台机器拥有同一 Git 仓库时，优先选常驻机器并按实时 CPU / 可用内存自动挑选最空闲宿主。'
+              ? '多台设备有同一仓库时，根据 CPU 和可用内存选择设备，优先使用常驻设备。'
               : 'Automatically routes new conversations for shared Git repositories to the healthiest always-on machine by live CPU and memory.'
           }
         >
@@ -915,7 +598,7 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
               onClick={() => void runAction(() => registry.refreshHostResources())}
             >
               <RefreshCw size={13} aria-hidden="true" />
-              {zh ? '采样算力' : 'Sample load'}
+              {zh ? '刷新负载' : 'Sample load'}
             </Button>
             <Toggle
               checked={runtime.autoBalanceDrafts}
@@ -930,10 +613,10 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
 
         <SettingRow
           stack
-          label={zh ? '添加远程环境' : 'Add remote environment'}
+          label={zh ? '添加设备' : 'Add remote environment'}
           description={
             zh
-              ? '支持通过 #pair= 配对链接直连局域网 / Tailscale / 公网主机，或由桌面端一键托管 SSH 远程机器。'
+              ? '粘贴配对链接，或输入主机地址和一次性配对码。'
               : 'Connect via a #pair= pairing link (LAN / Tailscale / Public) or add a Desktop-managed SSH host.'
           }
         >
@@ -944,7 +627,7 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
               onClick={() => setAddMode(addMode === 'direct' ? 'none' : 'direct')}
             >
               <Plus size={13} aria-hidden="true" />
-              {zh ? '添加直连主机 / 配对链接' : 'Add Direct / Pairing Link'}
+              {zh ? '直连配对' : 'Add Direct / Pairing Link'}
             </Button>
             {isDesktop && (
               <Button
@@ -953,7 +636,7 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                 onClick={() => setAddMode(addMode === 'ssh' ? 'none' : 'ssh')}
               >
                 <Terminal size={13} aria-hidden="true" />
-                {zh ? '添加 SSH 远程环境' : 'Add SSH Environment'}
+                {zh ? '通过 SSH 连接' : 'Add SSH Environment'}
               </Button>
             )}
           </div>
@@ -961,27 +644,29 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
           {addMode === 'direct' && (
             <form
               onSubmit={(e) => void handleAddDirect(e)}
-              className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] p-3"
+              className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,146px),1fr))] items-end gap-3 rounded-lg bg-[var(--theme-surface-soft)] p-3"
             >
-              <Input
-                className="w-72 max-w-full"
-                mono
-                aria-label={zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
-                placeholder="http://192.168.1.50:3773/#pair=..."
-                value={directInput}
-                onChange={setDirectInput}
-                disabled={busy}
-              />
-              {!directInput.includes('pair=') && (
+              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
                 <Input
-                  className="w-40 max-w-full"
-                  type="password"
-                  aria-label={zh ? '一次性配对码' : 'One-time pairing code'}
-                  placeholder={zh ? '配对码' : 'Pairing code'}
-                  value={directCode}
-                  onChange={setDirectCode}
+                  mono
+                  aria-label={zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
+                  placeholder="http://192.168.1.50:3773/#pair=..."
+                  value={directInput}
+                  onChange={setDirectInput}
                   disabled={busy}
                 />
+              </label>
+              {!directInput.includes('pair=') && (
+                <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '一次性配对码' : 'One-time pairing code'}
+                  <Input
+                    type="password"
+                    aria-label={zh ? '一次性配对码' : 'One-time pairing code'}
+                    placeholder={zh ? '配对码' : 'Pairing code'}
+                    value={directCode}
+                    onChange={setDirectCode}
+                    disabled={busy}
+                  />
+                </label>
               )}
               <Button
                 type="submit"
@@ -1001,44 +686,48 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
           {addMode === 'ssh' && (
             <form
               onSubmit={(e) => void handleAddSsh(e)}
-              className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] p-3"
+              className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,146px),1fr))] items-end gap-3 rounded-lg bg-[var(--theme-surface-soft)] p-3"
             >
-              <Input
-                className="w-36"
-                aria-label={zh ? 'SSH 别名' : 'SSH alias'}
-                placeholder={zh ? '显示名称' : 'Alias'}
-                value={sshAlias}
-                onChange={setSshAlias}
-                disabled={busy}
-              />
-              <Input
-                className="w-48"
-                mono
-                aria-label={zh ? 'SSH 主机名或 IP' : 'SSH hostname'}
-                placeholder="dev-box.example.com"
-                value={sshHostname}
-                onChange={setSshHostname}
-                disabled={busy}
-              />
-              <Input
-                className="w-32"
-                mono
-                aria-label={zh ? 'SSH 用户名' : 'SSH username'}
-                placeholder={zh ? '用户名' : 'Username'}
-                value={sshUsername}
-                onChange={setSshUsername}
-                disabled={busy}
-              />
-              <Input
-                className="w-20"
-                type="number"
-                min={1}
-                max={65535}
-                aria-label={zh ? 'SSH 端口' : 'SSH port'}
-                value={sshPort}
-                onChange={setSshPort}
-                disabled={busy}
-              />
+              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 别名' : 'SSH alias'}
+                <Input
+                  aria-label={zh ? 'SSH 别名' : 'SSH alias'}
+                  placeholder={zh ? '显示名称' : 'Alias'}
+                  value={sshAlias}
+                  onChange={setSshAlias}
+                  disabled={busy}
+                />
+              </label>
+              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 主机名或 IP' : 'SSH hostname'}
+                <Input
+                  mono
+                  aria-label={zh ? 'SSH 主机名或 IP' : 'SSH hostname'}
+                  placeholder="dev-box.example.com"
+                  value={sshHostname}
+                  onChange={setSshHostname}
+                  disabled={busy}
+                />
+              </label>
+              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 用户名' : 'SSH username'}
+                <Input
+                  mono
+                  aria-label={zh ? 'SSH 用户名' : 'SSH username'}
+                  placeholder={zh ? '用户名' : 'Username'}
+                  value={sshUsername}
+                  onChange={setSshUsername}
+                  disabled={busy}
+                />
+              </label>
+              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 端口' : 'SSH port'}
+                <Input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  aria-label={zh ? 'SSH 端口' : 'SSH port'}
+                  value={sshPort}
+                  onChange={setSshPort}
+                  disabled={busy}
+                />
+              </label>
               <Button
                 type="submit"
                 variant="primary"
@@ -1083,81 +772,66 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
           return (
             <div
               key={envId}
-              className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] p-3.5"
+              className="space-y-3 border-t border-[var(--theme-surface-border)] py-4"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <Laptop size={15} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
-                  <span className="font-semibold text-[var(--text)]">{entry.target.label}</span>
-                  <PillBadge active={envState?.phase === 'connected'}>
-                    {envState?.phase === 'connected'
-                      ? zh
-                        ? '已连接'
-                        : 'Connected'
-                      : envState?.phase === 'connecting'
-                        ? zh
-                          ? '连接中'
-                          : 'Connecting'
-                        : envState?.quietOffline
-                          ? zh
-                            ? '休眠中 (笔记本)'
-                            : 'Sleeping (Laptop)'
-                          : zh
-                            ? '未连接'
-                            : 'Disconnected'}
-                  </PillBadge>
-                  {entry.alwaysOn === false && (
-                    <span className="rounded-full bg-[var(--bg-pill)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
-                      {zh ? '随身设备' : 'Portable'}
-                    </span>
-                  )}
-                  {resInfo && resInfo.cpuUtilization !== null && (
-                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                      CPU {Math.round(resInfo.cpuUtilization * 100)}% · RAM{' '}
-                      {Math.round(
-                        (resInfo.availableMemoryBytes / Math.max(1, resInfo.totalMemoryBytes)) *
-                          100,
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-1 basis-52 items-center gap-3">
+                  <span className={`grid size-10 shrink-0 place-items-center rounded-xl ${isActive
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'bg-[var(--theme-surface-muted)] text-[var(--text-muted)]'}`}>
+                    <DeviceGlyph kind={entry.target.kind} size={23} />
+                  </span>
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-sm font-semibold" title={displayName(entry)}>{displayName(entry)}</span>
+                      <span className="shrink-0">
+                        <PillBadge active={envState?.phase === 'connected' || (isPrimary && !envState)}>
+                          {envState?.phase === 'connected' || (isPrimary && !envState) ? (zh ? '已连接' : 'Connected')
+                            : envState?.phase === 'connecting' ? (zh ? '连接中' : 'Connecting')
+                              : envState?.quietOffline ? (zh ? '休眠中' : 'Sleeping') : (zh ? '未连接' : 'Disconnected')}
+                        </PillBadge>
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 text-xs text-[var(--text-muted)]">
+                      <span>{isPrimary ? (zh ? '本机' : 'This device') : entry.target.kind === 'KivioLink'
+                        ? 'Kivio Link' : entry.target.kind === 'Ssh' ? 'SSH' : (zh ? '直连' : 'Direct')}</span>
+                      {entry.alwaysOn === false && <span>{zh ? '随身设备' : 'Portable'}</span>}
+                      {resInfo && resInfo.cpuUtilization !== null && (
+                        <span className="tabular-nums">
+                          CPU {Math.round(resInfo.cpuUtilization * 100)}% · RAM{' '}
+                          {Math.round((resInfo.availableMemoryBytes / Math.max(1, resInfo.totalMemoryBytes)) * 100)}% {zh ? '可用' : 'free'}
+                        </span>
                       )}
-                      % {zh ? '空闲' : 'free'}
-                    </span>
-                  )}
+                    </div>
+                  </div>
                 </div>
-
                 <div className="flex flex-wrap items-center gap-2">
-                  <Select
-                    size="sm"
-                    ariaLabel={
-                      zh
-                        ? `${entry.target.label} 负载均衡权重`
-                        : `${entry.target.label} load balancing weight`
-                    }
-                    value={currentPreset}
-                    options={weightOptions}
-                    disabled={busy}
-                    onChange={(preset) =>
-                      void runAction(() =>
-                        registry.setLoadBalancingWeight(
-                          envId,
-                          LOAD_BALANCING_PRESET_WEIGHTS[preset as LoadBalancingWeightPreset] ?? 1.0,
-                        ),
-                      )
-                    }
-                  />
                   <Button
                     size="sm"
-                    variant={isActive ? 'primary' : 'default'}
+                    variant={isActive ? 'ghost' : 'default'}
+                    disabled={busy || !entry.enabled || isActive}
                     onClick={() => registry.setActiveEnvironment(envId)}
                   >
                     {isActive
                       ? zh
-                        ? '当前工作环境'
+                        ? '当前设备'
                         : 'Active'
                       : zh
-                        ? '切换到此环境'
+                        ? '切换设备'
                         : 'Switch here'}
                   </Button>
                   {!isPrimary && (
                     <>
+                      {cloudMeta && !hasKivioLinkRoute(entry) && (
+                        <Button
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void runAction(() => registry.addCloudRoute(envId))}
+                        >
+                          <Cloud size={13} aria-hidden="true" />
+                          {zh ? '添加 Kivio Link 备用线路' : 'Add Kivio Link fallback'}
+                        </Button>
+                      )}
                       <Toggle
                         checked={entry.enabled}
                         ariaLabel={
@@ -1181,127 +855,156 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                   )}
                 </div>
               </div>
+              <details className="group text-xs" open={orderedRoutes.some(r => envState?.refusedRouteIds.includes(connectionRouteId(r.target))) || undefined}>
+                <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[var(--text-muted)]">
+                  <ChevronRight size={14} className="group-open:rotate-90" aria-hidden="true" />
+                  {zh ? '连接线路与负载权重' : 'Routes and load balancing'} · {orderedRoutes.length}
+                </summary>
+                <div className="mt-3 space-y-3 rounded-lg bg-[var(--theme-surface-soft)] p-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <span>{zh ? '负载均衡权重' : 'Load balancing weight'}</span>
+                    <Select
+                      size="sm"
+                      ariaLabel={
+                        zh
+                          ? `${entry.target.label} 负载均衡权重`
+                          : `${entry.target.label} load balancing weight`
+                      }
+                      value={currentPreset}
+                      options={weightOptions}
+                      disabled={busy}
+                      onChange={(preset) =>
+                        void runAction(() =>
+                          registry.setLoadBalancingWeight(
+                            envId,
+                            LOAD_BALANCING_PRESET_WEIGHTS[preset as LoadBalancingWeightPreset] ?? 1.0,
+                          ),
+                        )
+                      }
+                    />
+                  </div>
+                  {/* Routes list with drag-reorder, keyboard/button reorder, and 1-click "Pair directly" */}
+                  <div className="space-y-1.5">
+                    {orderedRoutes.length > 1 && <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                      {zh
+                        ? '线路优先级 · 拖动调整顺序，使用备用线路时每 60 秒检查一次首选直连。'
+                        : 'Drag to reorder routes. Preferred direct routes are checked every 60 seconds on fallback.'}
+                    </span>}
+                    <ul className="space-y-1.5" aria-label={`${entry.target.label} routes`}>
+                      {orderedRoutes.map((route, idx) => {
+                        const rId = connectionRouteId(route.target)
+                        const isCurrentRoute =
+                          envState?.phase === 'connected' && envState.activeRouteId === rId
+                        const isRefused = envState?.refusedRouteIds.includes(rId) ?? false
+                        const addr = connectionRouteAddress(route)
+                        const canPairDirect =
+                          isRelayLearnedRoute(route) && envState?.phase === 'connected'
+                        const removable = !isPrimary && canRemoveRoute(orderedRoutes, route)
 
-              {/* Routes list with drag-reorder, keyboard/button reorder, and 1-click "Pair directly" */}
-              <div className="space-y-1.5">
-                <span className="text-[11px] font-medium text-[var(--text-muted)]">
-                  {zh
-                    ? '连接路由优先级（支持拖拽排序，连接在后备路由时每 60 秒自动探测并无感热切回高优直连）：'
-                    : 'Route priority (drag to reorder; background preflight hot-switches to higher-priority routes every 60s):'}
-                </span>
-                <ul className="space-y-1.5" aria-label={`${entry.target.label} routes`}>
-                  {orderedRoutes.map((route, idx) => {
-                    const rId = connectionRouteId(route.target)
-                    const isCurrentRoute =
-                      envState?.phase === 'connected' && envState.activeRouteId === rId
-                    const isRefused = envState?.refusedRouteIds.includes(rId) ?? false
-                    const addr = connectionRouteAddress(route)
-                    const canPairDirect =
-                      isRelayLearnedRoute(route) && envState?.phase === 'connected'
-                    const removable = !isPrimary && canRemoveRoute(orderedRoutes, route)
-
-                    return (
-                      <li
-                        key={rId}
-                        draggable={!isPrimary && orderedRoutes.length > 1}
-                        onDragStart={() => setDraggingRoute({ envId, routeId: rId })}
-                        onDragOver={(e) => {
-                          if (draggingRoute?.envId === envId) e.preventDefault()
-                        }}
-                        onDrop={() => {
-                          if (!draggingRoute || draggingRoute.envId !== envId) return
-                          const fromIdx = orderedRoutes.findIndex(
-                            (r) => connectionRouteId(r.target) === draggingRoute.routeId,
-                          )
-                          setDraggingRoute(null)
-                          if (fromIdx !== -1 && fromIdx !== idx) {
-                            void handleMoveRoute(entry, fromIdx, idx)
-                          }
-                        }}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
-                      >
-                        <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          {!isPrimary && orderedRoutes.length > 1 && (
-                            <GripVertical
-                              size={13}
-                              className="shrink-0 cursor-grab text-[var(--text-faint)]"
-                              aria-hidden="true"
-                            />
-                          )}
-                          <span className="font-medium text-[var(--text)]">
-                            {connectionRouteLabelText(route, zh)}
-                          </span>
-                          {addr && (
-                            <code className="truncate font-mono text-[11px] text-[var(--text-muted)]">
-                              {addr}
-                            </code>
-                          )}
-                          {isCurrentRoute && (
-                            <PillBadge active>{zh ? '当前生效' : 'In use'}</PillBadge>
-                          )}
-                          {isRefused && (
-                            <span className="rounded bg-danger-soft px-1.5 py-0.5 text-[11px] text-danger">
-                              {zh ? '凭据被拒' : 'Credential refused'}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
-                          {canPairDirect && (
-                            <Button
-                              size="sm"
-                              disabled={busy}
-                              onClick={() =>
-                                void runAction(async () => {
-                                  await registry.pairLearnedRouteDirectly(envId, rId)
-                                })
+                        return (
+                          <li
+                            key={rId}
+                            draggable={!isPrimary && orderedRoutes.length > 1}
+                            onDragStart={() => setDraggingRoute({ envId, routeId: rId })}
+                            onDragOver={(e) => {
+                              if (draggingRoute?.envId === envId) e.preventDefault()
+                            }}
+                            onDrop={() => {
+                              if (!draggingRoute || draggingRoute.envId !== envId) return
+                              const fromIdx = orderedRoutes.findIndex(
+                                (r) => connectionRouteId(r.target) === draggingRoute.routeId,
+                              )
+                              setDraggingRoute(null)
+                              if (fromIdx !== -1 && fromIdx !== idx) {
+                                void handleMoveRoute(entry, fromIdx, idx)
                               }
-                            >
-                              <Link2 size={12} aria-hidden="true" />
-                              {zh ? '直接配对' : 'Pair directly'}
-                            </Button>
-                          )}
-                          {!isPrimary && orderedRoutes.length > 1 && (
-                            <>
-                              <IconButton
-                                size="xs"
-                                variant="ghost"
-                                label={zh ? '上移路由' : 'Move route up'}
-                                disabled={busy || idx === 0}
-                                onClick={() => void handleMoveRoute(entry, idx, idx - 1)}
-                              >
-                                <ArrowUp size={12} aria-hidden="true" />
-                              </IconButton>
-                              <IconButton
-                                size="xs"
-                                variant="ghost"
-                                label={zh ? '下移路由' : 'Move route down'}
-                                disabled={busy || idx === orderedRoutes.length - 1}
-                                onClick={() => void handleMoveRoute(entry, idx, idx + 1)}
-                              >
-                                <ArrowDown size={12} aria-hidden="true" />
-                              </IconButton>
-                            </>
-                          )}
-                          {removable && (
-                            <IconButton
-                              size="xs"
-                              variant="danger"
-                              label={zh ? '移除此路由' : 'Remove route'}
-                              disabled={busy}
-                              onClick={() =>
-                                void runAction(() => registry.removeRoute(envId, rId))
-                              }
-                            >
-                              <Trash2 size={12} aria-hidden="true" />
-                            </IconButton>
-                          )}
-                        </div>
-                      </li>
-                    )
-                  })}
-                </ul>
-              </div>
+                            }}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
+                          >
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                              {!isPrimary && orderedRoutes.length > 1 && (
+                                <GripVertical
+                                  size={13}
+                                  className="shrink-0 cursor-grab text-[var(--text-faint)]"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span className="font-medium text-[var(--text)]">
+                                {connectionRouteLabelText(route, zh)}
+                              </span>
+                              {addr && (
+                                <code className="min-w-0 max-w-full truncate font-mono text-[11px] text-[var(--text-muted)]">
+                                  {addr}
+                                </code>
+                              )}
+                              {isCurrentRoute && (
+                                <PillBadge active>{zh ? '当前生效' : 'In use'}</PillBadge>
+                              )}
+                              {isRefused && (
+                                <span className="rounded bg-danger-soft px-1.5 py-0.5 text-[11px] text-danger">
+                                  {zh ? '凭据被拒' : 'Credential refused'}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              {canPairDirect && (
+                                <Button
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void runAction(async () => {
+                                      await registry.pairLearnedRouteDirectly(envId, rId)
+                                    })
+                                  }
+                                >
+                                  <Link2 size={12} aria-hidden="true" />
+                                  {zh ? '直接配对' : 'Pair directly'}
+                                </Button>
+                              )}
+                              {!isPrimary && orderedRoutes.length > 1 && (
+                                <>
+                                  <IconButton
+                                    size="xs"
+                                    variant="ghost"
+                                    label={zh ? '上移路由' : 'Move route up'}
+                                    disabled={busy || idx === 0}
+                                    onClick={() => void handleMoveRoute(entry, idx, idx - 1)}
+                                  >
+                                    <ArrowUp size={12} aria-hidden="true" />
+                                  </IconButton>
+                                  <IconButton
+                                    size="xs"
+                                    variant="ghost"
+                                    label={zh ? '下移路由' : 'Move route down'}
+                                    disabled={busy || idx === orderedRoutes.length - 1}
+                                    onClick={() => void handleMoveRoute(entry, idx, idx + 1)}
+                                  >
+                                    <ArrowDown size={12} aria-hidden="true" />
+                                  </IconButton>
+                                </>
+                              )}
+                              {removable && (
+                                <IconButton
+                                  size="xs"
+                                  variant="danger"
+                                  label={zh ? '移除此路由' : 'Remove route'}
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void runAction(() => registry.removeRoute(envId, rId))
+                                  }
+                                >
+                                  <Trash2 size={12} aria-hidden="true" />
+                                </IconButton>
+                              )}
+                            </div>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </div>
+                </div>
+              </details>
 
               {/* 4-Hop Connection Diagnostics Panel */}
               {diagnosis && !envState?.quietOffline && (

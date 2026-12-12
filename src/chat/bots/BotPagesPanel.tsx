@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ExternalLink, LayoutDashboard, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
 import { api, isTauriRuntime } from '../../api/tauri'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import type { BotPagePreview, BotPageSummary } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -9,6 +10,8 @@ import type { Lang } from '../../components/i18n'
 import { HtmlFrame } from '../HtmlFrame'
 import { htmlThemeCss } from '../htmlPreviewTheme'
 import { botErrorMessage } from './botsStore'
+
+const EMPTY_PAGES: BotPageSummary[] = []
 
 function formatUpdatedAt(tsSeconds: number, zh: boolean): string {
   if (!Number.isFinite(tsSeconds) || tsSeconds <= 0) return ''
@@ -37,7 +40,8 @@ export function BotPagesPanel({
   onSendPrompt?: (prompt: string) => void
 }) {
   const zh = lang === 'zh'
-  const [pages, setPages] = useState<BotPageSummary[]>([])
+  const [pageList, setPageList] = useState({ botId, pages: EMPTY_PAGES })
+  const pages = pageList.botId === botId ? pageList.pages : EMPTY_PAGES
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null)
   const [preview, setPreview] = useState<BotPagePreview | null>(null)
   const [loadingList, setLoadingList] = useState(false)
@@ -70,7 +74,6 @@ export function BotPagesPanel({
     previewReqGenRef.current += 1
     listReqGenRef.current += 1
     releaseCurrentPreview()
-    setPages([])
     setSelectedSlug(null)
     setPreview(null)
     setPreviewError('')
@@ -83,7 +86,7 @@ export function BotPagesPanel({
     try {
       const list = await api.botsListPages(botId)
       if (!mountedRef.current || listReqGenRef.current !== reqGen) return
-      setPages(list)
+      setPageList({ botId, pages: list })
       setSelectedSlug((prev) => {
         if (prev && list.some((p) => p.slug === prev)) return prev
         return list[0]?.slug ?? null
@@ -140,6 +143,7 @@ export function BotPagesPanel({
         setPreview(next)
       } catch (err) {
         if (!mountedRef.current || previewReqGenRef.current !== reqGen) return
+        releaseCurrentPreview()
         setPreviewError(botErrorMessage(err))
         setPreview(null)
       } finally {
@@ -156,10 +160,14 @@ export function BotPagesPanel({
 
   useEffect(() => {
     if (!active || !selectedPageSlug) {
+      previewReqGenRef.current += 1
+      releaseCurrentPreview()
+      setPreview(null)
+      setLoadingPreview(false)
       return
     }
     void openSelectedPreview(selectedPageSlug)
-  }, [active, selectedPageSlug, selectedPageRevision, openSelectedPreview])
+  }, [active, selectedPageSlug, selectedPageRevision, openSelectedPreview, releaseCurrentPreview])
 
   const handleDelete = async (page: BotPageSummary) => {
     const ok = await confirmDialog({
@@ -174,8 +182,6 @@ export function BotPagesPanel({
     if (!ok) return
     try {
       await api.botsDeletePage(botId, page.slug)
-      releaseCurrentPreview()
-      setPreview(null)
       await loadPages()
     } catch (err) {
       notifyError(botErrorMessage(err))
@@ -183,7 +189,11 @@ export function BotPagesPanel({
   }
 
   const handleOpenInBrowser = async (themeCss: string) => {
-    if (!selectedPage) return
+    if (!selectedPage || !preview) return
+    if (isRemoteWebSession()) {
+      window.open(preview.url, '_blank', 'noopener,noreferrer')
+      return
+    }
     try {
       await api.botsOpenPageInBrowser(botId, selectedPage.slug, themeCss)
     } catch (err) {
@@ -212,11 +222,7 @@ export function BotPagesPanel({
             variant="ghost"
             label={zh ? '刷新看板' : 'Refresh pages'}
             disabled={loadingList || loadingPreview}
-            onClick={() => {
-              void loadPages().then(() => {
-                if (selectedPage) void openSelectedPreview(selectedPage.slug)
-              })
-            }}
+            onClick={() => void loadPages()}
           >
             <RefreshCw size={12.5} className={loadingList || loadingPreview ? 'animate-spin' : ''} />
           </IconButton>

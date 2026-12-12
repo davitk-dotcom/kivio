@@ -1,3 +1,4 @@
+import { environmentView, subscribeEnvironmentView } from './environmentView'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { validateEvent, validateSync } from 'virtual:chat-protocol-validators'
 import {
@@ -458,8 +459,9 @@ async function ensureListener() {
   // 广播 + 逐 WebView 反序列化。WebView 重载后模块级单例归零，重新订阅即替换
   // 该窗口 label 的槽；弹出窗带 conversationId 只收自己那条对话。
   // 订阅空窗期丢掉的事件由挂载时的 chat_sync_state 对账补齐。
+  const target = environmentView()
   nativeListener ??= startListener().catch((error) => {
-    nativeListener = null
+    if (environmentView() === target) nativeListener = null
     throw error
   })
   await nativeListener
@@ -508,7 +510,8 @@ export function syncChatProtocol(conversationId: string, after?: ChatHistoryCurs
       return inFlight.replay
     }
     // A live gap request may have started without the newly selected window's cursor.
-    return inFlight.replay.then(() => syncChatProtocol(conversationId, after))
+    const target = environmentView()
+    return inFlight.replay.then(() => target === environmentView() ? syncChatProtocol(conversationId, after) : undefined)
   }
   const replay = replayChatProtocol(conversationId, after)
   syncing.set(conversationId, { after, replay })
@@ -526,11 +529,13 @@ function hasValidSyncShape(value: unknown): value is ChatSyncResult {
 }
 
 async function replayChatProtocol(conversationId: string, after?: ChatHistoryCursor) {
+  const target = environmentView()
   let checkpoint: ChatSyncCheckpoint | undefined
   let acceptedSync = false
   let projectionRecovery: symbol | undefined
   try {
     await ensureListener()
+    if (environmentView() !== target) return
     // 只给还在跑的 run 带 cursor：后端 5 分钟后会剪掉已完成的 run，
     // 再带着它们的 cursor 去 sync 只会被算进 missingRunIds，白触发一次全量 reload。
     // run 的状态本身要留着（快照恢复/去重还要用），所以是不带 cursor，不是删。
@@ -544,6 +549,7 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
     const result = await invoke<unknown>('chat_sync_state', {
       request: { protocolVersion: CHAT_PROTOCOL_VERSION, conversationId, cursors, ...(after ? { after } : {}) },
     })
+    if (environmentView() !== target) return
     const resultVersion = typeof result === 'object' && result !== null
       ? (result as { protocolVersion?: unknown }).protocolVersion
       : undefined
@@ -604,6 +610,7 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
       checkpoint = { conversationRevision: validated.conversationRevision, historyReplay: validated.historyReplay }
     }
   } catch (error) {
+    if (environmentView() !== target) return
     if (String(error).toLowerCase().includes('protocol version mismatch')) {
       reportIssue('version_mismatch')
       return
@@ -611,33 +618,45 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
     console.error('Failed to synchronize chat protocol state', error)
     retrySync(conversationId)
   } finally {
-    syncing.delete(conversationId)
-    const queued = liveDuringSync.get(conversationId) ?? []
-    liveDuringSync.delete(conversationId)
-    queued.sort((left, right) => left.seq - right.seq)
-    for (const event of queued) applyRunEvent(event)
-    const unresolvedGap = [...runs.values()].some(
-      (state) => state.conversationId === conversationId && state.pending.size > 0 && !state.terminal,
-    )
-    if (unresolvedGap || projectionRecoveries.has(conversationId)) checkpoint = undefined
-    if (acceptedSync && unresolvedGap) retrySync(conversationId)
-    else if (acceptedSync) syncRetryAttempts.delete(conversationId)
-    if (acceptedSync && projectionRecoveries.has(conversationId)) scheduleSync(conversationId)
+    if (target === environmentView()) {
+      syncing.delete(conversationId)
+      const queued = liveDuringSync.get(conversationId) ?? []
+      liveDuringSync.delete(conversationId)
+      queued.sort((left, right) => left.seq - right.seq)
+      for (const event of queued) applyRunEvent(event)
+      const unresolvedGap = [...runs.values()].some(
+        (state) => state.conversationId === conversationId && state.pending.size > 0 && !state.terminal,
+      )
+      if (unresolvedGap || projectionRecoveries.has(conversationId)) checkpoint = undefined
+      if (acceptedSync && unresolvedGap) retrySync(conversationId)
+      else if (acceptedSync) syncRetryAttempts.delete(conversationId)
+      if (acceptedSync && projectionRecoveries.has(conversationId)) scheduleSync(conversationId)
+    }
   }
   return checkpoint
 }
 
+function resetEnvironmentCursors() {
+  runs.clear()
+  syncing.clear()
+  liveDuringSync.clear()
+  conversationRevisions.clear()
+  exclusiveConversationIds.clear()
+  projectionRecoveries.clear()
+  syncRetryAttempts.clear()
+  for (const timer of syncRetryTimers.values()) clearTimeout(timer)
+  syncRetryTimers.clear()
+}
+
+subscribeEnvironmentView(() => {
+  resetEnvironmentCursors()
+  nativeListener = null
+  subscribeGeneration += 1
+})
+
 export const chatProtocolTesting = {
   reset() {
-    runs.clear()
-    syncing.clear()
-    liveDuringSync.clear()
-    conversationRevisions.clear()
-    exclusiveConversationIds.clear()
-    projectionRecoveries.clear()
-    syncRetryAttempts.clear()
-    for (const timer of syncRetryTimers.values()) clearTimeout(timer)
-    syncRetryTimers.clear()
+    resetEnvironmentCursors()
     subscribers.clear()
     issueSubscribers.clear()
     subscribeConversationId = null

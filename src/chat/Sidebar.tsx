@@ -1,3 +1,4 @@
+import { DeviceGlyph } from '../components/DeviceGlyph'
 import { FolderIcon as Folder } from '../components/FileIcon'
 import { SidebarNavItem as NavRow } from '../components/SidebarNavItem'
 import { notifyError } from '../components/appNoticeStore'
@@ -210,6 +211,7 @@ export interface SidebarProps {
     conversation?: ConversationSearchHit | ConversationListItem,
     scope?: ConversationSelectionScope,
   ) => void
+  onOpenDevices?: () => void
   onNewConversation: () => void
   onOpenInPopout?: (conversationId: string) => void | Promise<void>
   onConversationDeleted?: (id: string) => void
@@ -491,6 +493,7 @@ export const Sidebar = memo(function Sidebar({
   onSelectSet,
   onSelectConversation,
   onNewConversation,
+  onOpenDevices,
   onOpenInPopout,
   onConversationDeleted,
   onForceDropConversation,
@@ -1473,6 +1476,10 @@ export const Sidebar = memo(function Sidebar({
           onClick={() => onOpenExtensionsItem('tasks')}
           active={extensionsActive === 'tasks'}
         />
+        {onOpenDevices && (
+          <NavRow icon={<DeviceGlyph size={18} />} label={lang === 'zh' ? '多设备工作台' : 'Device workbench'}
+            onClick={onOpenDevices} />
+        )}
         <ExtensionsNav
           entries={extensionEntries}
           activeItem={extensionsActive === 'tasks' ? null : extensionsActive}

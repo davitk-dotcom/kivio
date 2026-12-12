@@ -1,3 +1,4 @@
+import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../api/environmentView'
 import { ErrorNotice } from '../components/AppNotice'
 import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -438,7 +439,8 @@ export const InputBar = memo(function InputBar({
   const [changingBranch, setChangingBranch] = useState(false)
   const [sendPending, setSendPending] = useState(false)
   const composerLocked = (Boolean(disabled) || sendPending) && !runningInputMode && !draftOnly
-  const draftKeyValue = draftKey(conversationId)
+  const [draftView] = useState(environmentView)
+  const draftKeyValue = draftKey(conversationId, draftView)
   const [input, setInput] = useState(() => getComposerDraft(draftKeyValue)?.input ?? '')
   const historyRef = useRef<{ entries: string[]; index: number; draft: string } | null>(null)
   const historyReadRef = useRef<object | null>(null)
@@ -492,12 +494,12 @@ export const InputBar = memo(function InputBar({
   const editorRef = useRef<ComposerEditorHandle>(null)
   // 草稿持久化：会话 key 变化（切对话且未卸载）时载入对应草稿；每次内容变化写回内存 store。
   // scope 保证写回落到当前会话，不串到刚切走的会话。
-  const draftScopeRef = useRef({ key: draftKeyValue })
+  const draftScopeRef = useRef({ key: draftKeyValue, view: draftView })
   useEffect(() => {
     const scope = draftScopeRef.current
     const release = registerComposerDraftScope(scope)
     const unsubscribe = subscribeComposerDraft((key, draft) => {
-      if (scope.key !== key) return
+      if (scope.view !== environmentView() || scope.key !== key) return
       setInput(draft.input)
       setQuotes(draft.quotes)
       setBotDirectReply(prev => {
@@ -542,6 +544,7 @@ export const InputBar = memo(function InputBar({
     optimizeRequestRef.current += 1
   }, [draftKeyValue])
   useEffect(() => {
+    if (draftScopeRef.current.view !== environmentView()) return
     setComposerDraft(draftScopeRef.current.key, { input, quotes, attachments, attachmentError, botDirectReply })
   }, [input, quotes, attachments, attachmentError, botDirectReply])
   useEffect(() => {
@@ -860,6 +863,7 @@ export const InputBar = memo(function InputBar({
     ?? suggestions[0]
 
   const setScopedAttachmentError = useCallback((message: string, scope?: AttachmentOperationScope) => {
+    if (scope && scope.view !== environmentView()) return
     if (!scope || (mountedRef.current && scope.key === draftScopeRef.current.key)) {
       setAttachmentError(message)
     } else {
@@ -869,6 +873,7 @@ export const InputBar = memo(function InputBar({
 
   const addAttachments = useCallback(
     (next: PendingAttachment[], scope: AttachmentOperationScope, insertion?: AttachmentInsertion) => {
+      if (scope.view !== environmentView()) return
       const addable = next.filter((attachment) => !scope.removedPaths.has(attachment.path))
       if (addable.length === 0 && next.length > 0) return
       const filtered = addable.filter((attachment) => attachment.name.trim() !== '')
@@ -991,6 +996,7 @@ export const InputBar = memo(function InputBar({
       const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
       if (paths.length === 0) return
 
+      requireCurrentView(scope.view)
       addAttachments(await pendingFromPaths(paths), scope, insertion)
       if (mountedRef.current && scope.key === draftScopeRef.current.key) editorRef.current?.focus()
     } catch (err) {
@@ -1132,6 +1138,7 @@ export const InputBar = memo(function InputBar({
   }
 
   const handleSend = async () => {
+    if (draftView !== environmentView()) return
     const trimmed = input.trim()
     if (changingBranch || sendPending || (!trimmed && quotes.length === 0 && attachments.length === 0)) return
     const codexGoal = usesExternalRuntime && externalAgentName === 'codex' && isCodexGoalDraft(trimmed)
@@ -1153,6 +1160,7 @@ export const InputBar = memo(function InputBar({
           setCommandStatus(t.chatSkillReloaded)
         }
       } catch (error) {
+        if (scope.view !== environmentView()) return
         updateComposerDraft(scope.key, draft => (
           draft.input === remaining || !draft.input ? { ...draft, ...snapshot } : draft
         ))
@@ -1198,8 +1206,20 @@ export const InputBar = memo(function InputBar({
       }
       let acceptedNotified = false
       let clearedDraftKey: string | null = null
+      // A switched-away invoke may still have reached its owner. Retain an
+      // editable copy, never automatically replay it or overwrite newer input.
+      const unsubscribe = subscribeEnvironmentView(() => {
+        unsubscribe()
+        if (!clearedDraftKey || getComposerDraft(clearedDraftKey)) return
+        setComposerDraft(clearedDraftKey, {
+          ...sentSnapshot,
+          attachmentError: zh
+            ? '已切换设备，请先确认原设备是否收到这条消息。'
+            : 'Device changed. Check whether the original device received this message before retrying.',
+        })
+      })
       const notifyAccepted = () => {
-        if (acceptedNotified) return
+        if (sendingScope.view !== environmentView() || acceptedNotified) return
         acceptedNotified = true
         // Creation may migrate the scope even if the welcome composer unmounted.
         clearedDraftKey = sendingScope.key
@@ -1208,7 +1228,7 @@ export const InputBar = memo(function InputBar({
         setSendPending(false)
       }
       const restoreRejectedDraft = () => {
-        if (!acceptedNotified || !clearedDraftKey) return
+        if (sendingScope.view !== environmentView() || !acceptedNotified || !clearedDraftKey) return
         const editor = editorRef.current
         const typedAfterAccept = Boolean(editor?.value.trim() || editor?.attachments?.length)
         if (draftScopeRef.current.key !== clearedDraftKey || typedAfterAccept || getComposerDraft(clearedDraftKey)?.botDirectReply) return
@@ -1233,6 +1253,7 @@ export const InputBar = memo(function InputBar({
         console.error('Failed to submit composer message:', error)
         restoreRejectedDraft()
       } finally {
+        unsubscribe()
         sendingScope.release()
         setSendPending(false)
       }
@@ -1462,6 +1483,7 @@ export const InputBar = memo(function InputBar({
         const pastedAttachments: PendingAttachment[] = []
 
         if (hasNativeFiles) {
+          requireCurrentView(scope.view)
           pastedAttachments.push(...await pendingFromPaths(nativePaths))
         } else for (const [index, file] of attachableClipboardFiles.entries()) {
           const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
@@ -1472,6 +1494,7 @@ export const InputBar = memo(function InputBar({
               : ext
             const name = file.name || `pasted-image-${Date.now()}-${index + 1}.${imageExt}`
             const dataBase64 = await readFileAsBase64(file, t.chatClipboardImageReadFailed)
+            requireCurrentView(scope.view)
             const result = await api.chatSavePastedImage(
               name,
               file.type || `image/${imageExt}`,
@@ -1494,6 +1517,7 @@ export const InputBar = memo(function InputBar({
 
           const name = file.name || `pasted-file-${Date.now()}-${index + 1}.${ext}`
           const dataBase64 = await readFileAsBase64(file, t.chatClipboardImageReadFailed)
+          requireCurrentView(scope.view)
           const result = await api.chatSavePastedAttachment(name, dataBase64)
           if (!result.success || !result.path || !result.name) {
             throw new Error(result.error || t.chatPasteAttachmentFailed)

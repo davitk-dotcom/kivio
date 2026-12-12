@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { createMemoryCredentialVault } from './clientStore'
 import { render, screen, waitFor } from '@testing-library/react'
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -7,7 +8,6 @@ import { installRemoteTauriBridge } from '../api/remoteBridge'
 import { RemoteWebGate } from '../RemoteWebGate'
 import {
   applyShellStreamEventsWithStatus,
-  createMemoryCredentialVault,
   createRegistrySessionSource,
   EnvironmentAuthorizationService,
   EnvironmentRegistry,
@@ -63,7 +63,7 @@ class MockEnvironmentWebSocket {
         sessionId: `sess-${envId}`,
         serverTimeMs: Date.now(),
         environmentId: envId,
-        ackWindow: 32,
+        ackWindow: 1,
       })
     })
   }
@@ -376,6 +376,8 @@ describe('Multi-device production parity seams', () => {
     // Deliver a live ShellStream `shell_event` from host-b's socket and confirm UI refresh event fires
     const prevChangedCount = onConvsChanged.mock.calls.length
     const socketB = MockEnvironmentWebSocket.instances.find((s) => s.url.includes('host-b'))!
+    await waitFor(() => expect(registry.getShellState('env-host-b').status).toBe('live'))
+    expect(registry.getShellState('env-host-b').snapshot?.snapshotSequence).toBe(5)
     socketB.deliver({
       type: 'shell_event',
       sequence: 6,
@@ -388,6 +390,35 @@ describe('Multi-device production parity seams', () => {
       },
     })
     expect(onConvsChanged.mock.calls.length).toBeGreaterThan(prevChangedCount)
+
+    // The replacement snapshot arrives without any further live events.
+    const onBotsChanged = vi.fn()
+    const stopBots = await listen('bots-changed', onBotsChanged)
+    try {
+      socketB.deliver({
+        type: 'shell_event',
+        sequence: 9,
+        event: {
+          sequence: 9, aggregateKind: 'conversation', aggregateId: 'conv_b',
+          eventType: 'conversation.updated', payload: { id: 'conv_b', title: 'Gap' },
+        },
+      })
+      expect(registry.getShellState('env-host-b').status).toBe('synchronizing')
+      const afterGap = onConvsChanged.mock.calls.length
+      socketB.deliver({
+        type: 'shell_snapshot', sequence: 10,
+        snapshot: { snapshotSequence: 10, projects: [], sets: [], bots: [], threads: [] },
+      })
+      expect(registry.getShellState('env-host-b').status).toBe('live')
+      expect(onConvsChanged.mock.calls.length).toBe(afterGap + 1)
+      expect(onBotsChanged).toHaveBeenCalledTimes(1)
+      const acks = socketB.sent.filter(f => f.type === 'shell_ack').map(f => f.sequence)
+      expect(acks).not.toContain(9)
+      expect(acks.filter(seq => seq === 6)).toEqual([6])
+      expect(acks.at(-1)).toBe(10)
+    } finally {
+      await stopBots()
+    }
 
     expect(rpcByHost.filter((c) => c.cmd === 'chat_create_conversation')).toEqual([
       {
@@ -407,11 +438,12 @@ describe('Multi-device production parity seams', () => {
     delete document.documentElement.dataset.remoteWeb
 
     const localInvokes: string[] = []
+    const privateStore = new Map<string, string>()
     let nextCbId = 1
     Object.defineProperty(window, '__TAURI_INTERNALS__', {
       configurable: true,
       value: {
-        invoke: async (cmd: string) => {
+        invoke: async (cmd: string, args: { key: string; value: string | null }) => {
           localInvokes.push(cmd)
           if (cmd === 'kivio_primary_local_info') {
             return {
@@ -419,12 +451,15 @@ describe('Multi-device production parity seams', () => {
               label: 'Local Mac',
               httpBaseUrl: 'http://127.0.0.1:3773',
               wsBaseUrl: 'ws://127.0.0.1:3773',
-              bearerToken: 'local-admin-tok',
               reusedDaemon: false,
             }
           }
-          if (cmd === 'kivio_client_store_read') return null
-          if (cmd === 'kivio_client_store_write') return null
+          if (cmd === 'kivio_client_store_read') return privateStore.get(args.key) ?? null
+          if (cmd === 'kivio_client_store_write') {
+            if (args.value === null) privateStore.delete(args.key)
+            else privateStore.set(args.key, args.value)
+            return null
+          }
           return { servedBy: 'local-tauri' }
         },
         convertFileSrc: (p: string) => `asset://localhost/${encodeURIComponent(p)}`,
@@ -460,6 +495,12 @@ describe('Multi-device production parity seams', () => {
     await expect(invoke('kivio_link_host_snapshot')).resolves.toEqual({
       servedBy: 'local-tauri',
     })
+    rpcByHost.length = 0
+    localInvokes.length = 0
+    const localSettings = await desktopRegistry.readEnvironmentSettings('env-local-mac')
+    await desktopRegistry.saveEnvironmentSettings('env-local-mac', localSettings.settings, { epoch: '1', revision: 2 })
+    expect(localInvokes).toEqual(expect.arrayContaining(['get_settings', 'save_settings']))
+    expect(rpcByHost.some(call => ['get_settings', 'save_settings'].includes(call.cmd))).toBe(false)
   })
 
   it('preserves existing thread titles on partial ShellStoredEvents and maps delete commands to thread.removed', () => {

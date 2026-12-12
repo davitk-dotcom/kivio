@@ -1,9 +1,9 @@
 import { useEffect, useId, useState } from 'react'
-import { AlertTriangle, Check, Copy, Globe, KeyRound, Laptop, MonitorSmartphone, QrCode, RefreshCw, Terminal, Wifi } from 'lucide-react'
+import { AlertTriangle, Check, Copy, KeyRound, QrCode, RefreshCw, Terminal, Wifi } from 'lucide-react'
 import {
   remoteWebCreatePairing,
   remoteWebResetMasterToken,
-  remoteWebRevealMasterToken,
+  remoteWebCopyMasterToken,
   remoteWebRevokeSession,
   remoteWebSnapshot,
   remoteWebUpdateConfig,
@@ -14,6 +14,7 @@ import {
 } from '../../api/remoteWebContracts'
 import { api } from '../../api/tauri'
 import { OperationNotice } from '../../components/AppNotice'
+import { DeviceGlyph } from '../../components/DeviceGlyph'
 import { Button } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { confirmDialog } from '../../components/dialogQueue'
@@ -207,7 +208,7 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
       {/* 1. 服务总览卡片：一眼看懂运行态、连接数与主开关 */}
       <section className="rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 items-start gap-3">
+          <div className="flex min-w-0 flex-1 basis-64 items-start gap-3">
             <div
               className={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-lg border ${
                 snapshot.running
@@ -216,7 +217,7 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
               }`}
               aria-hidden="true"
             >
-              {config.bindMode === 'lan' ? <Wifi size={17} strokeWidth={1.8} /> : <Globe size={17} strokeWidth={1.8} />}
+              <DeviceGlyph size={23} />
             </div>
             <div className="min-w-0 space-y-1">
               <div role="status" className="flex flex-wrap items-center gap-2">
@@ -242,7 +243,7 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
                 ) : (
                   <span>
                     {zh
-                      ? '开启后可从手机、平板或其他电脑浏览器安全操作本机对话与工具。'
+                      ? '允许已配对的手机、平板或电脑通过浏览器使用本机对话与工具。'
                       : 'Turn on to securely control chats and tools from a phone, tablet, or another browser.'}
                   </span>
                 )}
@@ -275,10 +276,10 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
       {/* 2. 手机快速配对前置：扫码即连 */}
       <SettingsGroup title={zh ? '快速配对（手机 / 浏览器）' : 'Quick pairing (Phone / Browser)'}>
         {config.bindMode === 'loopback' && network.lanUrls.length > 0 && (
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input-subtle)] px-3 py-2 text-xs text-[var(--text-muted)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--theme-surface-border)] py-3 text-xs text-[var(--text-muted)]">
             <span>
               {zh
-                ? '当前为仅本机/SSH 模式。如需同一 Wi-Fi 下的手机直接扫码访问，请切换到局域网 / Tailscale 模式。'
+                ? '当前仅允许本机或 SSH 访问。同一 Wi-Fi 下扫码需先开启局域网直连。'
                 : 'Currently local/SSH only. Switch to LAN / Tailscale to let a phone on the same Wi-Fi scan and connect directly.'}
             </span>
             <Button size="sm" disabled={busy} onClick={() => void run(() => updateConfig({ bindMode: 'lan' }))}>
@@ -505,7 +506,7 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
           stack
           label={
             <span className="inline-flex items-center gap-1.5">
-              <Laptop size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
+              <DeviceGlyph kind="PrimaryLocal" size={16} />
               {zh ? '本机与 SSH 隧道地址' : 'Local and SSH tunnel URL'}
             </span>
           }
@@ -557,7 +558,7 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
       >
         {snapshot.sessions.length === 0 && (
           <div className="kv-group-empty">
-            <MonitorSmartphone size={21} aria-hidden="true" />
+            <DeviceGlyph size={22} />
             <p>{zh ? '还没有设备配对。' : 'No devices have paired yet.'}</p>
           </div>
         )}
@@ -566,7 +567,7 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
             key={session.sessionId}
             label={
               <span className="flex flex-wrap items-center gap-2">
-                <MonitorSmartphone size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+                <DeviceGlyph size={17} />
                 <span className="font-medium wrap-anywhere">{session.deviceLabel}</span>
                 <StatusBadge active={session.online}>
                   {session.online ? (zh ? '在线' : 'Online') : (zh ? '离线' : 'Offline')}
@@ -613,7 +614,10 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
             <Button
               size="sm"
               disabled={busy}
-              onClick={() => void run(async () => copy('master-token', await remoteWebRevealMasterToken()))}
+              onClick={() => void run(async () => {
+                await remoteWebCopyMasterToken()
+                setCopiedKey('master-token')
+              })}
             >
               {copiedKey === 'master-token' ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
               {zh ? '复制口令' : 'Copy Token'}

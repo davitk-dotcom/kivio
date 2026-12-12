@@ -5,6 +5,7 @@ import type {
   ScheduledTaskRunStatus,
   ScheduledTaskSkipKind,
 } from '../../api/scheduledTaskContracts'
+import { subscribeEnvironmentView } from '../../api/environmentView'
 import { concreteCliModelId } from '../../api/cliModelId'
 import type { I18n, Lang } from '../../components/i18n'
 import { normalizeAgentRuntime } from '../api'
@@ -23,6 +24,8 @@ export interface ScheduledTaskTemplate {
 
 /** In-memory cache of webhook URLs issued during this window session (cleared on revoke/revision change). */
 const issuedWebhookUrls = new Map<string, { revision: number | undefined; url: string }>()
+
+subscribeEnvironmentView(() => issuedWebhookUrls.clear())
 
 export function rememberWebhookUrl(taskId: string, revision: number | undefined, url: string) {
   issuedWebhookUrls.set(taskId, { revision, url })

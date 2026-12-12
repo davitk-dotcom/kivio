@@ -61,18 +61,11 @@ export function entryWithRoutes(
   if (first === undefined) {
     throw new Error('A saved environment needs at least one route.')
   }
-  const base: Omit<ConnectionCatalogEntry, 'alternateRoutes'> = {
+  return {
+    ...entry,
     target: first.target,
     profile: first.profile,
-    enabled: entry.enabled,
-    ...(entry.alwaysOn !== undefined ? { alwaysOn: entry.alwaysOn } : {}),
-    ...(entry.unsupportedReason !== undefined
-      ? { unsupportedReason: entry.unsupportedReason }
-      : {}),
-  }
-  return {
-    ...base,
-    ...(rest.length > 0 ? { alternateRoutes: rest } : {}),
+    alternateRoutes: rest.length > 0 ? rest : undefined,
   }
 }
 
@@ -350,7 +343,12 @@ export function sendsTokenInClear(
 }
 
 export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<ConnectionRoute> {
-  const routes = connectionRoutes(entry)
+  // Catalogs can be restored from disk. A fallback may change the transport,
+  // but must never change the environment used for descriptor verification.
+  const routes = connectionRoutes(entry).filter(({ target, profile }) =>
+    target.environmentId === entry.target.environmentId &&
+    (!profile || profile.environmentId === entry.target.environmentId),
+  )
   return routes.filter((route) => !sendsTokenInClear(routes, route))
 }
 

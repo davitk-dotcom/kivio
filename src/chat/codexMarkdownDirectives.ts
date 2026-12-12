@@ -83,7 +83,7 @@ function formatFollowupLink(labelOverride: string | undefined, rawAttrs: string)
   const attrs = parseDirectiveAttributes(rawAttrs)
   const prompt = (attrs.prompt || attrs.text || labelOverride || '').trim()
   const label = (labelOverride?.trim() || attrs.label?.trim() || prompt).trim()
-  if (!prompt || !label) return null
+  if (!prompt || prompt.length > 4000 || !label) return null
   return `[${escapeMarkdownLinkLabel(label)}](${FOLLOWUP_URL_PREFIX}${encodeURIComponent(prompt)})`
 }
 
@@ -278,7 +278,7 @@ export function decodeCodexFollowupPrompt(url: string): string | null {
   if (!encoded) return null
   try {
     const prompt = decodeURIComponent(encoded).trim()
-    return prompt || null
+    return prompt.length <= 4000 ? prompt || null : null
   } catch {
     return null
   }

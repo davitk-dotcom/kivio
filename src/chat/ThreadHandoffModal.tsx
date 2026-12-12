@@ -1,3 +1,4 @@
+import { DeviceGlyph } from '../components/DeviceGlyph'
 import { useEffect, useState } from 'react'
 import { ArrowRightLeft, CheckCircle2, ExternalLink, FolderGit2, Loader2, ShieldAlert, X } from 'lucide-react'
 import {
@@ -300,11 +301,11 @@ export function ThreadHandoffModal({
         if (event.target === event.currentTarget && !inFlight) onClose()
       }}
     >
-      <div className="kv-modal w-full max-w-lg rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-5 shadow-xl">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
+      <div className="kv-modal kv-handoff">
+        <div className="flex items-center gap-3">
+          <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]"><DeviceGlyph /></span>
+          <div className="min-w-0 flex-1">
             <h2 className="flex items-center gap-2 text-base font-semibold text-[var(--text)]">
-              <ArrowRightLeft size={16} aria-hidden="true" />
               <span>{zh ? '在另一台设备上继续' : 'Continue on another machine'}</span>
             </h2>
             {conversationTitle && (
@@ -324,7 +325,7 @@ export function ThreadHandoffModal({
           </IconButton>
         </div>
 
-        <div className="mt-4 space-y-3.5 text-xs">
+        <div className="custom-scrollbar my-4 min-h-0 space-y-4 overflow-y-auto text-[13px]">
           {errorMessage && <ErrorNotice message={errorMessage} />}
 
           {loadingOptions ? (
@@ -381,7 +382,7 @@ export function ThreadHandoffModal({
               )}
 
               {currentTarget?.canAutoClone && (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] px-3 py-2.5">
+                <div className="flex items-center justify-between gap-4 border-t border-[var(--theme-surface-border)] pt-4">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 font-medium text-[var(--text)]">
                       <FolderGit2 size={14} aria-hidden="true" />
@@ -420,7 +421,7 @@ export function ThreadHandoffModal({
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] px-3 py-2.5">
+              <div className="flex items-center justify-between gap-4 border-t border-[var(--theme-surface-border)] pt-4">
                 <div className="min-w-0">
                   <div className="font-medium text-[var(--text)]">
                     {zh ? '抵达后立即继续执行' : 'Resume execution on arrival'}
@@ -480,7 +481,7 @@ export function ThreadHandoffModal({
           )}
         </div>
 
-        <div className="mt-5 flex items-center justify-end gap-2">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--theme-surface-border)] pt-4">
           {inFlight && progress ? (
             <Button size="sm" variant="danger" onClick={() => void handleCancelInFlight()}>
               {zh ? '取消迁移' : 'Cancel handoff'}

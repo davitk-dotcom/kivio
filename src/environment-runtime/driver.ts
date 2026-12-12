@@ -28,6 +28,7 @@ import {
   usableRoutes,
 } from './routes'
 import {
+  DEFAULT_PING_TIMEOUT_MS,
   openEnvironmentRpcSession,
   type EnvironmentRpcSession,
   type WebSocketFactory,
@@ -93,6 +94,7 @@ export async function connectOverRoutes(input: {
   readonly headStartMs?: number
   readonly signal?: AbortSignal
 }): Promise<EnvironmentConnectionLease> {
+  input.signal?.throwIfAborted()
   const routes = usableRoutes(input.entry)
   const routeOrder = input.routeOrder ?? 'responsive'
   const headStartMs = input.headStartMs ?? ROUTE_CHECK_HEAD_START_MS
@@ -123,6 +125,10 @@ export async function connectOverRoutes(input: {
     }
     try {
       const connected = await input.connectRoute(route, input.signal ?? new AbortController().signal)
+      if (input.signal?.aborted) {
+        connected.cleanup()
+        input.signal.throwIfAborted()
+      }
       return { ok: true, value: connected }
     } catch (rawErr) {
       const failure: ConnectionAttemptError = isConnectionAttemptError(rawErr)
@@ -256,7 +262,7 @@ export interface ConnectionDriver {
 
 export interface CreateConnectionDriverOptions {
   readonly auth: EnvironmentAuthorizationService
-  readonly getPrimaryBearerToken?: () => string | null
+  readonly isReusingPrimaryDaemon?: () => boolean
   readonly connectSsh?: (target: DesktopSshEnvironmentTarget) => Promise<{
     httpBaseUrl: string
     wsBaseUrl: string
@@ -289,10 +295,11 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
         fetchImpl: fetchFn,
         signal,
       })
+      if (signal?.aborted) return 'silent'
       auth.rememberCheckedDescriptor(httpBaseUrl, descriptor, keepsItsHost)
       return descriptor.environmentId === environmentId ? 'answered' : 'silent'
     } catch {
-      auth.rememberCheckedDescriptor(httpBaseUrl, null, keepsItsHost)
+      if (!signal?.aborted) auth.rememberCheckedDescriptor(httpBaseUrl, null, keepsItsHost)
       return 'silent'
     }
   }
@@ -316,15 +323,15 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
     route: ConnectionRoute,
     signal?: AbortSignal,
   ): Promise<PreparedConnection> => {
+    signal?.throwIfAborted()
     switch (route.target.kind) {
       case 'PrimaryLocal': {
-        const bearerToken = options.getPrimaryBearerToken?.() ?? null
-        if (bearerToken) {
-          const authorized = await auth.authorizeBearer({
+        if (options.isReusingPrimaryDaemon?.()) {
+          const authorized = await auth.authorizeDesktop({
             expectedEnvironmentId: route.target.environmentId,
             httpBaseUrl: route.target.httpBaseUrl,
             wsBaseUrl: route.target.wsBaseUrl,
-            bearerToken,
+            authorization: { kind: 'LocalDaemon' },
             signal,
           })
           return { ...authorized, target: route.target }
@@ -419,11 +426,11 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
         const sshConnect = options.connectSsh ?? desktopSshEnvironmentApi.connect
         const lease = await sshConnect(route.profile.target)
         if (lease.bearerToken) {
-          const authorized = await auth.authorizeBearer({
+          const authorized = await auth.authorizeDesktop({
             expectedEnvironmentId: route.target.environmentId,
             httpBaseUrl: lease.httpBaseUrl,
             wsBaseUrl: lease.wsBaseUrl,
-            bearerToken: lease.bearerToken,
+            authorization: { kind: 'Bearer', token: lease.bearerToken },
             signal,
           })
           return { ...authorized, target: route.target }
@@ -452,7 +459,9 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
         connectRoute: async (route, routeSignal) => {
           reportProgress({ stage: 'preparing' })
           const prepared = await prepareRoute(route, routeSignal)
+          routeSignal.throwIfAborted()
           reportProgress({ stage: 'opening', prepared })
+          routeSignal.throwIfAborted()
 
           const renewalAbort = new AbortController()
           const session = openEnvironmentRpcSession({
@@ -464,9 +473,19 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
             pingTimeoutMs: options.pingTimeoutMs,
           })
 
+          // Idle pings start only after onopen. A stalled TCP connection or a
+          // peer answering pings without sending hello also needs a deadline.
+          let timedOut = false
+          const closeOpening = () => session.close()
+          const deadline = setTimeout(() => {
+            timedOut = true
+            closeOpening()
+          }, DEFAULT_PING_TIMEOUT_MS)
+          routeSignal.addEventListener('abort', closeOpening, { once: true })
           try {
             reportProgress({ stage: 'synchronizing', prepared, session })
             await session.ready
+            routeSignal.throwIfAborted()
             if (prepared.httpAuthorization.kind === 'Dpop') {
               auth.startPreExpiryRenewalLoop({
                 environmentId: prepared.environmentId,
@@ -487,7 +506,16 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
           } catch (err) {
             renewalAbort.abort()
             session.close()
+            if (timedOut) {
+              throw new ConnectionTransientError({
+                reason: 'timeout',
+                detail: `${prepared.label} did not complete its WebSocket handshake.`,
+              })
+            }
             throw err
+          } finally {
+            clearTimeout(deadline)
+            routeSignal.removeEventListener('abort', closeOpening)
           }
         },
       })

@@ -16,7 +16,7 @@ const mockPollFeishuQr = vi.fn()
 const mockStartQqQr = vi.fn()
 const mockPollQqQr = vi.fn()
 let emitImChanged: ((snapshot: ImSnapshot) => void) | undefined
-let emitBotsChanged: ((snapshot: { bots: BotSummary[] }) => void) | undefined
+let emitBotsChanged: ((snapshot: { bots: BotSummary[] } | null) => void) | undefined
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal ??= function showModal(this: HTMLDialogElement) {
@@ -368,9 +368,9 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     {
       name: 'iMessage',
       platform: 'imessage',
-      fields: [['chat.db Path (Optional)', ' ~/Library/Messages/custom.db ']],
+      fields: [],
       secrets: {},
-      options: { imessageDbPath: '~/Library/Messages/custom.db', imessageService: 'SMS', stripTrailingPeriod: true },
+      options: { imessageService: 'SMS', stripTrailingPeriod: true },
     },
   ])('tests and creates $name with its connection settings', async ({ name, platform, fields, secrets, options }) => {
     const user = userEvent.setup()
@@ -391,16 +391,17 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     for (const [label, value] of fields.slice(0, -1)) {
       await user.type(screen.getByLabelText(label), value)
     }
-    const [lastLabel, lastValue] = fields[fields.length - 1]
-    if (platform !== 'imessage') {
+    const lastField = fields.at(-1)
+    if (lastField) {
+      const [lastLabel, lastValue] = lastField
       await user.click(test)
       expect(screen.getByText(`Enter ${platform === 'onebot' ? 'a valid' : 'your'} ${lastLabel}`, { exact: false })).toBeInTheDocument()
       expect(api.imTestChannel).not.toHaveBeenCalled()
       await user.click(save)
       expect(screen.getByRole('alert')).toHaveTextContent(lastLabel)
       expect(mockCreateChannel).not.toHaveBeenCalled()
+      await user.type(screen.getByLabelText(lastLabel), lastValue)
     }
-    await user.type(screen.getByLabelText(lastLabel), lastValue)
 
     const payload = expect.objectContaining({
       platform,
@@ -436,7 +437,7 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     }))
   })
 
-  it('restores iMessage settings without saved credentials and clears a custom database path', async () => {
+  it('preserves iMessage settings and drops the legacy custom database path', async () => {
     const user = userEvent.setup()
     const channel = {
       ...SAMPLE_SNAPSHOT.channels[0],
@@ -449,18 +450,16 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     expect(screen.getByRole('button', { name: 'Send Service' })).toHaveTextContent('SMS')
     await user.click(screen.getByRole('switch', { name: 'Human-like Multi-Bubble Replies' }))
     expect(screen.getByRole('switch', { name: 'Remove Trailing Periods' })).not.toBeChecked()
-    const path = screen.getByLabelText('chat.db Path (Optional)')
-    expect(path).toHaveValue('/tmp/chat.db')
-    await user.clear(path)
+    expect(screen.queryByDisplayValue('/tmp/chat.db')).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Save Configuration' }))
     expect(mockUpdateChannel).toHaveBeenCalledWith(channel.id, expect.objectContaining({
       secrets: undefined,
       platformOptions: expect.objectContaining({
         imessageService: 'SMS',
-        imessageDbPath: undefined,
         stripTrailingPeriod: false,
       }),
     }))
+    expect(mockUpdateChannel.mock.calls.at(-1)?.[1]?.platformOptions).not.toHaveProperty('imessageDbPath')
   })
 
   it('shows the automatic text-to-image badge on OneBot and iMessage cards', async () => {
@@ -536,6 +535,14 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     expect(screen.getByPlaceholderText('e.g. Feishu / Lark')).toHaveValue('My channel')
     expect(screen.getByLabelText('App ID', { exact: true })).toHaveValue('cli_manual')
     expect(screen.getByRole('img', { name: 'Test QR code' })).toBeInTheDocument()
+  })
+
+  it('reads the current host again after a payload-free shell invalidation', async () => {
+    render(<ImChannelsTab lang="en" />)
+    await screen.findByRole('button', { name: 'Add Channel' })
+    vi.mocked(api.botsGetSnapshot).mockClear()
+    await act(async () => { emitBotsChanged?.(null) })
+    expect(api.botsGetSnapshot).toHaveBeenCalledTimes(1)
   })
 
   it('waits for a slow QR poll and never polls the confirmed session again', async () => {

@@ -3,6 +3,8 @@ import { PluginCenterHeading } from './market/PluginCenterHeading'
 import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ProfilerOnRenderCallback, type ReactNode, type Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
+import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
+import type { DeviceWorkbenchTarget } from './DeviceWorkbench'
 import { ChatSidebarPane } from './ChatSidebarPane'
 import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
@@ -46,6 +48,7 @@ import {
   isChatAutomationsPath,
   isChatSchedulesPath,
   conversationHash,
+  scheduleHash,
   extensionsNavItemForView,
   setHash,
 } from './chatRoutes'
@@ -131,6 +134,7 @@ import {
   type ChatHookPayload,
 } from '../api/tauri'
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
+import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../api/environmentView'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
 import { notifyError, publishNotice } from '../components/appNoticeStore'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
@@ -153,6 +157,7 @@ import { isTauriRuntime } from './utils'
 import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
 import {
   getCoarse as getStreamCoarse,
+  reset as resetStreamSnapshot,
   setCoarse as setStreamCoarse,
   useStreamCoarse,
 } from './streamingStore'
@@ -176,6 +181,8 @@ import {
 import { isPlanApproval } from './toolApproval'
 import { PendingInteractionSlot } from './PendingInteractionSlot'
 import { botDirectMessageRef, isBotSyntheticUserMessage } from '../api/botContracts'
+
+const DeviceWorkbench = lazy(() => import('./DeviceWorkbench').then(m => ({ default: m.DeviceWorkbench })))
 
 const AssistantCenter = lazy(() => import('./AssistantCenter').then((module) => ({
   default: module.AssistantCenter,
@@ -344,7 +351,23 @@ type SendMessageOptions = {
 /** 稳定空数组：没有排队消息时不要每次渲染都造一个新引用。 */
 const NO_QUEUED_MESSAGES: QueuedMessage[] = []
 
-export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
+// A conversation ID, task editor, approval and optimistic reply all belong to
+// one environment. Recreate their owners on a switch, never on a route upgrade.
+export default function Chat(props: ChatProps) {
+  useLayoutEffect(() => {
+    return subscribeEnvironmentView(() => {
+      invalidateConversationTransition()
+      resetStreamSnapshot()
+      setStreamCoarse({ streamError: '' })
+      resetGroups()
+    })
+  }, [])
+  const view = useSyncExternalStore(subscribeEnvironmentView, environmentView)
+  return <EnvironmentChat key={view.revision} {...props} />
+}
+
+function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
+  const [view] = useState(environmentView)
   useChatPerfRenderProbe('Chat', { view: hashPath() })
   useChatPerfLongTaskProbe()
   const extensions = useExtensions()
@@ -479,6 +502,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     agentRuntime: loadLastAgentRuntime() ?? BUILTIN_AGENT_RUNTIME,
   })
   const [skills, setSkills] = useState<SkillMeta[]>([])
+  const [devicesOpen, setDevicesOpen] = useState(false)
   const [uiLang, setUiLang] = useState<Lang>('zh')
   // 给只建一次的 controller 回调读当前语言用，免得把 uiLang 塞进它们的依赖而重建。
   const uiLangRef = useRef(uiLang)
@@ -664,6 +688,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [executionOwner, interactionInbox, previewOwner, queueCommands, syncGeneratingConversationIds, warmConversationCache])
 
   const setStreamErrorForConversation = useCallback((conversationId: string, error: string) => {
+    if (view !== environmentView()) return
     if (error) {
       streamErrorsRef.current[conversationId] = error
     } else {
@@ -672,7 +697,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     if (currentConversationIdRef.current === conversationId) {
       setStreamCoarse({ streamError: error })
     }
-  }, [])
+  }, [view])
 
   const isCurrentConversationBusy = useCallback(() => (
     Boolean(currentConversationIdRef.current && (
@@ -1314,7 +1339,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       const conversationId = payload.conversationId ?? currentConversationIdRef.current
       if (!conversationId) return
       const terminalEpoch = payload.turnEpoch ?? executionOwner.turnEpoch(conversationId)
-      const canCommit = () => executionOwner.turnEpoch(conversationId) === terminalEpoch
+      const canCommit = () => view === environmentView() && executionOwner.turnEpoch(conversationId) === terminalEpoch
       const navigationLease = captureConversationNavigation()
       const canPresent = () => canCommit() && isCurrentConversationNavigation(navigationLease)
       if (!canCommit()) return
@@ -1348,11 +1373,12 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       if (!preservedPartial) settleStreamingPreview(conversationId)
       syncGeneratingConversationIds()
     },
-    [executionOwner, freezeStreamSnapshot, interactionInbox, markConversationCompacting, refreshSidebar, reloadConversation, setStreamErrorForConversation, settleStreamingPreview, syncGeneratingConversationIds],
+    [view, executionOwner, freezeStreamSnapshot, interactionInbox, markConversationCompacting, refreshSidebar, reloadConversation, setStreamErrorForConversation, settleStreamingPreview, syncGeneratingConversationIds],
   )
 
   const finishExternalStreamingRun = useCallback((ready: Extract<StreamLifecycleResult, { kind: 'ready' }>) => {
-    const { conversationId, reason } = ready.terminal
+    if (view !== environmentView()) return
+    const { conversationId, reason, withdrawn } = ready.terminal
     const navigationLease = captureConversationNavigation()
     const canPresent = () => isCurrentConversationNavigation(navigationLease)
       && currentConversationIdRef.current === conversationId
@@ -1366,7 +1392,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         ? chatApi.getConversation(conversationId)
         : canPresent() ? readDisplayWindow(conversationId) : Promise.resolve(null),
       (outcome) => {
-        if (reason) recordRunOutcome(conversationId, reason)
+        if (view !== environmentView()) return
+        if (reason && !withdrawn) recordRunOutcome(conversationId, reason)
         const conversation = outcome.kind === 'loaded' ? outcome.value : null
         const loadError = outcome.kind === 'failed' ? outcome.error : null
         if (conversation && canPresent()) {
@@ -1404,7 +1431,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       },
     )
   }, [
-    applyConversation, clearStreamSnapshot, freezeStreamSnapshot, markConversationCompacting,
+    view, applyConversation, clearStreamSnapshot, freezeStreamSnapshot, markConversationCompacting,
     popoutOwner, queueCommands, readDisplayWindow, recordRunOutcome, refreshSidebar, setStreamErrorForConversation, settleStreamingPreview,
     streamLifecycleOwner, syncGeneratingConversationIds, wakeAfterRun,
   ])
@@ -1428,18 +1455,24 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [applyConversation, interactionInbox, settleStreamingPreview, syncGeneratingConversationIds])
 
   const settlementPorts = useMemo<Parameters<ReturnType<typeof createChatExecutionOwner>['finish']>[2]>(() => ({
-      recordOutcome: recordRunOutcome,
-      completeWithConversation: finishStreamingRunWithConversation,
+      recordOutcome: (id, outcome) => {
+        if (view === environmentView()) recordRunOutcome(id, outcome)
+      },
+      completeWithConversation: (id, conversation) => {
+        if (view === environmentView()) finishStreamingRunWithConversation(id, conversation)
+      },
       completeTerminal: finishStreamingRun,
       abandonPreview: (id) => {
+        if (view !== environmentView()) return
         if (!freezeStreamSnapshot(id)) clearStreamSnapshot(id)
       },
       settleQueue: (id, conversation) => {
+        if (view !== environmentView()) return
         const delivery = queueCommands.settleAfterRun(id, conversation)
         void wakeAfterRun()
         return delivery
       },
-    }), [clearStreamSnapshot, finishStreamingRun, finishStreamingRunWithConversation, freezeStreamSnapshot, queueCommands, recordRunOutcome, wakeAfterRun])
+    }), [view, clearStreamSnapshot, finishStreamingRun, finishStreamingRunWithConversation, freezeStreamSnapshot, queueCommands, recordRunOutcome, wakeAfterRun])
 
   useTauriEvent(api.onPeerReview, kind => {
     const zh = uiLangRef.current === 'zh'
@@ -1812,19 +1845,21 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       undefined,
       selectedSet?.id ?? null,
     )
+    requireCurrentView(view)
     if (!agentRuntimesEqual(normalizeAgentRuntime(conversation), draftAgentRuntime)) {
       conversation = await chatApi.setAgentRuntime(conversation.id, draftAgentRuntime)
     }
     refreshSidebar()
     navigation.commitCreatedConversation(creation, conversation)
     return conversation
-  }, [activeModel, activeProviderId, currentConversation, draftAgentRuntime, navigation, refreshSidebar, selectedProject?.id, selectedProject?.name, selectedSet?.id])
+  }, [activeModel, activeProviderId, currentConversation, draftAgentRuntime, navigation, refreshSidebar, selectedProject?.id, selectedProject?.name, selectedSet?.id, view])
 
   const handleAgentPlanModeChange = useCallback(async (mode: AgentPlanMode) => {
     const creation = currentConversation ? null : navigation.beginConversationCreation()
     let targetConversationId = currentConversation?.id ?? null
     try {
       const conversation = await ensureConversationForAgentPlan(creation)
+      requireCurrentView(view)
       targetConversationId = conversation.id
       const updated = await chatApi.setAgentPlanMode(conversation.id, mode)
       applyConversationIfCurrent(conversation.id, updated)
@@ -1841,7 +1876,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         setStreamError(typeof err === 'string' ? err : (err as Error).message || 'Plan 模式切换失败')
       }
     }
-  }, [applyConversationIfCurrent, currentConversation, ensureConversationForAgentPlan, navigation, refreshContextStats, refreshSidebar, setStreamErrorForConversation])
+  }, [applyConversationIfCurrent, currentConversation, ensureConversationForAgentPlan, navigation, refreshContextStats, refreshSidebar, setStreamErrorForConversation, view])
 
   const handleSelectProject = useCallback((project: ChatProject | null) => {
     composerDraftSetters.setWorktree(false)
@@ -2085,6 +2120,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       throw new Error(uiLang === 'zh' ? '请先切换到内置 Agent 模式，再使用插件。' : 'Switch to the built-in agent to use plugins.')
     }
     await loadSkills()
+    requireCurrentView(view)
     const creation = navigation.beginConversationCreation()
     let conversation = await chatApi.createConversation(
       activeProviderId || undefined,
@@ -2094,10 +2130,12 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       null,
       selectedSet?.id ?? null,
     )
+    requireCurrentView(view)
     conversation = await chatApi.updateConversation(conversation.id, {
       title: plugin.manifest.name,
       activeSkillId: plugin.manifest.mainSkillId,
     })
+    requireCurrentView(view)
     refreshSidebar()
     if (!navigation.commitCreatedConversation(creation, conversation)) return
     const accepted = await handleSendMessage(marketUsePrompt(plugin), [], {
@@ -2106,7 +2144,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     })
     if (!accepted) throw new Error(uiLang === 'zh' ? '开场消息未发送，请在对话中重试。' : 'The first message was not sent. Retry in the conversation.')
   }, [
-    activeModel, activeProviderId, handleSendMessage, loadSkills, navigation, refreshSidebar,
+    view, activeModel, activeProviderId, handleSendMessage, loadSkills, navigation, refreshSidebar,
     selectedProject?.id, selectedProject?.name, selectedSet?.id, uiLang, usesChatRuntime, usesExternalRuntime,
   ])
 
@@ -2513,6 +2551,53 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     skillProjectCwdRef.current = draftSkillDirectory
     void loadSkills()
   }, [currentConversation?.id, draftSkillDirectory, loadSkills])
+
+  // Resolve project metadata only after switching to the owning host. The directory
+  // contains a summary, which is never used as workspace authorization.
+  useEffect(() => {
+    let generation = 0
+    const resolveProject = () => {
+      const ticket = ++generation
+      const hash = window.location.hash
+      if (!hash.startsWith('#chat?')) return
+      const id = new URLSearchParams(hash.slice(6)).get('project')
+      if (!id) return
+      const target = environmentView()
+      const current = () => generation === ticket && location.hash === hash && environmentView() === target
+      void chatApi.getProjects().then(projects => {
+        if (!current()) return
+        const project = projects.find(item => item.id === id)
+        if (!project) throw new Error('Project unavailable')
+        handleSelectProject(project)
+      }).catch(() => {
+        if (current()) notifyError(uiLangRef.current === 'zh' ? '无法打开目标设备上的项目。' : 'Project unavailable on the selected device.')
+      })
+    }
+    resolveProject()
+    window.addEventListener('hashchange', resolveProject)
+    return () => {
+      generation++
+      window.removeEventListener('hashchange', resolveProject)
+    }
+  }, [handleSelectProject])
+
+  const openDevices = useCallback(() => {
+    closeMobileDrawer()
+    setDevicesOpen(true)
+  }, [closeMobileDrawer])
+  const navigateDevice = (target: DeviceWorkbenchTarget) => {
+    const hash = target.kind === 'schedule' ? scheduleHash(target.id)
+      : target.kind === 'project' ? '#chat?project=' + encodeURIComponent(target.id)
+        : conversationHash(target.kind === 'bot' ? target.homeConversationId ?? null : target.id)
+    runAfterLeavingEditors(() => {
+      try {
+        openEnvironmentRoute(getSharedEnvironmentRegistry(), target.environmentId, hash)
+        setDevicesOpen(false)
+      } catch {
+        notifyError(uiLang === 'zh' ? '目标设备不可用，请重新连接。' : 'Reconnect the target device first.')
+      }
+    })
+  }
 
   const handleSidebarSelectProject = useCallback((project: ChatProject | null) => {
     closeMobileDrawer()
@@ -3243,6 +3328,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           selectedSet={selectedSet}
           onSelectSet={handleSidebarSelectSet}
           onSelectConversation={handleSidebarSelectConversation}
+          onOpenDevices={environmentView().environmentId ? openDevices : undefined}
           onNewConversation={handleSidebarNewConversation}
           onOpenInPopout={remoteWeb ? undefined : handleOpenConversationPopout}
           onConversationDeleted={handleSidebarConversationDeleted}
@@ -3564,10 +3650,13 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       onAction={updateExperience.handleHighlightAction}
     />
     <AppDialogHost />
+    {devicesOpen && <Suspense fallback={null}>
+      <DeviceWorkbench lang={uiLang} onClose={() => setDevicesOpen(false)} onNavigate={navigateDevice} />
+    </Suspense>}
     <PeerThreadViewerDrawer
       lang={uiLang}
-      onConnectedToInteract={(_envId, threadId) => {
-        void handleSelectConversation(threadId)
+      onConnectedToInteract={(envId, threadId) => {
+        if (environmentView().environmentId === envId) setHash(conversationHash(threadId))
       }}
     />
     <ThreadHandoffModal

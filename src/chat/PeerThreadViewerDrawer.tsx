@@ -1,5 +1,6 @@
+import { DeviceGlyph } from '../components/DeviceGlyph'
 import { useCallback, useEffect, useState } from 'react'
-import { ExternalLink, History, Loader2, Radio, RefreshCw, Server, X } from 'lucide-react'
+import { ExternalLink, History, Loader2, RefreshCw, X } from 'lucide-react'
 import {
   normalizePeerRelayMessage,
   normalizePeerRelaySnapshot,
@@ -355,14 +356,16 @@ export function PeerThreadViewerDrawer({
       }}
     >
       <aside className="flex h-full w-full max-w-lg flex-col border-l border-[var(--border)] bg-[var(--bg)] shadow-xl">
-        <header className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-3">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-surface-border)] px-5 py-4">
+          <span className="grid size-10 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+            <DeviceGlyph kind={knownEntry?.target.kind ?? 'Direct'} />
+          </span>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-              <Server size={12} aria-hidden="true" />
               <span className="truncate">{envLabel}</span>
               <span>·</span>
               <span className="inline-flex items-center gap-1">
-                <Radio size={11} aria-hidden="true" />
+                <i aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${streamPhase === 'live' ? 'bg-[var(--success)]' : 'bg-[var(--text-faint)]'}`} />
                 {streamPhase === 'live'
                   ? zh
                     ? '只读实时流'

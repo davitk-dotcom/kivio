@@ -1,6 +1,21 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+// The host encodes even a void RPC result as JSON null. An HTTP 200 from a
+// proxy or captive portal cannot establish that the requested action ran.
+export async function readRpcResult(response: Response): Promise<unknown> {
+  const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+  if (type === 'application/octet-stream') return response.arrayBuffer()
+  if (type === 'application/json') {
+    try {
+      return await response.json()
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+    }
+  }
+  throw new TypeError('设备返回的操作结果无法识别。')
+}
+
 export function safeIsTauriRuntime(): boolean {
   if (typeof window === 'undefined') return false
   if (
@@ -47,6 +62,7 @@ export interface ExecutionEnvironmentCapabilities {
   previewTunnelSetting?: boolean
   peerLinks?: boolean
   mcpModeLimitHeader?: boolean
+  commandStatusLookup?: boolean
   linkFence?: boolean
   linkThreadStream?: boolean
   linkClientPairing?: boolean
@@ -88,7 +104,6 @@ export interface PrimaryLocalBootstrapInfo {
   label: string
   httpBaseUrl: string
   wsBaseUrl: string
-  bearerToken?: string | null
   reusedDaemon: boolean
   descriptor?: ExecutionEnvironmentDescriptor | null
 }
@@ -753,11 +768,16 @@ export const kivioLinkCloudApi = {
       signal,
     })
     const raw = await parseKivioLinkResponse(res)
-    if (Array.isArray(raw)) return raw as KivioLinkCloudEnvironment[]
-    if (isRecord(raw) && Array.isArray(raw.environments)) {
-      return raw.environments as KivioLinkCloudEnvironment[]
+    // Absence is authoritative only in a complete, valid list. A malformed
+    // response must never turn a temporary discovery error into an unlink.
+    const rows = Array.isArray(raw) ? raw : isRecord(raw) ? raw.environments : null
+    if (!Array.isArray(rows) ||
+      (isRecord(raw) && (raw.hasMore || raw.nextCursor || raw.partial || raw.ok === false)) ||
+      rows.some(row => !isRecord(row) || typeof row.environmentId !== 'string' || !row.environmentId.trim()) ||
+      new Set(rows.map(row => row.environmentId)).size !== rows.length) {
+      throw new Error('Incomplete Kivio Link device list')
     }
-    return []
+    return rows as KivioLinkCloudEnvironment[]
   },
 
   async unlinkEnvironment(
@@ -929,10 +949,20 @@ export const kivioLinkCloudApi = {
 
 const LOCAL_FALLBACK_PREFIX = 'kivio:client-store:'
 
+export function browserClientStoreKey(name: DesktopClientStoreKey): string {
+  return LOCAL_FALLBACK_PREFIX + name
+}
+
+export class ClientStorageError extends Error {
+  constructor() {
+    super('Browser storage for Kivio is unavailable')
+  }
+}
+
 /**
  * Desktop Private Client Store (`app_data_dir()/kivio_link/client_<key>.json`, 0700/0600 atomic JSON).
- * On standalone Web/PWA (or if the host IPC is unavailable in preview), falls back to browser storage
- * while keeping WebCrypto private keys non-extractable in IndexedDB.
+ * Only standalone Web/PWA uses browser storage. Desktop IPC failures must propagate
+ * so a transient failure cannot load a stale catalog or create a second identity.
  */
 export type DesktopClientStoreKey =
   | 'catalog'
@@ -943,18 +973,14 @@ export type DesktopClientStoreKey =
 
 export async function clientPrivateStoreRead(key: DesktopClientStoreKey): Promise<string | null> {
   if (safeIsTauriRuntime()) {
-    try {
-      return await invoke<string | null>('kivio_client_store_read', { key })
-    } catch {
-      // Fallback during early boot or browser preview
-    }
+    return invoke<string | null>('kivio_client_store_read', { key })
   }
   try {
-    return typeof localStorage !== 'undefined'
-      ? localStorage.getItem(`${LOCAL_FALLBACK_PREFIX}${key}`)
-      : null
+    if (typeof localStorage === 'undefined' && typeof window === 'undefined') return null
+    return localStorage.getItem(browserClientStoreKey(key))
   } catch {
-    return null
+    if (key === 'load_balancing') return null
+    throw new ClientStorageError()
   }
 }
 
@@ -963,29 +989,43 @@ export async function clientPrivateStoreWrite(
   value: string | null,
 ): Promise<void> {
   if (safeIsTauriRuntime()) {
-    try {
-      await invoke<void>('kivio_client_store_write', { key, value })
-      return
-    } catch {
-      // Fallback in browser preview
-    }
+    return invoke<void>('kivio_client_store_write', { key, value })
   }
   try {
-    if (typeof localStorage === 'undefined') return
-    if (value === null) localStorage.removeItem(`${LOCAL_FALLBACK_PREFIX}${key}`)
-    else localStorage.setItem(`${LOCAL_FALLBACK_PREFIX}${key}`, value)
+    if (typeof localStorage === 'undefined' && typeof window === 'undefined') return
+    if (value === null) localStorage.removeItem(browserClientStoreKey(key))
+    else localStorage.setItem(browserClientStoreKey(key), value)
   } catch {
-    // Ignore storage quota errors in restricted webviews
+    if (key !== 'load_balancing') throw new ClientStorageError()
   }
 }
 
-export async function getPrimaryLocalBootstrap(): Promise<PrimaryLocalBootstrapInfo | null> {
-  if (!safeIsTauriRuntime()) return null
-  try {
-    return await invoke<PrimaryLocalBootstrapInfo>('kivio_primary_local_info')
-  } catch {
-    return null
+export class LocalHostVersionError extends Error {
+  constructor() {
+    super('本机服务版本不兼容，请更新并重启 Kivio 和本机服务。 / Update and restart Kivio and the local service.')
   }
+}
+
+export async function getPrimaryLocalBootstrap(): Promise<PrimaryLocalBootstrapInfo> {
+  if (!safeIsTauriRuntime()) throw new Error('Local host discovery requires the desktop app.')
+  const info = await invoke<PrimaryLocalBootstrapInfo>('kivio_primary_local_info')
+  // A failed lookup must never silently promote a daemon client to an embedded host.
+  if (
+    !info || typeof info.environmentId !== 'string' || !info.environmentId.trim() ||
+    typeof info.reusedDaemon !== 'boolean' || 'bearerToken' in info
+  ) {
+    throw new LocalHostVersionError()
+  }
+  return info
+}
+
+/** Single-use, method- and path-bound proof. Never store this response in a snapshot or vault. */
+export async function primaryLocalProof(method: string, url: string): Promise<string> {
+  if (!safeIsTauriRuntime()) throw new Error('Local daemon access requires the desktop app.')
+  const endpoint = new URL(url)
+  endpoint.search = ''
+  endpoint.hash = ''
+  return invoke<string>('kivio_primary_local_proof', { method, url: endpoint.toString() })
 }
 
 function isHostSnapshotPayload(value: unknown): value is Record<string, unknown> {

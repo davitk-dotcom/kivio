@@ -117,7 +117,18 @@ export class ThreadOutboxStore {
   }): ThreadOutboxEntry {
     const commandId = input.commandId ?? generateCommandId()
     const existing = this.entries.find((e) => e.commandId === commandId)
-    if (existing) return existing
+    if (existing) {
+      if (
+        existing.environmentId !== input.environmentId ||
+        existing.threadId !== input.threadId ||
+        existing.cmd !== input.cmd ||
+        existing.isCreation !== input.isCreation ||
+        JSON.stringify(existing.args) !== JSON.stringify(input.args)
+      ) {
+        throw new Error('同一命令编号不能用于不同的设备、目标或内容。')
+      }
+      return existing
+    }
 
     const entry: ThreadOutboxEntry = {
       commandId,
@@ -125,7 +136,7 @@ export class ThreadOutboxStore {
       threadId: input.threadId,
       isCreation: input.isCreation,
       cmd: input.cmd,
-      args: input.args,
+      args: structuredClone(input.args),
       createdAt: Date.now(),
       attempts: 0,
       status: 'queued',
@@ -152,7 +163,7 @@ export class ThreadOutboxStore {
    * - If `snapshot.snapshotSequence >= entry.resultSequence` and not invalidated, removes the receipt.
    * - If `shellCommandHistoryInvalidated` detects a snapshot rewind before the receipt landed in
    *   the authoritative snapshot, re-queues the entry (`status: 'queued'`) with the same `commandId`
-   *   so the server's `CommandReceiptStore` replays or executes idempotently!
+   *   for a read-only status check. Rewinding a view cannot authorize a second write.
    */
   reconcileWithShell(input: {
     readonly environmentId: EnvironmentId
@@ -208,12 +219,16 @@ export class ThreadOutboxStore {
     readonly shellStatus: EnvironmentShellStatus
     readonly commandHistory?: ShellCommandHistory
     readonly directThreadReadStatus?: (threadId: string) => 'pending' | 'found' | 'settled-missing' | undefined
-  }): Promise<void> {
-    this.reconcileWithShell(input)
+  }, lookupId?: string): Promise<void> {
+    if (input.session && input.session.prepared.environmentId !== input.environmentId) return
+    if (!lookupId) this.reconcileWithShell(input)
     const connected = input.session !== null
 
     for (const entry of [...this.entries]) {
+      if (lookupId && (entry.commandId !== lookupId || !entry.attempts)) continue
       if (entry.environmentId !== input.environmentId || entry.status !== 'queued') continue
+      // Another flush or cancellation can overtake this loop while it awaits an earlier entry.
+      if (!this.entries.includes(entry) || this.retryTimers.has(entry.commandId)) continue
 
       const inSnapshot =
         input.snapshot?.threads.some((t) => t.id === entry.threadId) === true ||
@@ -250,14 +265,22 @@ export class ThreadOutboxStore {
 
       const activeSession = input.session
       const attemptNum = entry.attempts + 1
-      this.updateEntry(entry.commandId, { status: 'sending', attempts: attemptNum })
+      const sending: ThreadOutboxEntry = { ...entry, status: 'sending', attempts: attemptNum }
+      this.entries = this.entries.map((current) => current === entry ? sending : current)
+      this.notify()
+      if (!this.entries.includes(sending)) continue
 
       try {
+        const lookup = entry.attempts > 0
+        if (lookup && activeSession.prepared?.descriptor?.capabilities.commandStatusLookup !== true) {
+          throw new Error('提交结果待确认，请在原设备核对后再操作。')
+        }
         const res = await activeSession.invokeRpc<Record<string, unknown> | null>(
-          entry.cmd,
-          entry.args,
-          { commandId: entry.commandId },
+          lookup ? 'kivio_command_status' : entry.cmd,
+          lookup ? { cmd: entry.cmd, args: entry.args, commandId: entry.commandId } : entry.args,
+          lookup ? undefined : { commandId: entry.commandId },
         )
+        if (!this.entries.includes(sending)) continue
         const resultSequence =
           res && typeof res === 'object' && typeof res.resultSequence === 'number'
             ? res.resultSequence
@@ -278,21 +301,25 @@ export class ThreadOutboxStore {
           this.remove(entry.commandId)
         }
       } catch (err) {
-        if (shouldRetryThreadOutboxDelivery(err)) {
+        if (!this.entries.includes(sending)) continue
+        if (
+          attemptNum < 4 &&
+          activeSession.prepared?.descriptor?.capabilities.commandStatusLookup === true &&
+          shouldRetryThreadOutboxDelivery(err)
+        ) {
           const delay = threadOutboxRetryDelayMs(attemptNum)
-          this.updateEntry(entry.commandId, {
-            status: 'queued',
-            lastError: err instanceof Error ? err.message : String(err),
-          })
-          const existingTimer = this.retryTimers.get(entry.commandId)
-          if (existingTimer !== undefined) clearTimeout(existingTimer)
           this.retryTimers.set(
             entry.commandId,
             setTimeout(() => {
               this.retryTimers.delete(entry.commandId)
-              void this.flushEnvironment(input)
+              // Do not send a newer command through this old session or snapshot.
+              void this.flushEnvironment(input, entry.commandId)
             }, delay),
           )
+          this.updateEntry(entry.commandId, {
+            status: 'queued',
+            lastError: err instanceof Error ? err.message : String(err),
+          })
         } else {
           this.updateEntry(entry.commandId, {
             status: 'failed',
@@ -313,6 +340,7 @@ export class ThreadOutboxStore {
   dispose(): void {
     for (const timer of this.retryTimers.values()) clearTimeout(timer)
     this.retryTimers.clear()
+    this.entries = []
     this.listeners.clear()
   }
 }

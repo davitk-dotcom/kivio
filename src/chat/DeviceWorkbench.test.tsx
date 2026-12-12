@@ -1,0 +1,216 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  buildCrossMachineProjectGroups, getSharedEnvironmentRegistry, invokeOnEnvironment, normalizeShellSnapshot,
+  type EnvironmentRegistry, type ShellSnapshot,
+} from '../environment-runtime/public/index'
+import { DeviceWorkbench } from './DeviceWorkbench'
+
+vi.mock('../environment-runtime/public/index', async importOriginal => ({
+  ...await importOriginal<typeof import('../environment-runtime/public/index')>(),
+  getSharedEnvironmentRegistry: vi.fn(),
+  invokeOnEnvironment: vi.fn(),
+}))
+
+const request = { conversationId: 'topic', runId: 'run', interactionId: 'tool', kind: 'approval' }
+
+function catalog(sameNames = false) {
+  let notify = () => {}
+  let update = () => {}
+  let remote: ShellSnapshot = normalizeShellSnapshot({
+    projects: [{ id: 'repo', name: 'Mac project', root_path: '/private/work/web' }],
+    bots: [{ id: 'bot', name: 'Editor', homeConversationId: 'topic', needsYouCount: 1, avatar: '🌿' },
+      ...(sameNames ? [{ id: 'bot2', name: 'Editor', homeConversationId: 'other' }] : [])],
+    threads: [{ id: 'topic', title: 'Shared' }],
+  })
+  const controller = {
+    subscribe: (listener: () => void) => { update = listener; return () => { update = () => {} } },
+    getState: () => ({ snapshot: remote, status: connected ? 'live' : 'cached' }),
+    getSnapshotTime: () => 1712345678000,
+  }
+  let connected = true
+  let paired = true
+  let blocked = false
+  const mac = { target: { label: 'Mac', environmentId: 'mac' }, enabled: true }
+  const primary = { target: { label: sameNames ? 'Mac' : 'PC', environmentId: 'pc' }, enabled: true }
+  const session = {}
+  const registry = {
+    subscribe: (listener: () => void) => { notify = listener; return () => { notify = () => {} } },
+    getSnapshot: () => ({ entries: paired ? [primary, mac] : [primary], states: { mac: { phase: blocked ? 'blocked' : 'connected' } } }),
+    getShellController: (id: string) => id === 'mac' && paired ? controller : undefined,
+    getSupervisor: (id: string) => id === 'mac' ? { getSession: () => connected ? session : null } : undefined,
+    isEmbeddedPrimaryLocal: (id: string) => id === 'pc',
+  }
+  vi.mocked(getSharedEnvironmentRegistry).mockReturnValue(registry as unknown as EnvironmentRegistry)
+  return {
+    offline() { connected = false; notify() },
+    remove() { paired = false; notify() },
+    block() { blocked = true; notify() },
+    rename() {
+      remote = { ...remote, threads: [{ ...remote.threads[0]!, title: 'Renamed' }] }
+      update()
+    },
+  }
+}
+
+let pending: typeof request[]
+async function read(id: string, cmd: string) {
+  switch (cmd) {
+    case 'device_project_identities':
+      return { repo: { canonicalKey: 'same', rootPath: id === 'pc' ? 'C:\\repo' : '/private/work' } }
+    case 'device_pending_interactions':
+      return id === 'mac' ? pending : []
+    case 'scheduled_tasks_snapshot':
+      return { tasks: [{ id: 'job', enabled: true, name: 'Daily' }], liveRuns: [{ taskId: 'job', status: 'running' }] }
+    case 'chat_get_conversations': return { conversations: [{ id: 'topic', title: 'Shared' }] }
+    case 'chat_get_projects': return { projects: [{ id: 'repo', name: 'PC project', root_path: 'C:\\repo\\web' }] }
+    case 'bots_get_snapshot': return { bots: [{ id: 'bot', name: 'Editor', homeConversationId: 'topic' }] }
+    default: throw new Error('Unexpected command')
+  }
+}
+
+function open() {
+  const onNavigate = vi.fn()
+  render(<DeviceWorkbench lang="en" onNavigate={onNavigate} onClose={vi.fn()} />)
+  return onNavigate
+}
+
+const button = (name: RegExp) => screen.getByRole('button', { name })
+
+describe('Device workbench', () => {
+  beforeEach(() => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.open = true }
+    pending = [request, request]
+    vi.mocked(invokeOnEnvironment).mockImplementation(read as typeof invokeOnEnvironment)
+  })
+  afterEach(() => { cleanup(); vi.resetAllMocks() })
+
+  it('routes colliding IDs to their own host, groups repositories and subscribes to background changes', async () => {
+    const host = catalog()
+    const openTarget = open()
+    await waitFor(() => expect(screen.getAllByText('Repo · 2 devices')).toHaveLength(2))
+    fireEvent.click(button(/Editor PC/))
+    fireEvent.click(button(/Editor Mac/))
+    fireEvent.click(button(/^Mac project/))
+    expect(openTarget.mock.calls.map(([target]) => target)).toEqual([
+      { kind: 'bot', environmentId: 'pc', id: 'bot', homeConversationId: 'topic' },
+      { kind: 'bot', environmentId: 'mac', id: 'bot', homeConversationId: 'topic' },
+      { kind: 'project', environmentId: 'mac', id: 'repo' },
+    ])
+    act(host.rename)
+    fireEvent.click(button(/Renamed Mac/))
+    expect(openTarget).toHaveBeenLastCalledWith({ kind: 'conversation', environmentId: 'mac', id: 'topic' })
+    fireEvent.click(button(/^Tasks$/))
+    fireEvent.click(button(/Daily Running PC/))
+    expect(openTarget).toHaveBeenLastCalledWith({ kind: 'schedule', environmentId: 'pc', id: 'job' })
+    expect(vi.mocked(invokeOnEnvironment).mock.calls.filter(([, cmd]) => cmd === 'device_project_identities')).toHaveLength(2)
+  })
+
+  it('filters by device and search together without switching the working device', async () => {
+    catalog()
+    const onNavigate = open()
+    await screen.findByText('PC project')
+    expect(screen.getByText('🌿')).toBeTruthy()
+    fireEvent.click(button(/^Mac Online/))
+    expect(screen.queryByText('PC project')).toBeNull()
+    const input = screen.getByLabelText('Search devices and items')
+    fireEvent.change(input, { target: { value: 'PC project' } })
+    expect(screen.getByText('No matching items')).toBeTruthy()
+    fireEvent.click(button(/^All devices$/))
+    expect(screen.getByText('PC project')).toBeTruthy()
+    expect(screen.queryByText('Mac project')).toBeNull()
+    fireEvent.change(input, { target: { value: '' } })
+    expect(screen.getByText('Mac project')).toBeTruthy()
+    expect(onNavigate).not.toHaveBeenCalled()
+  })
+
+  it('shows timing without disclosing file watcher paths or task instructions', async () => {
+    catalog()
+    vi.mocked(invokeOnEnvironment).mockImplementation(((id: string, cmd: string) =>
+      cmd === 'scheduled_tasks_snapshot' && id === 'mac'
+        ? Promise.resolve({ tasks: [
+          { id: '1', name: 'Report', enabled: true, schedule: { kind: 'daily', hour: 9, minute: 5 }, prompt: 'private instructions' },
+          { id: '2', name: 'Watch', enabled: false, schedule: { kind: 'fileWatch', path: '/private/input' } },
+        ], liveRuns: [] })
+        : read(id, cmd)) as typeof invokeOnEnvironment)
+    open()
+    fireEvent.click(button(/^Tasks$/))
+    await screen.findByText(/09:05/)
+    expect(screen.queryByText(/private/)).toBeNull()
+    expect(button(/Watch .*Paused Mac/)).toBeTruthy()
+  })
+
+  it('deduplicates pending items and returns to the original conversation, without answering stale approvals', async () => {
+    catalog()
+    const onNavigate = open()
+    fireEvent.click(await screen.findByRole('button', { name: /Inbox · 2/ }))
+    fireEvent.click(button(/Shared Tool approval Mac/))
+    expect(onNavigate).toHaveBeenCalledWith({ kind: 'conversation', environmentId: 'mac', id: 'topic' })
+    expect(screen.getAllByText('Tool approval')).toHaveLength(1)
+    pending = []
+    fireEvent.click(button(/Refresh/))
+    await waitFor(() => expect(screen.queryByText('Tool approval')).toBeNull())
+    expect(screen.getByText('Needs you · 1')).toBeTruthy()
+  })
+
+  it('keeps the native unread flag scoped to its device', async () => {
+    catalog()
+    vi.mocked(invokeOnEnvironment).mockImplementation(((id: string, cmd: string) =>
+      cmd === 'chat_get_conversations'
+        ? Promise.resolve({ conversations: [{ id: 'topic', title: 'Shared', triage: { unread: true } }] })
+        : read(id, cmd)) as typeof invokeOnEnvironment)
+    const onNavigate = open()
+    fireEvent.click(await screen.findByRole('button', { name: /Inbox · 3/ }))
+    fireEvent.click(button(/Shared Unread PC/))
+    expect(onNavigate).toHaveBeenCalledWith({ kind: 'conversation', environmentId: 'pc', id: 'topic' })
+    expect(screen.queryByRole('button', { name: /Shared Unread Mac/ })).toBeNull()
+  })
+
+  it('distinguishes both host and Bot names even when the labels coincide', async () => {
+    catalog(true)
+    const onNavigate = open()
+    await screen.findByText('PC project')
+    fireEvent.click(button(/bot2 · Editor mac · Mac/))
+    expect(onNavigate).toHaveBeenCalledWith({ kind: 'bot', environmentId: 'mac', id: 'bot2', homeConversationId: 'other' })
+    fireEvent.click(button(/Editor pc · Mac/))
+    expect(onNavigate).toHaveBeenLastCalledWith({ kind: 'bot', environmentId: 'pc', id: 'bot', homeConversationId: 'topic' })
+  })
+
+  it('disables stale data offline and drops blocked summaries without losing the primary', async () => {
+    const host = catalog()
+    const onNavigate = open()
+    await screen.findByText('PC project')
+    act(host.offline)
+    fireEvent.click(button(/Editor Mac/))
+    expect(onNavigate).not.toHaveBeenCalled()
+    expect(screen.getByText(/Mac · Snapshot/)).toBeTruthy()
+    act(host.block)
+    expect(screen.queryByText('Mac project')).toBeNull()
+    expect(button(/Editor PC/)).toBeTruthy()
+  })
+
+  it('cannot restore a removed environment when a pending read finishes late', async () => {
+    const host = catalog()
+    let resolve!: (items: unknown[]) => void
+    const delayed = new Promise<unknown[]>(done => { resolve = done })
+    vi.mocked(invokeOnEnvironment).mockImplementation(((id: string, cmd: string) =>
+      id === 'mac' && cmd === 'device_pending_interactions' ? delayed : read(id, cmd)) as typeof invokeOnEnvironment)
+    open()
+    await screen.findByText('PC project')
+    act(host.remove)
+    await act(async () => { resolve([request]); await delayed })
+    expect(screen.queryByText('Mac project')).toBeNull()
+    fireEvent.click(button(/Inbox/))
+    expect(screen.queryByText('Tool approval')).toBeNull()
+  })
+
+  it('keeps unrelated projects apart when paths are missing or outside the repository', () => {
+    const entry = { environmentId: 'pc', workspaceRoot: '', title: 'Website' }
+    const repo = { canonicalKey: 'identity', rootPath: '/repo' }
+    expect(buildCrossMachineProjectGroups([
+      { ...entry, id: 'a' }, { ...entry, id: 'b' },
+      { ...entry, id: 'c', workspaceRoot: '/repo', repositoryIdentity: repo },
+      { ...entry, id: 'd', workspaceRoot: '/other', repositoryIdentity: repo },
+    ])).toHaveLength(4)
+  })
+})

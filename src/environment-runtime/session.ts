@@ -1,4 +1,4 @@
-import type { ReportedDirectEndpoint } from '../api/environmentContracts'
+import { readRpcResult, type ReportedDirectEndpoint } from '../api/environmentContracts'
 import type { EnvironmentAuthorizationService } from './authorization'
 import { recordServerClock } from './clock'
 import { joinBaseUrlPath } from './hostClassification'
@@ -14,6 +14,7 @@ export const DEFAULT_SOCKET_ACK_WINDOW = 16
 export const DEFAULT_PING_INTERVAL_MS = 5_000
 export const DEFAULT_PING_TIMEOUT_MS = 15_000
 export const CLIENT_PING_FRAME = '{"_tag":"Ping"}'
+const UNCONFIRMED_COMMAND = '提交结果待确认，请在原设备核对后再操作。'
 
 export interface WebSocketLike {
   readonly readyState: number
@@ -181,9 +182,9 @@ export class SlidingWindowAckTracker {
   }
 
   /** Returns the ACK count to flush immediately, or `0` if still accumulating within window. */
-  recordInboundChunk(streamId: string): number {
+  recordInboundChunk(streamId: string, count = 1): number {
     if (this.windowSize <= 1) return 1
-    const next = (this.unackedByStream.get(streamId) ?? 0) + 1
+    const next = (this.unackedByStream.get(streamId) ?? 0) + count
     if (next >= this.windowSize) {
       this.unackedByStream.set(streamId, 0)
       return next
@@ -251,6 +252,8 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
   let opened = false
   let pingTimedOut = false
   let probeCounter = 0
+  let lastAppliedSequence: number | undefined
+  let openingSubscription: string | undefined
 
   const frameListeners = new Set<(frame: Record<string, unknown>) => void>()
   const endpointListeners = new Set<(endpoints: ReadonlyArray<ReportedDirectEndpoint>) => void>()
@@ -298,18 +301,23 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     }
   }
 
-  const finishWithFailure = (error: ConnectionAttemptError) => {
+  const finishWithFailure = (error: ConnectionAttemptError, byClient = false) => {
     if (closed) return
     closed = true
     pingController.stop()
+    openingSubscription = undefined
     ackTracker.clearAll()
     partBuffers.clear()
     for (const pending of pendingProbes.values()) {
       pending.reject(error)
     }
     pendingProbes.clear()
+    awaitingReply = false
+    frameListeners.clear()
+    endpointListeners.clear()
     try {
-      socket.close()
+      if (byClient) socket.close(1000, 'client_close')
+      else socket.close()
     } catch {
       // Ignore half-open socket close error
     }
@@ -339,6 +347,10 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     if (closed) return
     opened = true
     pingController.start()
+    if (openingSubscription) {
+      sendRaw(openingSubscription)
+      openingSubscription = undefined
+    }
   }
 
   const handleDecodedFrame = (frame: Record<string, unknown>) => {
@@ -374,20 +386,9 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
           })
         }
         matched.resolve()
-      } else {
-        // Resolve all waiting probes on any Pong/ServerProbeAck
-        for (const [id, pending] of Array.from(pendingProbes.entries())) {
-          pendingProbes.delete(id)
-          if (serverTimeMs !== undefined) {
-            recordServerClock(prepared.environmentId, {
-              serverTimeMs,
-              requestedAtMs: pending.requestedAtMs,
-              receivedAtMs,
-            })
-          }
-          pending.resolve()
-        }
       }
+      // Heartbeat pongs and late acknowledgements cannot confirm a new probe.
+      awaitingReply = pendingProbes.size > 0
       return
     }
 
@@ -459,56 +460,14 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       }
     }
 
-    // 5. Sliding-window stream ACK (`shell_ack` + `ack`)
-    if (
-      frame.type === 'shell_stream' ||
-      frame.type === 'shell_snapshot' ||
-      frame.type === 'shell_events' ||
-      frame.type === 'shell_changes' ||
-      frame.type === 'shell_event' ||
-      frame.type === 'shell_ancestor_backfill' ||
-      frame._tag === 'Chunk'
-    ) {
-      const streamKey =
-        typeof frame.streamId === 'string'
-          ? frame.streamId
-          : typeof frame.requestId === 'string' || typeof frame.requestId === 'number'
-            ? String(frame.requestId)
-            : 'shell'
-      const flushCount = ackTracker.recordInboundChunk(streamKey)
-      if (flushCount > 0) {
-        const eventObj = isRecord(frame.event) ? frame.event : null
-        const snapObj = isRecord(frame.snapshot) ? frame.snapshot : null
-        const itemObj = isRecord(frame.item) ? frame.item : null
-        const seq =
-          typeof frame.sequence === 'number'
-            ? frame.sequence
-            : typeof frame.throughSequence === 'number'
-              ? frame.throughSequence
-              : typeof eventObj?.sequence === 'number'
-                ? eventObj.sequence
-                : typeof snapObj?.snapshotSequence === 'number'
-                  ? snapObj.snapshotSequence
-                  : typeof snapObj?.sequence === 'number'
-                    ? snapObj.sequence
-                    : typeof itemObj?.sequence === 'number'
-                      ? itemObj.sequence
-                      : undefined
-        if (streamKey === 'shell' && seq !== undefined) {
-          sendRaw(
-            JSON.stringify({
-              type: 'shell_ack',
-              _tag: 'ShellAck',
-              sequence: seq,
-              streamId: streamKey,
-              count: flushCount,
-            }),
-          )
-        } else {
-          sendRaw(
-            JSON.stringify({ type: 'ack', _tag: 'Ack', streamId: streamKey, count: flushCount }),
-          )
-        }
+    // Generic streams count received chunks. Shell progress is confirmed only
+    // by the controller after identity, sequence and snapshot checks.
+    if (frame._tag === 'Chunk') {
+      const id = frame.streamId ?? frame.requestId
+      if (typeof id === 'string' || typeof id === 'number') {
+        const streamId = String(id)
+        const count = ackTracker.recordInboundChunk('chunk:' + streamId)
+        if (count) sendRaw(JSON.stringify({ type: 'ack', _tag: 'Ack', streamId, count }))
       }
     }
 
@@ -520,7 +479,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
   socket.onmessage = (event) => {
     if (closed || typeof event.data !== 'string') return
     inboundFrames += 1
-    awaitingReply = false
+    awaitingReply = pendingProbes.size > 0
     pingController.recordInbound()
 
     let parsed: unknown
@@ -588,8 +547,20 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     const url = path.startsWith('http://') || path.startsWith('https://')
       ? path
       : joinBaseUrlPath(prepared.httpBaseUrl, path)
+    const base = new URL(prepared.httpBaseUrl)
+    const endpoint = new URL(url)
+    const prefix = base.pathname.replace(/\/+$/, '')
+    if (endpoint.origin !== base.origin || (prefix && endpoint.pathname !== prefix && !endpoint.pathname.startsWith(prefix + '/'))) {
+      throw new Error('请求地址与设备连接不匹配。')
+    }
     const method = (init.method ?? 'GET').toUpperCase()
-    const authHeaders = await auth.buildAuthorizedHttpHeaders(url, method, currentHttpAuth)
+    const authorization = currentHttpAuth
+    const checkRequest = () => {
+      if (closed || init.signal?.aborted) throw new DOMException('连接已关闭或请求已取消。', 'AbortError')
+    }
+    checkRequest()
+    const authHeaders = await auth.buildAuthorizedHttpHeaders(url, method, authorization)
+    checkRequest()
     const headers = new Headers(init.headers)
     for (const [k, v] of Object.entries(authHeaders)) {
       headers.set(k, v)
@@ -598,8 +569,61 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       ...init,
       method,
       headers,
-      ...(currentHttpAuth.kind === 'SameOriginCookie' ? { credentials: 'same-origin' } : {}),
+      redirect: 'error',
+      ...(authorization.kind === 'SameOriginCookie' ? { credentials: 'same-origin' } : {}),
     })
+  }
+
+  async function requestRpc<T>(
+    payload: string,
+    signal?: AbortSignal,
+    commandId?: string,
+    checkingReceipt = false,
+  ): Promise<T> {
+    const requestAuth = currentHttpAuth
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (commandId) headers['X-Kivio-Command-Id'] = commandId
+    let res: Response | undefined
+    try {
+      res = await fetchAuthorized('/api/v1/rpc', { method: 'POST', headers, body: payload, signal })
+      if (res.ok) return (await readRpcResult(res)) as T
+    } catch (error) {
+      if (checkingReceipt && !signal?.aborted) throw new Error(UNCONFIRMED_COMMAND)
+      if (!commandId || signal?.aborted || (error instanceof DOMException && error.name === 'AbortError' && !res)) throw error
+      // A dropped body is just as ambiguous as a dropped response header.
+      res = undefined
+    }
+    if (commandId && (!res || res.status >= 500 || res.status === 408)) {
+      if (prepared.descriptor?.capabilities.commandStatusLookup !== true || closed) {
+        throw new Error(UNCONFIRMED_COMMAND)
+      }
+      // The lookup envelope can never execute the original operation, including
+      // when this route now reaches a server with an older protocol.
+      const lookup = JSON.stringify({ cmd: 'kivio_command_status', args: JSON.parse(payload) })
+      return requestRpc<T>(lookup, signal, undefined, true)
+    }
+    if (!res) throw new Error('无法连接到目标设备')
+    const errData: unknown = await res.json().catch(() => null)
+    const detail = isRecord(errData) && 'error' in errData ? errData.error : `RPC HTTP ${res.status}`
+    // An earlier token may have expired during in-place renewal. Its delayed
+    // 401 must not tear down the socket using the replacement credential.
+    if (res.status === 401 && requestAuth === currentHttpAuth) {
+      finishWithFailure(
+        new ConnectionBlockedError({
+          reason: 'authentication',
+          detail: typeof detail === 'string' ? detail : 'Unauthorized',
+          httpStatus: 401,
+          hop: 'server',
+          via,
+        }),
+      )
+    }
+    // Only the host's explicit rejection or reconciliation response can
+    // resolve this ambiguity. A failed status request says nothing about the write.
+    if (checkingReceipt && !((res.status === 400 || res.status === 409) && isRecord(errData) && 'error' in errData)) {
+      throw new Error(UNCONFIRMED_COMMAND)
+    }
+    throw detail instanceof Error ? detail : new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
   }
 
   return {
@@ -612,6 +636,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       currentHttpAuth = nextAuth
     },
     probe(signal?: AbortSignal): Promise<void> {
+      if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
       if (closed) {
         return Promise.reject(
           new ConnectionTransientError({
@@ -627,6 +652,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       return new Promise<void>((resolve, reject) => {
         const onAbort = () => {
           pendingProbes.delete(id)
+          awaitingReply = pendingProbes.size > 0
           reject(new DOMException('Aborted', 'AbortError'))
         }
         signal?.addEventListener('abort', onAbort, { once: true })
@@ -648,6 +674,24 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       })
     },
     sendFrame(frame) {
+      if (frame.type === 'subscribe_shell' || frame.type === 'unsubscribe_shell') {
+        ackTracker.clearStream('shell')
+        lastAppliedSequence = undefined
+        // Opening sessions pipeline their subscription before the socket is open.
+        // Keep only the last requested subscription, never queue arbitrary writes.
+        if (!closed && socket.readyState === 0) {
+          openingSubscription = frame.type === 'subscribe_shell' ? JSON.stringify(frame) : undefined
+          return
+        }
+      }
+      if (frame.type === 'shell_ack' && typeof frame.sequence === 'number') {
+        // The host window counts sequences, including batched replay.
+        const advanced = lastAppliedSequence === undefined ? 1 : Math.max(1, frame.sequence - lastAppliedSequence)
+        lastAppliedSequence = frame.sequence
+        const count = ackTracker.recordInboundChunk('shell', advanced)
+        if (count) sendRaw(JSON.stringify({ ...frame, streamId: 'shell', count }))
+        return
+      }
       awaitingReply = true
       sendRaw(JSON.stringify(frame))
     },
@@ -668,62 +712,17 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       args: Record<string, unknown> = {},
       rpcOptions?: { readonly commandId?: string; readonly signal?: AbortSignal },
     ): Promise<T> {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-      if (rpcOptions?.commandId) {
-        headers['X-Kivio-Command-Id'] = rpcOptions.commandId
-      }
-      const res = await fetchAuthorized('/api/v1/rpc', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          cmd,
-          args,
-          ...(rpcOptions?.commandId ? { commandId: rpcOptions.commandId } : {}),
-        }),
-        signal: rpcOptions?.signal,
-      })
-      if (res.ok) {
-        const contentType = res.headers.get('content-type') ?? ''
-        if (contentType.includes('application/octet-stream')) {
-          return (await res.arrayBuffer()) as unknown as T
-        }
-        if (contentType.includes('application/json')) {
-          return (await res.json()) as T
-        }
-        return null as unknown as T
-      }
-      const errData: unknown = await res.json().catch(() => null)
-      const detail =
-        isRecord(errData) && 'error' in errData ? errData.error : `RPC ${cmd} HTTP ${res.status}`
-      if (res.status === 401) {
-        finishWithFailure(
-          new ConnectionBlockedError({
-            reason: 'authentication',
-            detail: typeof detail === 'string' ? detail : 'Unauthorized',
-            httpStatus: 401,
-            hop: 'server',
-            via,
-          }),
-        )
-      }
-      throw detail instanceof Error ? detail : new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
+      const commandId = rpcOptions?.commandId
+      return requestRpc<T>(JSON.stringify({ cmd, args, commandId }), rpcOptions?.signal, commandId)
     },
     fetchAuthorized,
     close() {
-      if (closed) return
-      closed = true
-      pingController.stop()
-      ackTracker.clearAll()
-      partBuffers.clear()
-      for (const pending of pendingProbes.values()) {
-        pending.reject(new Error('Session closed'))
-      }
-      pendingProbes.clear()
-      try {
-        socket.close(1000, 'client_close')
-      } catch {
-        // Ignore close error
-      }
+      finishWithFailure(new ConnectionTransientError({
+        reason: 'transport',
+        detail: 'Session closed by client.',
+        hop: 'server',
+        via,
+      }), true)
     },
   }
 }

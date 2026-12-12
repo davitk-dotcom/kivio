@@ -279,23 +279,24 @@ export function loadOrCreateDpopProofKey(): Promise<DpopProofKey> {
   cachedKeyPromise = (async () => {
     if (safeIsTauriRuntime()) {
       const raw = await clientPrivateStoreRead('dpop_key')
-      if (raw) {
+      if (raw !== null) {
+        // Only an absent record permits creation. A malformed record or a
+        // temporary import failure must not invalidate existing pairings.
         try {
-          const parsed = JSON.parse(raw) as StoredDesktopDpopJwkRecord
-          if (parsed && isValidPublicJwk(parsed.publicJwk) && parsed.privateJwk) {
-            const imported = await crypto.subtle.importKey(
-              'jwk',
-              parsed.privateJwk,
-              { name: 'ECDSA', namedCurve: 'P-256' },
-              false,
-              ['sign'],
-            )
-            const thumbprint = parsed.thumbprint || (await computeDpopJwkThumbprint(parsed.publicJwk))
-            return makeProofKey(imported, parsed.publicJwk, thumbprint)
+          const { privateJwk, publicJwk, thumbprint } = JSON.parse(raw) as StoredDesktopDpopJwkRecord
+          if (isValidPublicJwk(publicJwk) && privateJwk?.x === publicJwk.x && privateJwk.y === publicJwk.y) {
+            const computed = await computeDpopJwkThumbprint(publicJwk)
+            if (!thumbprint || computed === thumbprint) {
+              const imported = await crypto.subtle.importKey(
+                'jwk', privateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'],
+              )
+              return makeProofKey(imported, publicJwk, computed)
+            }
           }
         } catch {
-          // Regenerate if corrupt
+          // Surface a single message without including private key material.
         }
+        throw new Error('无法读取已保存的设备身份。已保留原记录，请检查本机私有存储或恢复备份。')
       }
       const fresh = await generateFreshKeyMaterial()
       const record: StoredDesktopDpopJwkRecord = {

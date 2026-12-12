@@ -1,3 +1,5 @@
+import { environmentView } from '../../api/environmentView'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
@@ -186,7 +188,8 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
   const pages = Math.max(1, Math.ceil((runs?.length ?? 0) / 8))
   const currentPage = Math.min(page, pages - 1)
   const remove = async (run: ScheduledTaskRun) => {
-    if (!await confirmDialog({ message: t.chatSchedulesRunDeleteConfirm, confirmLabel: t.dialogDelete, danger: true })) return
+    const target = environmentView()
+    if (!await confirmDialog({ message: t.chatSchedulesRunDeleteConfirm, confirmLabel: t.dialogDelete, danger: true }) || target !== environmentView()) return
     setBusyRunId(run.id)
     try {
       await api.scheduledTaskRunDelete(taskId, run.id)
@@ -467,6 +470,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   const promptError = submitted && !prompt.trim() ? t.chatSchedulesPromptRequired : ''
   const targetError = submitted && target.kind === 'conversation' && !target.conversationId ? t.chatSchedulesConversationRequired : ''
   const save = async (run = false) => {
+    const view = environmentView()
     if (!canSave) return
     setSubmitted(true)
     if (!name.trim() || !prompt.trim() || (target.kind === 'conversation' && !target.conversationId)) { setTab('settings'); return }
@@ -487,6 +491,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
         thinkingLevelOverride,
         silentOnNoChange,
       })
+      if (view !== environmentView()) return
       savedId.current = saved.id
       const boundTarget = { kind: 'conversation' as const, conversationId: saved.conversationId }
       setExistingTarget(boundTarget)
@@ -506,7 +511,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
         enabled,
       })
       if (run) await api.scheduledTaskRunNow(saved.id)
-      onSaved()
+      if (view === environmentView()) onSaved()
     } catch (err) { setError(String(err)) }
     finally { setSaving(false) }
   }
@@ -965,10 +970,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                               aria-label={t.chatSchedulesFileWatchPath}
                             />
                           </div>
-                          <Button size="sm" variant="ghost" onClick={() => { void pickWatchFolder() }}>
+                          {!isRemoteWebSession() && <Button size="sm" variant="ghost" onClick={() => { void pickWatchFolder() }}>
                             <FolderOpen size={13.5} strokeWidth={1.75} />
                             {t.chatSchedulesFileWatchBrowse}
-                          </Button>
+                          </Button>}
                         </div>
                         <p className="kv-task-field-hint">{t.chatSchedulesFileWatchPathHint}</p>
                       </div>

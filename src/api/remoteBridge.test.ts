@@ -211,6 +211,27 @@ describe('Remote Web Tauri bridge', () => {
     expect(onEvent).toHaveBeenCalledTimes(2)
   })
 
+  it('attaches a stable command ID on same-origin writes and never retries on lost replies', async () => {
+    await startBridge()
+    fetchMock.mockRejectedValueOnce(new TypeError('connection lost'))
+    await expect(invoke('chat_cancel_stream', { conversationId: 'thread' })).rejects.toThrow('确认')
+    const writes = fetchMock.mock.calls.filter(([path]) => path.endsWith('/rpc'))
+    expect(writes).toHaveLength(1)
+    const options = writes[0][1]!
+    const id = new Headers(options.headers).get('X-Kivio-Command-Id')
+    expect(id).toBeTruthy()
+    expect(JSON.parse(String(options.body))).toEqual({
+      cmd: 'chat_cancel_stream', args: { conversationId: 'thread' }, commandId: id,
+    })
+  })
+
+  it('never treats a proxy page as a successful mutation or sends it again', async () => {
+    await startBridge()
+    fetchMock.mockResolvedValueOnce(new Response('<html>Offline</html>', { headers: { 'Content-Type': 'text/html' } }))
+    await expect(invoke('chat_cancel_stream', { conversationId: 'thread' })).rejects.toThrow('确认')
+    expect(fetchMock.mock.calls.filter(([path]) => path.endsWith('/rpc'))).toHaveLength(1)
+  })
+
   it('posts regular RPCs, preserves Tauri errors and stops reconnects when authentication fails', async () => {
     const { socket, onRevoked } = await startBridge()
     vi.useFakeTimers()

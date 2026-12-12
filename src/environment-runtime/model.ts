@@ -223,6 +223,9 @@ export interface DirectDpopConnection {
 
 export type PreparedHttpAuthorization =
   | {
+      readonly kind: 'LocalDaemon'
+    }
+  | {
       readonly kind: 'SameOriginCookie'
     }
   | {

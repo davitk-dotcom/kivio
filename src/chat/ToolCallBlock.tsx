@@ -33,6 +33,7 @@ import { CliIcon, KnowledgeIcon, LensIcon, McpIcon, MediaIcon, MemoryIcon, Mixer
 import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, ToolBatchIcon, ToolBrowserIcon, ToolCodeEvalIcon, ToolCopyIcon, ToolDeleteIcon, ToolEditIcon, ToolFetchIcon, ToolFlowIcon, ToolFolderIcon, ToolFolderPlusIcon, ToolGenericIcon, ToolGlobIcon, ToolGoalIcon, ToolHtmlIcon, ToolImageEditIcon, ToolImageGenIcon, ToolMonitorIcon, ToolMoveIcon, ToolNotifyIcon, ToolOutlineIcon, ToolReadIcon, ToolRouteIcon, ToolSaveIcon, ToolSendIcon, ToolStopIcon, ToolSymbolIcon, ToolTeamIcon, ToolTriggerIcon, ToolWorktreeIcon, ToolWriteIcon } from '../components/ToolActionIcons'
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
+import { notifyError } from '../components/appNoticeStore'
 import { HistoricalToolResult } from './HistoricalToolResult'
 import {
   compactTaskId,
@@ -541,8 +542,23 @@ function commandCheckLabel(t: I18n, status: CommandCheckStatus): string {
   }
 }
 
-function AntigravityCommandResult({ view }: { view: AntigravityCommandResultView }) {
+function AntigravityCommandResult({
+  view,
+  conversationId,
+}: { view: AntigravityCommandResultView; conversationId?: string | null }) {
   const t = useT()
+  const { imagePath, outputFilePath } = view
+  const openImage = async () => {
+    if (!imagePath) return
+    const name = imagePath.split(/[\\/]/).pop() || imagePath
+    const src = await loadAttachmentDataUrl({ type: 'image', path: imagePath, name }, conversationId)
+      .catch(() => null)
+    if (src) {
+      openChatImageViewer({ src, alt: name, name, path: imagePath, conversationId })
+    } else {
+      await api.openLocalFile(imagePath)
+    }
+  }
   const hasMeta = Boolean(
     view.backgroundTask
     || view.exitCode !== undefined
@@ -579,22 +595,24 @@ function AntigravityCommandResult({ view }: { view: AntigravityCommandResultView
           {view.duration && <span className="tabular-nums">{view.duration}</span>}
           {view.earlierTruncated && <span>{t.toolCardEarlierTruncated}</span>}
           {view.truncated && <span>{t.toolCardOutputTruncated}</span>}
-          {view.outputFilePath && (
+          {outputFilePath && (
             <Button
               variant="ghost"
               size="sm"
-              title={view.outputFilePath}
-              onClick={() => requestDockPreview(view.outputFilePath!)}
+              title={outputFilePath}
+              onClick={() => {
+                if (!requestDockPreview(outputFilePath)) void api.openLocalFile(outputFilePath).catch((error: unknown) => notifyError(String(error)))
+              }}
             >
               {view.backgroundTask ? t.toolCardOpenTaskLog : t.toolCardOpenFullOutput}
             </Button>
           )}
-          {view.imagePath && (
+          {imagePath && (
             <Button
               variant="ghost"
               size="sm"
-              title={view.imagePath}
-              onClick={() => requestDockPreview(view.imagePath!)}
+              title={imagePath}
+              onClick={() => void openImage().catch((error: unknown) => notifyError(String(error)))}
             >
               {t.toolCardOpenOutputImage}
             </Button>
@@ -2289,6 +2307,7 @@ function DefaultToolCallBlock({
   toolCall,
   defaultOpen = false,
   target: automationTarget,
+  conversationId,
   extraDetails,
 }: ToolCallBlockProps & { target?: string; extraDetails?: ReactNode }) {
   const t = useT()
@@ -2456,7 +2475,7 @@ function DefaultToolCallBlock({
                   <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
                     {t.toolCardResult}
                   </div>
-                  <AntigravityCommandResult view={commandResult} />
+                  <AntigravityCommandResult view={commandResult} conversationId={conversationId} />
                 </div>
               )}
               {(partialOutput || advisor?.advice || readResult || deferred) && (

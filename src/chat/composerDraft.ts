@@ -1,3 +1,4 @@
+import { environmentView } from '../api/environmentView'
 import type { PendingAttachment } from './types'
 
 export type ComposerAttachment = PendingAttachment & { offset?: number }
@@ -32,13 +33,13 @@ export function registerComposerDraftScope(scope: { key: string }) {
   return () => { operations.delete(scope) }
 }
 export function beginComposerDraftOperation(key: string) {
-  const scope = { key }
+  const scope = { key, view: environmentView() }
   return Object.assign(scope, { release: registerComposerDraftScope(scope) })
 }
 
 /** Pending attachments outlive a composer instance and follow draft migration. */
 export function beginComposerAttachmentOperation(key: string) {
-  const scope = { key, removedPaths: new Set<string>() }
+  const scope = { key, removedPaths: new Set<string>(), view: environmentView() }
   return Object.assign(scope, { release: registerComposerDraftScope(scope) })
 }
 
@@ -48,8 +49,9 @@ export function invalidateComposerAttachmentPath(key: string, path: string): voi
   }
 }
 
-export function draftKey(conversationId: string | null | undefined): string {
-  return conversationId || NEW_CHAT_KEY
+export function draftKey(conversationId: string | null | undefined, { environmentId } = environmentView()): string {
+  const id = conversationId || NEW_CHAT_KEY
+  return environmentId ? JSON.stringify([environmentId, id]) : id
 }
 
 export function getComposerDraft(key: string): ComposerDraft | undefined {
@@ -81,7 +83,7 @@ export function updateComposerDraft(key: string, update: (draft: ComposerDraft) 
  * 目标键已有草稿时不动（那是它自己的，优先），返回 false 让调用方走正常回填。
  */
 export function migrateNewChatDraft(fromKey: string, toKey: string): boolean {
-  if (fromKey !== NEW_CHAT_KEY || toKey === NEW_CHAT_KEY) return false
+  if (fromKey !== draftKey(null) || toKey === draftKey(null)) return false
   return migrateComposerDraft(fromKey, toKey)
 }
 

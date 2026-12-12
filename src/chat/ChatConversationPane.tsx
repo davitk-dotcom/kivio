@@ -5,6 +5,8 @@ import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
 import { DelegationOrigin } from './DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
+import { environmentView } from '../api/environmentView'
+import { conversationHash, setHash } from './chatRoutes'
 import { useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
 import { useBackgroundTaskWait } from './useBackgroundTaskWait'
@@ -241,8 +243,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
         <ConversationHandoffBanner
           conversation={awaitingConversation ? null : currentConversation}
           lang={lang}
-          onJumpToRemoteThread={(_envId, threadId) => {
-            messageListProps.onOpenConversation?.(threadId)
+          onJumpToRemoteThread={(envId, threadId) => {
+            if (environmentView().environmentId === envId) setHash(conversationHash(threadId))
           }}
           onConversationAdopted={(id) => {
             onReloadConversation?.(id)

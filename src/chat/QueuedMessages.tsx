@@ -35,9 +35,11 @@ export function QueuedMessages({
             {!submitted && (
               <div className="flex flex-wrap items-center justify-end gap-1 pb-2 text-xs text-neutral-500">
                 <Clock3 size={12} aria-hidden="true" />
-                <span role="status">{message.steerRejected ? t.chatSteerRejected : message.followUpRejected ? t.chatFollowUpRejected : t.chatQueuedWaiting}</span>
+                <span role="status">{message.needsReview
+                  ? lang === 'zh' ? '已切换设备，请先确认原设备是否收到这条消息。' : 'Device changed. Check the original device before retrying.'
+                  : message.steerRejected ? t.chatSteerRejected : message.followUpRejected ? t.chatFollowUpRejected : t.chatQueuedWaiting}</span>
                 {message.botDirectReply && <span className="max-w-full truncate" title={message.botDirectReply.label}>{message.botDirectReply.label}</span>}
-                {onInsert && message.kind !== 'compact' && (
+                {onInsert && !message.needsReview && message.kind !== 'compact' && (
                   <IconButton size="xs" variant="ghost" label={t.chatQueueInsert}
                     title={insertEnabled ? t.chatQueueInsert : t.chatQueueInsertUnavailable}
                     disabled={!insertEnabled} onClick={() => onInsert(message.id)}>

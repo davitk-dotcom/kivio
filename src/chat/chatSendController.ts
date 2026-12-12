@@ -1,3 +1,4 @@
+import { environmentView } from '../api/environmentView'
 import { chatApi } from './api'
 import { createChatExecutionOwner, type ExecutionLease, type PreparedRunOutcome } from './chatExecutionOwner'
 import { prepareConversationForSend, type SendPreparationIntent } from './prepareConversationForSend'
@@ -73,8 +74,13 @@ function withComposerResult(outcome: PreparedRunOutcome): SendResult {
 export function createChatSendController({
   executionOwner, previewOwner, persistence, settlementPorts, presentation, now = Date.now,
 }: SendDependencies) {
+  const target = environmentView()
+  const stale = (): SendResult => ({
+    kind: 'not_committed', error: new DOMException('已切换设备，未继续发送。', 'AbortError'), composerAccepted: false,
+  })
   return {
     async send(intent: SendIntent): Promise<SendResult> {
+      if (target !== environmentView()) return stale()
       const content = intent.content.trim()
       const attachments = intent.attachments
       const startingConversationId = presentation.currentConversationId()
@@ -103,6 +109,7 @@ export function createChatSendController({
       let lease: ExecutionLease | null = null
       try {
         const policy = queued ? await readQueuedSendSkillPolicy(intent.queuedConversation) : intent
+        if (target !== environmentView()) return stale()
         if (queued && policy.disabledReason) return reject(new Error(policy.disabledReason), sendTarget)
         const prepared = queued
           ? { ok: true, conversation: intent.queuedConversation } as const
@@ -116,6 +123,7 @@ export function createChatSendController({
               presentation.present({ kind: 'updated', conversation })
             }
           }, () => { creation = presentation.beginCreation?.() ?? null })
+        if (target !== environmentView()) return stale()
         if (!prepared.ok) {
           console.error(`Failed to prepare conversation before send (${prepared.stage}):`, prepared.error)
           return reject(prepared.error, prepared.conversation?.id ?? null, prepared.conversation ?? undefined)
@@ -154,13 +162,15 @@ export function createChatSendController({
           botDirectReplyTo: intent.botDirectReplyTo,
         }, {
           ...settlementPorts,
-          onOutcome: (outcome) => presentation.present({ kind: 'outcome', conversationId: conversation.id, outcome }),
+          onOutcome: (outcome) => {
+            if (target === environmentView()) presentation.present({ kind: 'outcome', conversationId: conversation.id, outcome })
+          },
         })
         return withComposerResult(outcome)
       } finally {
         if (lease) await executionOwner.finish(lease, null, settlementPorts)
         executionOwner.abandonSend(claim)
-        presentation.present({ kind: 'settled' })
+        if (target === environmentView()) presentation.present({ kind: 'settled' })
       }
     },
   }

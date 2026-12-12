@@ -1,4 +1,5 @@
 vi.mock('./ComposerEditor', () => import('./ComposerEditor.testSupport'))
+import { selectEnvironmentView } from '../api/environmentView'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { describe, expect, it } from 'vitest'
@@ -330,6 +331,34 @@ describe('InputBar 发送清草稿', () => {
     await waitFor(() => {
       expect(getComposerDraft(draftKey('c-draft-race'))).toBeUndefined()
     })
+  })
+
+  it('retains the uploaded attachment on its owner when switching during a send', async ({ onTestFinished }) => {
+    onTestFinished(() => selectEnvironmentView('', true))
+    selectEnvironmentView('A')
+    const aKey = draftKey('same')
+    const image: PendingAttachment = { id: 'a-image', name: 'a.png', path: '/host-a/a.png', type: 'image' }
+    let finish!: (accepted: boolean) => void
+    const pending = new Promise<boolean>((resolve) => { finish = resolve })
+    const mounted = render(<InputBar conversationId="same" onSend={(_content, _files, options) => {
+      options?.onAccepted?.()
+      return pending
+    }} />)
+    act(() => insertTextIntoComposer('only A', [image]))
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(getComposerDraft(aKey)).toBeUndefined())
+    act(() => selectEnvironmentView('B'))
+    mounted.unmount()
+    expect(getComposerDraft(draftKey('same'))).toBeUndefined()
+    expect(getComposerDraft(aKey)).toMatchObject({
+      input: expect.stringContaining('only A'),
+      attachments: [expect.objectContaining({ path: image.path })],
+      attachmentError: expect.any(String),
+    })
+    selectEnvironmentView('A')
+    setComposerDraft(aKey, { input: 'new input', attachments: [], quotes: [] })
+    await act(async () => { finish(false) })
+    expect(getComposerDraft(aKey)?.input).toBe('new input')
   })
 
   it('发送未被接受时保留输入草稿', async () => {

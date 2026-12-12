@@ -1,5 +1,6 @@
 import { parseMarkdownIntoBlocks } from 'streamdown'
 import { normalizeMarkdownForRender, preserveLocalMarkdownLinks } from './markdownUtils'
+import { normalizeCodexDirectivesForMarkdown } from './codexMarkdownDirectives'
 import { normalizeLegacyCliReport } from './cliCommandReportData'
 import { inlineArtifactReferenceLinks } from './artifactReferences'
 import {
@@ -71,7 +72,7 @@ function normalizeLegacyErrorDetails(content: string): string {
 export function buildMarkdownEntry(content: string): SettledMarkdownCacheEntry {
   return {
     normalized: preserveLocalMarkdownLinks(
-      normalizeMarkdownForRender(inlineArtifactReferenceLinks(normalizeLegacyCliReport(normalizeLegacyErrorDetails(content)))),
+      normalizeMarkdownForRender(inlineArtifactReferenceLinks(normalizeLegacyCliReport(normalizeLegacyErrorDetails(normalizeCodexDirectivesForMarkdown(content))))),
     ),
   }
 }

@@ -44,7 +44,7 @@
   transition: background var(--kv-dur-normal) var(--kv-ease-out);
 }
 
-/* 模板弹窗的表面：原先三者都是 bg-white / bg-neutral-*/ + dark: 变体，暗色下会整块发白。 */
+/* 模板弹窗跟随主题表面颜色，避免在暗色模式下发白。 */
 .kv-tpl-nav {
   background: color-mix(in srgb, var(--text) 3%, var(--theme-surface));
 }

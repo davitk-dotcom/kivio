@@ -129,10 +129,12 @@ export function joinBaseUrlPath(baseUrl: string, relativePath: string): string {
   const parsed = new URL(baseUrl)
   const basePath = parsed.pathname.replace(/\/+$/, '')
   const rel = relativePath.startsWith('/') ? relativePath : `/${relativePath}`
-  parsed.pathname = `${basePath}${rel}` || '/'
+  // Keep relay prefixes and preserve the query on shell resumes and signed assets.
+  const suffix = rel.search(/[?#]/u)
+  parsed.pathname = basePath + (suffix < 0 ? rel : rel.slice(0, suffix))
   parsed.search = ''
   parsed.hash = ''
-  return parsed.toString()
+  return parsed.toString() + (suffix < 0 ? '' : rel.slice(suffix))
 }
 
 export function normalizeBaseUrl(rawUrl: string): string {

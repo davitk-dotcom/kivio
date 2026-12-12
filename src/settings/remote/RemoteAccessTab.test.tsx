@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   remoteWebCreatePairing,
   remoteWebResetMasterToken,
-  remoteWebRevealMasterToken,
+  remoteWebCopyMasterToken,
   remoteWebRevokeSession,
   remoteWebSnapshot,
   remoteWebUpdateConfig,
@@ -51,7 +51,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   emitSnapshot = undefined
   vi.mocked(remoteWebSnapshot).mockResolvedValue(sample)
-  vi.mocked(remoteWebRevealMasterToken).mockResolvedValue(rawToken)
+  vi.mocked(remoteWebCopyMasterToken).mockResolvedValue(undefined)
   vi.mocked(subscribeRemoteWebChanged).mockImplementation(async handler => {
     emitSnapshot = handler
     return unsubscribe
@@ -70,7 +70,7 @@ describe('RemoteAccessTab', () => {
     expect(screen.getByText(sample.network.lanUrls[1])).toBeInTheDocument()
     expect(screen.getByText(sample.masterTokenMasked)).toBeInTheDocument()
     expect(screen.queryByText(rawToken)).not.toBeInTheDocument()
-    expect(remoteWebRevealMasterToken).not.toHaveBeenCalled()
+    expect(remoteWebCopyMasterToken).not.toHaveBeenCalled()
     expect(screen.getByText('Phone')).toBeInTheDocument()
     expect(screen.getByText('Online')).toBeInTheDocument()
     expect(screen.getByText(/192\.168\.1\.5 · Last active .+ · Expires .+/)).toBeInTheDocument()
@@ -160,13 +160,13 @@ describe('RemoteAccessTab', () => {
     expect(api.chatWriteClipboardText).toHaveBeenCalledWith(pairingUrl)
   })
 
-  it('reveals the master token on demand for clipboard copy while keeping the displayed token masked', async () => {
+  it('asks the desktop to copy the token on demand without passing the secret through the renderer', async () => {
     const user = userEvent.setup()
     render(<RemoteAccessTab lang="en" />)
 
     await user.click(await screen.findByRole('button', { name: 'Copy Token' }))
-    expect(remoteWebRevealMasterToken).toHaveBeenCalledOnce()
-    expect(api.chatWriteClipboardText).toHaveBeenCalledWith(rawToken)
+    expect(remoteWebCopyMasterToken).toHaveBeenCalledOnce()
+    expect(api.chatWriteClipboardText).not.toHaveBeenCalled()
     expect(screen.getByText(sample.masterTokenMasked)).toBeInTheDocument()
     expect(screen.queryByText(rawToken)).not.toBeInTheDocument()
   })

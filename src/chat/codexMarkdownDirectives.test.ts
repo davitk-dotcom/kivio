@@ -6,6 +6,15 @@ import {
 } from './codexMarkdownDirectives'
 
 describe('codexMarkdownDirectives', () => {
+  it('limits generated and decoded follow-up prompts to 4000 characters', () => {
+    const allowed = 'a'.repeat(4000)
+    const tooLong = `${allowed}b`
+    const prefix = 'https://kivio.local/__kivio-followup?prompt='
+    expect(decodeCodexFollowupPrompt(prefix + allowed)).toEqual(allowed)
+    expect(decodeCodexFollowupPrompt(prefix + tooLong)).toBeNull()
+    expect(normalizeCodexDirectivesForMarkdown(`:codex-followup[Use]{prompt="${tooLong}"}`)).not.toContain(prefix)
+  })
+
   it('normalizes sandbox:/, sandbox://, and file:// paths', () => {
     expect(normalizeCodexFilePath('sandbox:/Users/me/project/src/app.ts')).toBe('/Users/me/project/src/app.ts')
     expect(normalizeCodexFilePath('sandbox://Users/me/project/src/app.ts')).toBe('/Users/me/project/src/app.ts')

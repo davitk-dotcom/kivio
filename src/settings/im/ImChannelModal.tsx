@@ -1,3 +1,4 @@
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type MutableRefObject, type ReactNode } from 'react'
 import {
   CheckCircle2,
@@ -202,6 +203,7 @@ export function ImChannelModal({
   onClose: () => void
 }) {
   const zh = lang === 'zh'
+  const remoteWeb = isRemoteWebSession()
   const isEditing = Boolean(editing)
   const editingId = editing?.id
   const editingRef = useRef(editing)
@@ -236,7 +238,6 @@ export function ImChannelModal({
   const [botToken, setBotToken] = useState('')
   const [appToken, setAppToken] = useState('')
   const [serverUrl, setServerUrl] = useState(editing?.platformOptions.serverUrl ?? '')
-  const [imessageDbPath, setImessageDbPath] = useState(editing?.platformOptions.imessageDbPath ?? '')
   const [imessageService, setImessageService] = useState(() => readImessageService(editing?.platformOptions))
   const [appId, setAppId] = useState('')
   const [appSecret, setAppSecret] = useState('')
@@ -316,7 +317,6 @@ export function ImChannelModal({
     setBotToken('')
     setAppToken('')
     setServerUrl(channel?.platformOptions.serverUrl ?? '')
-    setImessageDbPath(channel?.platformOptions.imessageDbPath ?? '')
     setImessageService(readImessageService(channel?.platformOptions))
     setAppId('')
     setAppSecret('')
@@ -576,7 +576,7 @@ export function ImChannelModal({
     }
     if (serverField) return { ...conversationOptions, serverUrl: serverUrl.trim() }
     if (platform === 'imessage') {
-      return { ...conversationOptions, imessageService, imessageDbPath: imessageDbPath.trim() || undefined }
+      return { ...conversationOptions, imessageService }
     }
     return conversationOptions
   }
@@ -741,7 +741,6 @@ export function ImChannelModal({
                       setBotToken('')
                       setAppToken('')
                       setServerUrl('')
-                      setImessageDbPath('')
                       setImessageService('iMessage')
                       if (platform === 'wechat' && autoWechatOwnerRef.current) {
                         const ownerId = autoWechatOwnerRef.current
@@ -835,7 +834,8 @@ export function ImChannelModal({
                 <Button
                   size="sm"
                   variant="default"
-                  disabled={qrLoading}
+                  disabled={qrLoading || remoteWeb}
+                  title={remoteWeb ? (zh ? '请在桌面端扫码' : 'Scan in the desktop app') : undefined}
                   onClick={() => void handleStartQr()}
                 >
                   {qrLoading ? <Loader2 size={12.5} className="animate-spin" /> : <QrCode size={12.5} />}
@@ -896,14 +896,17 @@ export function ImChannelModal({
                 </div>
               )}
               <div className="flex items-center justify-between gap-2">
-                {!rescanWechat && (
+                {remoteWeb ? (
+                  <span className="text-[12px] text-muted-foreground">{zh ? '请在桌面端扫码登录微信' : 'Sign in to WeChat in the desktop app'}</span>
+                ) : !rescanWechat && (
                   <span className="text-[12px] text-[var(--text-muted)]">
                     {wechatSecrets.wechatBotToken || editing?.hasCredentials
                       ? zh ? '已获取微信登录凭证' : 'WeChat iLink token ready'
                       : zh ? '用手机微信扫描二维码并确认登录' : 'Scan the QR code and confirm in WeChat'}
                   </span>
                 )}
-                <Button size="sm" variant="primary" disabled={qrLoading} onClick={() => void handleStartQr()}>
+                <Button size="sm" variant="primary" disabled={qrLoading || remoteWeb}
+                  title={remoteWeb ? (zh ? '请在桌面端扫码' : 'Scan in the desktop app') : undefined} onClick={() => void handleStartQr()}>
                   {qrLoading ? <Loader2 size={12.5} className="animate-spin" /> : <QrCode size={12.5} />}
                   <span>
                     {qr.status !== 'idle' ? refreshQrLabel
@@ -924,7 +927,8 @@ export function ImChannelModal({
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={qrLoading}
+                  disabled={qrLoading || remoteWeb}
+                  title={remoteWeb ? (zh ? '请在桌面端扫码' : 'Scan in the desktop app') : undefined}
                   onClick={() => void handleStartQr()}
                 >
                   {qrLoading ? <Loader2 size={12.5} className="animate-spin" /> : <QrCode size={12.5} />}
@@ -1030,15 +1034,6 @@ export function ImChannelModal({
                     { value: 'iMessage', label: 'iMessage' },
                     { value: 'SMS', label: 'SMS' },
                   ]}
-                />
-              </div>
-              <div className="min-w-0 flex-[2_1_14rem]">
-                <CredentialInput
-                  id={fieldId + '-imessage-db-path'}
-                  label={zh ? 'chat.db 路径（可选）' : 'chat.db Path (Optional)'}
-                  value={imessageDbPath}
-                  onChange={setImessageDbPath}
-                  placeholder="~/Library/Messages/chat.db"
                 />
               </div>
             </div>

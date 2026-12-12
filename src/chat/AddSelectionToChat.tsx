@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { insertIntoComposer } from './composerInsert'
-import { requestDockSideAsk } from './dock/dockPreview'
+import { canRequestDockSideAsk, requestDockSideAsk } from './dock/dockPreview'
 import { isMac } from './platform'
 import { i18n, type Lang } from '../components/i18n'
 
@@ -137,7 +137,7 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
         event.preventDefault()
         event.stopPropagation()
         handleQuote()
-      } else if (key === 'e') {
+      } else if (key === 'e' && canRequestDockSideAsk()) {
         event.preventDefault()
         event.stopPropagation()
         handleSideAsk()
@@ -197,16 +197,20 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
         <span className="kv-selection-bar__label">{t.chatSelectionQuote}</span>
         <kbd className="kv-selection-bar__kbd">{quoteShortcut}</kbd>
       </button>
-      <span className="kv-selection-bar__divider" aria-hidden="true" />
-      <button
-        type="button"
-        className="kv-selection-bar__btn"
-        aria-keyshortcuts={isMac ? 'Meta+E' : 'Control+E'}
-        onClick={handleSideAsk}
-      >
-        <span className="kv-selection-bar__label">{t.chatSelectionSideAsk}</span>
-        <kbd className="kv-selection-bar__kbd">{sideAskShortcut}</kbd>
-      </button>
+      {canRequestDockSideAsk() && (
+        <>
+          <span className="kv-selection-bar__divider" aria-hidden="true" />
+          <button
+            type="button"
+            className="kv-selection-bar__btn"
+            aria-keyshortcuts={isMac ? 'Meta+E' : 'Control+E'}
+            onClick={handleSideAsk}
+          >
+            <span className="kv-selection-bar__label">{t.chatSelectionSideAsk}</span>
+            <kbd className="kv-selection-bar__kbd">{sideAskShortcut}</kbd>
+          </button>
+        </>
+      )}
     </div>,
     document.body,
   )

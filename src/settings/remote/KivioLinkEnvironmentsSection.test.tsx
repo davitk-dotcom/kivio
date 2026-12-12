@@ -16,15 +16,38 @@ import {
 import { KivioLinkEnvironmentsSection } from './KivioLinkEnvironmentsSection'
 
 describe('KivioLinkEnvironmentsSection UI', () => {
+  function stubDesktop() {
+    const winRecord = window as unknown as Record<string, unknown>
+    winRecord.__TAURI_INTERNALS__ = {
+      invoke: async (command: string) => {
+        if (command === 'kivio_primary_local_info') {
+          return {
+            environmentId: 'env-local-mac',
+            label: 'Local Mac',
+            httpBaseUrl: 'http://127.0.0.1:3773',
+            wsBaseUrl: 'ws://127.0.0.1:3773',
+            reusedDaemon: false,
+          }
+        }
+        if (command === 'kivio_client_store_read') return null
+        throw new Error(`Unexpected desktop command: ${command}`)
+      },
+    }
+  }
+
   beforeEach(() => {
-    localStorage.clear()
     resetSharedEnvironmentRegistryForTest()
+    // The web sign-in writes a catalog and cloud session. A new registry alone
+    // would restore them and refresh the previous test's account on startup.
+    localStorage.clear()
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')))
   })
 
   afterEach(() => {
     cleanup()
-    vi.restoreAllMocks()
     resetSharedEnvironmentRegistryForTest()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     localStorage.clear()
   })
 
@@ -84,6 +107,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
       },
     ])
     vi.spyOn(kivioLinkCloudApi, 'listHostRequests').mockResolvedValue([])
+    vi.spyOn(kivioLinkCloudApi, 'connectEnvironment').mockRejectedValue(new Error('Test host offline'))
 
     const openWindowSpy = vi.spyOn(window, 'open').mockImplementation(() => null)
     const writeTextMock = vi.fn(async () => {})
@@ -124,7 +148,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
         relayUrl: 'https://link.kivio-desktop.xyz',
         clientId: 'kivio-desktop',
         scope: 'environments:all',
-      })
+      }, expect.any(AbortSignal))
       expect(openWindowSpy).toHaveBeenCalledWith(
         expectedGoogleUrl,
         '_blank',
@@ -155,7 +179,11 @@ describe('KivioLinkEnvironmentsSection UI', () => {
       )
       expect(setSessionSpy).toHaveBeenCalledTimes(1)
       expect(screen.getByText('Cloud Linux Rig')).toBeTruthy()
+      // Adoption signs a DPoP proof asynchronously. Keep the relay mock alive
+      // until this connection attempt has passed that boundary.
+      expect(kivioLinkCloudApi.connectEnvironment).toHaveBeenCalled()
     })
+    expect(fetch).not.toHaveBeenCalled()
 
     // Add a learned relay route to verify the "Pair directly" action renders and fires
     const entriesMap = (registry as unknown as { entries: Map<string, ConnectionCatalogEntry> })
@@ -211,8 +239,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
   })
 
   it('reflects provider availability from GET /api/v1/status and uses api.openExternal + Cancel on Desktop', async () => {
-    const winRecord = window as unknown as Record<string, unknown>
-    winRecord.__TAURI_INTERNALS__ = {}
+    stubDesktop()
     try {
       vi.spyOn(hostKivioLinkApi, 'snapshot').mockRejectedValue(new Error('not started'))
       vi.spyOn(hostKivioLinkApi, 'subscribeChanged').mockResolvedValue(() => {})
@@ -236,6 +263,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
       vi.spyOn(kivioLinkCloudApi, 'pollDeviceToken').mockResolvedValue({ status: 'pending' })
       const openExternalSpy = vi.spyOn(api, 'openExternal').mockResolvedValue(undefined)
 
+      await getSharedEnvironmentRegistry().start()
       render(<KivioLinkEnvironmentsSection lang="zh" />)
 
       const googleBtn = screen.getByRole('button', { name: '使用 Google 登录' }) as HTMLButtonElement
@@ -264,8 +292,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
   })
 
   it('renders flat Rust KivioLinkHostSnapshot on Desktop and passes previewWsUrl + dpopToken when opening a preview tunnel', async () => {
-    const winRecord = window as unknown as Record<string, unknown>
-    winRecord.__TAURI_INTERNALS__ = {}
+    stubDesktop()
     try {
       const flatSnap = normalizeKivioLinkHostSnapshot({
         environmentId: 'env-local-mac',
@@ -308,6 +335,8 @@ describe('KivioLinkEnvironmentsSection UI', () => {
       })
 
       const registry = getSharedEnvironmentRegistry()
+      await registry.start()
+      expect(registry.getCloudAccessToken()).toBeNull()
       const entriesMap = (registry as unknown as { entries: Map<string, ConnectionCatalogEntry> })
         .entries
       entriesMap.set('env-remote-ws', {
@@ -363,6 +392,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
           dpopToken: 'dpop-session-tok-77',
         })
       })
+      expect(fetch).not.toHaveBeenCalled()
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
     }

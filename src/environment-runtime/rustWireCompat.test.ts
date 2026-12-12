@@ -1,10 +1,11 @@
+import { createMemoryCredentialVault } from './clientStore'
 import { describe, expect, it, vi } from 'vitest'
 import {
   normalizeDesktopPreviewTunnelInfo,
   normalizeKivioLinkHostSnapshot,
 } from '../api/environmentContracts'
 import { normalizePeerRelaySnapshot } from '../api/peerHandoffContracts'
-import { createMemoryCredentialVault, EnvironmentAuthorizationService } from './authorization'
+import { EnvironmentAuthorizationService } from './authorization'
 import type { ConnectionDriver, ConnectionDriverProgress, EnvironmentConnectionLease } from './driver'
 import type { ConnectionCatalogEntry, PreparedConnection } from './model'
 import { openEnvironmentRpcSession, type EnvironmentRpcSession, type WebSocketLike } from './session'
@@ -394,10 +395,16 @@ describe('Rust Host-Core & Peer-Handoff Wire Compatibility Normalizers', () => {
     ws.receive({ type: 'probe_ack', probeId: outboundProbe.probeId })
     await p
 
-    // Sliding window of 2 emits shell_ack with sequence on 2nd shell frame
+    // Only the controller can confirm progress after applying the frames.
     ws.receive({ type: 'shell_event', event: { sequence: 101 } })
     ws.receive({ type: 'shell_event', event: { sequence: 102 } })
-    expect(ws.sent.some((f) => f.type === 'shell_ack' && f.sequence === 102)).toBe(true)
+    expect(ws.sent.some((f) => f.type === 'shell_ack')).toBe(false)
+    rpcSession.sendFrame({ type: 'shell_ack', sequence: 101 })
+    expect(ws.sent.some((f) => f.type === 'shell_ack')).toBe(false)
+    rpcSession.sendFrame({ type: 'shell_ack', sequence: 102 })
+    expect(ws.sent.at(-1)).toMatchObject({ type: 'shell_ack', sequence: 102, count: 2 })
+    rpcSession.sendFrame({ type: 'shell_ack', sequence: 104 })
+    expect(ws.sent.at(-1)).toMatchObject({ type: 'shell_ack', sequence: 104, count: 2 })
     rpcSession.close()
 
     const relaySnap = normalizePeerRelaySnapshot({

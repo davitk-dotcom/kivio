@@ -1,4 +1,5 @@
 import {
+  browserClientStoreKey,
   clientPrivateStoreRead,
   clientPrivateStoreWrite,
   DEFAULT_KIVIO_LINK_PUBLIC_URL,
@@ -12,13 +13,13 @@ import {
   type KivioLinkCloudEnvironment,
   type KivioLinkCloudUser,
 } from '../api/environmentContracts'
-import { api, type Settings, type SettingsSnapshot, type SettingsVersion } from '../api/tauri'
+import { normalizeSettingsSnapshot, type Settings, type SettingsSnapshot, type SettingsVersion } from '../api/tauri'
+import { invokeEmbedded } from './embeddedHost'
 import {
   EnvironmentAuthorizationService,
   type CloudSessionIdentity,
-  type CredentialVault,
-  type StoredRelayDpopToken,
 } from './authorization'
+import { createPersistentCredentialVault, serializeWrites, type CredentialVault } from './clientStore'
 import { createConnectionDriver, type ConnectionDriver } from './driver'
 import { normalizeBaseUrl, toWebSocketBaseUrl } from './hostClassification'
 import {
@@ -27,7 +28,6 @@ import {
   supportsHostPhysicalFeatures,
   supportsNativeVoiceHelper,
   type ConnectionCatalogEntry,
-  type ConnectionCredential,
   type ConnectionRoute,
   type EnvironmentId,
   type NetworkStatus,
@@ -39,6 +39,7 @@ import {
   entryWithLabel,
   entryWithRoutes,
   findRouteToSameAddress,
+  hasKivioLinkRoute,
   isRelayLearnedRoute,
   mergeLearnedRoutes,
   routesAfterRemoving,
@@ -75,9 +76,16 @@ interface PersistedCatalogPayload {
   readonly activeEnvironmentId?: string
 }
 
-interface PersistedCredentialsPayload {
-  readonly direct: Record<string, ConnectionCredential>
-  readonly relay: Record<string, StoredRelayDpopToken>
+const TAB_ENVIRONMENT = 'kivio:active-environment'
+
+function rememberTabEnvironment(id: string | null): void {
+  if (safeIsTauriRuntime()) return
+  try {
+    if (id) sessionStorage.setItem(TAB_ENVIRONMENT, id)
+    else sessionStorage.removeItem(TAB_ENVIRONMENT)
+  } catch {
+    // A tab preference can fall back to the URL. It grants no access.
+  }
 }
 
 interface PersistedCloudSessionPayload {
@@ -85,76 +93,6 @@ interface PersistedCloudSessionPayload {
   readonly accessToken: string
   readonly relayUrl: string
   readonly expiresAt?: string | number | null
-}
-
-function createPersistentCredentialVault(): CredentialVault {
-  let loaded: PersistedCredentialsPayload | null = null
-  let loadPromise: Promise<PersistedCredentialsPayload> | null = null
-
-  const ensureLoaded = async (): Promise<PersistedCredentialsPayload> => {
-    if (loaded) return loaded
-    if (loadPromise) return loadPromise
-    loadPromise = (async () => {
-      const raw = await clientPrivateStoreRead('credentials')
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw) as Partial<PersistedCredentialsPayload>
-          loaded = {
-            direct: parsed.direct && typeof parsed.direct === 'object' ? parsed.direct : {},
-            relay: parsed.relay && typeof parsed.relay === 'object' ? parsed.relay : {},
-          }
-          return loaded
-        } catch {
-          // Ignore corrupt JSON
-        }
-      }
-      loaded = { direct: {}, relay: {} }
-      return loaded
-    })()
-    return loadPromise
-  }
-
-  const flush = async (payload: PersistedCredentialsPayload) => {
-    loaded = payload
-    await clientPrivateStoreWrite('credentials', JSON.stringify(payload))
-  }
-
-  return {
-    async getDirect(connectionId) {
-      const state = await ensureLoaded()
-      return state.direct[connectionId] ?? null
-    },
-    async putDirect(connectionId, credential) {
-      const state = await ensureLoaded()
-      await flush({
-        ...state,
-        direct: { ...state.direct, [connectionId]: credential },
-      })
-    },
-    async removeDirect(connectionId) {
-      const state = await ensureLoaded()
-      const nextDirect = { ...state.direct }
-      delete nextDirect[connectionId]
-      await flush({ ...state, direct: nextDirect })
-    },
-    async getRelayToken(environmentId) {
-      const state = await ensureLoaded()
-      return state.relay[environmentId] ?? null
-    },
-    async putRelayToken(token) {
-      const state = await ensureLoaded()
-      await flush({
-        ...state,
-        relay: { ...state.relay, [token.environmentId]: token },
-      })
-    },
-    async removeRelayToken(environmentId) {
-      const state = await ensureLoaded()
-      const nextRelay = { ...state.relay }
-      delete nextRelay[environmentId]
-      await flush({ ...state, relay: nextRelay })
-    },
-  }
 }
 
 export interface EnvironmentRuntimeSnapshot {
@@ -196,10 +134,11 @@ export class EnvironmentRegistry {
     EnvironmentId,
     { snapshot: HostResourcesSnapshot; receivedAt: number }
   >()
-  private readonly remoteSettingsSnapshots = new Map<EnvironmentId, SettingsSnapshot>()
+  private readonly writeCatalog = serializeWrites()
+  private readonly writeCloud = serializeWrites()
+  private readonly writeWeights = serializeWrites()
 
   private primaryLocalEnvironmentId: EnvironmentId | null = null
-  private primaryBearerToken: string | null = null
   private reusedPrimaryDaemon = false
   private activeEnvironmentId: EnvironmentId = 'local'
   private autoBalanceDrafts = false
@@ -208,10 +147,12 @@ export class EnvironmentRegistry {
   private cloudEnvironments: KivioLinkCloudEnvironment[] = []
   private networkStatus: NetworkStatus =
     typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'online'
-  private started = false
+  private disposed = false
+  private cloudRefresh = 0
   private startPromise: Promise<void> | null = null
   private snapshotCache: EnvironmentRuntimeSnapshot | null = null
   private readonly listeners = new Set<() => void>()
+  private readonly browserSignOutListeners = new Set<() => void>()
 
   constructor(options: EnvironmentRegistryOptions = {}) {
     this.vault = options.vault ?? createPersistentCredentialVault()
@@ -227,7 +168,7 @@ export class EnvironmentRegistry {
       options.driver ??
       createConnectionDriver({
         auth: this.auth,
-        getPrimaryBearerToken: () => this.primaryBearerToken,
+        isReusingPrimaryDaemon: () => this.reusedPrimaryDaemon,
       })
     this.allowInsecureLearnedRoutes =
       options.allowInsecureLearnedRoutes ??
@@ -237,6 +178,7 @@ export class EnvironmentRegistry {
   private getCloudSessionIdentity(): CloudSessionIdentity | null {
     if (!this.cloudSession?.accessToken) return null
     return {
+      generation: this.relayGeneration,
       accountId: this.cloudSession.user.id,
       email: this.cloudSession.user.email,
       accessToken: this.cloudSession.accessToken,
@@ -309,27 +251,31 @@ export class EnvironmentRegistry {
     )
   }
 
-  async start(): Promise<void> {
-    if (this.started) {
-      if (this.startPromise) await this.startPromise
-      return
-    }
-    this.started = true
-    this.startPromise = this.runStart()
-    await this.startPromise
+  start(): Promise<void> {
+    if (this.disposed) return Promise.reject(new DOMException('Registry disposed', 'AbortError'))
+    this.startPromise ??= this.runStart().catch(error => {
+      this.startPromise = null
+      throw error
+    })
+    return this.startPromise
   }
 
   private async runStart(): Promise<void> {
-    // 1. Register PrimaryLocal on Desktop
-    if (safeIsTauriRuntime()) {
-      const localBootstrap = await getPrimaryLocalBootstrap()
-      const envId = localBootstrap?.environmentId ?? 'primary-local'
-      const label = localBootstrap?.label ?? 'This Mac / PC'
-      const httpBaseUrl = localBootstrap?.httpBaseUrl ?? 'http://127.0.0.1:3773/'
-      const wsBaseUrl = localBootstrap?.wsBaseUrl ?? 'ws://127.0.0.1:3773/'
+    // No supervisors until all startup reads succeed. An IPC failure must
+    // neither produce a half-started registry nor replace a saved catalog.
+    const generation = this.relayGeneration
+    const localBootstrap = safeIsTauriRuntime() ? await getPrimaryLocalBootstrap() : null
+    if (this.disposed) return
+    const [rawCatalog, rawLoadBal, rawCloud] = await Promise.all([
+      clientPrivateStoreRead('catalog'),
+      clientPrivateStoreRead('load_balancing'),
+      clientPrivateStoreRead('cloud_session'),
+    ])
+    if (this.disposed) return
+    if (localBootstrap) {
+      const { environmentId: envId, label, httpBaseUrl, wsBaseUrl } = localBootstrap
       this.primaryLocalEnvironmentId = envId
-      this.primaryBearerToken = localBootstrap?.bearerToken ?? null
-      this.reusedPrimaryDaemon = localBootstrap?.reusedDaemon === true
+      this.reusedPrimaryDaemon = localBootstrap.reusedDaemon
       this.activeEnvironmentId = envId
       this.platformManagedIds.add(envId)
 
@@ -344,20 +290,13 @@ export class EnvironmentRegistry {
         profile: null,
         enabled: true,
         pinned: true,
-        alwaysOn: localBootstrap?.descriptor?.alwaysOn ?? undefined,
+        alwaysOn: localBootstrap.descriptor?.alwaysOn ?? undefined,
       }
       this.entries.set(envId, primaryEntry)
-      if (this.reusedPrimaryDaemon && this.primaryBearerToken) {
+      if (this.reusedPrimaryDaemon) {
         this.ensureSupervisor(primaryEntry)
       }
     }
-
-    // 2. Load persisted catalog, weights, and cloud session
-    const [rawCatalog, rawLoadBal, rawCloud] = await Promise.all([
-      clientPrivateStoreRead('catalog'),
-      clientPrivateStoreRead('load_balancing'),
-      clientPrivateStoreRead('cloud_session'),
-    ])
 
     if (rawLoadBal) {
       try {
@@ -399,19 +338,28 @@ export class EnvironmentRegistry {
       }
     }
 
+    if (!safeIsTauriRuntime()) {
+      try {
+        persistedActiveId = sessionStorage.getItem(TAB_ENVIRONMENT) || persistedActiveId
+      } catch {
+        // Keep the legacy selection as an optional one-time fallback.
+      }
+    }
     if (!safeIsTauriRuntime() && persistedActiveId && this.entries.has(persistedActiveId)) {
       this.activeEnvironmentId = persistedActiveId
+      rememberTabEnvironment(persistedActiveId)
     } else if (!this.entries.has(this.activeEnvironmentId)) {
       const firstId = this.entries.keys().next().value
       if (typeof firstId === 'string') this.activeEnvironmentId = firstId
     }
 
-    if (rawCloud) {
+    if (rawCloud && generation === this.relayGeneration && !this.cloudSession) {
       try {
         const parsed = JSON.parse(rawCloud) as PersistedCloudSessionPayload
         if (parsed?.accessToken && parsed?.user?.id) {
           this.cloudSession = parsed
-          void this.refreshCloudEnvironments()
+          // Discovery is optional during local/offline startup.
+          void this.refreshCloudEnvironments().catch(() => {})
         }
       } catch {
         // Ignore corrupt cloud session
@@ -419,16 +367,80 @@ export class EnvironmentRegistry {
     }
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('online', () => this.handleBrowserNetwork('online'))
-      window.addEventListener('offline', () => this.handleBrowserNetwork('offline'))
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          this.broadcastWakeup('application-active-probe')
-        }
-      })
+      window.addEventListener('online', this.onNetworkChange)
+      window.addEventListener('offline', this.onNetworkChange)
+      if (!safeIsTauriRuntime()) window.addEventListener('storage', this.onBrowserStorage)
+      document.addEventListener('visibilitychange', this.onVisibilityChange)
     }
 
     this.notify()
+  }
+
+  onBrowserSignOut(listener: () => void): () => void {
+    this.browserSignOutListeners.add(listener)
+    return () => { this.browserSignOutListeners.delete(listener) }
+  }
+
+  // The writer already changed credentials and the catalog. Other tabs must
+  // discard the old leases without writing back their stale copy or changing
+  // which host an unrelated tab is viewing.
+  private readonly onBrowserStorage = (event: StorageEvent) => {
+    if (this.disposed || (event.storageArea && event.storageArea !== window.localStorage)) return
+    const catalog = browserClientStoreKey('catalog')
+    const account = browserClientStoreKey('cloud_session')
+    const credentials = browserClientStoreKey('credentials')
+    if (event.key === null || ((event.key === catalog || event.key === credentials) && event.newValue === null)) {
+      const listeners = [...this.browserSignOutListeners]
+      this.dispose(true)
+      rememberTabEnvironment(null)
+      for (const listener of listeners) listener()
+      return
+    }
+    if (event.key !== account && event.key !== catalog) return
+    if (event.key === account) {
+      this.relayGeneration++
+      this.cloudSession = null
+      this.cloudEnvironments = []
+      if (event.newValue) {
+        try {
+          const next = JSON.parse(event.newValue) as PersistedCloudSessionPayload
+          if (next?.user?.id && next.accessToken) this.cloudSession = next
+        } catch {
+          // An unreadable account cannot authorize a connection.
+        }
+      }
+      this.broadcastWakeup('credentials-changed')
+      if (this.cloudSession) void this.refreshCloudEnvironments().catch(() => {})
+      this.notify()
+      return
+    }
+    let saved: PersistedCatalogPayload
+    try {
+      saved = JSON.parse(event.newValue!) as PersistedCatalogPayload
+      if (!Array.isArray(saved?.entries) || saved.entries.some(entry => !entry?.target?.environmentId)) return
+    } catch {
+      return
+    }
+    const next = new Map(saved.entries.map(entry => [entry.target.environmentId, entry]))
+    this.removedRelayIds.clear()
+    for (const id of saved.removedRelayEnvironmentIds ?? []) this.removedRelayIds.add(id)
+    for (const [id, entry] of this.entries) {
+      if (!next.has(id)) this.detachRoutes(entry, [], false)
+    }
+    for (const [id, entry] of next) {
+      if (JSON.stringify(this.entries.get(id)) === JSON.stringify(entry)) continue
+      this.entries.set(id, entry)
+      this.ensureSupervisor(entry)
+    }
+    this.notify()
+  }
+
+  private readonly onNetworkChange = (event: Event) => {
+    this.handleBrowserNetwork(event.type === 'online' ? 'online' : 'offline')
+  }
+
+  private readonly onVisibilityChange = () => {
+    if (document.visibilityState === 'visible') this.broadcastWakeup('application-active-probe')
   }
 
   private handleBrowserNetwork(status: NetworkStatus): void {
@@ -461,12 +473,13 @@ export class EnvironmentRegistry {
       existing.updateEntry(entry)
       return existing
     }
-    const supervisor = new EnvironmentSupervisor({
+    const supervisor: EnvironmentSupervisor = new EnvironmentSupervisor({
       entry,
       driver: this.driver,
       initialNetwork: this.networkStatus,
       hasOtherAvailableEnvironments: () => this.hasOtherAvailableEnvironments(envId),
       onLearnRoutes: async ({ activeRoute, reported }) => {
+        if (supervisor !== this.supervisors.get(envId)) return null
         const current = this.entries.get(envId)
         if (!current) return null
         const merged = mergeLearnedRoutes({
@@ -478,18 +491,19 @@ export class EnvironmentRegistry {
         if (!merged) return null
         const nextEntry = entryWithRoutes(current, merged)
         this.entries.set(envId, nextEntry)
-        await this.persistCatalog()
         this.notify()
-        return nextEntry
+        await this.persistCatalog()
+        return supervisor === this.supervisors.get(envId) ? this.entries.get(envId) ?? null : null
       },
       onFollowLabel: async (label) => {
+        if (supervisor !== this.supervisors.get(envId)) return null
         const current = this.entries.get(envId)
         if (!current || current.target.label === label) return null
         const nextEntry = entryWithLabel(current, label)
         this.entries.set(envId, nextEntry)
-        await this.persistCatalog()
         this.notify()
-        return nextEntry
+        await this.persistCatalog()
+        return supervisor === this.supervisors.get(envId) ? this.entries.get(envId) ?? null : null
       },
     })
     this.states.set(envId, supervisor.getState())
@@ -503,7 +517,7 @@ export class EnvironmentRegistry {
       supervisor,
     })
     this.shellControllers.set(envId, shellController)
-    void shellController.init()
+    void shellController.init().catch(() => {})
     return supervisor
   }
 
@@ -514,26 +528,24 @@ export class EnvironmentRegistry {
     const payload: PersistedCatalogPayload = {
       entries: persistedEntries,
       removedRelayEnvironmentIds: Array.from(this.removedRelayIds),
-      activeEnvironmentId: this.activeEnvironmentId,
     }
-    await clientPrivateStoreWrite('catalog', JSON.stringify(payload))
+    const serialized = JSON.stringify(payload)
+    await this.writeCatalog(async () => {
+      if (!this.disposed) await clientPrivateStoreWrite('catalog', serialized)
+    })
   }
 
   private async persistLoadBalancing(): Promise<void> {
     const weights: Record<string, number> = {}
     for (const [k, v] of this.weights) weights[k] = v
-    await clientPrivateStoreWrite(
-      'load_balancing',
-      JSON.stringify({ weights, autoBalanceDrafts: this.autoBalanceDrafts }),
-    )
+    const serialized = JSON.stringify({ weights, autoBalanceDrafts: this.autoBalanceDrafts })
+    await this.writeWeights(() => clientPrivateStoreWrite('load_balancing', serialized))
   }
 
   setActiveEnvironment(environmentId: EnvironmentId): void {
+    rememberTabEnvironment(environmentId)
     if (this.activeEnvironmentId === environmentId) return
     this.activeEnvironmentId = environmentId
-    if (!safeIsTauriRuntime()) {
-      void this.persistCatalog()
-    }
     this.notify()
   }
 
@@ -582,7 +594,7 @@ export class EnvironmentRegistry {
       if (this.isEmbeddedPrimaryLocal(envId)) {
         tasks.push(
           fetchHostResourcesViaRpc().then((snap) => {
-            if (snap) {
+            if (snap && !this.disposed) {
               this.resources.set(envId, { snapshot: snap, receivedAt: Date.now() })
             }
           }),
@@ -593,7 +605,7 @@ export class EnvironmentRegistry {
       if (!session) continue
       tasks.push(
         fetchHostResourcesViaRpc((cmd, args) => session.invokeRpc(cmd, args)).then((snap) => {
-          if (snap) {
+          if (snap && this.supervisors.get(envId)?.getSession() === session) {
             this.resources.set(envId, { snapshot: snap, receivedAt: Date.now() })
           }
         }),
@@ -609,17 +621,20 @@ export class EnvironmentRegistry {
   async pairDirectEnvironment(input: {
     readonly httpBaseUrl: string
     readonly pairingCode: string
+    readonly clientLabel?: string
     readonly expectedEnvironmentId?: EnvironmentId
     readonly pairedOverKivioLink?: {
       readonly generation: number
       readonly learnedRouteId: string
     }
   }): Promise<ConnectionCatalogEntry> {
+    const expected = input.expectedEnvironmentId && this.supervisors.get(input.expectedEnvironmentId)
     const base = normalizeBaseUrl(input.httpBaseUrl)
     const wsBase = toWebSocketBaseUrl(base)
     const exchanged = await this.auth.exchangeDirectPairingCode({
       httpBaseUrl: base,
       pairingCode: input.pairingCode,
+      clientLabel: input.clientLabel,
       expectedEnvironmentId: input.expectedEnvironmentId,
     })
     const envId = exchanged.descriptor.environmentId
@@ -644,7 +659,6 @@ export class EnvironmentRegistry {
       },
     }
 
-    const previous = this.entries.get(envId)
     if (input.pairedOverKivioLink) {
       if (input.pairedOverKivioLink.generation !== this.relayGeneration) {
         throw new ConnectionBlockedError({
@@ -652,7 +666,8 @@ export class EnvironmentRegistry {
           detail: 'Kivio Link account changed during direct pairing.',
         })
       }
-      const existingRoutes = previous ? connectionRoutes(previous) : []
+      const entry = this.entries.get(envId)
+      const existingRoutes = entry ? connectionRoutes(entry) : []
       const sameAddr = findRouteToSameAddress(existingRoutes, incomingRoute)
       if (
         !sameAddr ||
@@ -666,8 +681,21 @@ export class EnvironmentRegistry {
       }
     }
 
-    await this.vault.putDirect(connectionId, exchanged.credential)
+    if (this.disposed) throw new DOMException('Registry disposed', 'AbortError')
+    const supervisor = this.supervisors.get(envId)
+    if (expected && expected !== supervisor) throw new DOMException('Pairing target changed', 'AbortError')
+    const previousCredential = await this.vault.getDirect(connectionId)
+    if (this.disposed || supervisor !== this.supervisors.get(envId)) {
+      throw new DOMException('Pairing target changed', 'AbortError')
+    }
+    await this.vault.putDirect(connectionId, exchanged.credential, previousCredential ?? undefined)
+    if (this.disposed || supervisor !== this.supervisors.get(envId) ||
+      (input.pairedOverKivioLink && input.pairedOverKivioLink.generation !== this.relayGeneration)) {
+      await this.vault.removeDirect(connectionId, exchanged.credential)
+      throw new DOMException('Pairing target changed', 'AbortError')
+    }
 
+    const previous = this.entries.get(envId)
     let nextEntry: ConnectionCatalogEntry
     if (previous) {
       const existingRoutes = connectionRoutes(previous)
@@ -690,10 +718,28 @@ export class EnvironmentRegistry {
       }
     }
 
-    this.removedRelayIds.delete(envId)
+    const wasRemoved = this.removedRelayIds.delete(envId)
     this.entries.set(envId, nextEntry)
+    try {
+      await this.persistCatalog()
+    } catch (error) {
+      if (this.entries.get(envId) === nextEntry) {
+        if (previous) this.entries.set(envId, previous)
+        else this.entries.delete(envId)
+        if (wasRemoved) this.removedRelayIds.add(envId)
+        this.notify()
+        if (previousCredential) {
+          await this.vault.putDirect(connectionId, previousCredential, exchanged.credential)
+        } else {
+          await this.vault.removeDirect(connectionId, exchanged.credential)
+        }
+      }
+      throw error
+    }
+    if (this.disposed || this.entries.get(envId) !== nextEntry) {
+      throw new DOMException('Pairing target changed', 'AbortError')
+    }
     this.ensureSupervisor(nextEntry).retryNow()
-    await this.persistCatalog()
     this.notify()
     return nextEntry
   }
@@ -725,6 +771,9 @@ export class EnvironmentRegistry {
       preferredBaseUrl: route.profile.httpBaseUrl,
       bindToSessionKey: true,
     })
+    if (session !== this.supervisors.get(environmentId)?.getSession() || currentGen !== this.relayGeneration) {
+      throw new DOMException('Pairing target changed', 'AbortError')
+    }
     return this.pairDirectEnvironment({
       httpBaseUrl: route.profile.httpBaseUrl,
       pairingCode: pairing.code,
@@ -741,11 +790,16 @@ export class EnvironmentRegistry {
    */
   async addSshEnvironment(target: DesktopSshEnvironmentTarget): Promise<ConnectionCatalogEntry> {
     const lease = await desktopSshEnvironmentApi.connect(target)
-    if (lease.bearerToken) {
+    const supervisor = this.supervisors.get(lease.environmentId)
+    if (!this.disposed && lease.bearerToken) {
       await this.vault.putDirect(lease.connectionId, {
         kind: 'BearerCredential',
         token: lease.bearerToken,
       })
+    }
+    if (this.disposed || supervisor !== this.supervisors.get(lease.environmentId)) {
+      await desktopSshEnvironmentApi.disconnect(lease.connectionId).catch(() => {})
+      throw new DOMException('SSH target changed', 'AbortError')
     }
     const sshRoute: ConnectionRoute = {
       target: {
@@ -786,7 +840,7 @@ export class EnvironmentRegistry {
     if (!entry) return
     const current = connectionRoutes(entry)
     const byId = new Map(current.map((r) => [connectionRouteId(r.target), r]))
-    if (routeIds.length !== current.length || !routeIds.every((id) => byId.has(id))) return
+    if (routeIds.length !== current.length || new Set(routeIds).size !== current.length || !routeIds.every((id) => byId.has(id))) return
     const ordered = routeIds.map((id) => byId.get(id)!)
     const nextEntry = entryWithRoutes(entry, ordered)
     this.entries.set(environmentId, nextEntry)
@@ -795,21 +849,59 @@ export class EnvironmentRegistry {
     this.notify()
   }
 
+  // Remove live state before awaiting I/O. Cleanup of an old route must never
+  // remove a newly paired environment which happens to reuse the same ID.
+  private detachRoutes(
+    entry: ConnectionCatalogEntry, remaining: ReadonlyArray<ConnectionRoute>, persistRemoval = true,
+  ): Promise<void>[] {
+    const id = entry.target.environmentId
+    this.resources.delete(id)
+    if (remaining.length) {
+      const next = entryWithRoutes(entry, remaining)
+      this.entries.set(id, next)
+      this.ensureSupervisor(next)
+    } else {
+      this.entries.delete(id)
+      const supervisor = this.supervisors.get(id)
+      this.supervisors.delete(id)
+      this.states.delete(id)
+      this.shellControllers.get(id)?.dispose({ forgetCache: true })
+      this.shellControllers.delete(id)
+      supervisor?.dispose()
+      if (this.activeEnvironmentId === id) {
+        this.activeEnvironmentId = this.primaryLocalEnvironmentId ?? this.entries.keys().next().value ?? 'local'
+        rememberTabEnvironment(null)
+      }
+    }
+
+    if (!persistRemoval) return []
+    const pending: Promise<void>[] = []
+    for (const { target } of connectionRoutes(entry)) {
+      if (remaining.some(route => route.target === target)) continue
+      if (target.kind === 'Ssh') {
+        pending.push(desktopSshEnvironmentApi.disconnect(target.connectionId).then(() => {}, () => {}))
+      }
+      if (target.kind === 'Direct' || target.kind === 'Ssh') {
+        pending.push(this.vault.removeDirect(target.connectionId))
+      }
+    }
+    if (!remaining.some(route => route.target.kind === 'KivioLink')) {
+      pending.push(this.vault.removeRelayToken(id))
+    }
+    return pending
+  }
+
   async removeRoute(environmentId: EnvironmentId, routeId: string): Promise<void> {
     if (this.platformManagedIds.has(environmentId)) return
     const entry = this.entries.get(environmentId)
     if (!entry) return
-    const remaining = routesAfterRemoving(connectionRoutes(entry), routeId)
-    if (remaining.length === 0) {
-      await this.removeEnvironment(environmentId)
-      return
-    }
-    await this.vault.removeDirect(routeId)
-    const nextEntry = entryWithRoutes(entry, remaining)
-    this.entries.set(environmentId, nextEntry)
-    this.ensureSupervisor(nextEntry)
-    await this.persistCatalog()
+    const routes = connectionRoutes(entry)
+    const remaining = routesAfterRemoving(routes, routeId)
+    if (remaining.length === routes.length) return
+    if (!remaining.length) return this.removeEnvironment(environmentId)
+    const cleanup = this.detachRoutes(entry, remaining)
     this.notify()
+    await Promise.all([...cleanup, this.persistCatalog()])
   }
 
   async removeEnvironment(environmentId: EnvironmentId): Promise<void> {
@@ -821,34 +913,9 @@ export class EnvironmentRegistry {
     if (connectionRoutes(entry).some((r) => r.target.kind === 'KivioLink')) {
       this.removedRelayIds.add(environmentId)
     }
-    const sup = this.supervisors.get(environmentId)
-    const shellCtrl = this.shellControllers.get(environmentId)
-    this.supervisors.delete(environmentId)
-    this.shellControllers.delete(environmentId)
-    this.states.delete(environmentId)
-    shellCtrl?.dispose()
-    sup?.dispose()
-
-    for (const route of connectionRoutes(entry)) {
-      if (route.target.kind === 'Direct') {
-        await this.vault.removeDirect(route.target.connectionId)
-      } else if (route.target.kind === 'Ssh') {
-        await desktopSshEnvironmentApi.disconnect(route.target.connectionId).catch(() => {})
-        await this.vault.removeDirect(route.target.connectionId)
-      }
-    }
-    await this.vault.removeRelayToken(environmentId)
-    this.entries.delete(environmentId)
-    this.remoteSettingsSnapshots.delete(environmentId)
-
-    if (this.activeEnvironmentId === environmentId) {
-      this.activeEnvironmentId =
-        this.primaryLocalEnvironmentId ??
-        this.entries.keys().next().value ??
-        'local'
-    }
-    await this.persistCatalog()
+    const cleanup = this.detachRoutes(entry, [])
     this.notify()
+    await Promise.all([...cleanup, this.persistCatalog()])
   }
 
   async setEnvironmentEnabled(environmentId: EnvironmentId, enabled: boolean): Promise<void> {
@@ -874,16 +941,27 @@ export class EnvironmentRegistry {
     readonly expiresAt?: string | number | null
   }): Promise<KivioLinkCloudUser> {
     const relayUrl = (input.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL).trim()
-    this.cloudSession = {
+    if (this.disposed) throw new DOMException('Registry disposed', 'AbortError')
+    const previous = this.cloudSession
+    const generation = ++this.relayGeneration
+    const cleanup = previous && (previous.user.id !== input.user.id || previous.relayUrl !== relayUrl)
+      ? this.detachCloud()
+      : []
+    const next = {
       user: input.user,
       accessToken: input.accessToken,
       relayUrl,
       expiresAt: input.expiresAt ?? null,
     }
-    await clientPrivateStoreWrite('cloud_session', JSON.stringify(this.cloudSession))
+    await Promise.all([
+      ...cleanup,
+      this.writeCloud(() => clientPrivateStoreWrite('cloud_session', JSON.stringify(next))),
+    ])
+    if (generation !== this.relayGeneration) throw new DOMException('Account changed', 'AbortError')
+    this.cloudSession = next
+    this.notify()
     this.broadcastWakeup('credentials-changed')
     await this.refreshCloudEnvironments()
-    this.notify()
     return input.user
   }
 
@@ -893,21 +971,24 @@ export class EnvironmentRegistry {
     readonly displayName?: string
     readonly register?: boolean
     readonly relayUrl?: string
-  }): Promise<KivioLinkCloudUser> {
+  }, signal?: AbortSignal): Promise<KivioLinkCloudUser> {
     const relayUrl = (input.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL).trim()
+    const generation = this.relayGeneration
     const authRes = input.register
       ? await kivioLinkCloudApi.register({
           relayUrl,
           email: input.email,
           password: input.password,
           displayName: input.displayName,
-        })
+        }, signal)
       : await kivioLinkCloudApi.login({
           relayUrl,
           email: input.email,
           password: input.password,
-        })
+        }, signal)
 
+    if (signal?.aborted || generation !== this.relayGeneration) throw new DOMException('Account changed', 'AbortError')
+    if (!authRes.user.id || !authRes.accessToken) throw new Error('Invalid Kivio Link session')
     return this.setCloudSession({
       user: authRes.user,
       accessToken: authRes.accessToken,
@@ -916,56 +997,97 @@ export class EnvironmentRegistry {
     })
   }
 
-  async signOutKivioLink(): Promise<void> {
-    this.relayGeneration += 1
+  private detachCloud(): Promise<void>[] {
     this.cloudSession = null
     this.cloudEnvironments = []
     this.removedRelayIds.clear()
-    await clientPrivateStoreWrite('cloud_session', null)
-
-    for (const [envId, entry] of Array.from(this.entries.entries())) {
-      if (this.platformManagedIds.has(envId)) continue
-      const remaining = routesAfterSignOut(connectionRoutes(entry))
-      await this.vault.removeRelayToken(envId)
-      if (remaining.length === 0) {
-        const sup = this.supervisors.get(envId)
-        const shellCtrl = this.shellControllers.get(envId)
-        this.supervisors.delete(envId)
-        this.shellControllers.delete(envId)
-        this.states.delete(envId)
-        shellCtrl?.dispose()
-        sup?.dispose()
-        this.entries.delete(envId)
-      } else if (remaining.length !== connectionRoutes(entry).length) {
-        const nextEntry = entryWithRoutes(entry, remaining)
-        this.entries.set(envId, nextEntry)
-        this.ensureSupervisor(nextEntry)
+    const cleanup: Promise<void>[] = []
+    for (const [id, entry] of this.entries) {
+      if (this.platformManagedIds.has(id)) continue
+      const routes = connectionRoutes(entry)
+      const remaining = routesAfterSignOut(routes)
+      if (remaining.length !== routes.length) {
+        cleanup.push(...this.detachRoutes(entry, remaining))
       }
     }
-
-    if (!this.entries.has(this.activeEnvironmentId)) {
-      this.activeEnvironmentId =
-        this.primaryLocalEnvironmentId ??
-        this.entries.keys().next().value ??
-        'local'
-    }
-    this.broadcastWakeup('credentials-changed')
-    await this.persistCatalog()
     this.notify()
+    cleanup.push(this.persistCatalog())
+    return cleanup
+  }
+
+  async signOutKivioLink(): Promise<void> {
+    this.relayGeneration++
+    const cleanup = this.detachCloud()
+    this.broadcastWakeup('credentials-changed')
+    await Promise.all([...cleanup, this.writeCloud(() => clientPrivateStoreWrite('cloud_session', null))])
+  }
+
+  /** End this browser's Remote Web sessions. Local removal and server
+   * revocation have separate outcomes when a host is offline. */
+  async signOutRemoteWeb(): Promise<{ unconfirmed: boolean }> {
+    if (safeIsTauriRuntime() || this.platformManagedIds.size) {
+      throw new Error('Remote Web sign-out is unavailable on desktop')
+    }
+    this.relayGeneration++
+    const results = await Promise.allSettled([...this.entries].map(async ([id, entry]) => {
+      const session = this.supervisors.get(id)?.getSession()
+      if (!session || session.prepared.environmentId !== id) return false
+      const response = await session.fetchAuthorized('/api/v1/auth/logout', {
+        method: 'POST',
+        credentials: 'omit',
+        headers: { 'X-Remote-Client': '1' },
+        signal: AbortSignal.timeout(5000),
+      })
+      // Alternate independently paired endpoints can carry separate grants.
+      const saved = connectionRoutes(entry).filter(route =>
+        route.profile?.kind !== 'DirectProfile' || !route.profile.learned)
+      return response.ok && saved.length <= 1
+    }))
+    this.dispose(true)
+    rememberTabEnvironment(null)
+    // Remove the documents rather than serializing an empty object. This
+    // also works when localStorage is full and signals other tabs to exit.
+    const clearCredentials = () => clientPrivateStoreWrite('credentials', null)
+    await Promise.all([
+      this.writeCloud(() => clientPrivateStoreWrite('cloud_session', null)),
+      this.writeCatalog(() => clientPrivateStoreWrite('catalog', null)),
+      typeof navigator !== 'undefined' && navigator.locks
+        ? navigator.locks.request('kivio:credentials', clearCredentials)
+        : clearCredentials(),
+    ])
+    return { unconfirmed: results.some(result => result.status === 'rejected' || !result.value) }
   }
 
   async refreshCloudEnvironments(): Promise<ReadonlyArray<KivioLinkCloudEnvironment>> {
     const session = this.cloudSession
     if (!session?.accessToken) return []
-    const capturedGen = this.relayGeneration
+    const refresh = ++this.cloudRefresh
+    const generation = this.relayGeneration
+    const current = () =>
+      generation === this.relayGeneration && session === this.cloudSession && refresh === this.cloudRefresh
     const listed = await kivioLinkCloudApi.listEnvironments({
       relayUrl: session.relayUrl,
       accessToken: session.accessToken,
+    }).catch(error => {
+      if (!current()) return []
+      throw error
     })
-    if (capturedGen !== this.relayGeneration) return []
+    if (!current()) return []
     this.cloudEnvironments = listed
 
     let changed = false
+    const registered = new Set(listed.map(env => env.environmentId))
+    const cleanup: Promise<void>[] = []
+    // The server includes offline hosts. Only a successful full response can
+    // retire a registration. Keep direct credentials provisioned independently.
+    for (const [id, entry] of this.entries) {
+      if (registered.has(id) || this.platformManagedIds.has(id)) continue
+      const routes = connectionRoutes(entry)
+      const remaining = routesAfterSignOut(routes)
+      if (remaining.length === routes.length) continue
+      cleanup.push(...this.detachRoutes(entry, remaining))
+      changed = true
+    }
     for (const cloudEnv of listed) {
       if (this.platformManagedIds.has(cloudEnv.environmentId)) continue
       if (this.removedRelayIds.has(cloudEnv.environmentId)) continue
@@ -998,16 +1120,33 @@ export class EnvironmentRegistry {
       changed = true
     }
 
-    if (changed) {
-      await this.persistCatalog()
-    }
     this.notify()
-    return listed
+    if (changed) await Promise.all([...cleanup, this.persistCatalog()])
+    return current() ? listed : []
   }
 
   async adoptRemovedCloudEnvironment(environmentId: EnvironmentId): Promise<void> {
     this.removedRelayIds.delete(environmentId)
     await this.refreshCloudEnvironments()
+  }
+
+  async addCloudRoute(environmentId: EnvironmentId): Promise<void> {
+    const entry = this.entries.get(environmentId)
+    if (!this.cloudSession || !this.cloudEnvironments.some(env => env.environmentId === environmentId) ||
+      !entry || this.platformManagedIds.has(environmentId)) {
+      throw new Error('Kivio Link device unavailable')
+    }
+    if (hasKivioLinkRoute(entry)) return
+    const next = entryWithRoutes(entry, [...connectionRoutes(entry), {
+      target: { kind: 'KivioLink', environmentId, label: entry.target.label },
+      profile: null,
+    }])
+    this.removedRelayIds.delete(environmentId)
+    this.entries.set(environmentId, next)
+    const supervisor = this.ensureSupervisor(next)
+    if (entry.enabled && !supervisor.getSession()) supervisor.retryNow()
+    this.notify()
+    await this.persistCatalog()
   }
 
   getCloudAccessToken(): string | null {
@@ -1026,7 +1165,7 @@ export class EnvironmentRegistry {
       throw new Error(`Environment ${environmentId} is not registered.`)
     }
     if (this.isEmbeddedPrimaryLocal(environmentId)) {
-      return api.getSettings()
+      return normalizeSettingsSnapshot(await invokeEmbedded<SettingsSnapshot>(this, 'get_settings'))
     }
     const session = this.supervisors.get(environmentId)?.getSession()
     if (!session) {
@@ -1035,7 +1174,9 @@ export class EnvironmentRegistry {
       )
     }
     const snapshot = await session.invokeRpc<SettingsSnapshot>('get_settings')
-    this.remoteSettingsSnapshots.set(environmentId, snapshot)
+    if (this.supervisors.get(environmentId)?.getSession() !== session) {
+      throw new DOMException('Environment connection changed', 'AbortError')
+    }
     return snapshot
   }
 
@@ -1053,7 +1194,7 @@ export class EnvironmentRegistry {
       throw new Error(`Environment ${environmentId} is not registered.`)
     }
     if (this.isEmbeddedPrimaryLocal(environmentId)) {
-      return api.saveSettings(settings, expectedVersion)
+      return normalizeSettingsSnapshot(await invokeEmbedded<SettingsSnapshot>(this, 'save_settings', { settings, expectedVersion }))
     }
     const session = this.supervisors.get(environmentId)?.getSession()
     if (!session) {
@@ -1065,13 +1206,29 @@ export class EnvironmentRegistry {
       settings,
       expectedVersion,
     })
-    this.remoteSettingsSnapshots.set(environmentId, saved)
+    if (this.supervisors.get(environmentId)?.getSession() !== session) {
+      throw new DOMException('Environment connection changed', 'AbortError')
+    }
     return saved
   }
 
-  dispose(): void {
+  dispose(forgetCache = false): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.relayGeneration++
+    this.cloudSession = null
+    this.cloudEnvironments = []
+    this.entries.clear()
+    this.resources.clear()
+    this.snapshotCache = null
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.onNetworkChange)
+      window.removeEventListener('offline', this.onNetworkChange)
+      window.removeEventListener('storage', this.onBrowserStorage)
+      document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    }
     for (const shellCtrl of this.shellControllers.values()) {
-      shellCtrl.dispose()
+      shellCtrl.dispose({ forgetCache })
     }
     this.shellControllers.clear()
     for (const sup of this.supervisors.values()) {
@@ -1080,6 +1237,7 @@ export class EnvironmentRegistry {
     this.supervisors.clear()
     this.states.clear()
     this.listeners.clear()
+    this.browserSignOutListeners.clear()
   }
 }
 

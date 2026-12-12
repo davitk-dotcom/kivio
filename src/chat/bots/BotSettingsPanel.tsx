@@ -19,6 +19,7 @@ import { BotAvatarEditor } from './BotAvatar'
 import { BotImSection } from '../../settings/public/im'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { BotUsageSection } from './BotUsageSection'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import { BotVaultSection } from './BotVaultSection'
 import { SmoothCollapse } from './SmoothCollapse'
 import { confirmAndDeleteBot, botErrorMessage, botUsingLook, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
@@ -39,6 +40,7 @@ export function BotSettingsPanel({
   onBotDeleted?: (botId: string) => void
 }) {
   const zh = lang === 'zh'
+  const remoteWeb = isRemoteWebSession()
   const { bots } = useBotsSnapshot()
   const bot = useMemo(() => findBotById(bots, botId), [bots, botId])
 
@@ -430,7 +432,7 @@ export function BotSettingsPanel({
                 <span className="kv-bot-meta-chip">{bot.exclusiveSkills?.length ?? 0}</span>
               )}
             </span>
-            <Button
+            {!remoteWeb && <Button
               size="sm"
               variant="ghost"
               onClick={() =>
@@ -441,7 +443,7 @@ export function BotSettingsPanel({
             >
               <FolderOpen size={12} />
               <span>{zh ? '打开 skills 目录' : 'Open skills/'}</span>
-            </Button>
+            </Button>}
           </div>
           <div className="kv-bot-panel-card">
             {(bot.exclusiveSkills?.length ?? 0) === 0 ? (
@@ -456,6 +458,7 @@ export function BotSettingsPanel({
                   <button
                     key={skill.id}
                     type="button"
+                    disabled={remoteWeb}
                     onClick={() =>
                       void api
                         .openLocalFile(skill.path)
@@ -689,7 +692,7 @@ export function BotSettingsPanel({
         <BotImSection botId={bot.id} lang={lang} />
 
         {/* 6.5 本地安全凭据箱（Vault，0600 私有文件，零明文入上下文） */}
-        <BotVaultSection botId={bot.id} active={active} lang={lang} />
+        {!remoteWeb && <BotVaultSection botId={bot.id} active={active} lang={lang} />}
 
         {/* 7. 独立家目录 */}
         <section>
@@ -699,10 +702,10 @@ export function BotSettingsPanel({
             </span>
             <div className="flex items-center gap-0.5">
               <Button size="sm" variant="ghost" onClick={() => void handleCopyPath()}>
-                {copiedPath ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                {copiedPath ? <Check size={12} className="text-success" /> : <Copy size={12} />}
                 <span>{copiedPath ? (zh ? '已复制' : 'Copied') : zh ? '复制路径' : 'Copy Path'}</span>
               </Button>
-              <Button
+              {!remoteWeb && <Button
                 size="sm"
                 variant="ghost"
                 onClick={() =>
@@ -713,7 +716,7 @@ export function BotSettingsPanel({
               >
                 <FolderOpen size={12} />
                 <span>{zh ? '打开目录' : 'Open'}</span>
-              </Button>
+              </Button>}
             </div>
           </div>
           <div className="kv-bot-panel-card px-3 py-2.5">

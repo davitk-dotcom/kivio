@@ -33,6 +33,7 @@ import { i18n, LangContext } from '../components/i18n'
 import { ReasoningPreviewContext } from './reasoningPreview'
 import { mergeSubagentProgress } from './streamApply'
 import { onDockDiffPreviewRequest, onDockPreviewRequest } from './dock/dockPreview'
+import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
 
 function buildToolCall(overrides: Partial<ToolCallRecord> = {}): ToolCallRecord {
   return {
@@ -2282,11 +2283,8 @@ describe('ToolCallBlock', () => {
 
     it('adapts Antigravity Swarm tools and command cwd, imagePath, and tail-truncated output', async () => {
       const user = userEvent.setup()
-      const openedPaths: string[] = []
-      const unlisten = onDockPreviewRequest((path) => {
-        openedPaths.push(path)
-        return true
-      })
+      const images: ChatImageViewerItem[] = []
+      const unlisten = onChatImageViewerOpen(image => images.push(image))
       try {
         const swarmCases = [
           {
@@ -2350,6 +2348,7 @@ describe('ToolCallBlock', () => {
           <LangContext.Provider value="zh">
             <ToolCallBlock
               defaultOpen
+              conversationId="conv-image"
               toolCall={buildToolCall({
                 toolName: cmdFrame.title,
                 source: 'external_cli',
@@ -2365,7 +2364,11 @@ describe('ToolCallBlock', () => {
         expect(screen.getByText('已省略前段输出')).toBeVisible()
         expect(screen.getByText('FAILED test_auth')).toBeVisible()
         await user.click(screen.getByRole('button', { name: '查看输出图片' }))
-        expect(openedPaths).toEqual(['/tmp/screenshot.png'])
+        expect(images).toEqual([expect.objectContaining({
+          src: PNG,
+          path: '/tmp/screenshot.png',
+          conversationId: 'conv-image',
+        })])
       } finally {
         unlisten()
       }
