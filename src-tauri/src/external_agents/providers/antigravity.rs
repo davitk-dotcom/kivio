@@ -63,8 +63,14 @@ impl AntigravityOutcomeWatcher {
         let start_idx = candidates
             .iter()
             .find(|path| is_regular_non_symlink(path))
-            .and_then(|path| read_max_step_idx(path))
-            .unwrap_or(-1);
+            .map(|path| read_max_step_idx(path))
+            .unwrap_or(Some(-1));
+        let Some(start_idx) = start_idx else {
+            return Self {
+                candidates: Vec::new(),
+                start_idx: -1,
+            };
+        };
         Self {
             candidates,
             start_idx,
@@ -259,7 +265,8 @@ impl AntigravityReplyText {
         if self.tail.contains('\r') {
             self.tail = self.tail.replace("\r\n", "\n");
         }
-        let mut remaining = self.tail.as_str();
+        let trailing_cr = self.tail.ends_with('\r');
+        let mut remaining = self.tail.strip_suffix('\r').unwrap_or(&self.tail);
         let mut visible = String::new();
         loop {
             let can_start_at = |index: usize| {
@@ -322,6 +329,9 @@ impl AntigravityReplyText {
                 }
             }
             self.tail = tail.to_owned();
+            if trailing_cr {
+                self.tail.push('\r');
+            }
             return visible;
         }
     }

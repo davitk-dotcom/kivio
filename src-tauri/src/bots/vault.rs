@@ -5,10 +5,10 @@ use std::{
     sync::LazyLock,
 };
 
+use crate::host::{AppHandle, Manager};
 use base64::{engine::general_purpose, Engine};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 static VAULT_IO: Mutex<()> = Mutex::new(());
 
@@ -296,6 +296,23 @@ pub(crate) fn prompt_handles(app: &AppHandle, bot_id: &str) -> Vec<(String, Stri
         .collect()
 }
 
+pub(crate) fn all_redactions(app: Option<&AppHandle>) -> Result<VaultRedactions, String> {
+    let dir = match app {
+        Some(app) => vault_dir(app)?,
+        None => match crate::app_data::app_data_dir() {
+            Some(root) => root.join("vault"),
+            None => return Ok(VaultRedactions::default()),
+        },
+    };
+    let _lock = VAULT_IO.lock();
+    let secrets = load(&dir)?;
+    Ok(VaultRedactions::new(
+        secrets
+            .iter()
+            .map(|secret| (secret.handle(), secret.value.as_str())),
+    ))
+}
+
 pub(crate) type VaultEnvironment = Vec<(String, String)>;
 
 pub(crate) fn environment(app: &AppHandle, bot_id: &str) -> Result<VaultEnvironment, String> {
@@ -324,6 +341,8 @@ impl VaultRedactions {
                 .replace('*', "%2A")
                 .replace("%7E", "~");
             let mut variants = vec![value.to_owned(), component, percent];
+            let escaped = serde_json::to_string(value).expect("serialize string");
+            variants.push(escaped[1..escaped.len() - 1].to_owned());
             for variant in variants[1..].to_vec() {
                 let mut bytes = variant.into_bytes();
                 let mut cursor = 0;
@@ -344,6 +363,18 @@ impl VaultRedactions {
                 general_purpose::URL_SAFE_NO_PAD,
             ] {
                 variants.push(engine.encode(value));
+                // Keep only sextets made entirely of secret bits. Adjacent bytes
+                // may belong to any prefix or suffix when a larger string is encoded.
+                if value.len() >= 8 {
+                    for offset in [1, 2] {
+                        let mut aligned = vec![0; offset];
+                        aligned.extend_from_slice(value.as_bytes());
+                        let encoded = engine.encode(aligned);
+                        let start = (offset * 8usize).div_ceil(6);
+                        let end = ((offset + value.len()) * 8) / 6;
+                        variants.push(encoded[start..end].to_owned());
+                    }
+                }
             }
             let marker = format!("[REDACTED:{name}]").into_bytes();
             for variant in variants {
@@ -357,6 +388,12 @@ impl VaultRedactions {
             .sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
         redactions.patterns.dedup_by(|(a, _), (b, _)| a == b);
         redactions
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.patterns.extend(other.patterns);
+        self.patterns
+            .sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
     }
 
     pub(crate) fn with_playwright_token(mut self, token: &str) -> Self {
@@ -384,6 +421,35 @@ impl VaultRedactions {
             .iter()
             .find(|(value, _)| bytes.starts_with(value))
             .map(|(value, marker)| (value.len(), marker.as_slice()))
+    }
+
+    pub(crate) fn redact_json(&self, value: &mut serde_json::Value) {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => *text = self.redact(text),
+            Value::Number(number) => {
+                let text = number.to_string();
+                let redacted = self.redact(&text);
+                if redacted != text {
+                    *value = Value::String(redacted);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.redact_json(item);
+                }
+            }
+            Value::Object(fields) => {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(key, mut item)| {
+                        self.redact_json(&mut item);
+                        (self.redact(&key), item)
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
@@ -493,6 +559,23 @@ mod tests {
                     & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn vault_redacts_json_and_secrets_aligned_inside_base64() {
+        let value = "Unicode-\"雪-inline";
+        let redactions = VaultRedactions::new([("KIVIO_SECRET_DEMO".into(), value)]);
+        let escaped = serde_json::to_string(value).unwrap();
+        assert_eq!(
+            redactions.redact(&escaped),
+            "\"[REDACTED:KIVIO_SECRET_DEMO]\""
+        );
+        for prefix in ["a", "bb"] {
+            let encoded = general_purpose::STANDARD.encode(format!("{prefix}{value}trailer"));
+            assert!(redactions
+                .redact(&encoded)
+                .contains("[REDACTED:KIVIO_SECRET_DEMO]"));
         }
     }
 

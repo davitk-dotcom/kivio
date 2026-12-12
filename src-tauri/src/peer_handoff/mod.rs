@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::host::{AppHandle, Emitter, Manager};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Query, State},
@@ -25,23 +26,21 @@ use chrono::{TimeDelta, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 pub use git::{
     moved_subagent_branch, normalize_canonical_git_url, normalize_submodule_path,
     resolve_canonical_repo_identity, AppliedHandoffWorkspace, CanonicalRepoIdentity,
     HandoffApplyInput, HandoffExtra, HandoffExtraInput, HandoffGit, HandoffGitError,
-    HandoffPackInput, HandoffPackage, HandoffSubagentBranch, HandoffUndo,
-    MAX_HANDOFF_BUNDLE_BYTES, MOVED_BRANCH_PREFIX,
+    HandoffPackInput, HandoffPackage, HandoffSubagentBranch, HandoffUndo, MAX_HANDOFF_BUNDLE_BYTES,
+    MOVED_BRANCH_PREFIX,
 };
 pub use handoff::{
     AppHandoffHostBackend, ArrivingThreadImport, HandoffHostBackend, HandoffProjectChoice,
-    HeadlessHandoffBackend, ImportedAttachmentPayload, ImportedMessagePayload,
-    InspectRepoRequest, InspectRepoResponse, RemoteBundleRef, RemoteImportRequest,
-    RemoteImportResponse, SourceSubagentSummary, SourceThreadSnapshot, ThreadHandoffManager,
-    ThreadHandoffOption, ThreadHandoffOptionsResponse, ThreadHandoffStartInput,
-    ThreadHandoffStatus,
+    HeadlessHandoffBackend, ImportedAttachmentPayload, ImportedMessagePayload, InspectRepoRequest,
+    InspectRepoResponse, RemoteBundleRef, RemoteImportRequest, RemoteImportResponse,
+    SourceSubagentSummary, SourceThreadSnapshot, ThreadHandoffManager, ThreadHandoffOption,
+    ThreadHandoffOptionsResponse, ThreadHandoffStartInput, ThreadHandoffStatus,
 };
 pub use relay::{
     spawn_event_driven_task_watcher, AppThreadReadBackend, InMemoryThreadBackend,
@@ -51,19 +50,18 @@ pub use relay::{
     DEFAULT_SILENT_STREAM_TIMEOUT, DEFAULT_SSE_HEARTBEAT_INTERVAL,
 };
 pub use store::{
-    assert_not_fenced, assert_same_link_origin, attach_thread_peer_metadata,
-    default_machine_label, ensure_private_dir, format_rfc3339_ms, is_loopback_host,
-    is_tailnet_host, normalize_peer_base_url, parse_rfc3339_ms, peer_http_client,
-    probe_peer_descriptor, probe_timeout_for_url, race_matching_peer_urls,
-    read_or_init_environment_id, resolve_effective_link_origin_in_app,
-    resolve_fencing_origin_in_app, scoped_idempotency_key, thread_moved_to_in_app,
-    AuthenticatedIncomingLink, ConversationLinkOrigin, ConversationMovedSource,
-    ConversationMovedTarget, LinkedSenderThread, PeerAccessLevel, PeerCapabilities,
-    PeerDescriptor, PeerLinkCreateInput, PeerLinkError, PeerLinkErrorReason, PeerLinkRecord,
-    PeerLinkStore, PeerLinkSummary, PendingPeerInvite, ResolvedPeerLink, StoredPeerThreadMetadata,
-    CLIENT_PAIRING_TTL_MS, DESCRIPTOR_PATH, LINK_EXPIRES_AT_HEADER, LINK_LABEL_HEADER,
-    MODE_LIMIT_HEADER, PEER_INVITE_TTL_MS, PEER_LINK_RENEWAL_STEP_MS, PEER_LINK_TTL_MS,
-    PEER_V1_PATH, SENDER_THREAD_HEADER,
+    assert_not_fenced, assert_same_link_origin, attach_thread_peer_metadata, default_machine_label,
+    ensure_private_dir, format_rfc3339_ms, is_loopback_host, is_tailnet_host,
+    normalize_peer_base_url, parse_rfc3339_ms, peer_http_client, probe_peer_descriptor,
+    probe_timeout_for_url, race_matching_peer_urls, read_or_init_environment_id,
+    resolve_effective_link_origin_in_app, resolve_fencing_origin_in_app, scoped_idempotency_key,
+    thread_moved_to_in_app, AuthenticatedIncomingLink, ConversationLinkOrigin,
+    ConversationMovedSource, ConversationMovedTarget, LinkedSenderThread, PeerAccessLevel,
+    PeerCapabilities, PeerDescriptor, PeerLinkCreateInput, PeerLinkError, PeerLinkErrorReason,
+    PeerLinkRecord, PeerLinkStore, PeerLinkSummary, PendingPeerInvite, ResolvedPeerLink,
+    StoredPeerThreadMetadata, CLIENT_PAIRING_TTL_MS, DESCRIPTOR_PATH, LINK_EXPIRES_AT_HEADER,
+    LINK_LABEL_HEADER, MODE_LIMIT_HEADER, PEER_INVITE_TTL_MS, PEER_LINK_RENEWAL_STEP_MS,
+    PEER_LINK_TTL_MS, PEER_V1_PATH, SENDER_THREAD_HEADER,
 };
 
 pub const CLIENT_PAIRING_PATH: &str = "/peer/v1/client-pairing";
@@ -109,7 +107,11 @@ pub struct PeerClientPairingInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PeerClientPairingResult {
     Credential {
         environment_id: Uuid,
@@ -133,9 +135,8 @@ pub enum PeerClientPairingResult {
 
 /// Callback registered by the host gateway (`RemoteWebGateway` / `EnvironmentAuth`) to mint
 /// a short-lived one-time client pairing credential when requested over a full-access peer link.
-pub type ClientPairingIssuer = Arc<
-    dyn Fn(&str, &[String]) -> Result<IssuedClientPairingCredential, String> + Send + Sync,
->;
+pub type ClientPairingIssuer =
+    Arc<dyn Fn(&str, &[String]) -> Result<IssuedClientPairingCredential, String> + Send + Sync>;
 
 /// Optional delegate handler for `/peer/v1` task/catalog actions (`catalog`, `delegate`, `status`,
 /// `cancel`, `read`, `wait`) when mounted outside `app_mcp`.
@@ -203,7 +204,9 @@ impl PeerHandoffService {
             let app = app_for_actions.clone();
             Box::pin(async move {
                 let server = app.state::<crate::app_mcp::KivioServer>();
-                server.dispatch_incoming_peer_action(&app, admitted, payload).await
+                server
+                    .dispatch_incoming_peer_action(&app, admitted, payload)
+                    .await
             })
         });
 
@@ -306,7 +309,9 @@ impl PeerHandoffService {
                 label: stored.label,
                 urls: stored.urls,
                 reason: "link_access".into(),
-                message: Some("Only a full-access peer link can mint a direct client pairing code.".into()),
+                message: Some(
+                    "Only a full-access peer link can mint a direct client pairing code.".into(),
+                ),
             });
         }
 
@@ -328,7 +333,10 @@ impl PeerHandoffService {
                 label: resolved.link.label,
                 urls: resolved.link.urls,
                 reason: "version".into(),
-                message: Some("The linked machine runs an older version without direct client pairing.".into()),
+                message: Some(
+                    "The linked machine runs an older version without direct client pairing."
+                        .into(),
+                ),
             });
         }
 
@@ -440,23 +448,24 @@ impl PeerHandoffService {
             .get(SENDER_THREAD_HEADER)
             .and_then(|v| v.to_str().ok());
 
-        let admitted = match self
-            .store
-            .authenticate_incoming(auth, mode_limit, link_label, sender_thread)
-        {
-            Ok(ok) => ok,
-            Err(err) => {
-                let status = if err.reason == PeerLinkErrorReason::PermissionDenied {
-                    StatusCode::UNAUTHORIZED
-                } else {
-                    StatusCode::FORBIDDEN
-                };
-                return json_no_store(
-                    status,
-                    json!({ "error": err.reason.as_str(), "message": err.message }),
-                );
-            }
-        };
+        let admitted =
+            match self
+                .store
+                .authenticate_incoming(auth, mode_limit, link_label, sender_thread)
+            {
+                Ok(ok) => ok,
+                Err(err) => {
+                    let status = if err.reason == PeerLinkErrorReason::PermissionDenied {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::FORBIDDEN
+                    };
+                    return json_no_store(
+                        status,
+                        json!({ "error": err.reason.as_str(), "message": err.message }),
+                    );
+                }
+            };
 
         if admitted.link_access != PeerAccessLevel::FullAccess
             || admitted.effective_access != PeerAccessLevel::FullAccess
@@ -555,15 +564,12 @@ impl PeerHandoffService {
         }
         let action_name = body["action"].as_str().unwrap_or("");
         if action_name == "pair" {
-            let Some(code) = body["pairing_code"]
-                .as_str()
-                .or_else(|| {
-                    headers
-                        .get(header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|h| h.strip_prefix("Bearer "))
-                })
-            else {
+            let Some(code) = body["pairing_code"].as_str().or_else(|| {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|h| h.strip_prefix("Bearer "))
+            }) else {
                 return json_no_store(
                     StatusCode::UNAUTHORIZED,
                     json!({ "error": "missing_pairing_code", "message": "Pairing code is required." }),
@@ -616,23 +622,24 @@ impl PeerHandoffService {
             .get(SENDER_THREAD_HEADER)
             .and_then(|v| v.to_str().ok());
 
-        let admitted = match self
-            .store
-            .authenticate_incoming(auth, mode_limit, link_label, sender_thread)
-        {
-            Ok(ok) => ok,
-            Err(err) => {
-                let status = if err.reason == PeerLinkErrorReason::PermissionDenied {
-                    StatusCode::UNAUTHORIZED
-                } else {
-                    StatusCode::FORBIDDEN
-                };
-                return json_no_store(
-                    status,
-                    json!({ "error": err.reason.as_str(), "message": err.message }),
-                );
-            }
-        };
+        let admitted =
+            match self
+                .store
+                .authenticate_incoming(auth, mode_limit, link_label, sender_thread)
+            {
+                Ok(ok) => ok,
+                Err(err) => {
+                    let status = if err.reason == PeerLinkErrorReason::PermissionDenied {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::FORBIDDEN
+                    };
+                    return json_no_store(
+                        status,
+                        json!({ "error": err.reason.as_str(), "message": err.message }),
+                    );
+                }
+            };
 
         let expires_rfc = admitted.expires_at_rfc3339.clone();
         match action_name {
@@ -659,9 +666,7 @@ impl PeerHandoffService {
                     );
                 };
                 match dispatcher(admitted, body).await {
-                    Ok(val) => {
-                        attach_no_store_and_expiry(Json(val).into_response(), &expires_rfc)
-                    }
+                    Ok(val) => attach_no_store_and_expiry(Json(val).into_response(), &expires_rfc),
                     Err(err) => json_no_store(
                         StatusCode::CONFLICT,
                         json!({ "error": "peer_action_failed", "message": err }),
@@ -818,13 +823,14 @@ pub fn ensure_service(app: &AppHandle) -> Result<Arc<PeerHandoffService>, String
     if let Some(existing) = app.try_state::<Arc<PeerHandoffService>>() {
         return Ok(Arc::clone(&existing));
     }
-    let loaded = PeerHandoffService::load_for_app(app)?;
-    let _ = app.manage(Arc::clone(&loaded));
-    Ok(loaded)
+    // A concurrent first caller may have won registration while loading.
+    // Always return the registered service so import admission uses one lock.
+    app.manage(PeerHandoffService::load_for_app(app)?);
+    Ok(Arc::clone(&app.state::<Arc<PeerHandoffService>>()))
 }
 
 /// Forwards live `ChatProtocolEvent` frames to connected `/peer/v1/thread-stream` SSE subscribers.
-pub fn observe_protocol<R: tauri::Runtime>(
+pub fn observe_protocol<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     event: &crate::chat::protocol::ChatProtocolEvent,
 ) {
@@ -836,7 +842,7 @@ pub fn observe_protocol<R: tauri::Runtime>(
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_peer_client_pairing(
     app: AppHandle,
     input: PeerClientPairingInput,
@@ -846,7 +852,11 @@ pub async fn kivio_peer_client_pairing(
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PeerThreadRelayCommandAction {
     Subscribe {
         #[serde(default)]
@@ -872,7 +882,7 @@ pub enum PeerThreadRelayCommandAction {
     },
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_peer_thread_relay(
     app: AppHandle,
     action: PeerThreadRelayCommandAction,
@@ -939,7 +949,11 @@ pub async fn kivio_peer_thread_relay(
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PeerHandoffCommandAction {
     Options {
         thread_id: String,
@@ -955,7 +969,7 @@ pub enum PeerHandoffCommandAction {
     },
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_peer_handoff(
     app: AppHandle,
     action: PeerHandoffCommandAction,

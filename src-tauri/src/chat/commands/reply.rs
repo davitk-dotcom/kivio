@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Instant};
 
-use tauri::{AppHandle, Manager, State};
+use crate::host::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -104,6 +104,26 @@ pub(crate) fn is_no_change(text: &str) -> bool {
 pub(crate) struct SilentReplyTerminal<'a> {
     app: &'a AppHandle,
     pending: parking_lot::Mutex<Option<(String, String, u64)>>,
+    bot_finish: parking_lot::Mutex<Option<BotTurnFinish>>,
+}
+
+struct BotTurnFinish {
+    bot_id: String,
+    conversation_id: String,
+    user_content: Option<String>,
+    completed_ok: bool,
+}
+
+impl BotTurnFinish {
+    fn finish(self, app: &AppHandle, withdrawn: bool) {
+        crate::bots::runtime::on_bot_turn_finished(
+            app,
+            &self.bot_id,
+            &self.conversation_id,
+            self.user_content.as_deref(),
+            self.completed_ok && !withdrawn,
+        );
+    }
 }
 
 impl<'a> SilentReplyTerminal<'a> {
@@ -111,10 +131,11 @@ impl<'a> SilentReplyTerminal<'a> {
         Self {
             app,
             pending: Default::default(),
+            bot_finish: Default::default(),
         }
     }
 
-    pub(crate) fn defer(
+    fn defer(
         &self,
         guard: &mut crate::chat::protocol::RegisteredRunGuard,
         run_id: &str,
@@ -140,17 +161,36 @@ impl<'a> SilentReplyTerminal<'a> {
         let Some((run_id, text, revision)) = self.pending.lock().take() else {
             return;
         };
-        crate::chat::protocol::finish_run(
-            self.app,
-            &run_id,
-            "completed",
-            if withdrawn_revision.is_some() {
-                ""
-            } else {
-                &text
-            },
-            withdrawn_revision.unwrap_or(revision),
-        );
+        if let Some(finish) = self.bot_finish.lock().take() {
+            finish.finish(self.app, withdrawn_revision.is_some());
+        }
+        if let Some(revision) = withdrawn_revision {
+            crate::chat::protocol::emit_run_event(
+                self.app,
+                &run_id,
+                crate::chat::protocol::ChatRunEvent::RunCompleted {
+                    full: String::new(),
+                    conversation_revision: revision,
+                    withdrawn: Some(true),
+                },
+            );
+        } else {
+            crate::chat::protocol::finish_run(self.app, &run_id, "completed", &text, revision);
+        }
+    }
+}
+
+pub(super) fn publish_reply_terminal(
+    app: &AppHandle,
+    guard: &mut crate::chat::protocol::RegisteredRunGuard,
+    run_id: &str,
+    outcome: &str,
+    text: &str,
+    revision: u64,
+    silent: Option<&SilentReplyTerminal<'_>>,
+) {
+    if !silent.is_some_and(|terminal| terminal.defer(guard, run_id, outcome, text, revision)) {
+        crate::chat::protocol::finish_run(app, run_id, outcome, text, revision);
     }
 }
 
@@ -316,13 +356,20 @@ pub(super) async fn complete_assistant_reply(
                     Some("cancelled" | "error" | "failed")
                 )
             });
-        crate::bots::runtime::on_bot_turn_finished(
-            app,
-            &bot_id,
-            &conv_id,
-            user_content.as_deref(),
+        let finish = BotTurnFinish {
+            bot_id,
+            conversation_id: conv_id,
+            user_content,
             completed_ok,
-        );
+        };
+        if let Some(terminal) = options
+            .silent_terminal
+            .filter(|terminal| terminal.is_pending())
+        {
+            *terminal.bot_finish.lock() = Some(finish);
+        } else {
+            finish.finish(app, false);
+        }
     }
     outcome.map(|reply| reply.error)
 }
@@ -368,38 +415,11 @@ struct ReplyCompletion<'a> {
     skill_id: Option<String>,
     plan_mode: bool,
     auxiliary_tool_records: Vec<crate::chat::ToolCallRecord>,
-    turn_diff_baseline:
-        Option<tauri::async_runtime::JoinHandle<Option<crate::chat::turn_diff::TurnDiffBaseline>>>,
+    turn_diff_baseline: Option<
+        crate::host::async_runtime::JoinHandle<Option<crate::chat::turn_diff::TurnDiffBaseline>>,
+    >,
     protocol_guard: crate::chat::protocol::RegisteredRunGuard,
     _reply_guard: ChatReplyGuard<'a>,
-}
-
-struct ReplyAdmission<'a> {
-    run_generation: u64,
-    run_id: String,
-    _reply_guard: ChatReplyGuard<'a>,
-}
-
-fn admit_reply_generation<'a>(
-    state: &'a AppState,
-    conversation_id: &str,
-    registered_run_id: Option<&str>,
-) -> Result<ReplyAdmission<'a>, String> {
-    let run_generation = state
-        .chat_runtime()
-        .begin_reply_generation(conversation_id)
-        .ok_or_else(|| "cancelled".to_string())?;
-    let run_id = registered_run_id
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("chat-run-{}-{}", run_generation, Uuid::new_v4()));
-    // Install cleanup before Goal claiming or any other fallible await.
-    let guard = ChatReplyGuard::try_new(state, conversation_id, &run_id, run_generation)
-        .expect("new reply run ID is unique");
-    Ok(ReplyAdmission {
-        run_generation,
-        run_id,
-        _reply_guard: guard,
-    })
 }
 
 /// 共享实现：`arm = None` 为单模型现状（直接落盘，返回 `Ok(())` 语义不变）；
@@ -507,7 +527,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                     .unwrap_or_default()
                 })
                 .unwrap_or_default();
-            return crate::external_agents::run::run_external_cli_reply_in(
+            return super::external_reply::run_external_cli_reply_in(
                 app,
                 state,
                 conversation,
@@ -600,15 +620,13 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 .into(),
         );
         }
-        let ReplyAdmission {
-            run_generation,
-            run_id,
-            _reply_guard,
-        } = admit_reply_generation(
-            state.inner(),
-            &conversation.id,
-            arm.map(|arm| arm.run_id.as_str()),
-        )?;
+        // Install cleanup before Goal claiming or any other fallible await.
+        let _reply_guard = ChatReplyGuard::admit(state.inner(), &conversation.id, |generation| {
+            arm.map(|arm| arm.run_id.clone())
+                .unwrap_or_else(|| format!("chat-run-{generation}-{}", Uuid::new_v4()))
+        })?;
+        let run_generation = _reply_guard.generation();
+        let run_id = _reply_guard.run_id().to_owned();
         let assistant_message_id = arm
             .map(|arm| arm.message_id.clone())
             .unwrap_or_else(|| format!("msg_{}", Uuid::new_v4()));
@@ -627,22 +645,15 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             )
             .await?;
         }
-        if arm.is_none() {
-            crate::chat::protocol::register_reply_run(
-                app,
-                conversation,
-                &run_id,
-                &assistant_message_id,
-                None,
-            )?;
-        }
-        let mut protocol_guard =
-            crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);
-        if arm.is_some() {
-            protocol_guard.defer_terminal();
-        }
+        let mut protocol_guard = if arm.is_some() {
+            let mut guard =
+                crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);
+            guard.defer_terminal();
+            guard
+        } else {
+            _reply_guard.register_single(app, conversation, &assistant_message_id)?
+        };
         if direct_image_model && arm.is_some() {
-            protocol_guard.defer_terminal();
             return Ok(PreparedReply::Finished(ArmReplyOutcome {
                 history: None,
                 message: None,
@@ -792,7 +803,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         .ok();
         let bot_skills_changed = crate::bots::check_and_refresh_bot_skills(app, conversation);
         let resources = state
-            .chat_runtime()
+            .chat_resources()
             .resource_catalog(
                 app,
                 &conversation.id,
@@ -841,7 +852,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         } else {
             let catalog = skill_registry.clone();
             std::sync::Arc::new(
-                tauri::async_runtime::spawn_blocking(move || {
+                crate::host::async_runtime::spawn_blocking(move || {
                     crate::skills::read_selected(&catalog, &selected)
                 })
                 .await
@@ -1412,8 +1423,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             effective_chat_tools,
             bot_tools: crate::chat::tool_runtime::BotToolScope::for_conversation(
                 app,
-                conversation.bot_id.as_deref(),
-            ),
+                &conversation,
+            )?,
             language,
             thinking_enabled,
             thinking_level,
@@ -1460,6 +1471,21 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
     })
 }
 
+pub(super) struct PreviewStreakGuard(String);
+
+impl PreviewStreakGuard {
+    pub(super) fn begin(conversation_id: &str) -> Self {
+        crate::html_render::clear_preview_streak(conversation_id);
+        Self(conversation_id.to_owned())
+    }
+}
+
+impl Drop for PreviewStreakGuard {
+    fn drop(&mut self) {
+        crate::html_render::clear_preview_streak(&self.0);
+    }
+}
+
 fn run_prepared_reply<'a, 'state: 'a>(
     request: ReplyRequest<'a, 'state>,
     conversation: &'a mut Conversation,
@@ -1475,6 +1501,10 @@ fn run_prepared_reply<'a, 'state: 'a>(
             handle,
             completion,
         } = *session;
+        let _preview_streak = request
+            .arm
+            .is_none()
+            .then(|| PreviewStreakGuard::begin(&conversation.id));
         #[cfg(all(debug_assertions, target_os = "windows"))]
         crate::chat::probe::log_stack("starting model session");
         let result = crate::chat::session_policy::run_session(
@@ -1725,6 +1755,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             None,
             Some(history_commit),
             turn_diff,
+            None,
         )
         .await?;
         if let Some((goal_id, content)) = goal_run {
@@ -1759,23 +1790,15 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                 },
             );
         }
-        if !options.silent_terminal.is_some_and(|terminal| {
-            terminal.defer(
-                &mut protocol_guard,
-                &run_id,
-                &terminal_outcome,
-                &terminal_content,
-                conversation.revision,
-            )
-        }) {
-            crate::chat::protocol::finish_run(
-                app,
-                &run_id,
-                &terminal_outcome,
-                &terminal_content,
-                conversation.revision,
-            );
-        }
+        publish_reply_terminal(
+            app,
+            &mut protocol_guard,
+            &run_id,
+            &terminal_outcome,
+            &terminal_content,
+            conversation.revision,
+            options.silent_terminal,
+        );
         if let Some(error) = run_error {
             return Err(error);
         }
@@ -1907,10 +1930,12 @@ mod tests {
     #[tokio::test]
     async fn dropped_preparation_retires_admitted_generation_and_preserves_sibling_run() {
         let state = crate::state::test_app_state();
-        let first = admit_reply_generation(&state, "conversation", None).unwrap();
-        let sibling = admit_reply_generation(&state, "conversation", None).unwrap();
-        let generation = first.run_generation;
-        let sibling_generation = sibling.run_generation;
+        let first =
+            ChatReplyGuard::admit(&state, "conversation", |_| Uuid::new_v4().to_string()).unwrap();
+        let sibling =
+            ChatReplyGuard::admit(&state, "conversation", |_| Uuid::new_v4().to_string()).unwrap();
+        let generation = first.generation();
+        let sibling_generation = sibling.generation();
         let preparation = async move {
             let _admission = first;
             std::future::pending::<()>().await;
@@ -1929,7 +1954,9 @@ mod tests {
             .is_generation_active("conversation", sibling_generation));
         drop(sibling);
         assert!(!state.chat_runtime().has_active_reply("conversation"));
-        assert!(admit_reply_generation(&state, "conversation", None).is_ok());
+        assert!(
+            ChatReplyGuard::admit(&state, "conversation", |_| Uuid::new_v4().to_string()).is_ok()
+        );
     }
 
     #[test]

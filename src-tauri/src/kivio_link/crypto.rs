@@ -283,11 +283,10 @@ pub fn verify_dpop_proof(input: DpopVerifyInput<'_>) -> Result<VerifiedDpopProof
             message: "DPoP header jwk must not contain private scalar d".into(),
         });
     }
-    let jwk: DpopPublicJwk =
-        serde_json::from_value(header.jwk).map_err(|_| DpopVerifyError {
-            reason: DpopFailureReason::InvalidProof,
-            message: "Invalid P-256 JWK fields".into(),
-        })?;
+    let jwk: DpopPublicJwk = serde_json::from_value(header.jwk).map_err(|_| DpopVerifyError {
+        reason: DpopFailureReason::InvalidProof,
+        message: "Invalid P-256 JWK fields".into(),
+    })?;
     if jwk.kty != "EC" || jwk.crv != "P-256" {
         return Err(DpopVerifyError {
             reason: DpopFailureReason::InvalidProof,
@@ -314,7 +313,9 @@ pub fn verify_dpop_proof(input: DpopVerifyInput<'_>) -> Result<VerifiedDpopProof
             reason: DpopFailureReason::InvalidProof,
             message: "Invalid DPoP JWT payload".into(),
         })?;
-    if payload.jti.trim().is_empty() || payload.htm.trim().is_empty() || payload.htu.trim().is_empty()
+    if payload.jti.trim().is_empty()
+        || payload.htm.trim().is_empty()
+        || payload.htu.trim().is_empty()
     {
         return Err(DpopVerifyError {
             reason: DpopFailureReason::InvalidProof,
@@ -411,9 +412,8 @@ impl DpopClientKeyPair {
     }
 
     pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, String> {
-        let key_pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
-                .map_err(|_| "parse P-256 PKCS#8 failed".to_owned())?;
+        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
+            .map_err(|_| "parse P-256 PKCS#8 failed".to_owned())?;
         let pub_bytes = key_pair.public_key().as_ref();
         if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
             return Err("unexpected P-256 public key representation".into());
@@ -757,13 +757,12 @@ pub fn verify_relay_ed25519_jwt<T: DeserializeOwned>(
         });
     }
 
-    let raw_pub =
-        decode_pem_or_b64_ed25519_public_key(public_key_pem_or_b64).map_err(|e| {
-            RelayJwtVerifyError {
-                reason: RelayJwtFailureReason::Malformed,
-                message: e,
-            }
-        })?;
+    let raw_pub = decode_pem_or_b64_ed25519_public_key(public_key_pem_or_b64).map_err(|e| {
+        RelayJwtVerifyError {
+            reason: RelayJwtFailureReason::Malformed,
+            message: e,
+        }
+    })?;
     let verifier = UnparsedPublicKey::new(&ED25519, &raw_pub);
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     verifier

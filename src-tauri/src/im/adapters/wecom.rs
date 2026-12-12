@@ -435,7 +435,7 @@ pub fn spawn(
     let channel_id = ctx.config.id.clone();
     let runner_out = Arc::clone(&outbound);
 
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let mut attempt = 0u32;
         loop {
             if cancel.is_cancelled() {

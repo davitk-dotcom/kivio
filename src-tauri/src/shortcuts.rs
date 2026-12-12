@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use arboard::Clipboard;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::commands::apply_launch_at_startup;
@@ -546,35 +546,15 @@ pub(crate) fn register_hotkeys(app: &AppHandle) -> Result<(), String> {
     register_hotkeys_for_settings(app, &settings)
 }
 
-/// Only fields consumed by register_hotkeys_for_settings require unregister_all.
-/// Unrelated saves must not temporarily remove every global shortcut.
-pub(crate) fn hotkey_bindings_changed(previous: &Settings, next: &Settings) -> bool {
-    previous.hotkey != next.hotkey
-        || previous.chat_hotkey != next.chat_hotkey
-        || previous.close_chat_hotkey != next.close_chat_hotkey
-        || previous.screenshot_translation.enabled != next.screenshot_translation.enabled
-        || previous.screenshot_translation.hotkey != next.screenshot_translation.hotkey
-        || previous.screenshot_translation.text_hotkey != next.screenshot_translation.text_hotkey
-        || previous.screenshot_translation.replace_enabled
-            != next.screenshot_translation.replace_enabled
-        || previous.screenshot_translation.replace_hotkey
-            != next.screenshot_translation.replace_hotkey
-        || previous.screenshot_annotate.enabled != next.screenshot_annotate.enabled
-        || previous.screenshot_annotate.hotkey != next.screenshot_annotate.hotkey
-        || previous.lens.enabled != next.lens.enabled
-        || previous.lens.hotkey != next.lens.hotkey
-}
-
 /// Register hotkeys from an explicit candidate. Full settings saves use this before their CAS
 /// commit so they do not have to publish uncommitted settings merely to apply runtime bindings.
 pub(crate) fn register_hotkeys_for_settings(
     app: &AppHandle,
     settings: &Settings,
 ) -> Result<(), String> {
-    if crate::is_headless_daemon(app)
-        || app
-            .try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
-            .is_none()
+    if app
+        .try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
+        .is_none()
     {
         return Ok(());
     }
@@ -853,7 +833,7 @@ pub(crate) fn register_hotkeys_for_settings(
         }
     }
 
-    for (hotkey, automation_id) in crate::automation::enabled_bindings(app) {
+    for (hotkey, automation_id) in crate::automation::enabled_bindings(&app.clone().into()) {
         let hotkey_key = hotkey.to_lowercase();
         if !registered.insert(hotkey_key) {
             errors.push(HotkeyError {
@@ -871,7 +851,7 @@ pub(crate) fn register_hotkeys_for_settings(
                     let id = automation_id.clone();
                     tauri::async_runtime::spawn(async move {
                         if let Err(err) = crate::automation::enqueue(
-                            app,
+                            app.into(),
                             id,
                             crate::automation::RunOrigin::Hotkey,
                             None,
@@ -999,7 +979,7 @@ pub(crate) fn toggle_translator_window(app: &AppHandle) {
 
 /// 恢复运行时设置
 /// 当保存设置失败时，将设置、热键、托盘等回滚到之前的状态
-pub(crate) fn restore_runtime_settings(app: &AppHandle, state: &State<AppState>) {
+pub(crate) fn restore_runtime_settings(app: &AppHandle, state: &AppState) {
     let current = state.settings_read().clone();
     if let Err(err) = apply_launch_at_startup(app, current.launch_at_startup) {
         eprintln!("Failed to rollback launch-at-startup setting: {err}");
@@ -1197,6 +1177,12 @@ pub(crate) fn open_chat_conversation(app: &AppHandle, conversation_id: &str) -> 
     open_chat_route(app, Some(&format!("chat/{}", encoded.replace('+', "%20"))))
 }
 
+fn chat_window_is_standby(window: &tauri::WebviewWindow) -> bool {
+    window
+        .url()
+        .is_ok_and(|url| url.fragment() == Some("remote-standby"))
+}
+
 fn open_chat_route(app: &AppHandle, route: Option<&str>) -> Result<(), String> {
     // 故意打开 Chat：清掉浮窗的"前台交还"快照（两个槽都清），避免随后浮窗关闭把前台从 Chat
     // 又交还回旧 App（例如 lens「在客户端继续」会先 open_chat_window 再关 lens）。
@@ -1216,6 +1202,7 @@ fn open_chat_route(app: &AppHandle, route: Option<&str>) -> Result<(), String> {
     normalize_chat_window_behavior(&window);
 
     if existing_window.is_some() {
+        let was_standby = chat_window_is_standby(&window);
         if let Some(route) = route {
             let hash =
                 serde_json::to_string(&format!("#{route}")).map_err(|error| error.to_string())?;
@@ -1232,7 +1219,9 @@ fn open_chat_route(app: &AppHandle, route: Option<&str>) -> Result<(), String> {
              }",
         );
         let _ = app.emit_to("chat", "chat-open-request", ());
-        reveal_chat_window(app, &window);
+        if !was_standby {
+            reveal_chat_window(app, &window);
+        }
     } else {
         // 首次创建保持 hidden：前端在 useLayoutEffect 里恢复几何后再 show，避免默认尺寸闪一下。
         #[cfg(target_os = "macos")]
@@ -1262,12 +1251,15 @@ pub(crate) fn open_chat_settings_window(app: &AppHandle) -> Result<(), String> {
     normalize_chat_window_behavior(&window);
 
     if existing_window.is_some() {
+        let was_standby = chat_window_is_standby(&window);
         let _ = window.eval(
             "window.location.hash = '#chat/settings'; \
              window.dispatchEvent(new HashChangeEvent('hashchange'));",
         );
         let _ = app.emit_to("chat", "open-settings", ());
-        reveal_chat_window(app, &window);
+        if !was_standby {
+            reveal_chat_window(app, &window);
+        }
     } else {
         // 首次创建保持 hidden：前端在 useLayoutEffect 里恢复几何后再 show，避免默认尺寸闪一下。
         #[cfg(target_os = "macos")]
@@ -1410,10 +1402,6 @@ fn build_tray_menu(app: &AppHandle, lang: &str) -> Result<tauri::menu::Menu<taur
 pub(crate) fn setup_tray(app: &AppHandle) -> Result<(), String> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    if crate::is_headless_daemon(app) {
-        return Ok(());
-    }
-
     let lang = app
         .state::<AppState>()
         .settings_read()
@@ -1528,7 +1516,7 @@ pub(crate) fn setup_tray(app: &AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod runtime_settings_tests {
-    use super::hotkey_bindings_changed;
+    use crate::settings::hotkey_bindings_changed;
     use crate::settings::Settings;
 
     #[test]

@@ -8,8 +8,8 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use crate::host::{AppHandle, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 use super::executor::{utf16_head, utf16_len};
 use super::jobs::{JobManager, JobSnapshot, JobStatus};
@@ -275,7 +275,7 @@ pub(crate) fn schedule_idle_flush(app: &AppHandle, root: &str) {
     }
     let app = app.clone();
     let root = root.to_string();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         run_flush_loop(
             &IDLE_FLUSHES,
             &root,

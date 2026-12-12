@@ -744,7 +744,7 @@ pub fn spawn(
     let initial_cursor = ctx.initial_cursor.unwrap_or_default();
     let runner_out = Arc::clone(&outbound);
 
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         run_wechat_polling(
             &runner_out,
             &channel_id,

@@ -604,11 +604,9 @@ fn classify_inbound_frame(
                     .to_string();
                 if subtype == "can_use_tool"
                     && kivio_tools.is_some_and(|tools| {
-                        request
-                            .and_then(|r| r.get("tool_name"))
-                            .and_then(|v| v.as_str())
-                            .and_then(crate::app_mcp::kivio_server_tool_name)
-                            .is_some_and(|tool| tools.contains(tool))
+                        request.is_some_and(|params| {
+                            crate::app_mcp::is_granted_kivio_mcp_approval_params(params, tools)
+                        })
                     })
                 {
                     InboundFrame::Reply(approval_response_line(&request_id, true, "", None))

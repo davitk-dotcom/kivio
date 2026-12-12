@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::host::{AppHandle, Manager};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 use crate::chat::{
     commands::interaction::{background_task_rows, request_external_background_stop},
@@ -658,7 +658,6 @@ mod tests {
         use crate::app_mcp::{issue_chat_credential, ChatMcpClient, KivioServer};
         use crate::chat::{orchestration_queue::OrchestrationQueue, storage};
         use crate::settings::Settings;
-        use tauri::utils::config::AppDirectoriesOverride;
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
@@ -703,20 +702,13 @@ mod tests {
             ],
         );
 
-        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-        context.config_mut().app.app_directories_override =
-            Some(AppDirectoriesOverride::Root(temp.path().join("app")));
         let mut settings = Settings::default();
         settings.chat_tools.approval_policy = "auto".into();
-        let app = tauri::Builder::<tauri::Wry>::default()
-            .any_thread()
-            .manage(AppState::new_headless(settings, temp.path().join("usage")))
-            .manage(OrchestrationQueue::load(&temp.path().join("queue")).unwrap())
-            .manage(crate::chat::repository::ConversationRepository::default())
-            .manage(KivioServer::default())
-            .build(context)
-            .unwrap();
-        let app = app.handle();
+        let app = &crate::host::AppHandle::new(temp.path().join("app"));
+        app.manage(AppState::new_headless(settings, temp.path().join("usage")));
+        app.manage(OrchestrationQueue::load(&temp.path().join("queue")).unwrap());
+        app.manage(crate::chat::repository::ConversationRepository::default());
+        app.manage(KivioServer::default());
         assert!(app.path().app_data_dir().unwrap().starts_with(temp.path()));
         for (id, dir) in [("proj_caller", root.as_path()), ("proj_other", temp.path())] {
             storage::create_project(

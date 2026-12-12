@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::host::{AppHandle, Emitter, Manager, State};
 use chrono::Utc;
-use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::remote_web::RemoteWebGateway;
 
@@ -32,13 +32,13 @@ fn resolve_app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("app_data_dir unavailable: {e}"))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_client_store_read(app: AppHandle, key: String) -> Result<Option<String>, String> {
     let dir = resolve_app_data_dir(&app)?;
     client_store_read(&dir, &key)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_client_store_write(
     app: AppHandle,
     key: String,
@@ -48,25 +48,38 @@ pub fn kivio_client_store_write(
     client_store_write(&dir, &key, value.as_deref())
 }
 
-#[tauri::command]
-pub async fn kivio_primary_local_info(
-    app: AppHandle,
-    gateway: State<'_, Arc<RemoteWebGateway>>,
-) -> Result<PrimaryLocalBootstrap, String> {
-    if !gateway.is_reusing_daemon() && !gateway.is_running() {
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn kivio_primary_local_info(app: AppHandle) -> Result<PrimaryLocalBootstrap, String> {
+    if let Some(client) = app.try_state::<PrimaryLocalBootstrap>() {
+        return Ok(client.inner().clone());
+    }
+    let gateway = app
+        .try_state::<Arc<RemoteWebGateway>>()
+        .ok_or("Local host not ready")?;
+    if !gateway.is_running() {
         gateway.ensure_loopback_started(&app).await;
     }
     Ok(gateway.primary_local_info().await)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn kivio_primary_local_proof(
+    app: AppHandle,
+    client: State<'_, PrimaryLocalBootstrap>,
+    method: String,
+    url: String,
+) -> Result<String, String> {
+    client.primary_local_proof(&resolve_app_data_dir(&app)?, &method, &url)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_link_host_snapshot(
     gateway: State<'_, Arc<RemoteWebGateway>>,
 ) -> Result<KivioLinkHostSnapshot, String> {
     Ok(gateway.kivio_link().connector().snapshot())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_link_host_update(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
@@ -85,7 +98,7 @@ pub async fn kivio_link_host_update(
     Ok(snap)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_link_approve_device(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
@@ -100,13 +113,16 @@ pub fn kivio_link_approve_device(
     Ok(snap)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_link_revoke_device(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
     thumbprint: String,
 ) -> Result<KivioLinkHostSnapshot, String> {
-    let revoked_sessions = gateway.kivio_link().auth().revoke_connect_device(&thumbprint)?;
+    let revoked_sessions = gateway
+        .kivio_link()
+        .auth()
+        .revoke_connect_device(&thumbprint)?;
     for sid in revoked_sessions {
         gateway.disconnect_ws_session(sid, "device_revoked");
     }
@@ -116,40 +132,40 @@ pub fn kivio_link_revoke_device(
     Ok(snap)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_ssh_environments_list(
-    gateway: State<'_, Arc<RemoteWebGateway>>,
+    client: State<'_, super::ClientTunnels>,
 ) -> Result<Vec<DesktopSshEnvironmentConnection>, String> {
-    Ok(gateway.kivio_link().ssh().list().await)
+    Ok(client.ssh.list().await)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_ssh_environment_connect(
-    gateway: State<'_, Arc<RemoteWebGateway>>,
+    client: State<'_, super::ClientTunnels>,
     target: DesktopSshEnvironmentTarget,
 ) -> Result<DesktopSshEnvironmentConnection, String> {
-    gateway.kivio_link().ssh().connect(target).await
+    client.ssh.connect(target).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_ssh_environment_disconnect(
-    gateway: State<'_, Arc<RemoteWebGateway>>,
+    client: State<'_, super::ClientTunnels>,
     connection_id: String,
 ) -> Result<bool, String> {
-    Ok(gateway.kivio_link().ssh().disconnect(&connection_id).await)
+    Ok(client.ssh.disconnect(&connection_id).await)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_preview_tunnels_list(
-    gateway: State<'_, Arc<RemoteWebGateway>>,
+    client: State<'_, super::ClientTunnels>,
 ) -> Result<Vec<PreviewTunnelInfo>, String> {
-    Ok(gateway.kivio_link().preview().list())
+    Ok(client.preview.list())
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_preview_tunnel_open(
-    gateway: State<'_, Arc<RemoteWebGateway>>,
+    client: State<'_, super::ClientTunnels>,
     environment_id: String,
     remote_port: Option<u16>,
     local_port: Option<u16>,
@@ -162,7 +178,7 @@ pub async fn kivio_preview_tunnel_open(
         Some(url) => url,
         None => {
             // Try matching an active Desktop SSH tunnel for `environment_id`!
-            let ssh_list = gateway.kivio_link().ssh().list().await;
+            let ssh_list = client.ssh.list().await;
             if let Some(ssh_conn) = ssh_list
                 .into_iter()
                 .find(|c| c.environment_id == environment_id)
@@ -172,7 +188,9 @@ pub async fn kivio_preview_tunnel_open(
                     ssh_conn.ws_base_url.trim_end_matches('/')
                 )
             } else {
-                return Err("previewWsUrl is required for non-SSH remote environment preview tunnel".into());
+                return Err(
+                    "previewWsUrl is required for non-SSH remote environment preview tunnel".into(),
+                );
             }
         }
     };
@@ -184,15 +202,13 @@ pub async fn kivio_preview_tunnel_open(
     };
     let use_socks5 = mode.as_deref() == Some("socks5") || remote_port.is_none();
     if use_socks5 {
-        gateway
-            .kivio_link()
-            .preview()
+        client
+            .preview
             .open_socks5_tunnel(environment_id, local_port, dial)
             .await
     } else {
-        gateway
-            .kivio_link()
-            .preview()
+        client
+            .preview
             .open_port_forward(
                 environment_id,
                 remote_port.unwrap_or(3000),
@@ -203,20 +219,20 @@ pub async fn kivio_preview_tunnel_open(
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_preview_tunnel_close(
-    gateway: State<'_, Arc<RemoteWebGateway>>,
+    client: State<'_, super::ClientTunnels>,
     tunnel_id: String,
 ) -> Result<bool, String> {
-    Ok(gateway.kivio_link().preview().close(&tunnel_id).await)
+    Ok(client.preview.close(&tunnel_id).await)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn host_resources_snapshot() -> HostResourcesSnapshot {
     sample_host_resources()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn remote_sign_asset_url(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,

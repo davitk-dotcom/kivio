@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager, State};
+use crate::host::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use crate::chat::attachments::{
@@ -27,7 +27,7 @@ use super::turn_model::emit_turn_model;
 use super::turn_model::record_turn_model;
 
 /// Continue an already-active Goal without creating a synthetic user message.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_continue_goal(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -88,7 +88,7 @@ pub(crate) async fn chat_continue_goal(
 }
 
 /// 发送消息
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_send_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -194,7 +194,7 @@ pub(crate) async fn send_user_message_when_idle(
     content: String,
     options: ReplyOptions<'_>,
     mut cancelled: tokio::sync::watch::Receiver<bool>,
-    on_send_ready: &(dyn Fn() -> bool + Send + Sync),
+    on_send_ready: &(dyn Fn(&str) -> bool + Send + Sync),
     on_user_message_saved: &(dyn Fn() + Send + Sync),
     on_send_finished: &(dyn Fn() + Send + Sync),
 ) -> Result<QueuedSendOutcome, String> {
@@ -205,13 +205,24 @@ pub(crate) async fn send_user_message_when_idle(
         reservation = ChatSendReservation::acquire_when_idle(state.inner(), conversation_id) => reservation,
     };
     let was_cancelled = *cancelled.borrow();
-    if was_cancelled || !on_send_ready() {
+    if was_cancelled || !on_send_ready(send_reservation.id()) {
         return Ok(QueuedSendOutcome::Cancelled);
     }
     // Clear the scheduled-turn guard before releasing Chat's send reservation.
     let _completion = SendCompletion(on_send_finished);
     let user_message_id = format!("msg_{}", Uuid::new_v4());
     let terminal = SilentReplyTerminal::new(app);
+    let original_updated_at = if options.silent_on_no_change {
+        Some(
+            crate::chat::repository::repository(app)
+                .get(app, conversation_id)
+                .await
+                .map_err(crate::chat::repository::repository_error)?
+                .updated_at,
+        )
+    } else {
+        None
+    };
     let options = ReplyOptions {
         silent_terminal: options.silent_on_no_change.then_some(&terminal),
         ..options
@@ -234,9 +245,14 @@ pub(crate) async fn send_user_message_when_idle(
             let no_change = options.silent_on_no_change && is_no_change(completed.text);
             if no_change {
                 let assistant_id = completed.message_id.ok_or("Missing silent reply ID")?;
-                let revision =
-                    retract_silent_turn(app, conversation_id, &user_message_id, assistant_id)
-                        .await?;
+                let revision = retract_silent_turn(
+                    app,
+                    conversation_id,
+                    &user_message_id,
+                    assistant_id,
+                    original_updated_at,
+                )
+                .await?;
                 terminal.finish(Some(revision));
             } else if options.silent_on_no_change {
                 let repository = crate::chat::repository::repository(app);
@@ -271,6 +287,7 @@ async fn retract_silent_turn(
     conversation_id: &str,
     user_id: &str,
     assistant_id: &str,
+    original_updated_at: Option<i64>,
 ) -> Result<u64, String> {
     use crate::chat::repository::{repository, repository_error, ConversationRepositoryError};
 
@@ -285,42 +302,53 @@ async fn retract_silent_turn(
         None
     };
     let updated = repository
-        .mutate(app, conversation_id, |latest| {
-            let user_index = latest
-                .messages
-                .iter()
-                .position(|message| message.id == user_id && message.role == "user")
-                .ok_or("The silent turn's user message is missing")?;
-            let assistant_index = latest
-                .messages
-                .iter()
-                .position(|message| {
-                    message.id == assistant_id
-                        && message.role == "assistant"
-                        && is_no_change(&message.content)
-                })
-                .filter(|index| *index > user_index)
-                .ok_or("The silent turn's completed reply is missing")?;
-            if latest.agent_runtime.is_external() {
-                latest.messages.remove(assistant_index);
-                latest.messages.remove(user_index);
-                crate::external_agents::context::invalidate_external_history_meter(latest);
-                latest.external_cwd = original_cwd;
-                // Align the CLI with retained messages on the next turn using its rewind strategy.
-                latest.external_history = Some(crate::chat::types::ExternalHistoryTransition::new(
+        .mutate_if_with_updated_at(
+            app,
+            conversation_id,
+            Some(snapshot.revision),
+            original_updated_at,
+            |latest| {
+                let user_index = latest
+                    .messages
+                    .iter()
+                    .position(|message| message.id == user_id && message.role == "user")
+                    .ok_or("The silent turn's user message is missing")?;
+                let assistant_index = latest
+                    .messages
+                    .iter()
+                    .position(|message| {
+                        message.id == assistant_id
+                            && message.role == "assistant"
+                            && is_no_change(&message.content)
+                    })
+                    .filter(|index| *index > user_index)
+                    .ok_or("The silent turn's completed reply is missing")?;
+                if latest.agent_runtime.is_external() {
+                    latest.messages.remove(assistant_index);
+                    latest.messages.remove(user_index);
+                    crate::external_agents::context::invalidate_external_history_meter(latest);
+                    latest.external_cwd = original_cwd;
+                    // Align the CLI with retained messages on the next turn using its rewind strategy.
+                    latest.external_history =
+                        Some(crate::chat::types::ExternalHistoryTransition::new(
+                            latest,
+                            crate::chat::types::ExternalHistoryMethod::NativeRewind,
+                        ));
+                } else {
+                    crate::chat::session_history::retract_turn(latest, user_id, assistant_id)?;
+                }
+                super::context::mark_summary_stale_if_needed(latest, user_index);
+                super::context::invalidate_context_measurement(
+                    app.state::<AppState>().inner(),
                     latest,
-                    crate::chat::types::ExternalHistoryMethod::NativeRewind,
-                ));
-            } else {
-                crate::chat::session_history::retract_turn(latest, user_id, assistant_id)?;
-            }
-            super::context::mark_summary_stale_if_needed(latest, user_index);
-            super::context::invalidate_context_measurement(app.state::<AppState>().inner(), latest);
-            Ok(())
-        })
+                );
+                Ok(true)
+            },
+        )
         .await;
     let latest = match updated {
-        Ok(latest) => latest,
+        Ok(Some(latest)) => latest,
+        Ok(None) => return Err("Silent turn was not withdrawn".into()),
         Err(err @ ConversationRepositoryError::Committed { .. }) => {
             crate::chat::repository::recover_committed(app, err)
                 .await?
@@ -1514,6 +1542,7 @@ async fn send_reserved(
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,

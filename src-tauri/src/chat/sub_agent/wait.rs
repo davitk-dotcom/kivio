@@ -165,7 +165,7 @@ pub fn dispatch(ctx: SubAgentCallCtx<'_>) -> NativeToolFuture<'_> {
 }
 
 async fn coordinated_wait(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     manager: &super::SubAgentManager,
     root: &str,
     owner: &str,
@@ -173,7 +173,7 @@ async fn coordinated_wait(
     cancelled: impl Future<Output = ()>,
     steering: impl Future<Output = ()>,
 ) -> Result<McpToolCallResult, String> {
-    use tauri::Manager as _;
+    use crate::host::Manager as _;
     wait_for_events(
         manager,
         root,

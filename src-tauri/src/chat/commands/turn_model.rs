@@ -1,4 +1,4 @@
-use tauri::AppHandle;
+use crate::host::AppHandle;
 
 use crate::chat::types::{TurnModel, TurnModelSelection};
 use crate::chat::{ChatMessage, Conversation};

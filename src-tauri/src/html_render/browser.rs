@@ -8,11 +8,11 @@ use std::{
     time::Duration,
 };
 
+use crate::host::{AppHandle, Manager};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::Semaphore,

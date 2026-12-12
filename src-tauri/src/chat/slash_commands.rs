@@ -45,9 +45,14 @@ pub(crate) fn command_ranges(content: &str) -> Vec<Range<usize>> {
     let mut fence = 0;
     let mut i = 0;
     while i < bytes.len() {
-        if fence == 0 {
-            if let Some(close) = peer_envelope_closing_tag(&content[i..]) {
-                match content[i..].find(close) {
+        let rest = &content[i..];
+        if (i == 0 || bytes[i - 1] == b'\n') && rest.starts_with("Delegated task ") {
+            i += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
+        if fence == 0 || rest.starts_with("<delegated_task_result") {
+            if let Some(close) = peer_envelope_closing_tag(rest) {
+                match rest.find(close) {
                     Some(offset) => i += offset + close.len(),
                     None => break,
                 }
@@ -137,6 +142,16 @@ pub(super) fn builtin_goal_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delegated_envelope_does_not_activate_slash_words_in_wake() {
+        let text = "Delegated task example (notes ` /review) in child thread worker [completed]\n<delegated_task_result>\n/plan\n</delegated_task_result>\n/reload";
+        let found: Vec<_> = command_ranges(text)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect();
+        assert_eq!(found, vec!["/reload"]);
+    }
+
     #[test]
     fn inline_commands_preserve_utf8_offsets_and_ignore_literals() {
         let text = "请用/review 检查 /plugin:foo\n/plan args";

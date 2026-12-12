@@ -5,10 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::host::{AppHandle, Emitter};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 use crate::settings::{ChatMcpServer, Settings};

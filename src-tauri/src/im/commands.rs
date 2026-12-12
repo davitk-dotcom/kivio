@@ -1,6 +1,6 @@
 //! Tauri IPC command adapters for the IM Gateway.
 
-use tauri::{AppHandle, Manager, State};
+use crate::host::{AppHandle, Manager, State};
 
 use crate::state::AppState;
 
@@ -11,12 +11,12 @@ use super::types::{
 };
 use super::{ImGateway, QrPendingSession};
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_snapshot(app: AppHandle, gateway: State<'_, ImGateway>) -> Result<ImSnapshot, String> {
     gateway.snapshot(&app)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_create_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -25,7 +25,7 @@ pub fn im_create_channel(
     gateway.create_channel(&app, input)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_update_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -35,7 +35,7 @@ pub fn im_update_channel(
     gateway.update_channel(&app, &id, patch)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_delete_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -44,7 +44,7 @@ pub fn im_delete_channel(
     gateway.delete_channel(&app, &id)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_reconnect_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -54,7 +54,7 @@ pub fn im_reconnect_channel(
     gateway.snapshot(&app)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_test_channel(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -74,7 +74,7 @@ pub async fn im_test_channel(
         .await)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_approve_pairing(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -83,7 +83,7 @@ pub async fn im_approve_pairing(
     gateway.approve_pairing(&app, &code).await
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_reject_pairing(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -92,7 +92,7 @@ pub fn im_reject_pairing(
     gateway.reject_pairing(&app, &code)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn im_remove_allowed_sender(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -105,7 +105,7 @@ pub fn im_remove_allowed_sender(
     gateway.publish_snapshot(&app)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_start_wechat_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -125,7 +125,7 @@ pub async fn im_start_wechat_qr(
     Ok(result)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_poll_wechat_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -153,7 +153,7 @@ pub async fn im_poll_wechat_qr(
     Ok(res)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_start_feishu_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -173,7 +173,7 @@ pub async fn im_start_feishu_qr(
     Ok(result)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_poll_feishu_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -201,7 +201,7 @@ pub async fn im_poll_feishu_qr(
     Ok(res)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_start_qq_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,
@@ -219,7 +219,7 @@ pub async fn im_start_qq_qr(
     Ok(result)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn im_poll_qq_qr(
     app: AppHandle,
     gateway: State<'_, ImGateway>,

@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::host::{AppHandle, Manager};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
 
 use crate::chat::agent::{AgentHost, AgentHostFuture, AgentRunEntry, ToolExecutorFuture};
 use crate::chat::agent_preparation::{available_builtin_tool_names, build_chat_prompt};
@@ -180,7 +180,7 @@ pub(crate) fn cleanup_deleted_automation(
         }
     }
     let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let state = app_handle.state::<AppState>();
         let repo = crate::chat::repository::repository(&app_handle);
         for cid in conv_ids {
@@ -699,7 +699,7 @@ async fn run_builtin_agent_node(
     };
     let workdir_str = workdir.as_ref().map(|p| p.to_string_lossy().into_owned());
     let registry = state
-        .chat_runtime()
+        .chat_resources()
         .skill_registry(
             app,
             &conversation_id,
@@ -710,10 +710,11 @@ async fn run_builtin_agent_node(
         .await?;
     let catalog = registry.clone();
     let selected = spec.skill_ids.clone();
-    let loaded =
-        tauri::async_runtime::spawn_blocking(move || skills::read_selected(&catalog, &selected))
-            .await
-            .map_err(|e| e.to_string())??;
+    let loaded = crate::host::async_runtime::spawn_blocking(move || {
+        skills::read_selected(&catalog, &selected)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let active_skill_id = spec.skill_ids.first().map(|id| id.as_str());
     let active_skill_detail = active_skill_id
         .and_then(|id| loaded.find(id))
@@ -838,10 +839,10 @@ async fn run_builtin_agent_node(
         mcp_server_ids,
         settings,
         effective_chat_tools,
-        bot_tools: crate::chat::tool_runtime::BotToolScope::for_conversation(
-            app,
-            bot_ctx.as_ref().map(|ctx| ctx.bot.id.as_str()),
-        ),
+        bot_tools: bot_ctx
+            .as_ref()
+            .map(|ctx| crate::chat::tool_runtime::BotToolScope::for_bot(app, &ctx.bot.id, true))
+            .transpose()?,
         language,
         thinking_enabled: true,
         thinking_level: bot_ctx
@@ -1059,6 +1060,7 @@ fn workflow_user_message(content: String) -> ChatMessage {
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -1142,7 +1144,7 @@ async fn run_external_agent_node(
         }
         crate::bots::runtime::on_bot_turn_started(app, &ctx.bot.id, &conversation.id);
     }
-    let reply_outcome = crate::external_agents::run_external_cli_reply_in(
+    let reply_outcome = crate::chat::commands::external_reply::run_external_cli_reply_in(
         app,
         &state,
         &mut conversation,

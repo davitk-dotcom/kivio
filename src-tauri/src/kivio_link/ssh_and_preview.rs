@@ -93,7 +93,11 @@ pub fn parse_linux_proc_net_owner(
     None
 }
 
-pub fn parse_macos_lsof_owner(output: &str, client: SocketAddr, listener: SocketAddr) -> Option<u32> {
+pub fn parse_macos_lsof_owner(
+    output: &str,
+    client: SocketAddr,
+    listener: SocketAddr,
+) -> Option<u32> {
     let plain_ip = |ip: IpAddr| match ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
@@ -257,7 +261,9 @@ pub enum Socks5ConnectTarget {
     Refused(u8),
 }
 
-async fn read_socks5_loopback_connect(stream: &mut TcpStream) -> std::io::Result<Option<Socks5ConnectTarget>> {
+async fn read_socks5_loopback_connect(
+    stream: &mut TcpStream,
+) -> std::io::Result<Option<Socks5ConnectTarget>> {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr).await?;
     if hdr[0] != SOCKS5_VERSION {
@@ -309,9 +315,7 @@ async fn read_socks5_loopback_connect(stream: &mut TcpStream) -> std::io::Result
     stream.read_exact(&mut port_buf).await?;
     let port = u16::from_be_bytes(port_buf);
     if !is_loopback || port == 0 {
-        return Ok(Some(Socks5ConnectTarget::Refused(
-            SOCKS5_REPLY_NOT_ALLOWED,
-        )));
+        return Ok(Some(Socks5ConnectTarget::Refused(SOCKS5_REPLY_NOT_ALLOWED)));
     }
     Ok(Some(Socks5ConnectTarget::LoopbackPort(port)))
 }
@@ -648,7 +652,9 @@ async fn dial_remote_preview_ws(
             }
         }
         Ok(Err(err)) => Err(PreviewDialFailure::TunnelError(err.to_string())),
-        Err(_) => Err(PreviewDialFailure::TunnelError("preview tunnel connect timeout".into())),
+        Err(_) => Err(PreviewDialFailure::TunnelError(
+            "preview tunnel connect timeout".into(),
+        )),
     }
 }
 
@@ -656,7 +662,10 @@ async fn probes_same_machine_loopback(cfg: &RemotePreviewDialConfig) -> Result<b
     let probe_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|e| e.to_string())?;
-    let probe_port = probe_listener.local_addr().map_err(|e| e.to_string())?.port();
+    let probe_port = probe_listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
     let nonce = Uuid::new_v4().to_string();
     let expected = nonce.clone();
 
@@ -680,9 +689,7 @@ async fn probes_same_machine_loopback(cfg: &RemotePreviewDialConfig) -> Result<b
             "Cannot verify remote preview tunnel reachability: {e}"
         )),
         Ok(mut ws) => {
-            let _ = ws
-                .send(WsMessage::Binary(nonce.into_bytes().into()))
-                .await;
+            let _ = ws.send(WsMessage::Binary(nonce.into_bytes().into())).await;
             let same = tokio::time::timeout(Duration::from_secs(2), arrived_rx)
                 .await
                 .ok()
@@ -840,7 +847,12 @@ impl SshEnvironmentManager {
             }
         }
 
-        let destination = match target.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        let destination = match target
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
             Some(user) => format!("{user}@{host}"),
             None => host.to_owned(),
         };
@@ -1018,10 +1030,13 @@ impl SshEnvironmentManager {
             ws_base_url,
             pairing_code,
         };
-        self.connections
-            .lock()
-            .await
-            .insert(connection_id, ActiveSshTunnel { info: info.clone(), child });
+        self.connections.lock().await.insert(
+            connection_id,
+            ActiveSshTunnel {
+                info: info.clone(),
+                child,
+            },
+        );
         Ok(info)
     }
 }
@@ -1040,7 +1055,10 @@ mod tests {
         let listener: SocketAddr = "127.0.0.1:9999".parse().unwrap();
 
         let lsof_out = "p1234\nu501\nn127.0.0.1:54321->127.0.0.1:9999\n";
-        assert_eq!(parse_macos_lsof_owner(lsof_out, client, listener), Some(501));
+        assert_eq!(
+            parse_macos_lsof_owner(lsof_out, client, listener),
+            Some(501)
+        );
 
         // 127.0.0.1 in little-endian hex = 0100007F; 54321 = D431; 9999 = 270F
         let proc_tcp = "\
@@ -1053,7 +1071,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn socks5_preview_tunnel_verifies_uid_routes_remote_loopback_and_never_falls_back_locally() {
+    async fn socks5_preview_tunnel_verifies_uid_routes_remote_loopback_and_never_falls_back_locally(
+    ) {
         // 1. Start a simulated "remote host" TCP service on a port + a simulated `/api/v1/preview/tunnel` WS server!
         let remote_web_app = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let remote_app_port = remote_web_app.local_addr().unwrap().port();
@@ -1082,10 +1101,7 @@ mod tests {
             axum::routing::get(
                 move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
                       ws: axum::extract::ws::WebSocketUpgrade| async move {
-                    let port: u16 = q
-                        .get("port")
-                        .and_then(|p| p.parse().ok())
-                        .unwrap_or(0);
+                    let port: u16 = q.get("port").and_then(|p| p.parse().ok()).unwrap_or(0);
                     if port != remote_app_port {
                         return (
                             axum::http::StatusCode::BAD_GATEWAY,

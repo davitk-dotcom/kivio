@@ -95,7 +95,11 @@ pub struct PeerThreadSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PeerThreadStreamItem {
     Snapshot {
         snapshot: PeerThreadSnapshot,
@@ -141,14 +145,12 @@ impl PeerThreadStreamItem {
         let status = match self {
             Self::Snapshot { snapshot } => snapshot.status.as_str(),
             Self::StatusChanged { status, .. } => status.as_str(),
-            Self::ProtocolEvent { event, .. } => {
-                match event.get("type").and_then(Value::as_str) {
-                    Some("run_completed") => "completed",
-                    Some("run_failed") => "failed",
-                    Some("run_cancelled") => "cancelled",
-                    _ => return None,
-                }
-            }
+            Self::ProtocolEvent { event, .. } => match event.get("type").and_then(Value::as_str) {
+                Some("run_completed") => "completed",
+                Some("run_failed") => "failed",
+                Some("run_cancelled") => "cancelled",
+                _ => return None,
+            },
             _ => return None,
         };
         is_terminal_status(status).then_some(status)
@@ -290,7 +292,7 @@ impl Default for RelayTimingConfig {
 #[derive(Clone)]
 pub struct PeerThreadEventHub {
     sender: broadcast::Sender<BroadcastEnvelope>,
-    seq: Arc< std::sync::atomic::AtomicU64 >,
+    seq: Arc<std::sync::atomic::AtomicU64>,
     pub timing: RelayTimingConfig,
 }
 
@@ -374,10 +376,7 @@ impl PeerThreadEventHub {
         );
     }
 
-    pub fn publish_chat_protocol_event(
-        &self,
-        event: &crate::chat::protocol::ChatProtocolEvent,
-    ) {
+    pub fn publish_chat_protocol_event(&self, event: &crate::chat::protocol::ChatProtocolEvent) {
         let Ok(value) = serde_json::to_value(event) else {
             return;
         };
@@ -400,14 +399,15 @@ impl PeerThreadEventHub {
 /// Real `AppHandle`-backed thread reader reading `ConversationRepository`, `ChatProtocolState`,
 /// and `OrchestrationQueue`.
 pub struct AppThreadReadBackend {
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     /// Optional lookup of delegated peer-host task UUID -> `(conversation_id, phase_status)`.
-    task_resolver: Option<Arc<dyn Fn(Uuid, Uuid) -> Option<(Option<String>, String)> + Send + Sync>>,
+    task_resolver:
+        Option<Arc<dyn Fn(Uuid, Uuid) -> Option<(Option<String>, String)> + Send + Sync>>,
 }
 
 impl AppThreadReadBackend {
     pub fn new(
-        app: tauri::AppHandle,
+        app: crate::host::AppHandle,
         task_resolver: Option<
             Arc<dyn Fn(Uuid, Uuid) -> Option<(Option<String>, String)> + Send + Sync>,
         >,
@@ -438,7 +438,7 @@ impl ThreadReadBackend for AppThreadReadBackend {
         link: &AuthenticatedIncomingLink,
         requested_thread: &str,
     ) -> Result<Option<PeerThreadSnapshot>, String> {
-        use tauri::Manager as _;
+        use crate::host::Manager as _;
         let Some((conv_id_opt, pending_status)) =
             self.resolve_target_conversation(link, requested_thread)
         else {
@@ -546,8 +546,7 @@ impl ThreadReadBackend for AppThreadReadBackend {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<Option<PeerThreadHistoryPage>, String> {
-        let Some(( Some(conv_id), _ )) =
-            self.resolve_target_conversation(link, requested_thread)
+        let Some((Some(conv_id), _)) = self.resolve_target_conversation(link, requested_thread)
         else {
             return Ok(None);
         };
@@ -556,7 +555,11 @@ impl ThreadReadBackend for AppThreadReadBackend {
         };
         Ok(Some(slice_history_page(
             &conv.id,
-            &conv.messages.iter().map(summarize_chat_message).collect::<Vec<_>>(),
+            &conv
+                .messages
+                .iter()
+                .map(summarize_chat_message)
+                .collect::<Vec<_>>(),
             cursor,
             limit,
         )))
@@ -568,8 +571,7 @@ impl ThreadReadBackend for AppThreadReadBackend {
         requested_thread: &str,
         item_id: &str,
     ) -> Result<Option<PeerThreadItemDetail>, String> {
-        let Some(( Some(conv_id), _ )) =
-            self.resolve_target_conversation(link, requested_thread)
+        let Some((Some(conv_id), _)) = self.resolve_target_conversation(link, requested_thread)
         else {
             return Ok(None);
         };
@@ -729,7 +731,9 @@ fn slice_history_page(
     let start_idx = end_idx.saturating_sub(limit);
     let page = all_messages[start_idx..end_idx].to_vec();
     let has_more = start_idx > 0;
-    let next_cursor = has_more.then(|| page.first().map(|m| m.id.clone())).flatten();
+    let next_cursor = has_more
+        .then(|| page.first().map(|m| m.id.clone()))
+        .flatten();
     PeerThreadHistoryPage {
         thread_id: thread_id.to_owned(),
         messages: page,
@@ -1186,7 +1190,10 @@ impl PeerThreadRelayClient {
         let connect_timeout = probe_timeout_for_url(&resolved.url);
         let encoded_thread =
             percent_encoding::utf8_percent_encode(thread_id, percent_encoding::NON_ALPHANUMERIC);
-        let url = format!("{}{THREAD_STREAM_PATH}?thread={encoded_thread}", resolved.url);
+        let url = format!(
+            "{}{THREAD_STREAM_PATH}?thread={encoded_thread}",
+            resolved.url
+        );
         let self_label_enc = percent_encoding::utf8_percent_encode(
             &self.store.label(),
             percent_encoding::NON_ALPHANUMERIC,
@@ -1208,7 +1215,10 @@ impl PeerThreadRelayClient {
             PeerThreadReadError::new(
                 PeerThreadReadErrorReason::Unreachable,
                 Some(label.clone()),
-                format!("{label} did not answer within {}s.", connect_timeout.as_secs()),
+                format!(
+                    "{label} did not answer within {}s.",
+                    connect_timeout.as_secs()
+                ),
             )
         })?
         .map_err(|err| {
@@ -1295,7 +1305,8 @@ impl PeerThreadRelayClient {
                                 continue;
                             }
                             if event_name == "thread" || event_name.is_empty() {
-                                if let Ok(item) = serde_json::from_str::<PeerThreadStreamItem>(&data)
+                                if let Ok(item) =
+                                    serde_json::from_str::<PeerThreadStreamItem>(&data)
                                 {
                                     if tx.send(Ok(item)).await.is_err() {
                                         return;
@@ -1547,7 +1558,10 @@ where
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(500);
         loop {
-            match relay.subscribe_stream(environment_id, &remote_watch_id).await {
+            match relay
+                .subscribe_stream(environment_id, &remote_watch_id)
+                .await
+            {
                 Ok((_label, mut rx)) => {
                     backoff = Duration::from_millis(500);
                     while let Some(item_res) = rx.recv().await {
@@ -1594,11 +1608,7 @@ where
     })
 }
 
-fn map_http_refusal(
-    status: StatusCode,
-    code: Option<&str>,
-    label: &str,
-) -> PeerThreadReadError {
+fn map_http_refusal(status: StatusCode, code: Option<&str>, label: &str) -> PeerThreadReadError {
     if status == StatusCode::NOT_FOUND && code == Some("thread_not_found") {
         return PeerThreadReadError::new(
             PeerThreadReadErrorReason::ThreadNotFound,

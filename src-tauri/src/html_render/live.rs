@@ -1,10 +1,14 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
+#[cfg(feature = "desktop")]
+use crate::host::Manager;
+use crate::host::{AppHandle, Emitter};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+#[cfg(feature = "desktop")]
+use tauri::WebviewWindow;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot, Semaphore},
@@ -12,7 +16,9 @@ use tokio::{
 };
 
 use super::browser::{self, Capture, Cdp, PreviewStep};
-use crate::app_mcp::{KivioServer, ToolOutput};
+#[cfg(feature = "desktop")]
+use crate::app_mcp::KivioServer;
+use crate::app_mcp::ToolOutput;
 
 pub(crate) const NAME: &str = "kivio_preview";
 const DOCK_EVENT: &str = "dock-preview-changed";
@@ -241,6 +247,7 @@ pub(crate) struct DockFrame {
     image_png_base64: String,
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn dock_preview_control(
     app: AppHandle,

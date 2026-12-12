@@ -35,10 +35,11 @@ use super::git::{
     HandoffExtraInput, HandoffGit, HandoffPackInput, HandoffPackage, HandoffSubagentBranch,
     MAX_HANDOFF_BUNDLE_BYTES, MOVED_BRANCH_PREFIX,
 };
+pub use super::store::RemoteImportResponse;
 use super::store::{
     assert_not_fenced, ensure_private_dir, peer_http_client, probe_timeout_for_url,
     AuthenticatedIncomingLink, ConversationLinkOrigin, ConversationMovedSource,
-    ConversationMovedTarget, PeerAccessLevel, PeerLinkErrorReason, PeerLinkStore,
+    ConversationMovedTarget, ImportAdmission, PeerAccessLevel, PeerLinkErrorReason, PeerLinkStore,
     LINK_EXPIRES_AT_HEADER, LINK_LABEL_HEADER, MODE_LIMIT_HEADER, SENDER_THREAD_HEADER,
 };
 
@@ -258,12 +259,12 @@ pub trait HandoffHostBackend: Send + Sync + 'static {
 // ============================================================================
 
 pub struct AppHandoffHostBackend {
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     store: PeerLinkStore,
 }
 
 impl AppHandoffHostBackend {
-    pub fn new(app: tauri::AppHandle, store: PeerLinkStore) -> Self {
+    pub fn new(app: crate::host::AppHandle, store: PeerLinkStore) -> Self {
         Self { app, store }
     }
 
@@ -279,7 +280,7 @@ impl AppHandoffHostBackend {
                 }
             }
         }
-        use tauri::Manager as _;
+        use crate::host::Manager as _;
         let dir = self.app.path().app_data_dir().ok()?.join("projects");
         let _ = fs::create_dir_all(&dir);
         Some(dir)
@@ -317,16 +318,15 @@ impl HandoffHostBackend for AppHandoffHostBackend {
         Box::pin(async move {
             let parent = match parent_dir.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(explicit) => PathBuf::from(explicit),
-                None => self
-                    .default_clone_parent()
-                    .ok_or_else(|| "No destination parent folder available for auto-clone.".to_string())?,
+                None => self.default_clone_parent().ok_or_else(|| {
+                    "No destination parent folder available for auto-clone.".to_string()
+                })?,
             };
             let clean_base = sanitize_folder_slug(preferred_name);
             let mut folder_name = clean_base.clone();
             let mut suffix = 2u32;
             while parent.join(&folder_name).exists()
-                || crate::chat::storage::find_project_by_name(&self.app, &folder_name)?
-                    .is_some()
+                || crate::chat::storage::find_project_by_name(&self.app, &folder_name)?.is_some()
             {
                 folder_name = format!("{clean_base}-{suffix}");
                 suffix += 1;
@@ -353,7 +353,7 @@ impl HandoffHostBackend for AppHandoffHostBackend {
         Box<dyn std::future::Future<Output = Result<SourceThreadSnapshot, String>> + Send + 'a>,
     > {
         Box::pin(async move {
-            use tauri::Manager as _;
+            use crate::host::Manager as _;
             let conv = crate::chat::storage::load_conversation(&self.app, thread_id)?;
             let is_busy = self
                 .app
@@ -409,7 +409,10 @@ impl HandoffHostBackend for AppHandoffHostBackend {
                 crate::chat::storage::conversation_attachments_path(&self.app, thread_id).ok();
             let messages = extract_bounded_messages(&conv.messages, attachments_dir.as_deref());
 
-            let peer_meta = self.store.get_thread_metadata(thread_id).unwrap_or_default();
+            let peer_meta = self
+                .store
+                .get_thread_metadata(thread_id)
+                .unwrap_or_default();
 
             let caller_mode_ceiling = if crate::chat::orchestration::is_read_only(&conv)
                 || peer_meta.moved_to.is_some()
@@ -458,7 +461,7 @@ impl HandoffHostBackend for AppHandoffHostBackend {
         moved: ConversationMovedTarget,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            use tauri::Emitter as _;
+            use crate::host::Emitter as _;
             let payload_event = json!({
                 "threadId": thread_id,
                 "state": "departed",
@@ -485,15 +488,14 @@ impl HandoffHostBackend for AppHandoffHostBackend {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
     {
         Box::pin(async move {
-            use tauri::Emitter as _;
+            use crate::host::Emitter as _;
             let new_id = format!("conv_moved_{}", Uuid::new_v4().simple());
             let now = chrono::Local::now().timestamp();
 
             let mut runtime = arriving.agent_runtime;
             clamp_runtime_to_access(&mut runtime, arriving.effective_access);
 
-            let att_dir =
-                crate::chat::storage::conversation_attachments_dir(&self.app, &new_id)?;
+            let att_dir = crate::chat::storage::conversation_attachments_dir(&self.app, &new_id)?;
             let mut chat_messages = Vec::with_capacity(arriving.messages.len());
             for m in arriving.messages {
                 let mut saved_atts = Vec::new();
@@ -544,6 +546,7 @@ impl HandoffHostBackend for AppHandoffHostBackend {
                     active_skill_id: None,
                     run_entry: None,
                     stream_outcome: Some("completed".into()),
+                    external_possibly_sent: None,
                     run_duration_ms: None,
                     degraded: None,
                     usage: None,
@@ -560,10 +563,12 @@ impl HandoffHostBackend for AppHandoffHostBackend {
             let worktree = arriving.worktree_path.as_ref().map(|wt| {
                 crate::chat::types::ConversationWorktree {
                     path: wt.to_string_lossy().into_owned(),
-                    branch: arriving
-                        .branch
-                        .clone()
-                        .unwrap_or_else(|| format!("handoff/{}", &arriving.handoff_id[..8.min(arriving.handoff_id.len())])),
+                    branch: arriving.branch.clone().unwrap_or_else(|| {
+                        format!(
+                            "handoff/{}",
+                            &arriving.handoff_id[..8.min(arriving.handoff_id.len())]
+                        )
+                    }),
                 }
             });
             let external_cwd = arriving
@@ -656,11 +661,15 @@ impl HandoffHostBackend for AppHandoffHostBackend {
     fn adopt_fenced_thread<'a>(
         &'a self,
         thread_id: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
         Box::pin(async move {
-            use tauri::Emitter as _;
+            use crate::host::Emitter as _;
             let _ = crate::chat::storage::load_conversation(&self.app, thread_id)?;
-            let existing = self.store.get_thread_metadata(thread_id).unwrap_or_default();
+            let existing = self
+                .store
+                .get_thread_metadata(thread_id)
+                .unwrap_or_default();
             if existing.link_origin.is_none() {
                 return Err("This conversation did not arrive from a linked environment.".into());
             }
@@ -751,7 +760,10 @@ impl HandoffHostBackend for HeadlessHandoffBackend {
                 .unwrap_or_else(|| self.projects_root.clone());
             fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
             let slug = sanitize_folder_slug(preferred_name);
-            let dest = parent.join(format!("{slug}-{}", &Uuid::new_v4().simple().to_string()[..6]));
+            let dest = parent.join(format!(
+                "{slug}-{}",
+                &Uuid::new_v4().simple().to_string()[..6]
+            ));
             let out = tokio::process::Command::new("git")
                 .args(["-c", "protocol.ext.allow=never", "clone", "--", remote_url])
                 .arg(&dest)
@@ -857,7 +869,8 @@ impl HandoffHostBackend for HeadlessHandoffBackend {
     fn adopt_fenced_thread<'a>(
         &'a self,
         thread_id: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
         Box::pin(async move {
             let mut guard = self.threads.lock();
             let thread = guard
@@ -940,17 +953,6 @@ pub struct RemoteImportRequest {
     pub resume_on_arrival: bool,
     #[serde(default)]
     pub bundle: Option<RemoteBundleRef>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteImportResponse {
-    pub thread_id: String,
-    pub environment_id: Uuid,
-    pub label: String,
-    pub worktree_path: Option<String>,
-    pub branch: Option<String>,
-    pub fenced: bool,
 }
 
 #[derive(Clone)]
@@ -1039,7 +1041,9 @@ impl ThreadHandoffManager {
                     project_selection_required: false,
                     project_choices: Vec::new(),
                     can_auto_clone: false,
-                    reason: Some("Read-only peer links cannot accept migrated conversations.".into()),
+                    reason: Some(
+                        "Read-only peer links cannot accept migrated conversations.".into(),
+                    ),
                 });
                 continue;
             }
@@ -1315,8 +1319,11 @@ impl ThreadHandoffManager {
         for sub in source.subagents.iter().rev() {
             if let Some(wt) = &sub.worktree_path {
                 if Some(wt) != source.cwd.as_ref() && !seen_checkouts.contains(wt) {
-                    let branch_name =
-                        moved_subagent_branch(handoff_id, seen_checkouts.len(), sub.branch.as_deref());
+                    let branch_name = moved_subagent_branch(
+                        handoff_id,
+                        seen_checkouts.len(),
+                        sub.branch.as_deref(),
+                    );
                     seen_checkouts.push(wt.clone());
                     extra_inputs.push(HandoffExtraInput {
                         branch: branch_name,
@@ -1383,9 +1390,9 @@ impl ThreadHandoffManager {
             });
         }
 
-        let has_lfs = packed.as_ref().is_some_and(|p| {
-            p.lfs || p.extras.iter().any(|e| e.commit.is_some() && e.lfs)
-        });
+        let has_lfs = packed
+            .as_ref()
+            .is_some_and(|p| p.lfs || p.extras.iter().any(|e| e.commit.is_some() && e.lfs));
         let base_continuation = input
             .continuation_prompt
             .as_deref()
@@ -1422,7 +1429,8 @@ impl ThreadHandoffManager {
             project_id: target_project_id,
             auto_clone: input.auto_clone,
             auto_clone_parent_dir: input.auto_clone_parent_dir.clone(),
-            remote_url: remote_url.or_else(|| packed.as_ref().and_then(|p| p.base_remote_url.clone())),
+            remote_url: remote_url
+                .or_else(|| packed.as_ref().and_then(|p| p.base_remote_url.clone())),
             preferred_project_name: Some(preferred_project_name),
             title: source.title.clone(),
             provider_id: source.provider_id.clone(),
@@ -1443,7 +1451,9 @@ impl ThreadHandoffManager {
             .json(&import_req)
             .send()
             .await
-            .map_err(|e| format!("Destination peer stopped answering during handoff import: {e}"))?;
+            .map_err(|e| {
+                format!("Destination peer stopped answering during handoff import: {e}")
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -1451,7 +1461,12 @@ impl ThreadHandoffManager {
                 .json::<Value>()
                 .await
                 .ok()
-                .and_then(|v| v["message"].as_str().or_else(|| v["error"].as_str()).map(str::to_owned))
+                .and_then(|v| {
+                    v["message"]
+                        .as_str()
+                        .or_else(|| v["error"].as_str())
+                        .map(str::to_owned)
+                })
                 .unwrap_or_else(|| format!("HTTP {status}"));
             return Err(format!("Destination refused handoff: {detail}"));
         }
@@ -1462,7 +1477,8 @@ impl ThreadHandoffManager {
                 .get(LINK_EXPIRES_AT_HEADER)
                 .and_then(|v| v.to_str().ok()),
         );
-        self.store.record_outgoing_outcome(input.environment_id, None);
+        self.store
+            .record_outgoing_outcome(input.environment_id, None);
 
         let imported: RemoteImportResponse = resp
             .json()
@@ -1618,11 +1634,10 @@ impl ThreadHandoffManager {
             }
         };
 
-        let target_key = req.canonical_repo_key.as_deref().or_else(|| {
-            req.remote_url
-                .as_deref()
-                .and_then(|_| None)
-        });
+        let target_key = req
+            .canonical_repo_key
+            .as_deref()
+            .or_else(|| req.remote_url.as_deref().and_then(|_| None));
         let derived_key = if target_key.is_none() {
             req.remote_url
                 .as_deref()
@@ -1679,7 +1694,11 @@ impl ThreadHandoffManager {
             .get(HANDOFF_ID_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
         else {
             return handoff_error_response(
                 StatusCode::BAD_REQUEST,
@@ -1768,9 +1787,64 @@ impl ThreadHandoffManager {
             Err(resp) => return resp,
         };
 
-        let idemp_key = format!("handoff:{}:{}", req.source_thread_id, req.handoff_id);
-        if let Some(cached) = self.store.get_idempotency_receipt(admitted.link_id, &idemp_key) {
-            return with_expiry_header(Json(cached).into_response(), &admitted.expires_at_rfc3339);
+        if req.handoff_id.is_empty()
+            || req.handoff_id.len() > 256
+            || !req.handoff_id.is_ascii()
+            || req.source_thread_id.trim().is_empty()
+        {
+            return handoff_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_handoff_id",
+                "Invalid handoff or source thread ID.",
+            );
+        }
+        if admitted
+            .peer_environment_id
+            .is_some_and(|id| Uuid::parse_str(&req.source_environment_id).ok() != Some(id))
+        {
+            return handoff_error_response(
+                StatusCode::FORBIDDEN,
+                "source_mismatch",
+                "Handoff source does not match the linked environment.",
+            );
+        }
+        // Stream the typed request into the digest. No messages, attachments,
+        // repository URLs or continuation prompts are copied into the receipt.
+        let mut digest = Sha256::new();
+        if serde_json::to_writer(&mut digest, &(admitted.effective_access, &req)).is_err() {
+            return handoff_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_handoff",
+                "Cannot verify handoff request.",
+            );
+        }
+        let fingerprint = format!("{:x}", digest.finalize());
+        match self
+            .store
+            .reserve_import(admitted.link_id, &req.handoff_id, &fingerprint)
+        {
+            Ok(ImportAdmission::Reserved) => {}
+            Ok(ImportAdmission::Replay(response)) => {
+                return with_expiry_header(
+                    Json(response).into_response(),
+                    &admitted.expires_at_rfc3339,
+                );
+            }
+            Ok(ImportAdmission::Conflict) => {
+                return handoff_error_response(
+                    StatusCode::CONFLICT,
+                    "handoff_conflict",
+                    "Handoff ID already used with different input or permissions.",
+                );
+            }
+            Ok(ImportAdmission::Unconfirmed) => return unconfirmed_import(),
+            Err(_) => {
+                return handoff_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "handoff_unavailable",
+                    "Cannot reserve the handoff on this device.",
+                )
+            }
         }
 
         // Resolve or auto-clone destination project when needed.
@@ -1816,11 +1890,7 @@ impl ThreadHandoffManager {
                 .unwrap_or("migrated-repo");
             match self
                 .backend
-                .auto_clone_repository(
-                    remote_url,
-                    req.auto_clone_parent_dir.as_deref(),
-                    pref_name,
-                )
+                .auto_clone_repository(remote_url, req.auto_clone_parent_dir.as_deref(), pref_name)
                 .await
             {
                 Ok(cloned) => chosen_project = Some(cloned),
@@ -1967,9 +2037,17 @@ impl ThreadHandoffManager {
             branch: applied_workspace.and_then(|a| a.branch),
             fenced,
         };
-        if let Ok(receipt_val) = serde_json::to_value(&response_payload) {
-            self.store
-                .put_idempotency_receipt(admitted.link_id, idemp_key, receipt_val);
+        if self
+            .store
+            .complete_import(
+                admitted.link_id,
+                &req.handoff_id,
+                &fingerprint,
+                response_payload.clone(),
+            )
+            .is_err()
+        {
+            return unconfirmed_import();
         }
 
         with_expiry_header(
@@ -1997,9 +2075,9 @@ fn allocate_handoff_worktree_path(
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Cannot determine repository folder name.".to_string())?;
-    let parent = repo_root
-        .parent()
-        .ok_or_else(|| "Repository sits at filesystem root; cannot create sibling worktree.".to_string())?;
+    let parent = repo_root.parent().ok_or_else(|| {
+        "Repository sits at filesystem root; cannot create sibling worktree.".to_string()
+    })?;
     let container = parent.join(format!("{repo_name}-worktrees"));
 
     let raw_slug = branch
@@ -2048,7 +2126,11 @@ fn extract_bounded_messages(
             continue;
         }
 
-        let text: String = msg.content.chars().take(MAX_IMPORTED_MESSAGE_CHARS).collect();
+        let text: String = msg
+            .content
+            .chars()
+            .take(MAX_IMPORTED_MESSAGE_CHARS)
+            .collect();
         let reasoning = msg
             .reasoning
             .as_ref()
@@ -2175,7 +2257,9 @@ fn synthesize_subagent_reports(
     if !carried_branches.is_empty() {
         let joined = carried_branches.join(", ");
         if joined.len() <= 4_000 {
-            header_lines.push(format!("Subagent branches carried with this move: {joined}."));
+            header_lines.push(format!(
+                "Subagent branches carried with this move: {joined}."
+            ));
         } else {
             header_lines.push(format!(
                 "This move carried {} subagent branches under `{MOVED_BRANCH_PREFIX}*`.",
@@ -2186,7 +2270,10 @@ fn synthesize_subagent_reports(
 
     let mut out = vec![header_lines.join("\n\n")];
     for sec in sections {
-        if out.last().is_some_and(|last| last.len() + sec.len() < 12_000) {
+        if out
+            .last()
+            .is_some_and(|last| last.len() + sec.len() < 12_000)
+        {
             if let Some(last) = out.last_mut() {
                 last.push_str("\n\n");
                 last.push_str(&sec);
@@ -2200,7 +2287,9 @@ fn synthesize_subagent_reports(
 
 fn describe_moved_checkout(extra: &HandoffExtra) -> Option<String> {
     if let Some(pushed) = &extra.pushed_commit {
-        return Some(format!("Its work is already on the remote at commit {pushed}."));
+        return Some(format!(
+            "Its work is already on the remote at commit {pushed}."
+        ));
     }
     if let Some(left) = &extra.left {
         return Some(format!("Its work stayed on the source machine: {left}"));
@@ -2217,14 +2306,14 @@ fn describe_moved_checkout(extra: &HandoffExtra) -> Option<String> {
             extra.branch
         ))
     } else {
-        Some(format!("Its checkout arrived here as branch `{}`.", extra.branch))
+        Some(format!(
+            "Its checkout arrived here as branch `{}`.",
+            extra.branch
+        ))
     }
 }
 
-fn clamp_runtime_to_access(
-    runtime: &mut crate::chat::AgentRuntimeConfig,
-    access: PeerAccessLevel,
-) {
+fn clamp_runtime_to_access(runtime: &mut crate::chat::AgentRuntimeConfig, access: PeerAccessLevel) {
     if access == PeerAccessLevel::FullAccess {
         return;
     }
@@ -2279,6 +2368,14 @@ fn sanitize_attachment_filename(raw: &str) -> String {
     } else {
         trimmed.chars().take(80).collect()
     }
+}
+
+fn unconfirmed_import() -> Response {
+    handoff_error_response(
+        StatusCode::CONFLICT,
+        "handoff_unconfirmed",
+        "The handoff outcome is unconfirmed. Check the destination before starting another handoff.",
+    )
 }
 
 fn handoff_error_response(status: StatusCode, code: &str, message: &str) -> Response {

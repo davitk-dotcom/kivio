@@ -767,7 +767,7 @@ pub(crate) fn test_app_state() -> AppState {
             uuid::Uuid::new_v4()
         )),
         reqwest::Client::new(),
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
         crate::macos_ocr::MacOcrClient::disabled(),
         offline_models.clone(),
         crate::rapidocr::RapidOcrClient::new(offline_models),

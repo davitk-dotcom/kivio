@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::host::{AppHandle, Manager};
 use axum::{
     body::{to_bytes, Body},
     http::{Method, Request, StatusCode},
@@ -12,7 +13,6 @@ use axum::{
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
 
 use crate::{
     chat::{

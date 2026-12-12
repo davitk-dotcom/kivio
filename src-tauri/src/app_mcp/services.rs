@@ -1,5 +1,5 @@
+use crate::host::{AppHandle, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use tokio::time::Instant;
 
 use super::ToolOutput;
@@ -202,7 +202,7 @@ impl Service {
                         return Err(result.content);
                     }
                     let (app, source, args) = (app.clone(), source.to_owned(), args.clone());
-                    let staged = tauri::async_runtime::spawn_blocking(move || {
+                    let staged = crate::host::async_runtime::spawn_blocking(move || {
                         artifacts::stage_generated_images(
                             &app,
                             &source,

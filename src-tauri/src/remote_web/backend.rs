@@ -3,18 +3,21 @@ use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::host::{AppHandle, Listener, Manager, Runtime};
 use axum::http::StatusCode;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use tauri::{
-    ipc::{IpcResponse, InvokeResponseBody},
-    AppHandle, Listener, Manager, Runtime,
-};
 
 use crate::kivio_link::shell::{
     build_trimmed_shell_snapshot, ShellAggregateChange, ShellAggregateKind, ShellConversationRow,
     ShellResolvedChangeRow, ShellSnapshot,
 };
+
+/// Wire representation shared by HTTP, WebSocket and the receipt journal.
+pub(super) enum RpcBody {
+    Json(String),
+    Raw(Vec<u8>),
+}
 
 pub(super) struct ApiError(pub StatusCode, pub Value);
 
@@ -35,7 +38,7 @@ impl ApiError {
 }
 
 pub(super) type ApiResult<T> = Result<T, ApiError>;
-pub(super) type EventHandler = Box<dyn Fn(Value) + Send>;
+pub(super) type EventHandler = Box<dyn Fn(Value) + Send + Sync>;
 pub(super) type Unlisten = Box<dyn FnOnce() + Send>;
 
 pub(super) trait RemoteBackend: Send + Sync + 'static {
@@ -44,7 +47,8 @@ pub(super) trait RemoteBackend: Send + Sync + 'static {
         cmd: String,
         args: Value,
         is_local_admin: bool,
-    ) -> impl Future<Output = ApiResult<InvokeResponseBody>> + Send;
+        reserved_creation_id: Option<String>,
+    ) -> impl Future<Output = ApiResult<RpcBody>> + Send;
 
     fn listen(&self, event: &str, handler: EventHandler) -> Unlisten;
 
@@ -67,35 +71,22 @@ pub(super) trait RemoteBackend: Send + Sync + 'static {
         }
     }
 
-    fn all_shell_conversation_rows(
+    fn shell_lineage_rows(
         &self,
-    ) -> impl Future<Output = Vec<ShellConversationRow>> + Send {
-        async { Vec::new() }
+        _woken_id: &str,
+    ) -> impl Future<Output = ApiResult<Vec<ShellConversationRow>>> + Send {
+        async { Err(ApiError::internal()) }
     }
 
     fn resolve_shell_change_rows(
         &self,
-        changes: Vec<ShellAggregateChange>,
-    ) -> impl Future<Output = Vec<ShellResolvedChangeRow>> + Send {
-        async move {
-            changes
-                .into_iter()
-                .map(|ch| ShellResolvedChangeRow {
-                    aggregate_kind: ch.aggregate_kind,
-                    aggregate_id: ch.aggregate_id,
-                    sequence: ch.sequence,
-                    deleted: ch.event_type.ends_with("deleted")
-                        || ch.event_type.contains("_delete"),
-                    row: None,
-                    acknowledges_command: ch.acknowledged_sequence == ch.sequence
-                        && ch.acknowledged_sequence > 0,
-                })
-                .collect()
-        }
+        _changes: &[ShellAggregateChange],
+    ) -> impl Future<Output = ApiResult<Option<Vec<ShellResolvedChangeRow>>>> + Send {
+        async { Err(ApiError::internal()) }
     }
 }
 
-pub(super) struct TauriRemoteBackend(pub AppHandle);
+pub(super) struct HostBackend(pub AppHandle);
 
 fn req_arg<T: DeserializeOwned>(args: &Value, camel: &str, snake: &str) -> ApiResult<T> {
     let val = args
@@ -126,33 +117,37 @@ fn opt_arg<T: DeserializeOwned>(args: &Value, camel: &str, snake: &str) -> ApiRe
     if val.is_null() {
         return Ok(None);
     }
-    serde_json::from_value(val.clone()).map(Some).map_err(|err| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid argument `{camel}`: {err}").into(),
-        )
-    })
+    serde_json::from_value(val.clone())
+        .map(Some)
+        .map_err(|err| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid argument `{camel}`: {err}").into(),
+            )
+        })
 }
 
 fn vec_arg<T: DeserializeOwned>(args: &Value, camel: &str, snake: &str) -> ApiResult<Vec<T>> {
     Ok(opt_arg::<Vec<T>>(args, camel, snake)?.unwrap_or_default())
 }
 
-fn ok_body<T: IpcResponse>(val: T) -> ApiResult<InvokeResponseBody> {
-    val.body().map_err(|err| {
-        ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("encode IPC response: {err}").into(),
-        )
-    })
+fn ok_body<T: Serialize>(val: T) -> ApiResult<RpcBody> {
+    serde_json::to_string(&val)
+        .map(RpcBody::Json)
+        .map_err(|err| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("encode RPC response: {err}").into(),
+            )
+        })
 }
 
-fn ok_result<T: IpcResponse, E: Serialize>(res: Result<T, E>) -> ApiResult<InvokeResponseBody> {
+fn ok_result<T: Serialize, E: Serialize>(res: Result<T, E>) -> ApiResult<RpcBody> {
     match res {
         Ok(val) => ok_body(val),
         Err(err) => {
-            let err_val =
-                serde_json::to_value(err).unwrap_or_else(|_| Value::String("Command failed".into()));
+            let err_val = serde_json::to_value(err)
+                .unwrap_or_else(|_| Value::String("Command failed".into()));
             Err(ApiError(StatusCode::BAD_REQUEST, err_val))
         }
     }
@@ -177,65 +172,79 @@ fn has_native_channel_arg(value: &Value) -> bool {
     }
 }
 
-async fn collect_all_shell_conversation_rows(app: &AppHandle) -> Vec<ShellConversationRow> {
-    let items = crate::chat::repository::repository(app)
-        .list(app, 0, usize::MAX, None, None, None)
-        .await
-        .unwrap_or_default();
-
-    let owners = app
-        .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
-        .map(|q| q.delegation_owners())
-        .unwrap_or_default();
-
-    let pinned_group_ids: HashSet<String> = crate::chat::storage::load_conversation_pins(app)
-        .unwrap_or_default()
-        .into_values()
-        .flatten()
-        .map(|pin| pin.id)
-        .collect();
-
-    let app_state = app.try_state::<crate::state::AppState>();
-
-    items
-        .into_iter()
-        .filter(|item| !item.archived)
-        .map(|item| {
-            let parent_conversation_id = owners.get(&item.id).cloned();
-            let is_subagent = parent_conversation_id.is_some();
-            let is_running = app_state
-                .as_ref()
-                .is_some_and(|st| st.chat_runtime().has_active_reply(&item.id));
-            let is_pinned = item.pinned || pinned_group_ids.contains(&item.id);
-            let extra = serde_json::to_value(&item).ok();
-            ShellConversationRow {
-                id: item.id,
-                title: item.title,
-                project_id: item.project_id,
-                set_id: item.set_id,
-                bot_id: item.bot_id,
-                parent_conversation_id,
-                is_subagent,
-                is_running,
-                is_pinned,
-                unread: false,
-                updated_at: item.updated_at,
-                created_at: item.created_at,
-                model: (!item.model.is_empty()).then_some(item.model),
-                provider_id: (!item.provider_id.is_empty()).then_some(item.provider_id),
-                extra,
-            }
-        })
-        .collect()
+async fn shell_conversations(
+    app: &AppHandle,
+    ids: Option<HashSet<String>>,
+) -> ApiResult<Vec<ShellConversationRow>> {
+    let repo = crate::chat::repository::repository(app);
+    let items = match ids {
+        Some(ids) if ids.is_empty() => return Ok(Vec::new()),
+        Some(ids) => repo.list_by_ids(app, ids).await,
+        None => repo.list(app, 0, usize::MAX, None, None, None).await,
+    }
+    .map_err(|_| ApiError::internal())?;
+    let app = app.clone();
+    run_blocking(move || {
+        let pins = crate::chat::storage::load_conversation_pins(&app)
+            .map_err(|_| ApiError::internal())?
+            .into_values()
+            .flatten()
+            .map(|pin| pin.id)
+            .collect();
+        Ok(items
+            .iter()
+            .filter(|item| !item.archived)
+            .map(|item| super::build_shell_row_for_item(&app, item, &pins))
+            .collect())
+    })
+    .await
 }
 
-impl RemoteBackend for TauriRemoteBackend {
+fn shell_value(row: impl Serialize) -> ApiResult<Value> {
+    serde_json::to_value(row).map_err(|_| ApiError::internal())
+}
+
+type ChangedRows = HashMap<(ShellAggregateKind, String), Value>;
+
+pub(super) fn resolve_changes(
+    changes: &[ShellAggregateChange],
+    mut rows: ChangedRows,
+) -> ApiResult<Option<Vec<ShellResolvedChangeRow>>> {
+    let mut result = Vec::with_capacity(changes.len());
+    for change in changes {
+        let row = rows.remove(&(change.aggregate_kind, change.aggregate_id.clone()));
+        // Some command invalidations identify a collection or an interaction,
+        // not a row. These require an authoritative snapshot on both transports.
+        if row.is_none() && !change.event_type.ends_with(".deleted") {
+            if change.event_type.starts_with("chat_")
+                || change.event_type.starts_with("bots_")
+                || change.event_type.ends_with(".patched")
+            {
+                return Ok(None);
+            }
+            return Err(ApiError::internal());
+        }
+        result.push(ShellResolvedChangeRow {
+            aggregate_kind: change.aggregate_kind,
+            aggregate_id: change.aggregate_id.clone(),
+            sequence: change.sequence,
+            deleted: row.is_none(),
+            row,
+            acknowledges_command: change.acknowledged_sequence == change.sequence
+                && change.acknowledged_sequence > 0,
+        });
+    }
+    Ok(Some(result))
+}
+
+impl RemoteBackend for HostBackend {
     async fn rpc(
         &self,
         cmd: String,
         args: Value,
         is_local_admin: bool,
-    ) -> ApiResult<InvokeResponseBody> {
+        reserved_creation_id: Option<String>,
+    ) -> ApiResult<RpcBody> {
         if has_native_channel_arg(&args) {
             return Err(ApiError::forbidden());
         }
@@ -258,7 +267,7 @@ impl RemoteBackend for TauriRemoteBackend {
             }
         }
 
-        dispatch_direct_rust_command(app, &cmd, args).await
+        dispatch_direct_rust_command(app, &cmd, args, reserved_creation_id).await
     }
 
     fn listen(&self, event: &str, handler: EventHandler) -> Unlisten {
@@ -272,28 +281,24 @@ impl RemoteBackend for TauriRemoteBackend {
         omit_older_settled: bool,
     ) -> ApiResult<ShellSnapshot> {
         let app = self.0.clone();
-        let all_threads = collect_all_shell_conversation_rows(&app).await;
-        let app_for_blocking = app.clone();
+        let all_threads = shell_conversations(&app, None).await?;
         let (projects, sets, bots) = run_blocking(move || {
-            let projects: Vec<Value> = crate::chat::storage::get_projects(&app_for_blocking)
-                .unwrap_or_default()
+            let projects = crate::chat::storage::get_projects(&app)
+                .map_err(|_| ApiError::internal())?
                 .into_iter()
-                .filter_map(|p| serde_json::to_value(p).ok())
-                .collect();
-            let sets: Vec<Value> = crate::chat::storage::get_sets(&app_for_blocking)
-                .unwrap_or_default()
+                .map(shell_value)
+                .collect::<ApiResult<_>>()?;
+            let sets = crate::chat::storage::get_sets(&app)
+                .map_err(|_| ApiError::internal())?
                 .into_iter()
-                .filter_map(|s| serde_json::to_value(s).ok())
-                .collect();
-            let bots: Vec<Value> =
-                crate::bots::commands::bots_get_snapshot(app_for_blocking.clone())
-                    .map(|snap| {
-                        snap.bots
-                            .into_iter()
-                            .filter_map(|b| serde_json::to_value(b).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                .map(shell_value)
+                .collect::<ApiResult<_>>()?;
+            let bots = crate::bots::commands::bots_get_snapshot(app)
+                .map_err(|_| ApiError::internal())?
+                .bots
+                .into_iter()
+                .map(shell_value)
+                .collect::<ApiResult<_>>()?;
             Ok((projects, sets, bots))
         })
         .await?;
@@ -309,90 +314,98 @@ impl RemoteBackend for TauriRemoteBackend {
         ))
     }
 
-    async fn all_shell_conversation_rows(&self) -> Vec<ShellConversationRow> {
-        collect_all_shell_conversation_rows(&self.0).await
+    async fn shell_lineage_rows(&self, woken_id: &str) -> ApiResult<Vec<ShellConversationRow>> {
+        let mut ids = HashSet::new();
+        if let Some(queue) = self
+            .0
+            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        {
+            let mut cursor = woken_id.to_owned();
+            while ids.insert(cursor.clone()) {
+                let Some(parent) = queue.delegation_owner(&cursor) else {
+                    break;
+                };
+                cursor = parent;
+            }
+        }
+        if ids.len() <= 1 {
+            return Ok(Vec::new());
+        }
+        shell_conversations(&self.0, Some(ids)).await
     }
 
     async fn resolve_shell_change_rows(
         &self,
-        changes: Vec<ShellAggregateChange>,
-    ) -> Vec<ShellResolvedChangeRow> {
-        let app = self.0.clone();
-        let all_threads = collect_all_shell_conversation_rows(&app).await;
-        let threads_by_id: HashMap<String, Value> = all_threads
-            .into_iter()
-            .filter_map(|row| Some((row.id.clone(), serde_json::to_value(row).ok()?)))
-            .collect();
-
-        let app_blocking = app.clone();
-        let (projects_by_id, sets_by_id, bots_by_id) = tokio::task::spawn_blocking(move || {
-            let projects: HashMap<String, Value> =
-                crate::chat::storage::get_projects(&app_blocking)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|p| Some((p.id.clone(), serde_json::to_value(p).ok()?)))
-                    .collect();
-            let sets: HashMap<String, Value> = crate::chat::storage::get_sets(&app_blocking)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|s| Some((s.id.clone(), serde_json::to_value(s).ok()?)))
-                .collect();
-            let bots: HashMap<String, Value> =
-                crate::bots::commands::bots_get_snapshot(app_blocking)
-                    .map(|snap| {
-                        snap.bots
-                            .into_iter()
-                            .filter_map(|b| {
-                                Some((b.bot.id.clone(), serde_json::to_value(b).ok()?))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            (projects, sets, bots)
-        })
-        .await
-        .unwrap_or_default();
-
-        changes
-            .into_iter()
-            .map(|ch| {
-                let row = match ch.aggregate_kind {
-                    ShellAggregateKind::Conversation => threads_by_id.get(&ch.aggregate_id).cloned(),
-                    ShellAggregateKind::Project => projects_by_id.get(&ch.aggregate_id).cloned(),
-                    ShellAggregateKind::Set => sets_by_id.get(&ch.aggregate_id).cloned(),
-                    ShellAggregateKind::Bot => bots_by_id.get(&ch.aggregate_id).cloned(),
-                };
-                ShellResolvedChangeRow {
-                    aggregate_kind: ch.aggregate_kind,
-                    aggregate_id: ch.aggregate_id,
-                    sequence: ch.sequence,
-                    deleted: row.is_none(),
-                    row,
-                    acknowledges_command: ch.acknowledged_sequence == ch.sequence
-                        && ch.acknowledged_sequence > 0,
+        changes: &[ShellAggregateChange],
+    ) -> ApiResult<Option<Vec<ShellResolvedChangeRow>>> {
+        use ShellAggregateKind::{Bot, Conversation, Project, Set};
+        let mut wanted: HashMap<_, HashSet<_>> = HashMap::new();
+        for ch in changes {
+            wanted
+                .entry(ch.aggregate_kind)
+                .or_default()
+                .insert(ch.aggregate_id.clone());
+        }
+        let mut rows = ChangedRows::new();
+        if let Some(ids) = wanted.remove(&Conversation) {
+            for row in shell_conversations(&self.0, Some(ids)).await? {
+                rows.insert((Conversation, row.id.clone()), shell_value(row)?);
+            }
+        }
+        if !wanted.is_empty() {
+            let app = self.0.clone();
+            rows = run_blocking(move || {
+                if let Some(ids) = wanted.get(&Project) {
+                    // Incremental reads must not run get_projects' legacy folder migration.
+                    let index = crate::chat::storage::load_project_index(&app)
+                        .map_err(|_| ApiError::internal())?;
+                    for p in index.projects.into_iter().filter(|p| ids.contains(&p.id)) {
+                        rows.insert((Project, p.id.clone()), shell_value(p)?);
+                    }
                 }
+                if let Some(ids) = wanted.get(&Set) {
+                    let sets =
+                        crate::chat::storage::get_sets(&app).map_err(|_| ApiError::internal())?;
+                    for s in sets.into_iter().filter(|s| ids.contains(&s.id)) {
+                        rows.insert((Set, s.id.clone()), shell_value(s)?);
+                    }
+                }
+                if let Some(ids) = wanted.get(&Bot) {
+                    let snapshot = crate::bots::commands::bots_get_snapshot(app)
+                        .map_err(|_| ApiError::internal())?;
+                    for b in snapshot
+                        .bots
+                        .into_iter()
+                        .filter(|b| ids.contains(&b.bot.id))
+                    {
+                        rows.insert((Bot, b.bot.id.clone()), shell_value(b)?);
+                    }
+                }
+                Ok(rows)
             })
-            .collect()
+            .await?;
+        }
+        resolve_changes(changes, rows)
     }
 }
 
-/// Direct WebView-free Rust domain command dispatcher.
-/// Executes strictly against `AppHandle` and managed Tauri states (`AppState`, `Bots`,
-/// `ImGateway`, `ScheduledTasks`, `RemoteWebGateway`, `OrchestrationQueue`, etc.) with
-/// zero `WebviewWindow` or `ensure_rpc_window` dependency.
+/// Desktop and daemon dispatch to the same Rust command implementations.
 #[allow(clippy::too_many_lines)]
 async fn dispatch_direct_rust_command(
     app: AppHandle,
     cmd: &str,
     args: Value,
-) -> ApiResult<InvokeResponseBody> {
+    reserved_creation_id: Option<String>,
+) -> ApiResult<RpcBody> {
     match cmd {
         // ── Settings & Core System ──────────────────────────────────────────
-        "get_settings" => run_blocking(move || {
-            let state = app.state::<crate::state::AppState>();
-            ok_body(crate::commands::get_settings(app.clone(), state))
-        })
-        .await,
+        "get_settings" => {
+            run_blocking(move || {
+                let state = app.state::<crate::state::AppState>();
+                ok_body(crate::commands::get_settings(app.clone(), state))
+            })
+            .await
+        }
         "save_settings" => {
             let state = app.state::<crate::state::AppState>();
             ok_result(
@@ -405,25 +418,31 @@ async fn dispatch_direct_rust_command(
                 .await,
             )
         }
-        "get_default_prompt_templates" => {
-            ok_body(crate::commands::get_default_prompt_templates())
+        "get_default_prompt_templates" => ok_body(crate::commands::get_default_prompt_templates()),
+        "set_favorite_models" => {
+            run_blocking(move || {
+                let models = req_arg(&args, "models", "models")?;
+                let state = app.state::<crate::state::AppState>();
+                ok_result(crate::commands::set_favorite_models(
+                    app.clone(),
+                    state,
+                    models,
+                ))
+            })
+            .await
         }
-        "set_favorite_models" => run_blocking(move || {
-            let models = req_arg(&args, "models", "models")?;
-            let state = app.state::<crate::state::AppState>();
-            ok_result(crate::commands::set_favorite_models(app.clone(), state, models))
-        })
-        .await,
-        "mark_release_highlights_seen" => run_blocking(move || {
-            let ids = req_arg(&args, "ids", "ids")?;
-            let state = app.state::<crate::state::AppState>();
-            ok_result(crate::commands::mark_release_highlights_seen(
-                app.clone(),
-                state,
-                ids,
-            ))
-        })
-        .await,
+        "mark_release_highlights_seen" => {
+            run_blocking(move || {
+                let ids = req_arg(&args, "ids", "ids")?;
+                let state = app.state::<crate::state::AppState>();
+                ok_result(crate::commands::mark_release_highlights_seen(
+                    app.clone(),
+                    state,
+                    ids,
+                ))
+            })
+            .await
+        }
         "list_system_fonts" => {
             run_blocking(move || ok_body(crate::fonts::list_system_fonts())).await
         }
@@ -479,24 +498,19 @@ async fn dispatch_direct_rust_command(
             )
         }
         "network_proxy_test" => ok_result(
-            crate::network_proxy::network_proxy_test(req_arg(&args, "settings", "settings")?)
-                .await,
+            crate::network_proxy::network_proxy_test(req_arg(&args, "settings", "settings")?).await,
         ),
         "check_github_latest_release" => {
             let state = app.state::<crate::state::AppState>();
             ok_result(crate::updates::check_github_latest_release(state).await)
         }
         "extensions_list" => ok_result(crate::extensions::extensions_list(app).await),
-        "usage_get_stats" => ok_result(
-            crate::usage::usage_get_stats(app, opt_arg(&args, "query", "query")?).await,
-        ),
+        "usage_get_stats" => {
+            ok_result(crate::usage::usage_get_stats(app, opt_arg(&args, "query", "query")?).await)
+        }
         "usage_clear" => ok_result(crate::usage::usage_clear(app).await),
         "usage_sync_cli" => ok_result(
-            crate::usage::usage_sync_cli(
-                app,
-                opt_arg(&args, "forcePrices", "force_prices")?,
-            )
-            .await,
+            crate::usage::usage_sync_cli(app, opt_arg(&args, "forcePrices", "force_prices")?).await,
         ),
         "get_request_debug_records" => {
             let state = app.state::<crate::state::AppState>();
@@ -553,10 +567,6 @@ async fn dispatch_direct_rust_command(
                 opt_arg(&args, "boundThumbprint", "bound_thumbprint")?,
             ))
         }
-        "remote_web_reveal_master_token" => {
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
-            ok_result(super::commands::remote_web_reveal_master_token(gateway))
-        }
         "remote_web_revoke_session" => {
             let gateway = app.state::<Arc<super::RemoteWebGateway>>();
             ok_result(super::commands::remote_web_revoke_session(
@@ -576,27 +586,28 @@ async fn dispatch_direct_rust_command(
             run_blocking(move || ok_body(crate::kivio_link::commands::host_resources_snapshot()))
                 .await
         }
-        "remote_sign_asset_url" => run_blocking(move || {
-            let path = req_arg(&args, "path", "path")?;
-            let download = opt_arg(&args, "download", "download")?;
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
-            ok_result(crate::kivio_link::commands::remote_sign_asset_url(
-                app.clone(),
-                gateway,
-                path,
-                download,
-            ))
-        })
-        .await,
+        "remote_sign_asset_url" => {
+            run_blocking(move || {
+                let path = req_arg(&args, "path", "path")?;
+                let download = opt_arg(&args, "download", "download")?;
+                let gateway = app.state::<Arc<super::RemoteWebGateway>>();
+                ok_result(crate::kivio_link::commands::remote_sign_asset_url(
+                    app.clone(),
+                    gateway,
+                    path,
+                    download,
+                ))
+            })
+            .await
+        }
         "kivio_primary_local_info" => {
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
-            ok_result(
-                crate::kivio_link::commands::kivio_primary_local_info(app.clone(), gateway).await,
-            )
+            ok_result(crate::kivio_link::commands::kivio_primary_local_info(app.clone()).await)
         }
         "kivio_link_host_snapshot" => {
             let gateway = app.state::<Arc<super::RemoteWebGateway>>();
-            ok_result(crate::kivio_link::commands::kivio_link_host_snapshot(gateway))
+            ok_result(crate::kivio_link::commands::kivio_link_host_snapshot(
+                gateway,
+            ))
         }
         "kivio_link_host_update" => {
             let gateway = app.state::<Arc<super::RemoteWebGateway>>();
@@ -609,72 +620,84 @@ async fn dispatch_direct_rust_command(
                 .await,
             )
         }
-        "kivio_link_approve_device" => run_blocking(move || {
-            let code = req_arg(&args, "thumbprintOrCode", "thumbprint_or_code")?;
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
-            ok_result(crate::kivio_link::commands::kivio_link_approve_device(
-                app.clone(),
-                gateway,
-                code,
-            ))
-        })
-        .await,
-        "kivio_link_revoke_device" => run_blocking(move || {
-            let jkt = req_arg(&args, "thumbprint", "thumbprint")?;
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
-            ok_result(crate::kivio_link::commands::kivio_link_revoke_device(
-                app.clone(),
-                gateway,
-                jkt,
-            ))
-        })
-        .await,
-        "kivio_client_store_read" => run_blocking(move || {
-            let key = req_arg(&args, "key", "key")?;
-            ok_result(crate::kivio_link::commands::kivio_client_store_read(app, key))
-        })
-        .await,
-        "kivio_client_store_write" => run_blocking(move || {
-            let key = req_arg(&args, "key", "key")?;
-            let value = opt_arg(&args, "value", "value")?;
-            ok_result(crate::kivio_link::commands::kivio_client_store_write(
-                app, key, value,
-            ))
-        })
-        .await,
+        "kivio_link_approve_device" => {
+            run_blocking(move || {
+                let code = req_arg(&args, "thumbprintOrCode", "thumbprint_or_code")?;
+                let gateway = app.state::<Arc<super::RemoteWebGateway>>();
+                ok_result(crate::kivio_link::commands::kivio_link_approve_device(
+                    app.clone(),
+                    gateway,
+                    code,
+                ))
+            })
+            .await
+        }
+        "kivio_link_revoke_device" => {
+            run_blocking(move || {
+                let jkt = req_arg(&args, "thumbprint", "thumbprint")?;
+                let gateway = app.state::<Arc<super::RemoteWebGateway>>();
+                ok_result(crate::kivio_link::commands::kivio_link_revoke_device(
+                    app.clone(),
+                    gateway,
+                    jkt,
+                ))
+            })
+            .await
+        }
+        "kivio_client_store_read" => {
+            run_blocking(move || {
+                let key = req_arg(&args, "key", "key")?;
+                ok_result(crate::kivio_link::commands::kivio_client_store_read(
+                    app, key,
+                ))
+            })
+            .await
+        }
+        "kivio_client_store_write" => {
+            run_blocking(move || {
+                let key = req_arg(&args, "key", "key")?;
+                let value = opt_arg(&args, "value", "value")?;
+                ok_result(crate::kivio_link::commands::kivio_client_store_write(
+                    app, key, value,
+                ))
+            })
+            .await
+        }
         "kivio_ssh_environments_list" => {
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
-            ok_result(crate::kivio_link::commands::kivio_ssh_environments_list(gateway).await)
+            let client = app.state::<crate::kivio_link::ClientTunnels>();
+            ok_result(crate::kivio_link::commands::kivio_ssh_environments_list(client).await)
         }
         "kivio_ssh_environment_connect" => {
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
+            let client = app.state::<crate::kivio_link::ClientTunnels>();
             ok_result(
                 crate::kivio_link::commands::kivio_ssh_environment_connect(
-                    gateway,
+                    client,
                     req_arg(&args, "target", "target")?,
                 )
                 .await,
             )
         }
         "kivio_ssh_environment_disconnect" => {
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
+            let client = app.state::<crate::kivio_link::ClientTunnels>();
             ok_result(
                 crate::kivio_link::commands::kivio_ssh_environment_disconnect(
-                    gateway,
+                    client,
                     req_arg(&args, "connectionId", "connection_id")?,
                 )
                 .await,
             )
         }
         "kivio_preview_tunnels_list" => {
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
-            ok_result(crate::kivio_link::commands::kivio_preview_tunnels_list(gateway))
+            let client = app.state::<crate::kivio_link::ClientTunnels>();
+            ok_result(crate::kivio_link::commands::kivio_preview_tunnels_list(
+                client,
+            ))
         }
         "kivio_preview_tunnel_open" => {
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
+            let client = app.state::<crate::kivio_link::ClientTunnels>();
             ok_result(
                 crate::kivio_link::commands::kivio_preview_tunnel_open(
-                    gateway,
+                    client,
                     req_arg(&args, "environmentId", "environment_id")?,
                     opt_arg(&args, "remotePort", "remote_port")?,
                     opt_arg(&args, "localPort", "local_port")?,
@@ -687,10 +710,10 @@ async fn dispatch_direct_rust_command(
             )
         }
         "kivio_preview_tunnel_close" => {
-            let gateway = app.state::<Arc<super::RemoteWebGateway>>();
+            let client = app.state::<crate::kivio_link::ClientTunnels>();
             ok_result(
                 crate::kivio_link::commands::kivio_preview_tunnel_close(
-                    gateway,
+                    client,
                     req_arg(&args, "tunnelId", "tunnel_id")?,
                 )
                 .await,
@@ -813,35 +836,43 @@ async fn dispatch_direct_rust_command(
         "chat_create_conversation" => {
             let state = app.state::<crate::state::AppState>();
             ok_result(
-                crate::chat::commands::catalog::chat_create_conversation(
-                    app.clone(),
-                    state,
+                crate::chat::commands::catalog::create_with_reserved_id(
+                    &app,
+                    state.inner(),
                     opt_arg(&args, "providerId", "provider_id")?,
                     opt_arg(&args, "model", "model")?,
                     opt_arg(&args, "folder", "folder")?,
                     opt_arg(&args, "projectId", "project_id")?,
                     opt_arg(&args, "setId", "set_id")?,
                     opt_arg(&args, "assistantId", "assistant_id")?,
+                    true,
+                    None,
+                    reserved_creation_id,
                 )
-                .await,
+                .await
+                .map(|conversation| json!({"success": true, "conversation": conversation})),
             )
         }
-        "chat_get_delegated_task" => run_blocking(move || {
-            ok_result(crate::chat::orchestration::chat_get_delegated_task(
-                app,
-                req_arg(&args, "conversationId", "conversation_id")?,
-                req_arg(&args, "taskId", "task_id")?,
-                req_arg(&args, "threadId", "thread_id")?,
-            ))
-        })
-        .await,
-        "chat_get_delegation_projection" => run_blocking(move || {
-            ok_result(crate::chat::orchestration::chat_get_delegation_projection(
-                app,
-                req_arg(&args, "conversationId", "conversation_id")?,
-            ))
-        })
-        .await,
+        "chat_get_delegated_task" => {
+            run_blocking(move || {
+                ok_result(crate::chat::orchestration::chat_get_delegated_task(
+                    app,
+                    req_arg(&args, "conversationId", "conversation_id")?,
+                    req_arg(&args, "taskId", "task_id")?,
+                    req_arg(&args, "threadId", "thread_id")?,
+                ))
+            })
+            .await
+        }
+        "chat_get_delegation_projection" => {
+            run_blocking(move || {
+                ok_result(crate::chat::orchestration::chat_get_delegation_projection(
+                    app,
+                    req_arg(&args, "conversationId", "conversation_id")?,
+                ))
+            })
+            .await
+        }
         "chat_get_pending_delegation_parents" => {
             if let Some(queue) =
                 app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
@@ -861,10 +892,12 @@ async fn dispatch_direct_rust_command(
         ),
         "chat_list_background_tasks" => {
             let state = app.state::<crate::state::AppState>();
-            ok_body(crate::chat::commands::interaction::chat_list_background_tasks(
-                state,
-                opt_arg(&args, "conversationId", "conversation_id")?,
-            ))
+            ok_body(
+                crate::chat::commands::interaction::chat_list_background_tasks(
+                    state,
+                    opt_arg(&args, "conversationId", "conversation_id")?,
+                ),
+            )
         }
         "chat_clear_finished_background_tasks" => {
             let state = app.state::<crate::state::AppState>();
@@ -897,55 +930,75 @@ async fn dispatch_direct_rust_command(
         "chat_get_assistants" => {
             ok_result(crate::chat::commands::catalog::chat_get_assistants(app).await)
         }
-        "chat_create_assistant" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_create_assistant(
-                app,
-                req_arg(&args, "assistant", "assistant")?,
+        "chat_create_assistant" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_create_assistant(
+                    app,
+                    req_arg(&args, "assistant", "assistant")?,
+                ))
+            })
+            .await
+        }
+        "chat_update_assistant" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_update_assistant(
+                    app,
+                    req_arg(&args, "assistant", "assistant")?,
+                ))
+            })
+            .await
+        }
+        "chat_duplicate_assistant" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_duplicate_assistant(
+                    app,
+                    req_arg(&args, "assistantId", "assistant_id")?,
+                ))
+            })
+            .await
+        }
+        "chat_delete_assistant" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_delete_assistant(
+                    app,
+                    req_arg(&args, "assistantId", "assistant_id")?,
+                ))
+            })
+            .await
+        }
+        "device_pending_interactions" => {
+            ok_body(crate::chat::commands::catalog::device_pending_interactions(
+                app.state::<crate::state::AppState>(),
             ))
-        })
-        .await,
-        "chat_update_assistant" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_update_assistant(
-                app,
-                req_arg(&args, "assistant", "assistant")?,
-            ))
-        })
-        .await,
-        "chat_duplicate_assistant" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_duplicate_assistant(
-                app,
-                req_arg(&args, "assistantId", "assistant_id")?,
-            ))
-        })
-        .await,
-        "chat_delete_assistant" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_delete_assistant(
-                app,
-                req_arg(&args, "assistantId", "assistant_id")?,
-            ))
-        })
-        .await,
+        }
+        "device_project_identities" => {
+            ok_result(crate::chat::commands::catalog::device_project_identities(app).await)
+        }
         "chat_get_projects" => {
             ok_result(crate::chat::commands::catalog::chat_get_projects(app).await)
         }
-        "chat_reorder_projects" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_reorder_projects(
-                app,
-                req_arg(&args, "ids", "ids")?,
-            ))
-        })
-        .await,
-        "chat_create_project" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_create_project(
-                app,
-                req_arg(&args, "name", "name")?,
-                opt_arg(&args, "description", "description")?,
-                opt_arg(&args, "color", "color")?,
-                opt_arg(&args, "rootPath", "root_path")?,
-                opt_arg(&args, "ensureRootDir", "ensure_root_dir")?,
-            ))
-        })
-        .await,
+        "chat_reorder_projects" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_reorder_projects(
+                    app,
+                    req_arg(&args, "ids", "ids")?,
+                ))
+            })
+            .await
+        }
+        "chat_create_project" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_create_project(
+                    app,
+                    req_arg(&args, "name", "name")?,
+                    opt_arg(&args, "description", "description")?,
+                    opt_arg(&args, "color", "color")?,
+                    opt_arg(&args, "rootPath", "root_path")?,
+                    opt_arg(&args, "ensureRootDir", "ensure_root_dir")?,
+                ))
+            })
+            .await
+        }
         "chat_update_project" => ok_result(
             crate::chat::commands::catalog::chat_update_project(
                 app,
@@ -968,37 +1021,43 @@ async fn dispatch_direct_rust_command(
             .await,
         ),
         "chat_get_sets" => ok_result(crate::chat::commands::catalog::chat_get_sets(app).await),
-        "chat_reorder_sets" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_reorder_sets(
-                app,
-                req_arg(&args, "ids", "ids")?,
-            ))
-        })
-        .await,
-        "chat_create_set" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_create_set(
-                app,
-                req_arg(&args, "name", "name")?,
-                opt_arg(&args, "systemPrompt", "system_prompt")?,
-                opt_arg(&args, "defaultAssistantId", "default_assistant_id")?,
-                opt_arg(&args, "color", "color")?,
-            ))
-        })
-        .await,
-        "chat_update_set" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_update_set(
-                app,
-                req_arg(&args, "setId", "set_id")?,
-                opt_arg(&args, "name", "name")?,
-                opt_arg(&args, "systemPrompt", "system_prompt")?,
-                opt_arg(&args, "systemPromptSet", "system_prompt_set")?,
-                opt_arg(&args, "defaultAssistantId", "default_assistant_id")?,
-                opt_arg(&args, "defaultAssistantIdSet", "default_assistant_id_set")?,
-                opt_arg(&args, "color", "color")?,
-                opt_arg(&args, "colorSet", "color_set")?,
-            ))
-        })
-        .await,
+        "chat_reorder_sets" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_reorder_sets(
+                    app,
+                    req_arg(&args, "ids", "ids")?,
+                ))
+            })
+            .await
+        }
+        "chat_create_set" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_create_set(
+                    app,
+                    req_arg(&args, "name", "name")?,
+                    opt_arg(&args, "systemPrompt", "system_prompt")?,
+                    opt_arg(&args, "defaultAssistantId", "default_assistant_id")?,
+                    opt_arg(&args, "color", "color")?,
+                ))
+            })
+            .await
+        }
+        "chat_update_set" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_update_set(
+                    app,
+                    req_arg(&args, "setId", "set_id")?,
+                    opt_arg(&args, "name", "name")?,
+                    opt_arg(&args, "systemPrompt", "system_prompt")?,
+                    opt_arg(&args, "systemPromptSet", "system_prompt_set")?,
+                    opt_arg(&args, "defaultAssistantId", "default_assistant_id")?,
+                    opt_arg(&args, "defaultAssistantIdSet", "default_assistant_id_set")?,
+                    opt_arg(&args, "color", "color")?,
+                    opt_arg(&args, "colorSet", "color_set")?,
+                ))
+            })
+            .await
+        }
         "chat_delete_set" => ok_result(
             crate::chat::commands::catalog::chat_delete_set(
                 app,
@@ -1009,14 +1068,16 @@ async fn dispatch_direct_rust_command(
         "chat_get_conversation_pins" => {
             ok_result(crate::chat::commands::catalog::chat_get_conversation_pins(app).await)
         }
-        "chat_set_conversation_pins" => run_blocking(move || {
-            ok_result(crate::chat::commands::catalog::chat_set_conversation_pins(
-                app,
-                req_arg(&args, "groupId", "group_id")?,
-                req_arg(&args, "pins", "pins")?,
-            ))
-        })
-        .await,
+        "chat_set_conversation_pins" => {
+            run_blocking(move || {
+                ok_result(crate::chat::commands::catalog::chat_set_conversation_pins(
+                    app,
+                    req_arg(&args, "groupId", "group_id")?,
+                    req_arg(&args, "pins", "pins")?,
+                ))
+            })
+            .await
+        }
         "chat_delete_conversation" => {
             let state = app.state::<crate::state::AppState>();
             ok_result(
@@ -1557,11 +1618,13 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
-        "chat_inspect_attachment_paths" => run_blocking(move || {
-            let paths = req_arg(&args, "paths", "paths")?;
-            ok_body(crate::chat::commands::attachments::chat_inspect_attachment_paths(paths))
-        })
-        .await,
+        "chat_inspect_attachment_paths" => {
+            run_blocking(move || {
+                let paths = req_arg(&args, "paths", "paths")?;
+                ok_body(crate::chat::commands::attachments::chat_inspect_attachment_paths(paths))
+            })
+            .await
+        }
         "chat_detect_external_agents" => {
             let state = app.state::<crate::state::AppState>();
             ok_result(
@@ -1708,28 +1771,34 @@ async fn dispatch_direct_rust_command(
                 .await,
             )
         }
-        "chat_imported_history_stale" => run_blocking(move || {
-            let cid = req_arg(&args, "conversationId", "conversation_id")?;
-            ok_body(crate::external_agents::commands::chat_imported_history_stale(app, cid))
-        })
-        .await,
-        "chat_external_native_session_id" => run_blocking(move || {
-            let cid = req_arg(&args, "conversationId", "conversation_id")?;
-            ok_body(crate::external_agents::commands::chat_external_native_session_id(app, cid))
-        })
-        .await,
+        "chat_imported_history_stale" => {
+            run_blocking(move || {
+                let cid = req_arg(&args, "conversationId", "conversation_id")?;
+                ok_body(crate::external_agents::commands::chat_imported_history_stale(app, cid))
+            })
+            .await
+        }
+        "chat_external_native_session_id" => {
+            run_blocking(move || {
+                let cid = req_arg(&args, "conversationId", "conversation_id")?;
+                ok_body(crate::external_agents::commands::chat_external_native_session_id(app, cid))
+            })
+            .await
+        }
         "chat_memory_get" => {
             run_blocking(move || ok_result(crate::chat::memory::chat_memory_get(app))).await
         }
-        "chat_memory_save" => run_blocking(move || {
-            ok_result(crate::chat::memory::chat_memory_save(
-                app,
-                req_arg(&args, "layer", "layer")?,
-                req_arg(&args, "content", "content")?,
-                req_arg(&args, "expectedContent", "expected_content")?,
-            ))
-        })
-        .await,
+        "chat_memory_save" => {
+            run_blocking(move || {
+                ok_result(crate::chat::memory::chat_memory_save(
+                    app,
+                    req_arg(&args, "layer", "layer")?,
+                    req_arg(&args, "content", "content")?,
+                    req_arg(&args, "expectedContent", "expected_content")?,
+                ))
+            })
+            .await
+        }
         "mcp_app_load_resource" => {
             let state = app.state::<crate::state::AppState>();
             ok_result(
@@ -1754,26 +1823,62 @@ async fn dispatch_direct_rust_command(
         }
 
         // ── Bots & Bot DMs ──────────────────────────────────────────────────
+        "bots_get_usage" => ok_result(
+            crate::bots::commands::bots_get_usage(
+                app,
+                req_arg(&args, "botId", "bot_id")?,
+                opt_arg(&args, "days", "days")?,
+            )
+            .await,
+        ),
+        "bots_list_pages" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_list_pages(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                ))
+            })
+            .await
+        }
+        "bots_open_page_preview" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_open_page_preview(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    req_arg(&args, "pageId", "page_id")?,
+                ))
+            })
+            .await
+        }
+        "bots_delete_page" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_delete_page(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    req_arg(&args, "pageId", "page_id")?,
+                ))
+            })
+            .await
+        }
         "bots_get_snapshot" => {
             run_blocking(move || ok_result(crate::bots::commands::bots_get_snapshot(app))).await
         }
-        "bots_get_peer_request" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_get_peer_request(
-                app,
-                req_arg(&args, "requestId", "request_id")?,
-            ))
-        })
-        .await,
+        "bots_get_peer_request" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_get_peer_request(
+                    app,
+                    req_arg(&args, "requestId", "request_id")?,
+                ))
+            })
+            .await
+        }
         "bots_list_templates" => ok_body(crate::bots::commands::bots_list_templates()),
         "bots_create" => ok_result(
             crate::bots::commands::bots_create(app, req_arg(&args, "input", "input")?).await,
         ),
         "bots_open_home_chat" => ok_result(
-            crate::bots::commands::bots_open_home_chat(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-            )
-            .await,
+            crate::bots::commands::bots_open_home_chat(app, req_arg(&args, "botId", "bot_id")?)
+                .await,
         ),
         "bots_create_topic_chat" => ok_result(
             crate::bots::commands::bots_create_topic_chat(
@@ -1791,13 +1896,15 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
-        "bots_reorder" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_reorder(
-                app,
-                req_arg(&args, "orderedIds", "ordered_ids")?,
-            ))
-        })
-        .await,
+        "bots_reorder" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_reorder(
+                    app,
+                    req_arg(&args, "orderedIds", "ordered_ids")?,
+                ))
+            })
+            .await
+        }
         "bots_delete" => ok_result(
             crate::bots::commands::bots_delete(
                 app,
@@ -1806,48 +1913,58 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
-        "bots_read_home_doc" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_read_home_doc(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-                req_arg(&args, "fileName", "file_name")?,
-            ))
-        })
-        .await,
-        "bots_write_home_doc" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_write_home_doc(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-                req_arg(&args, "fileName", "file_name")?,
-                req_arg(&args, "content", "content")?,
-                opt_arg(&args, "expectedSignature", "expected_signature")?,
-            ))
-        })
-        .await,
-        "bots_list_items" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_list_items(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-                opt_arg(&args, "includeClosed", "include_closed")?,
-            ))
-        })
-        .await,
-        "bots_mark_items_seen" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_mark_items_seen(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-                opt_arg(&args, "seenEventId", "seen_event_id")?,
-            ))
-        })
-        .await,
-        "bots_get_item_detail" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_get_item_detail(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-                req_arg(&args, "number", "number")?,
-            ))
-        })
-        .await,
+        "bots_read_home_doc" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_read_home_doc(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    req_arg(&args, "fileName", "file_name")?,
+                ))
+            })
+            .await
+        }
+        "bots_write_home_doc" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_write_home_doc(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    req_arg(&args, "fileName", "file_name")?,
+                    req_arg(&args, "content", "content")?,
+                    opt_arg(&args, "expectedSignature", "expected_signature")?,
+                ))
+            })
+            .await
+        }
+        "bots_list_items" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_list_items(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    opt_arg(&args, "includeClosed", "include_closed")?,
+                ))
+            })
+            .await
+        }
+        "bots_mark_items_seen" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_mark_items_seen(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    opt_arg(&args, "seenEventId", "seen_event_id")?,
+                ))
+            })
+            .await
+        }
+        "bots_get_item_detail" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_get_item_detail(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    req_arg(&args, "number", "number")?,
+                ))
+            })
+            .await
+        }
         "bots_save_item" => ok_result(
             crate::bots::commands::bots_save_item(
                 app,
@@ -1879,56 +1996,58 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
-        "bots_list_memory_history" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_list_memory_history(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-                opt_arg(&args, "limit", "limit")?,
-            ))
-        })
-        .await,
-        "bots_undo_memory_change" => run_blocking(move || {
-            ok_result(crate::bots::commands::bots_undo_memory_change(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-                req_arg(&args, "historyId", "history_id")?,
-            ))
-        })
-        .await,
+        "bots_list_memory_history" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_list_memory_history(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    opt_arg(&args, "limit", "limit")?,
+                ))
+            })
+            .await
+        }
+        "bots_undo_memory_change" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_undo_memory_change(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    req_arg(&args, "historyId", "history_id")?,
+                ))
+            })
+            .await
+        }
         "bots_run_tidy_up_now" => ok_result(
-            crate::bots::commands::bots_run_tidy_up_now(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-            )
-            .await,
+            crate::bots::commands::bots_run_tidy_up_now(app, req_arg(&args, "botId", "bot_id")?)
+                .await,
         ),
-        "bot_dm_contacts" => run_blocking(move || {
-            ok_result(crate::bots::commands::bot_dm_contacts(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-            ))
-        })
-        .await,
+        "bot_dm_contacts" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_dm_contacts(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                ))
+            })
+            .await
+        }
         "bot_dm_receiving_topics" => ok_result(
-            crate::bots::commands::bot_dm_receiving_topics(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-            )
-            .await,
+            crate::bots::commands::bot_dm_receiving_topics(app, req_arg(&args, "botId", "bot_id")?)
+                .await,
         ),
-        "bot_dm_page" => run_blocking(move || {
-            ok_result(crate::bots::commands::bot_dm_page(
-                app,
-                req_arg(&args, "botId", "bot_id")?,
-                req_arg(&args, "peerBotId", "peer_bot_id")?,
-                opt_arg(&args, "threadId", "thread_id")?,
-                opt_arg(&args, "messageId", "message_id")?,
-                opt_arg(&args, "before", "before")?,
-                opt_arg(&args, "after", "after")?,
-                opt_arg(&args, "limit", "limit")?,
-            ))
-        })
-        .await,
+        "bot_dm_page" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bot_dm_page(
+                    app,
+                    req_arg(&args, "botId", "bot_id")?,
+                    req_arg(&args, "peerBotId", "peer_bot_id")?,
+                    opt_arg(&args, "threadId", "thread_id")?,
+                    opt_arg(&args, "messageId", "message_id")?,
+                    opt_arg(&args, "before", "before")?,
+                    opt_arg(&args, "after", "after")?,
+                    opt_arg(&args, "limit", "limit")?,
+                ))
+            })
+            .await
+        }
         "bot_dm_retry" => ok_result(
             crate::bots::commands::bot_dm_retry(
                 app,
@@ -1949,53 +2068,63 @@ async fn dispatch_direct_rust_command(
         ),
 
         // ── IM Channels ─────────────────────────────────────────────────────
-        "im_snapshot" => run_blocking(move || {
-            let gateway = app.state::<crate::im::ImGateway>();
-            ok_result(crate::im::commands::im_snapshot(app.clone(), gateway))
-        })
-        .await,
-        "im_create_channel" => run_blocking(move || {
-            let input = req_arg(&args, "input", "input")?;
-            let gateway = app.state::<crate::im::ImGateway>();
-            ok_result(crate::im::commands::im_create_channel(
-                app.clone(),
-                gateway,
-                input,
-            ))
-        })
-        .await,
-        "im_update_channel" => run_blocking(move || {
-            let id = req_arg(&args, "id", "id")?;
-            let patch = req_arg(&args, "patch", "patch")?;
-            let gateway = app.state::<crate::im::ImGateway>();
-            ok_result(crate::im::commands::im_update_channel(
-                app.clone(),
-                gateway,
-                id,
-                patch,
-            ))
-        })
-        .await,
-        "im_delete_channel" => run_blocking(move || {
-            let id = req_arg(&args, "id", "id")?;
-            let gateway = app.state::<crate::im::ImGateway>();
-            ok_result(crate::im::commands::im_delete_channel(
-                app.clone(),
-                gateway,
-                id,
-            ))
-        })
-        .await,
-        "im_reconnect_channel" => run_blocking(move || {
-            let id = req_arg(&args, "id", "id")?;
-            let gateway = app.state::<crate::im::ImGateway>();
-            ok_result(crate::im::commands::im_reconnect_channel(
-                app.clone(),
-                gateway,
-                id,
-            ))
-        })
-        .await,
+        "im_snapshot" => {
+            run_blocking(move || {
+                let gateway = app.state::<crate::im::ImGateway>();
+                ok_result(crate::im::commands::im_snapshot(app.clone(), gateway))
+            })
+            .await
+        }
+        "im_create_channel" => {
+            run_blocking(move || {
+                let input = req_arg(&args, "input", "input")?;
+                let gateway = app.state::<crate::im::ImGateway>();
+                ok_result(crate::im::commands::im_create_channel(
+                    app.clone(),
+                    gateway,
+                    input,
+                ))
+            })
+            .await
+        }
+        "im_update_channel" => {
+            run_blocking(move || {
+                let id = req_arg(&args, "id", "id")?;
+                let patch = req_arg(&args, "patch", "patch")?;
+                let gateway = app.state::<crate::im::ImGateway>();
+                ok_result(crate::im::commands::im_update_channel(
+                    app.clone(),
+                    gateway,
+                    id,
+                    patch,
+                ))
+            })
+            .await
+        }
+        "im_delete_channel" => {
+            run_blocking(move || {
+                let id = req_arg(&args, "id", "id")?;
+                let gateway = app.state::<crate::im::ImGateway>();
+                ok_result(crate::im::commands::im_delete_channel(
+                    app.clone(),
+                    gateway,
+                    id,
+                ))
+            })
+            .await
+        }
+        "im_reconnect_channel" => {
+            run_blocking(move || {
+                let id = req_arg(&args, "id", "id")?;
+                let gateway = app.state::<crate::im::ImGateway>();
+                ok_result(crate::im::commands::im_reconnect_channel(
+                    app.clone(),
+                    gateway,
+                    id,
+                ))
+            })
+            .await
+        }
         "im_test_channel" => {
             let gateway = app.state::<crate::im::ImGateway>();
             ok_result(
@@ -2021,36 +2150,42 @@ async fn dispatch_direct_rust_command(
                 .await,
             )
         }
-        "im_reject_pairing" => run_blocking(move || {
-            let code = req_arg(&args, "code", "code")?;
-            let gateway = app.state::<crate::im::ImGateway>();
-            ok_result(crate::im::commands::im_reject_pairing(
-                app.clone(),
-                gateway,
-                code,
-            ))
-        })
-        .await,
-        "im_remove_allowed_sender" => run_blocking(move || {
-            let channel_id = req_arg(&args, "channelId", "channel_id")?;
-            let sender_id = req_arg(&args, "senderId", "sender_id")?;
-            let gateway = app.state::<crate::im::ImGateway>();
-            ok_result(crate::im::commands::im_remove_allowed_sender(
-                app.clone(),
-                gateway,
-                channel_id,
-                sender_id,
-            ))
-        })
-        .await,
+        "im_reject_pairing" => {
+            run_blocking(move || {
+                let code = req_arg(&args, "code", "code")?;
+                let gateway = app.state::<crate::im::ImGateway>();
+                ok_result(crate::im::commands::im_reject_pairing(
+                    app.clone(),
+                    gateway,
+                    code,
+                ))
+            })
+            .await
+        }
+        "im_remove_allowed_sender" => {
+            run_blocking(move || {
+                let channel_id = req_arg(&args, "channelId", "channel_id")?;
+                let sender_id = req_arg(&args, "senderId", "sender_id")?;
+                let gateway = app.state::<crate::im::ImGateway>();
+                ok_result(crate::im::commands::im_remove_allowed_sender(
+                    app.clone(),
+                    gateway,
+                    channel_id,
+                    sender_id,
+                ))
+            })
+            .await
+        }
 
         // ── Scheduled Tasks ─────────────────────────────────────────────────
-        "scheduled_tasks_snapshot" => run_blocking(move || {
-            ok_body(crate::scheduled_tasks::commands::scheduled_tasks_snapshot(
-                app,
-            ))
-        })
-        .await,
+        "scheduled_tasks_snapshot" => {
+            run_blocking(move || {
+                ok_body(crate::scheduled_tasks::commands::scheduled_tasks_snapshot(
+                    app,
+                ))
+            })
+            .await
+        }
         "scheduled_task_save" => ok_result(
             crate::scheduled_tasks::commands::scheduled_task_save(
                 app,
@@ -2058,51 +2193,61 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
-        "scheduled_task_delete" => run_blocking(move || {
-            ok_result(crate::scheduled_tasks::commands::scheduled_task_delete(
-                app,
-                req_arg(&args, "id", "id")?,
-            ))
-        })
-        .await,
-        "scheduled_task_set_enabled" => run_blocking(move || {
-            ok_result(
-                crate::scheduled_tasks::commands::scheduled_task_set_enabled(
+        "scheduled_task_delete" => {
+            run_blocking(move || {
+                ok_result(crate::scheduled_tasks::commands::scheduled_task_delete(
                     app,
                     req_arg(&args, "id", "id")?,
-                    req_arg(&args, "enabled", "enabled")?,
-                ),
-            )
-        })
-        .await,
-        "scheduled_task_runs" => run_blocking(move || {
-            ok_result(crate::scheduled_tasks::commands::scheduled_task_runs(
-                app,
-                req_arg(&args, "id", "id")?,
-            ))
-        })
-        .await,
-        "scheduled_task_run_now" => run_blocking(move || {
-            ok_result(crate::scheduled_tasks::commands::scheduled_task_run_now(
-                app,
-                req_arg(&args, "id", "id")?,
-            ))
-        })
-        .await,
+                ))
+            })
+            .await
+        }
+        "scheduled_task_set_enabled" => {
+            run_blocking(move || {
+                ok_result(
+                    crate::scheduled_tasks::commands::scheduled_task_set_enabled(
+                        app,
+                        req_arg(&args, "id", "id")?,
+                        req_arg(&args, "enabled", "enabled")?,
+                    ),
+                )
+            })
+            .await
+        }
+        "scheduled_task_runs" => {
+            run_blocking(move || {
+                ok_result(crate::scheduled_tasks::commands::scheduled_task_runs(
+                    app,
+                    req_arg(&args, "id", "id")?,
+                ))
+            })
+            .await
+        }
+        "scheduled_task_run_now" => {
+            run_blocking(move || {
+                ok_result(crate::scheduled_tasks::commands::scheduled_task_run_now(
+                    app,
+                    req_arg(&args, "id", "id")?,
+                ))
+            })
+            .await
+        }
         "scheduled_task_preview" => {
             let schedule = req_arg(&args, "schedule", "schedule")?;
             ok_result(crate::scheduled_tasks::commands::scheduled_task_preview(
                 schedule,
             ))
         }
-        "scheduled_task_run_delete" => run_blocking(move || {
-            ok_result(crate::scheduled_tasks::commands::scheduled_task_run_delete(
-                app,
-                req_arg(&args, "taskId", "task_id")?,
-                req_arg(&args, "runId", "run_id")?,
-            ))
-        })
-        .await,
+        "scheduled_task_run_delete" => {
+            run_blocking(move || {
+                ok_result(crate::scheduled_tasks::commands::scheduled_task_run_delete(
+                    app,
+                    req_arg(&args, "taskId", "task_id")?,
+                    req_arg(&args, "runId", "run_id")?,
+                ))
+            })
+            .await
+        }
         "scheduled_task_cancel_run" => ok_result(
             crate::scheduled_tasks::commands::scheduled_task_cancel_run(
                 app,
@@ -2111,93 +2256,103 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
-        "scheduled_tasks_runs_dashboard" => run_blocking(move || {
-            ok_result(
-                crate::scheduled_tasks::commands::scheduled_tasks_runs_dashboard(
-                    app,
-                    opt_arg(&args, "limit", "limit")?,
-                ),
-            )
-        })
-        .await,
-        "scheduled_task_webhook_status" => run_blocking(move || {
-            ok_result(
-                crate::scheduled_tasks::commands::scheduled_task_webhook_status(
-                    app,
-                    req_arg(&args, "id", "id")?,
-                ),
-            )
-        })
-        .await,
+        "scheduled_tasks_runs_dashboard" => {
+            run_blocking(move || {
+                ok_result(
+                    crate::scheduled_tasks::commands::scheduled_tasks_runs_dashboard(
+                        app,
+                        opt_arg(&args, "limit", "limit")?,
+                    ),
+                )
+            })
+            .await
+        }
+        "scheduled_task_webhook_status" => {
+            run_blocking(move || {
+                ok_result(
+                    crate::scheduled_tasks::commands::scheduled_task_webhook_status(
+                        app,
+                        req_arg(&args, "id", "id")?,
+                    ),
+                )
+            })
+            .await
+        }
 
         // ── Automations ─────────────────────────────────────────────────────
         "automation_list" => ok_result(crate::automation::commands::automation_list(app).await),
         "automation_get" => ok_result(
             crate::automation::commands::automation_get(app, req_arg(&args, "id", "id")?).await,
         ),
-        "automation_save" => run_blocking(move || {
-            ok_result(crate::automation::commands::automation_save(
-                app,
-                req_arg(&args, "automation", "automation")?,
-            ))
-        })
-        .await,
-        "automation_delete" => run_blocking(move || {
-            ok_result(crate::automation::commands::automation_delete(
-                app,
-                req_arg(&args, "id", "id")?,
-            ))
-        })
-        .await,
-        "automation_set_enabled" => run_blocking(move || {
-            ok_result(crate::automation::commands::automation_set_enabled(
-                app,
-                req_arg(&args, "id", "id")?,
-                req_arg(&args, "enabled", "enabled")?,
-            ))
-        })
-        .await,
-        "automation_run" => run_blocking(move || {
-            ok_result(crate::automation::commands::automation_run(
-                app,
-                req_arg(&args, "id", "id")?,
-                opt_arg(&args, "untilNodeId", "until_node_id")?,
-            ))
-        })
-        .await,
-        "automation_test_node" => run_blocking(move || {
-            ok_result(crate::automation::commands::automation_test_node(
-                app,
-                req_arg(&args, "id", "id")?,
-                req_arg(&args, "nodeId", "node_id")?,
-                req_arg(&args, "input", "input")?,
-            ))
-        })
-        .await,
+        "automation_save" => {
+            run_blocking(move || {
+                ok_result(crate::automation::commands::automation_save(
+                    app,
+                    req_arg(&args, "automation", "automation")?,
+                ))
+            })
+            .await
+        }
+        "automation_delete" => {
+            run_blocking(move || {
+                ok_result(crate::automation::commands::automation_delete(
+                    app,
+                    req_arg(&args, "id", "id")?,
+                ))
+            })
+            .await
+        }
+        "automation_set_enabled" => {
+            run_blocking(move || {
+                ok_result(crate::automation::commands::automation_set_enabled(
+                    app,
+                    req_arg(&args, "id", "id")?,
+                    req_arg(&args, "enabled", "enabled")?,
+                ))
+            })
+            .await
+        }
+        "automation_run" => {
+            run_blocking(move || {
+                ok_result(crate::automation::commands::automation_run(
+                    app,
+                    req_arg(&args, "id", "id")?,
+                    opt_arg(&args, "untilNodeId", "until_node_id")?,
+                ))
+            })
+            .await
+        }
+        "automation_test_node" => {
+            run_blocking(move || {
+                ok_result(crate::automation::commands::automation_test_node(
+                    app,
+                    req_arg(&args, "id", "id")?,
+                    req_arg(&args, "nodeId", "node_id")?,
+                    req_arg(&args, "input", "input")?,
+                ))
+            })
+            .await
+        }
         "automation_validate" => {
             let automation = req_arg(&args, "automation", "automation")?;
             ok_body(crate::automation::commands::automation_validate(automation))
         }
-        "automation_cancel" => run_blocking(move || {
-            ok_result(crate::automation::commands::automation_cancel(
-                app,
-                req_arg(&args, "id", "id")?,
-            ))
-        })
-        .await,
+        "automation_cancel" => {
+            run_blocking(move || {
+                ok_result(crate::automation::commands::automation_cancel(
+                    app,
+                    req_arg(&args, "id", "id")?,
+                ))
+            })
+            .await
+        }
         "automation_active_run" => ok_result(
-            crate::automation::commands::automation_active_run(
-                app,
-                req_arg(&args, "id", "id")?,
-            )
-            .await,
+            crate::automation::commands::automation_active_run(app, req_arg(&args, "id", "id")?)
+                .await,
         ),
         "automation_runs_list" => ok_result(
-            crate::automation::commands::automation_runs_list(
-                app,
-                req_arg(&args, "id", "id")?,
-            )
-            .await,
+            crate::automation::commands::automation_runs_list(app, req_arg(&args, "id", "id")?)
+                .await,
         ),
         "automation_run_get" => ok_result(
             crate::automation::commands::automation_run_get(
@@ -2354,12 +2509,10 @@ async fn dispatch_direct_rust_command(
             .await,
         ),
         "notes_list" => ok_result(crate::notes::notes_list(app).await),
-        "notes_search" => ok_result(
-            crate::notes::notes_search(app, req_arg(&args, "query", "query")?).await,
-        ),
-        "notes_read" => ok_result(
-            crate::notes::notes_read(app, req_arg(&args, "id", "id")?).await,
-        ),
+        "notes_search" => {
+            ok_result(crate::notes::notes_search(app, req_arg(&args, "query", "query")?).await)
+        }
+        "notes_read" => ok_result(crate::notes::notes_read(app, req_arg(&args, "id", "id")?).await),
         "notes_create" => ok_result(
             crate::notes::notes_create(
                 app,
@@ -2378,17 +2531,17 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
-        "notes_delete" => ok_result(
-            crate::notes::notes_delete(app, req_arg(&args, "id", "id")?).await,
-        ),
+        "notes_delete" => {
+            ok_result(crate::notes::notes_delete(app, req_arg(&args, "id", "id")?).await)
+        }
         "notes_trash_list" => ok_result(crate::notes::notes_trash_list(app).await),
-        "notes_restore" => ok_result(
-            crate::notes::notes_restore(app, req_arg(&args, "id", "id")?).await,
-        ),
+        "notes_restore" => {
+            ok_result(crate::notes::notes_restore(app, req_arg(&args, "id", "id")?).await)
+        }
         "notes_folders_list" => ok_result(crate::notes::notes_folders_list(app).await),
-        "notes_folder_create" => ok_result(
-            crate::notes::notes_folder_create(app, req_arg(&args, "name", "name")?).await,
-        ),
+        "notes_folder_create" => {
+            ok_result(crate::notes::notes_folder_create(app, req_arg(&args, "name", "name")?).await)
+        }
         "notes_folder_rename" => ok_result(
             crate::notes::notes_folder_rename(
                 app,
@@ -2397,9 +2550,9 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
-        "notes_folder_delete" => ok_result(
-            crate::notes::notes_folder_delete(app, req_arg(&args, "name", "name")?).await,
-        ),
+        "notes_folder_delete" => {
+            ok_result(crate::notes::notes_folder_delete(app, req_arg(&args, "name", "name")?).await)
+        }
         "market_snapshot" => ok_result(crate::market::market_snapshot(app).await),
         "plugins_list" => ok_result(crate::plugins::plugins_list(app).await),
         "plugins_list_cached" => {
@@ -2413,14 +2566,14 @@ async fn dispatch_direct_rust_command(
         "media_station_list" => {
             ok_result(crate::chat::media_station::media_station_list(app).await)
         }
-        "media_station_read" => ok_result(
-            crate::chat::media_station::media_station_read(
-                app,
-                req_arg(&args, "id", "id")?,
-                req_arg(&args, "index", "index")?,
-            )
-            .await,
-        ),
+        "media_station_read" => crate::chat::media_station::read_bytes(
+            app,
+            req_arg(&args, "id", "id")?,
+            req_arg(&args, "index", "index")?,
+        )
+        .await
+        .map(RpcBody::Raw)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.into())),
         "media_station_reference" => ok_result(
             crate::chat::media_station::media_station_reference(
                 app,
@@ -2485,7 +2638,6 @@ pub(super) fn local_admin_rpc_allowed(cmd: &str) -> bool {
             "remote_web_create_pairing"
                 | "remote_web_update_config"
                 | "remote_web_revoke_session"
-                | "remote_web_reveal_master_token"
                 | "remote_web_reset_master_token"
                 | "kivio_primary_local_info"
                 | "kivio_link_host_snapshot"
@@ -2562,6 +2714,8 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "chat_update_assistant"
             | "chat_duplicate_assistant"
             | "chat_delete_assistant"
+            | "device_project_identities"
+            | "device_pending_interactions"
             | "chat_get_projects"
             | "chat_reorder_projects"
             | "chat_create_project"
@@ -2646,6 +2800,10 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "mcp_app_load_resource"
             | "mcp_app_call_tool"
             | "bots_get_snapshot"
+            | "bots_get_usage"
+            | "bots_list_pages"
+            | "bots_open_page_preview"
+            | "bots_delete_page"
             | "bots_get_peer_request"
             | "bots_list_templates"
             | "bots_create"
@@ -2770,6 +2928,7 @@ pub(super) fn private_asset(relative: &Path) -> bool {
                 "kivio_link"
                     | "remote_web"
                     | "provider-oauth"
+                    | "vault"
                     | "external-cli-providers"
                     | "credentials"
                     | "auth.json"
@@ -3033,10 +3192,165 @@ fn scheduled_task_precheck_forbidden(
     }
 }
 
+fn validate_im_channel(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
+    let input = match cmd {
+        "im_create_channel" => &args["input"],
+        "im_update_channel" => &args["patch"],
+        "im_test_channel" => args,
+        _ => return Ok(()),
+    };
+    let existing = if cmd == "im_update_channel" || cmd == "im_test_channel" {
+        let id = if cmd == "im_update_channel" {
+            args["id"].as_str()
+        } else {
+            args.get("channelId")
+                .or_else(|| args.get("channel_id"))
+                .and_then(Value::as_str)
+        };
+        id.map(|id| {
+            app.state::<crate::im::ImGateway>()
+                .store
+                .get_channel(id)
+                .map_err(|_| ApiError::forbidden())
+        })
+        .transpose()?
+        .flatten()
+    } else {
+        None
+    };
+    validate_im_channel_input(cmd, input, existing.as_ref())
+}
+
+fn validate_im_channel_input(
+    cmd: &str,
+    input: &Value,
+    existing: Option<&crate::im::types::ImChannelConfig>,
+) -> ApiResult<()> {
+    use crate::im::types::ImPlatform;
+
+    let submitted_platform = input
+        .get("platform")
+        .and_then(Value::as_str)
+        .and_then(ImPlatform::from_db);
+    if submitted_platform == Some(ImPlatform::Imessage)
+        || existing.is_some_and(|channel| channel.platform == ImPlatform::Imessage)
+    {
+        return Err(ApiError::forbidden());
+    }
+    let stored_platform = existing.as_ref().map(|channel| channel.platform);
+    if cmd == "im_test_channel"
+        && stored_platform.is_some()
+        && stored_platform != submitted_platform
+    {
+        return Err(ApiError::forbidden());
+    }
+    let platform = if cmd == "im_update_channel" {
+        stored_platform
+    } else {
+        submitted_platform
+    };
+    let options = [input, &input["platformOptions"], &input["platform_options"]];
+    if options.iter().any(|options| {
+        ["imessageDbPath", "imessage_db_path"].iter().any(|key| {
+            options.get(*key).is_some_and(|value| {
+                !value.is_null() && value.as_str().is_none_or(|path| !path.trim().is_empty())
+            })
+        })
+    }) {
+        return Err(ApiError::forbidden());
+    }
+    if let Some(platform @ (ImPlatform::Onebot | ImPlatform::Mattermost | ImPlatform::Matrix)) =
+        platform
+    {
+        let previous = existing
+            .filter(|channel| channel.platform == platform)
+            .and_then(|channel| channel.platform_options.server_url.as_deref());
+        for options in options {
+            for key in ["serverUrl", "server_url"] {
+                if let Some(value) = options.get(key) {
+                    if value.as_str().is_none_or(|url| Some(url) != previous) {
+                        return Err(ApiError::forbidden());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_file_watch(
+    app: &AppHandle,
+    path: &str,
+    target: &crate::scheduled_tasks::types::TaskTarget,
+) -> ApiResult<()> {
+    use crate::scheduled_tasks::types::TaskTarget;
+
+    let path = Path::new(path.trim());
+    if !path.is_absolute() {
+        return Err(ApiError::forbidden());
+    }
+    let resolved = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() =>
+        {
+            let parent = path
+                .parent()
+                .ok_or_else(ApiError::forbidden)?
+                .canonicalize()
+                .map_err(|_| ApiError::forbidden())?;
+            parent.join(path.file_name().ok_or_else(ApiError::forbidden)?)
+        }
+        Err(_) => return Err(ApiError::forbidden()),
+    };
+    let directory = if resolved.is_dir() {
+        &resolved
+    } else {
+        resolved.parent().ok_or_else(ApiError::forbidden)?
+    };
+    let data = data_root(app)?;
+    if let TaskTarget::Conversation { conversation_id } = target {
+        let conversation = crate::chat::storage::load_conversation(app, conversation_id)
+            .map_err(|_| ApiError::forbidden())?;
+        if let Some(home) = conversation
+            .bot_id
+            .as_deref()
+            .and_then(|id| crate::bots::resolve_bot_home(app, id).ok())
+            .and_then(|home| home.canonicalize().ok())
+        {
+            if bot_watch_path_allowed(path, &resolved, &home) {
+                return Ok(());
+            }
+        }
+    }
+    if directory.starts_with(&data) || data.starts_with(directory) {
+        return Err(ApiError::forbidden());
+    }
+    let projects = crate::chat::storage::get_projects(app).map_err(|_| ApiError::forbidden())?;
+    projects
+        .into_iter()
+        .filter_map(|project| project.root_path)
+        .filter_map(|root| Path::new(&root).canonicalize().ok())
+        .any(|root| directory.starts_with(root))
+        .then_some(())
+        .ok_or_else(ApiError::forbidden)
+}
+
+fn bot_watch_path_allowed(requested: &Path, resolved: &Path, home: &Path) -> bool {
+    resolved
+        .strip_prefix(home)
+        .is_ok_and(|relative| !private_asset(relative))
+        && !requested
+            .file_name()
+            .is_some_and(|name| private_asset(Path::new(name)))
+}
+
 fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
     if has_native_channel_arg(args) {
         return Err(ApiError::forbidden());
     }
+
+    validate_im_channel(app, cmd, args)?;
 
     if cmd == "save_settings" {
         let previous = app.state::<crate::state::AppState>();
@@ -3045,7 +3359,7 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid settings".into()))?;
         let next = crate::settings::sanitize_settings(next);
         if current.launch_at_startup != next.launch_at_startup
-            || crate::shortcuts::hotkey_bindings_changed(&current, &next)
+            || crate::settings::hotkey_bindings_changed(&current, &next)
             || settings_security_changed(&current, &next)
         {
             return Err(ApiError::forbidden());
@@ -3116,14 +3430,26 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
         let next: crate::scheduled_tasks::types::ScheduledTaskInput =
             serde_json::from_value(args["task"].clone())
                 .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid scheduled task".into()))?;
-        let existing_precheck = next
+        use crate::scheduled_tasks::types::{ScheduleRule, TaskTarget};
+        let existing = next
             .id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
-            .and_then(|id| crate::scheduled_tasks::service(app).get(id).ok())
-            .and_then(|task| task.precheck);
-        if scheduled_task_precheck_forbidden(next.precheck.as_ref(), existing_precheck.as_ref()) {
+            .and_then(|id| crate::scheduled_tasks::service(app).get(id).ok());
+        if scheduled_task_precheck_forbidden(
+            next.precheck.as_ref(),
+            existing.as_ref().and_then(|task| task.precheck.as_ref()),
+        ) || (next
+            .precheck
+            .as_ref()
+            .is_some_and(|pc| !pc.command.trim().is_empty())
+            && !matches!(&next.target, TaskTarget::Conversation { conversation_id }
+                if existing.as_ref().is_some_and(|task| task.conversation_id == *conversation_id)))
+        {
             return Err(ApiError::forbidden());
+        }
+        if let ScheduleRule::FileWatch { path, .. } = &next.schedule {
+            validate_file_watch(app, path, &next.target)?;
         }
     }
 
@@ -3219,9 +3545,83 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn remote_im_writes_cannot_select_imessage_or_change_host_endpoints() {
+        use serde_json::json;
+
+        for (command, input) in [
+            ("im_create_channel", json!({"platform": "imessage"})),
+            ("im_test_channel", json!({"platform": "imessage"})),
+            (
+                "im_update_channel",
+                json!({"platformOptions": {"imessageDbPath": "fixture.db"}}),
+            ),
+            (
+                "im_update_channel",
+                json!({"platform_options": {"imessage_db_path": "fixture.db"}}),
+            ),
+        ] {
+            assert!(
+                validate_im_channel_input(command, &input, None).is_err(),
+                "{input}"
+            );
+        }
+
+        for platform in ["onebot", "mattermost", "matrix"] {
+            let endpoint = "https://im.example.test";
+            let existing = serde_json::from_value(json!({
+                "id": "local-channel", "platform": platform, "botId": "bot-1",
+                "displayName": "Local channel", "credentialRef": "local-reference",
+                "platformOptions": {"serverUrl": endpoint}, "createdAt": 1, "updatedAt": 1
+            }))
+            .unwrap();
+            let changed = json!({
+                "platform": platform,
+                "platform_options": {"server_url": "https://other.example.test"}
+            });
+            assert!(validate_im_channel_input("im_create_channel", &changed, None).is_err());
+            assert!(
+                validate_im_channel_input("im_test_channel", &changed, Some(&existing)).is_err()
+            );
+            assert!(
+                validate_im_channel_input("im_update_channel", &changed, Some(&existing)).is_err()
+            );
+            let unchanged =
+                json!({"platform": platform, "platformOptions": {"serverUrl": endpoint}});
+            assert!(
+                validate_im_channel_input("im_test_channel", &unchanged, Some(&existing)).is_ok()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_bot_file_watch_checks_the_resolved_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let private = home.join("secrets.json");
+        let public = home.join("notes.txt");
+        let alias = home.join("alias.txt");
+        std::fs::write(&private, "{}").unwrap();
+        std::fs::write(&public, "notes").unwrap();
+        std::os::unix::fs::symlink(&private, &alias).unwrap();
+        assert!(bot_watch_path_allowed(
+            &public,
+            &public.canonicalize().unwrap(),
+            &home
+        ));
+        assert!(!bot_watch_path_allowed(
+            &alias,
+            &alias.canonicalize().unwrap(),
+            &home
+        ));
+    }
+
+    #[test]
     fn rpc_allowlist_and_pasted_path_validation() {
         assert!(rpc_allowed("chat_inspect_attachment_paths"));
         assert!(rpc_allowed("remote_sign_asset_url"));
+        assert!(rpc_allowed("device_project_identities"));
+        assert!(rpc_allowed("device_pending_interactions"));
         assert!(rpc_allowed("host_resources_snapshot"));
         assert!(rpc_allowed("kivio_peer_settings"));
         assert!(!rpc_allowed("remote_web_create_pairing"));

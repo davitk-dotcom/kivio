@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+use crate::host::{AppHandle, Emitter, State};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -229,14 +229,14 @@ fn resolve_side_ask_model(
     None
 }
 
-pub(crate) fn build_conversation_context(
-    messages: &[ChatMessage],
+fn build_conversation_context<'a>(
+    messages: impl IntoIterator<Item = &'a ChatMessage>,
     source_message_id: Option<&str>,
     quoted_text: Option<&str>,
     language: &str,
 ) -> String {
     let visible: Vec<(usize, &ChatMessage)> = messages
-        .iter()
+        .into_iter()
         .enumerate()
         .filter(|(_, msg)| {
             (msg.role == "user" || msg.role == "assistant") && !msg.content.trim().is_empty()
@@ -724,7 +724,7 @@ where
 }
 
 /// 侧边栏旁路提问（流式）：不写入主对话历史，仅按需只读引用当前对话上下文。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_side_ask_stream(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -759,14 +759,38 @@ pub(crate) async fn chat_side_ask_stream(
                 res = repo.get(&app, id) => res.ok(),
             };
             if let Some(snapshot) = snapshot_res {
+                if crate::chat::voice_orchestrator::is_brain_conversation(&snapshot) {
+                    return Err(
+                        "The voice orchestrator conversation cannot be read by Side Ask".into(),
+                    );
+                }
                 if request.include_conversation_context {
                     let latest_quote = request
                         .messages
                         .iter()
                         .rev()
                         .find_map(|m| m.quoted_text.as_deref());
+                    let messages = snapshot
+                        .messages
+                        .iter()
+                        .skip(snapshot.context_clear_start_index())
+                        .filter(|message| {
+                            !super::context::group_answer_excluded_from_context(&snapshot, message)
+                                && message.degraded.is_none()
+                                && !matches!(
+                                    message.stream_outcome.as_deref(),
+                                    Some("error" | "failed")
+                                )
+                                && !crate::bots::types::is_bot_kickoff_message(&message.content)
+                                && !message.id.starts_with("subagent-result-")
+                                && !message.content.trim_start().starts_with("<subagent-report")
+                                && !message
+                                    .irc_message
+                                    .as_ref()
+                                    .is_some_and(|irc| irc.observation)
+                        });
                     conversation_context = build_conversation_context(
-                        &snapshot.messages,
+                        messages,
                         request.source_message_id.as_deref(),
                         latest_quote,
                         &language,
@@ -803,7 +827,7 @@ pub(crate) async fn chat_side_ask_stream(
 }
 
 /// 取消指定 request_id 的旁路提问流式请求。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_side_ask_cancel(state: State<'_, AppState>, request_id: String) -> bool {
     state.side_ask().cancel(&request_id)
 }
@@ -836,6 +860,7 @@ mod tests {
             active_skill_id: None,
             run_entry: None,
             stream_outcome: None,
+            external_possibly_sent: None,
             usage: None,
             anchor_usage: None,
             cache_pair_input: None,

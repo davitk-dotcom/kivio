@@ -14,6 +14,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use parking_lot::Mutex;
 use qrcode::{render::svg, QrCode};
 use rand::{rngs::OsRng, RngCore};
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
@@ -48,6 +49,30 @@ const MAX_DPOP_SESSIONS: usize = 64;
 const MAX_PAIRING_GRANTS: usize = 32;
 const MAX_WS_TICKETS: usize = 128;
 const MAX_REPLAY_ENTRIES: usize = 4096;
+const LOCAL_PROOF_TTL_MS: i64 = 15_000;
+
+/// The desktop client and the daemon share a private Rust-only secret. A renderer
+/// receives only a one-use proof for a specific loopback endpoint, not that secret.
+fn local_proof_payload(owner: &str, method: &str, url: &str, nonce: Uuid, at: i64) -> String {
+    format!("kivio-local-v1\n{owner}\n{method}\n{url}\n{nonce}\n{at}")
+}
+
+pub(crate) fn sign_local_request(
+    token: &str,
+    owner: &str,
+    method: &str,
+    url: &str,
+    now_ms: i64,
+) -> String {
+    let nonce = Uuid::new_v4();
+    let payload = local_proof_payload(owner, method, url, nonce, now_ms);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes());
+    let signature = hmac::sign(&key, payload.as_bytes());
+    format!(
+        "KivioLocal {now_ms}.{nonce}.{}",
+        URL_SAFE_NO_PAD.encode(signature.as_ref())
+    )
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -238,6 +263,8 @@ pub struct IssuedPairingCredential {
 }
 
 struct RuntimeGrants {
+    local_owner: Option<String>,
+    local_nonces: HashMap<Uuid, i64>,
     pairing_grants: VecDeque<PairingOrBootstrapGrant>,
     pending_approvals: HashMap<String, PendingConnectDeviceApproval>,
     ws_tickets: VecDeque<DpopWsTicket>,
@@ -248,6 +275,8 @@ struct RuntimeGrants {
 impl Default for RuntimeGrants {
     fn default() -> Self {
         Self {
+            local_owner: None,
+            local_nonces: HashMap::new(),
             pairing_grants: VecDeque::new(),
             pending_approvals: HashMap::new(),
             ws_tickets: VecDeque::new(),
@@ -285,6 +314,44 @@ impl EnvironmentAuthStore {
 
     pub fn local_admin_token(&self) -> &str {
         &self.local_admin_token
+    }
+
+    pub(crate) fn bind_owner(&self, owner_id: &str) {
+        self.grants.lock().local_owner = Some(owner_id.to_owned());
+    }
+
+    fn consume_local_proof(&self, proof: &str, method: &str, url: &str, now_ms: i64) -> bool {
+        let mut fields = proof.split('.');
+        let (Some(at), Some(nonce), Some(signature), None) = (
+            fields.next().and_then(|s| s.parse::<i64>().ok()),
+            fields.next().and_then(|s| s.parse::<Uuid>().ok()),
+            fields.next().and_then(|s| URL_SAFE_NO_PAD.decode(s).ok()),
+            fields.next(),
+        ) else {
+            return false;
+        };
+        if at > now_ms || at <= now_ms.saturating_sub(LOCAL_PROOF_TTL_MS) {
+            return false;
+        }
+        let mut grants = self.grants.lock();
+        let Some(owner) = grants.local_owner.as_deref() else {
+            return false;
+        };
+        let payload = local_proof_payload(owner, method, url, nonce, at);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.local_admin_token.as_bytes());
+        if hmac::verify(&key, payload.as_bytes(), &signature).is_err() {
+            return false;
+        }
+        grants.local_nonces.retain(|_, until| *until > now_ms);
+        if grants.local_nonces.len() >= MAX_REPLAY_ENTRIES
+            || grants.local_nonces.contains_key(&nonce)
+        {
+            return false;
+        }
+        grants
+            .local_nonces
+            .insert(nonce, at.saturating_add(LOCAL_PROOF_TTL_MS));
+        true
     }
 
     pub fn require_connect_device_approval(&self) -> bool {
@@ -328,7 +395,10 @@ impl EnvironmentAuthStore {
 
     /// Approves a waiting or known Connect device by either its 43-char DPoP thumbprint
     /// or its `XXXX-XXXX` short verification code.
-    pub fn approve_connect_device(&self, thumbprint_or_code: &str) -> Result<ApprovedConnectDevice, String> {
+    pub fn approve_connect_device(
+        &self,
+        thumbprint_or_code: &str,
+    ) -> Result<ApprovedConnectDevice, String> {
         self.approve_connect_device_at(thumbprint_or_code, Utc::now().timestamp_millis())
     }
 
@@ -362,7 +432,10 @@ impl EnvironmentAuthStore {
                     .cloned()
                     .collect();
                 if matching.len() > 1 {
-                    return Err("Verification code matches multiple waiting devices; approve by thumbprint".into());
+                    return Err(
+                        "Verification code matches multiple waiting devices; approve by thumbprint"
+                            .into(),
+                    );
                 }
                 if let Some(found) = matching.into_iter().next() {
                     grants.pending_approvals.remove(&found.thumbprint);
@@ -600,7 +673,13 @@ impl EnvironmentAuthStore {
     }
 
     /// Records and checks cloud `(nonce, jti)` replay guards (`mint` / `health`).
-    pub fn consume_cloud_replay_guard(&self, kind: &str, nonce: &str, jti: &str, now_ms: i64) -> bool {
+    pub fn consume_cloud_replay_guard(
+        &self,
+        kind: &str,
+        nonce: &str,
+        jti: &str,
+        now_ms: i64,
+    ) -> bool {
         let mut grants = self.grants.lock();
         let cutoff = now_ms - 15 * 60_000;
         grants.cloud_replays.retain(|_, ts| *ts > cutoff);
@@ -904,7 +983,9 @@ impl EnvironmentAuthStore {
         } else {
             return Err(OAuthExchangeError::InvalidGrant {
                 reason: "invalid_credential",
-                message: "Pairing code or bootstrap credential is invalid, expired, or already used".into(),
+                message:
+                    "Pairing code or bootstrap credential is invalid, expired, or already used"
+                        .into(),
                 server_time_ms: now_ms,
                 trace_id: Uuid::new_v4().to_string(),
             });
@@ -999,12 +1080,18 @@ impl EnvironmentAuthStore {
         now_ms: i64,
     ) -> Result<AuthenticatedEnvironmentSession, OAuthExchangeError> {
         let trimmed = auth_header.trim();
-        if let Some(raw_bearer) = trimmed
+        let bearer = trimmed
             .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let token = raw_bearer.trim();
-            if constant_time_eq(token.as_bytes(), self.local_admin_token.as_bytes()) {
+            .or_else(|| trimmed.strip_prefix("bearer "));
+        let local_proof = trimmed.strip_prefix("KivioLocal ");
+        if bearer.is_some() || local_proof.is_some() {
+            let is_admin = bearer.is_some_and(|token| {
+                constant_time_eq(token.trim().as_bytes(), self.local_admin_token.as_bytes())
+            }) || local_proof.is_some_and(|proof| {
+                remote_addr.is_some_and(|addr| addr.is_loopback())
+                    && self.consume_local_proof(proof, method, external_url, now_ms)
+            });
+            if is_admin {
                 return Ok(AuthenticatedEnvironmentSession {
                     session_id: self.admin_session_id,
                     subject: SUBJECT_ADMIN_BOOTSTRAP.into(),
@@ -1198,8 +1285,7 @@ impl EnvironmentAuthStore {
 }
 
 fn session_alive(session: &StoredDpopSession, now_ms: i64) -> bool {
-    session.token_expires_at > now_ms
-        || session.renewable_until.is_some_and(|until| until > now_ms)
+    session.token_expires_at > now_ms || session.renewable_until.is_some_and(|until| until > now_ms)
 }
 
 fn session_token_matches(session: &StoredDpopSession, raw_token: &str, now_ms: i64) -> bool {
@@ -1278,7 +1364,13 @@ mod tests {
         // Authenticate RPC request with DPoP
         let rpc_url = "http://192.168.1.10:3773/api/v1/rpc";
         let rpc_proof = device_a
-            .sign_proof("POST", rpc_url, now_sec, None, Some(&exchanged.access_token))
+            .sign_proof(
+                "POST",
+                rpc_url,
+                now_sec,
+                None,
+                Some(&exchanged.access_token),
+            )
             .unwrap();
         let auth_sess = store
             .authenticate_header_request(
@@ -1367,8 +1459,7 @@ mod tests {
         // 3. `requireConnectDeviceApproval` + `cloud-connect` never self-renews on host!
         store.set_require_connect_device_approval(true).unwrap();
         let (cloud_cred, _) = store.issue_cloud_connect_credential(device_b.thumbprint(), now);
-        let tunnel_token_url =
-            "https://link.kivio-desktop.xyz/t/env-1/oauth/token";
+        let tunnel_token_url = "https://link.kivio-desktop.xyz/t/env-1/oauth/token";
         let poll1 = device_b
             .sign_proof("POST", tunnel_token_url, now_sec, None, None)
             .unwrap();

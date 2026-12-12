@@ -97,7 +97,7 @@ pub(super) async fn wire_offsets(cwd: PathBuf) -> HashMap<PathBuf, u64> {
 
 /// Inspect the current native session even if ACP already published context usage.
 pub(super) async fn completed_turn(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     conversation_id: String,
     cwd: PathBuf,
     offsets: HashMap<PathBuf, u64>,

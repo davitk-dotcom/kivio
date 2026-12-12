@@ -582,7 +582,7 @@ pub(super) fn spawn(
     let client = Arc::new(Slack::new(ctx.http, &ctx.secrets));
     let runtime = Arc::clone(&client);
     let channel_id = ctx.config.id;
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         reconnect_websocket(&events, cancel, || runtime.connect(&channel_id, &events)).await;
     });
     client

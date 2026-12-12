@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "desktop")]
 use std::path::Path;
 
+use crate::host::{AppHandle, Emitter, Manager, State};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(feature = "desktop")]
 use tauri_plugin_shell::ShellExt;
 use uuid::Uuid;
 
@@ -64,7 +66,7 @@ pub(super) fn project_prompt_context_for(
 }
 
 /// 获取对话列表
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_conversations(
     app: AppHandle,
     offset: usize,
@@ -177,7 +179,7 @@ fn sidebar_delegated_parents(
         .collect()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_conversation_summaries(
     app: AppHandle,
     ids: HashSet<String>,
@@ -253,6 +255,7 @@ mod sidebar_tests {
 
 /// 全量搜索对话（不止侧栏默认加载的前 N 个）。先按标题/预览/文件夹匹配元数据，
 /// 未命中再全文扫消息正文（content + reasoning），让搜索能找到深埋在对话中间的内容。
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn chat_search_conversations(
     app: AppHandle,
@@ -278,7 +281,7 @@ pub(crate) async fn chat_search_conversations(
 }
 
 /// 对话库统一查询（扩展 → 对话库）。返回 `{ items, total }`。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_query_conversations(
     app: AppHandle,
     offset: Option<usize>,
@@ -340,7 +343,7 @@ pub(crate) async fn chat_query_conversations(
 }
 
 /// Initialize or explicitly reload one conversation's skill catalog. No model request.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_session_skills(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -352,7 +355,7 @@ pub(crate) async fn chat_session_skills(
         let app = app.clone();
         let id = conversation_id.clone();
         let working_directory = settings.chat_tools.native_tools.working_directory.clone();
-        tauri::async_runtime::spawn_blocking(
+        crate::host::async_runtime::spawn_blocking(
             move || -> Result<(std::path::PathBuf, bool), String> {
                 let conversation = crate::chat::history_projection::get_metadata(&app, &id)?;
                 let skills_changed = crate::bots::check_and_refresh_bot_skills(&app, &conversation);
@@ -372,7 +375,7 @@ pub(crate) async fn chat_session_skills(
         .map_err(|e| format!("resolve session skill directory: {e}"))??
     };
     let registry = state
-        .chat_runtime()
+        .chat_resources()
         .skill_registry(
             &app,
             &conversation_id,
@@ -390,7 +393,7 @@ pub(crate) async fn chat_session_skills(
 }
 
 /// 获取对话详情
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_conversation(
     app: AppHandle,
     conversation_id: String,
@@ -467,7 +470,7 @@ pub(crate) struct HistoryPageResponse {
 
 /// Return a bounded first-paint window and a compact turn directory. The
 /// repository remains authoritative; edits and sends still use full snapshots.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_conversation_window(
     app: AppHandle,
     conversation_id: String,
@@ -532,7 +535,7 @@ pub(crate) async fn chat_get_conversation_window(
     Ok(payload)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_conversation_directory(
     app: AppHandle,
     conversation_id: String,
@@ -604,7 +607,7 @@ pub(crate) fn history_boundary_directory(
 }
 
 /// Older pages are admitted only by the renderer when revision still matches.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_conversation_page(
     app: AppHandle,
     conversation_id: String,
@@ -796,7 +799,7 @@ fn strip_image_payloads_from_api_messages(messages: &mut [serde_json::Value]) {
 }
 
 /// 创建新对话
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_create_conversation(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -878,6 +881,38 @@ pub(crate) async fn create_chat_conversation_configured(
     assistant_id: Option<String>,
     reuse_blank: bool,
     launch: Option<ConversationLaunch>,
+) -> Result<Conversation, String> {
+    create_with_reserved_id(
+        app,
+        state,
+        provider_id,
+        model,
+        folder,
+        project_id,
+        set_id,
+        assistant_id,
+        reuse_blank,
+        launch,
+        None,
+    )
+    .await
+}
+
+// An ID reserved by the host before dispatch can be reconciled after a crash.
+// Never accept this value from the user-controlled RPC argument map.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_with_reserved_id(
+    app: &AppHandle,
+    state: &AppState,
+    provider_id: Option<String>,
+    model: Option<String>,
+    folder: Option<String>,
+    project_id: Option<String>,
+    set_id: Option<String>,
+    assistant_id: Option<String>,
+    reuse_blank: bool,
+    launch: Option<ConversationLaunch>,
+    reserved_id: Option<String>,
 ) -> Result<Conversation, String> {
     let settings = state.settings_read().clone();
     let set_id = set_id.and_then(non_empty_string);
@@ -981,7 +1016,7 @@ pub(crate) async fn create_chat_conversation_configured(
                 external_cwd: None,
                 worktree: None,
                 runtime_locked: false,
-                id: format!("conv_{}", Uuid::new_v4()),
+                id: reserved_id.unwrap_or_else(|| format!("conv_{}", Uuid::new_v4())),
                 revision: 0,
                 title: super::title::PLACEHOLDER_CONVERSATION_TITLE.to_string(),
                 provider_id,
@@ -1031,10 +1066,20 @@ pub(crate) async fn create_chat_conversation_configured(
                     conversation.folder = None;
                 }
             }
-            crate::chat::repository::repository(app)
+            match crate::chat::repository::repository(app)
                 .create(app, conversation)
                 .await
-                .map_err(crate::chat::repository::repository_error)?
+            {
+                Ok(saved) => saved,
+                Err(error) => {
+                    // The body can already be durable if index publication failed.
+                    // Returning a rejection here would make a retry create a second chat.
+                    let (saved, warning) =
+                        crate::chat::repository::recover_committed(app, error).await?;
+                    eprintln!("Created conversation with a pending index repair: {warning}");
+                    saved
+                }
+            }
         }
     };
 
@@ -1046,7 +1091,7 @@ pub(crate) async fn create_chat_conversation_configured(
                 &settings.chat_tools.native_tools.working_directory,
             )?;
             state
-                .chat_runtime()
+                .chat_resources()
                 .skill_registry(
                     app,
                     &conversation.id,
@@ -1073,7 +1118,7 @@ pub(crate) async fn create_chat_conversation_configured(
 /// Lens「在 AI 客户端继续」按钮经由 external-send 管道走这条路径：
 /// 把 Lens 浮窗内已有的 user/assistant 历史搬到客户端成为真正的对话历史，截图挂在首个 user 轮，
 /// 用户落地后可直接继续输入。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_import_external_conversation(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1152,6 +1197,7 @@ pub(crate) async fn chat_import_external_conversation(
             active_skill_id: None,
             run_entry: None,
             stream_outcome: None,
+            external_possibly_sent: None,
             usage: None,
             anchor_usage: None,
             cache_pair_input: None,
@@ -1199,9 +1245,9 @@ fn non_empty_string(value: String) -> Option<String> {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_assistants(app: AppHandle) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let assistants = get_assistants(&app, false)?;
         Ok(serde_json::json!({
             "success": true,
@@ -1212,7 +1258,7 @@ pub(crate) async fn chat_get_assistants(app: AppHandle) -> Result<serde_json::Va
     .map_err(|error| format!("chat_get_assistants failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_create_assistant(
     app: AppHandle,
     assistant: ChatAssistant,
@@ -1224,7 +1270,7 @@ pub(crate) fn chat_create_assistant(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_update_assistant(
     app: AppHandle,
     assistant: ChatAssistant,
@@ -1379,7 +1425,7 @@ fn builder_system_prompt(app: &AppHandle, settings: &Settings) -> String {
     )
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_create_builder_conversation(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1468,7 +1514,7 @@ pub(crate) async fn chat_create_builder_conversation(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_duplicate_assistant(
     app: AppHandle,
     assistant_id: String,
@@ -1480,7 +1526,7 @@ pub(crate) fn chat_duplicate_assistant(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_delete_assistant(
     app: AppHandle,
     assistant_id: String,
@@ -1491,9 +1537,52 @@ pub(crate) fn chat_delete_assistant(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) fn device_pending_interactions(state: State<'_, AppState>) -> Vec<Value> {
+    state.chat_protocol().pending_interaction_refs()
+}
+
+/// Only inspect registered projects, never a path supplied by a remote client.
+/// Match the handoff repository convention, without disclosing remote URLs or credentials.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) async fn device_project_identities(
+    app: AppHandle,
+) -> Result<HashMap<String, Value>, String> {
+    use futures::{stream, StreamExt};
+    use sha2::{Digest, Sha256};
+    let projects = crate::host::async_runtime::spawn_blocking(move || get_projects(&app))
+        .await
+        .map_err(|error| error.to_string())??;
+    let entries = stream::iter(projects)
+        .map(|project| async move {
+            let root = project.root_path?;
+            let repo = crate::peer_handoff::git::resolve_canonical_repo_identity(
+                std::path::Path::new(&root),
+            )
+            .await?;
+            let mut base = repo.canonical_key.as_str();
+            if let Some(relative) = repo.relative_subpath.as_deref() {
+                base = base.strip_suffix(relative)?.strip_suffix("::")?;
+            }
+            if base.starts_with("local:") {
+                return None;
+            }
+            let key = format!("{:x}", Sha256::digest(base.as_bytes()));
+            Some((
+                project.id,
+                serde_json::json!({"canonicalKey": key, "rootPath": repo.top_level}),
+            ))
+        })
+        .buffer_unordered(4)
+        .filter_map(futures::future::ready)
+        .collect()
+        .await;
+    Ok(entries)
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_projects(app: AppHandle) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let projects = get_projects(&app)?;
         Ok(serde_json::json!({
             "success": true,
@@ -1504,11 +1593,11 @@ pub(crate) async fn chat_get_projects(app: AppHandle) -> Result<serde_json::Valu
     .map_err(|error| format!("chat_get_projects failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_conversation_pins(
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let pins = crate::chat::storage::load_conversation_pins(&app)?;
         Ok(serde_json::json!({ "success": true, "pins": pins }))
     })
@@ -1517,7 +1606,7 @@ pub(crate) async fn chat_get_conversation_pins(
 }
 
 /// `group_id` 是集或项目的 id（前缀不同，不会撞）。空 pins 表示清掉该分组的钉子。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_set_conversation_pins(
     app: AppHandle,
     group_id: String,
@@ -1527,7 +1616,7 @@ pub(crate) fn chat_set_conversation_pins(
     Ok(serde_json::json!({ "success": true }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_reorder_projects(
     app: AppHandle,
     ids: Vec<String>,
@@ -1539,7 +1628,7 @@ pub(crate) fn chat_reorder_projects(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_create_project(
     app: AppHandle,
     name: String,
@@ -1571,7 +1660,7 @@ pub(crate) fn chat_create_project(
 }
 
 /// 从 Git 仓库新建项目：克隆到 `parent_dir/name` 并登记，克隆期间只写临时目录。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_clone_project(
     app: AppHandle,
     url: String,
@@ -1585,7 +1674,7 @@ pub(crate) async fn chat_clone_project(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_update_project(
     app: AppHandle,
     project_id: String,
@@ -1618,7 +1707,7 @@ pub(crate) async fn chat_update_project(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_delete_project(
     app: AppHandle,
     project_id: String,
@@ -1629,6 +1718,7 @@ pub(crate) async fn chat_delete_project(
     }))
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 #[allow(deprecated)]
 pub(crate) fn chat_project_open_folder(
@@ -1648,7 +1738,8 @@ pub(crate) fn chat_project_open_folder(
     if !path.is_dir() {
         return Err("项目文件夹不存在或无法访问".to_string());
     }
-    app.shell()
+    app.desktop()?
+        .shell()
         .open(root_path.to_string(), None)
         .map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
@@ -1659,9 +1750,9 @@ pub(crate) fn chat_project_open_folder(
 
 // ===== Chat 集(Set) 命令：仿 project 命令 =====
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_get_sets(app: AppHandle) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let sets = get_sets(&app)?;
         Ok(serde_json::json!({ "success": true, "sets": sets }))
     })
@@ -1669,7 +1760,7 @@ pub(crate) async fn chat_get_sets(app: AppHandle) -> Result<serde_json::Value, S
     .map_err(|error| format!("chat_get_sets failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_reorder_sets(
     app: AppHandle,
     ids: Vec<String>,
@@ -1678,7 +1769,7 @@ pub(crate) fn chat_reorder_sets(
     Ok(serde_json::json!({ "success": true, "sets": sets }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_create_set(
     app: AppHandle,
     name: String,
@@ -1702,7 +1793,7 @@ pub(crate) fn chat_create_set(
     Ok(serde_json::json!({ "success": true, "set": set }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_update_set(
     app: AppHandle,
     set_id: String,
@@ -1731,7 +1822,7 @@ pub(crate) fn chat_update_set(
     Ok(serde_json::json!({ "success": true, "set": set }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_delete_set(
     app: AppHandle,
     set_id: String,

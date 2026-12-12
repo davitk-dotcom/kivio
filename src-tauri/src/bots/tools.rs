@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
+use crate::host::{AppHandle, Manager};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 use crate::mcp::native_registry::NativeToolFuture;
 use crate::mcp::registry::NativeToolContext;
@@ -261,7 +261,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__bot_send".into(),
         name: BOT_SEND_TOOL.into(),
-        description: "管理与协作数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看名录；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；两位 Bot 私聊用 reply_to、kind、body 显式回复或更正。每次发信使用独立 operation_key，重试复用原键。工作会话咨询请求用 request_id、reply_kind 回报。".into(),
+        description: "管理与协作数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看名录和已授权的跨设备连接。可自行按工作需要协作，跨设备时先带 environment_id 执行 list，再用同一 environment_id 和目标 Bot ID 执行 send，答复自动唤醒发起话题，无需用户中转；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；两位 Bot 私聊用 reply_to、kind、body 显式回复或更正。每次发信使用独立 operation_key，重试复用原键。工作会话咨询请求用 request_id、reply_kind 回报。".into(),
         source: "native".into(),
         server_id: None,
         server_name: Some("Kivio".into()),
@@ -344,6 +344,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                     "type": "boolean",
                     "description": "question、handoff 或带初始任务的 create 可以新建对方的独立子话题。省略目的地时发往主对话。"
                 },
+                "environment_id": { "type": "string", "format": "uuid", "description": "仅用于跨设备 list/send，取自 linkedEnvironments。send 需目标 Bot ID、question 或 handoff、subject、body 和 operation_key，发送到其主话题。" },
                 "operation_key": { "type": "string", "description": "本次显式操作的唯一键。重试必用原键，新消息须用新键；无键且结果不明时请先查回执。" },
                 "reply_to": { "type": "string", "description":"要回复或更正的私聊消息 ID。" },
                 "kind": { "type": "string", "enum": ["follow_up", "answer", "correction", "blocked", "progress", "acknowledged", "completed"] },
@@ -1085,6 +1086,13 @@ pub async fn execute_bot_tool(
         }
         BOT_SEND_TOOL => {
             let args = BotSendCallArgs::parse(arguments)?;
+            if arguments.get("environment_id").is_some() || arguments.get("environmentId").is_some() {
+                let thread = loaded_conv.as_ref().filter(|_| !is_headless_automation)
+                    .ok_or("跨设备协作需要已授权的 Bot 会话")?;
+                let environment = arguments["environment_id"].as_str()
+                    .and_then(|v| v.parse().ok()).ok_or("需要有效的 environment_id")?;
+                return super::remote::call(app, thread, environment, &args).await;
+            }
             if matches!(args.action.as_str(), "send" | "reply") {
                 if let Some(conv) = loaded_conv.as_ref() {
                     // Ordinary Chat exposes bot_send for consultations and silent item notes.
@@ -1357,7 +1365,14 @@ pub async fn execute_bot_tool(
                             })
                         })
                         .collect();
-                    Ok(json!({ "bots": entries }))
+                    let mut result = json!({ "bots": entries });
+                    if let Some(thread) = &loaded_conv {
+                        let links = super::remote::available(app, thread);
+                        if !links.is_empty() {
+                            result["linkedEnvironments"] = Value::Array(links);
+                        }
+                    }
+                    Ok(result)
                 }
                 "chats" => {
                     let to = args.to.as_deref().ok_or("bot_send(action=chats) 需要 to")?;
@@ -1487,6 +1502,9 @@ pub async fn execute_bot_tool(
 
 /// Execution entrypoint for Voice Orchestrator (`Caller::Voice`) calling `bot_send`.
 pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Result<Value, String> {
+    if arguments.get("environment_id").is_some() || arguments.get("environmentId").is_some() {
+        return Err("跨设备协作需要 Bot 会话".into());
+    }
     let bots = super::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
     let args = BotSendCallArgs::parse(arguments)?;
     match args.action.as_str() {

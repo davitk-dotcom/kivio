@@ -726,13 +726,13 @@ fn git_diff_sync(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_diff(
     workdir: String,
     mode: Option<String>,
     path: Option<String>,
 ) -> Result<GitDiffResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         git_diff_sync(&workdir, mode.as_deref(), path.as_deref())
     })
     .await
@@ -829,13 +829,13 @@ fn git_commit_diff_sync(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_commit_diff(
     workdir: String,
     commit: String,
     path: Option<String>,
 ) -> Result<GitDiffResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         git_commit_diff_sync(&workdir, &commit, path.as_deref())
     })
     .await
@@ -964,14 +964,14 @@ fn git_log_sync(
     Ok(GitLogResponse { commits, has_more })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_log(
     workdir: String,
     limit: Option<usize>,
     skip: Option<usize>,
     all_branches: Option<bool>,
 ) -> Result<GitLogResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         git_log_sync(&workdir, limit, skip, all_branches.unwrap_or(true))
     })
     .await
@@ -1105,15 +1105,15 @@ fn list_remotes(repo_root: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_branches(workdir: String) -> Result<GitBranchesResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || git_branches_sync(&workdir))
+    crate::host::async_runtime::spawn_blocking(move || git_branches_sync(&workdir))
         .await
         .map_err(|e| format!("dock_git_branches join: {e}"))?
 }
 
 pub(crate) async fn worktree_branch_refs(workdir: String) -> Result<GitBranchesResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || git_branch_refs(&workdir, true))
+    crate::host::async_runtime::spawn_blocking(move || git_branch_refs(&workdir, true))
         .await
         .map_err(|error| format!("list worktree branches: {error}"))?
 }
@@ -1159,9 +1159,9 @@ fn validate_branch_name(repo_root: &str, branch: &str) -> Result<String, String>
 
 macro_rules! dock_git_mutation {
     ($name:ident, $sync:ident, ($($arg:ident : $ty:ty),*)) => {
-        #[tauri::command]
+        #[cfg_attr(feature = "desktop", tauri::command)]
         pub async fn $name(workdir: String, $($arg: $ty),*) -> Result<GitOperationResponse, String> {
-            tauri::async_runtime::spawn_blocking(move || $sync(&workdir, $($arg),*))
+            crate::host::async_runtime::spawn_blocking(move || $sync(&workdir, $($arg),*))
                 .await
                 .map_err(|e| format!("{} join: {e}", stringify!($name)))?
         }
@@ -1609,9 +1609,9 @@ fn publish_readiness_sync(workdir: &str) -> GitPublishReadiness {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_publish_readiness(workdir: String) -> Result<GitPublishReadiness, String> {
-    tauri::async_runtime::spawn_blocking(move || Ok(publish_readiness_sync(&workdir)))
+    crate::host::async_runtime::spawn_blocking(move || Ok(publish_readiness_sync(&workdir)))
         .await
         .map_err(|e| format!("dock_git_publish_readiness join: {e}"))?
 }
@@ -1749,7 +1749,7 @@ pub(crate) async fn initialize_managed_project(
     root: std::path::PathBuf,
     name: String,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         use std::io::Write;
 
         let workdir = root.to_string_lossy();
@@ -1842,9 +1842,9 @@ fn git_diff_stat_for_state(state: &GitRepoState) -> Result<GitDiffStatResponse, 
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_diff_stat(workdir: String) -> Result<GitDiffStatResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || git_diff_stat_sync(&workdir))
+    crate::host::async_runtime::spawn_blocking(move || git_diff_stat_sync(&workdir))
         .await
         .map_err(|e| format!("dock_git_diff_stat join: {e}"))?
 }
@@ -1870,12 +1870,12 @@ fn git_snapshot_sync(
     Ok(GitSnapshotResponse { state, diff_stat })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_snapshot(
     workdir: String,
     include_diff_stat: Option<bool>,
 ) -> Result<GitSnapshotResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         git_snapshot_sync(&workdir, include_diff_stat.unwrap_or(false))
     })
     .await
@@ -2089,9 +2089,9 @@ pub(crate) fn refresh_worktree_status(worktree: &mut DiscoveredGitWorktree) -> R
     Ok(())
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_git_status(workdir: String) -> Result<GitRepoState, String> {
-    tauri::async_runtime::spawn_blocking(move || git_status_sync(&workdir))
+    crate::host::async_runtime::spawn_blocking(move || git_status_sync(&workdir))
         .await
         .map_err(|e| format!("dock_git_status join: {e}"))?
 }

@@ -4,9 +4,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use super::commands::send::{
@@ -528,6 +528,21 @@ impl ContextTransfer {
 }
 
 impl Snapshot {
+    fn delegation_owner(&self, id: &str) -> Option<&str> {
+        self.child_admissions
+            .get(id)
+            .filter(|a| {
+                a.owner != VOICE_OWNER && a.task.as_ref().is_some_and(QueuedMessage::is_delegation)
+            })
+            .map(|a| a.owner.as_str())
+            .or_else(|| {
+                self.threads
+                    .get(id)
+                    .filter(|t| t.owner != VOICE_OWNER && t.delegation().is_some())
+                    .map(|t| t.owner.as_str())
+            })
+    }
+
     fn waiting_for_children(&self, job: &QueuedMessage) -> bool {
         job.status == QueueStatus::Completed && self.pending_children(&job.id)
     }
@@ -726,6 +741,7 @@ struct QueueState {
 
 pub(crate) struct OrchestrationQueue {
     path: PathBuf,
+    permit: Option<crate::kivio_link::ownership::HostWritePermit>,
     state: Mutex<QueueState>,
     active_waiters: Mutex<HashMap<(String, String), usize>>,
     changed: tokio::sync::Notify,
@@ -774,6 +790,16 @@ impl OrchestrationQueue {
 
     pub(super) fn has_triage(&self, id: &str) -> bool {
         self.state.lock().unwrap().snapshot.triage.contains_key(id)
+    }
+
+    pub(crate) fn is_marked_unread(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .snapshot
+            .triage
+            .get(id)
+            .is_some_and(|marks| marks.unread)
     }
 
     pub(super) fn mark_viewed(&self, id: &str) -> Result<bool, String> {
@@ -942,7 +968,23 @@ impl OrchestrationQueue {
             }
         })
     }
+    #[cfg(test)]
     pub(crate) fn load(directory: &Path) -> Result<Self, String> {
+        Self::recover(directory, None)
+    }
+
+    pub(crate) fn load_owned(
+        directory: &Path,
+        permit: crate::kivio_link::ownership::HostWritePermit,
+    ) -> Result<Self, String> {
+        permit.check()?;
+        Self::recover(directory, Some(permit))
+    }
+
+    fn recover(
+        directory: &Path,
+        permit: Option<crate::kivio_link::ownership::HostWritePermit>,
+    ) -> Result<Self, String> {
         let path = directory.join(FILE_NAME);
         let mut snapshot = Self::read_snapshot(&path)?;
         let mut recovered = false;
@@ -980,10 +1022,14 @@ impl OrchestrationQueue {
             }
         }
         if recovered {
+            if let Some(permit) = &permit {
+                permit.check()?;
+            }
             Self::persist(&path, &snapshot)?;
         }
         Ok(Self {
             path,
+            permit,
             active_waiters: Default::default(),
             changed: Default::default(),
             projection_changed: tokio::sync::watch::channel(()).0,
@@ -1058,6 +1104,9 @@ impl OrchestrationQueue {
     ) -> Result<T, String> {
         let mut candidate = state.snapshot.clone();
         let result = update(&mut candidate);
+        if let Some(permit) = &self.permit {
+            permit.check()?;
+        }
         Self::persist(&self.path, &candidate)?;
         state.snapshot = candidate;
         self.changed.notify_waiters();
@@ -1394,27 +1443,23 @@ impl OrchestrationQueue {
             .collect()
     }
 
+    pub(crate) fn delegation_owner(&self, child: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .snapshot
+            .delegation_owner(child)
+            .map(str::to_owned)
+    }
+
     pub(crate) fn delegation_owners(&self) -> BTreeMap<String, String> {
         let state = self.state.lock().unwrap();
         let snapshot = &state.snapshot;
         snapshot
             .threads
-            .iter()
-            .filter(|(_, thread)| thread.owner != VOICE_OWNER && thread.delegation().is_some())
-            .map(|(child, thread)| (child.clone(), thread.owner.clone()))
-            .chain(
-                snapshot
-                    .child_admissions
-                    .iter()
-                    .filter(|(_, admission)| {
-                        admission.owner != VOICE_OWNER
-                            && admission
-                                .task
-                                .as_ref()
-                                .is_some_and(QueuedMessage::is_delegation)
-                    })
-                    .map(|(child, admission)| (child.clone(), admission.owner.clone())),
-            )
+            .keys()
+            .chain(snapshot.child_admissions.keys())
+            .filter_map(|id| Some((id.clone(), snapshot.delegation_owner(id)?.to_owned())))
             .collect()
     }
 
@@ -1736,6 +1781,17 @@ impl OrchestrationQueue {
             .collect())
     }
 
+    pub(super) fn preparing_child_owner(&self, thread: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .snapshot
+            .child_admissions
+            .get(thread)
+            .filter(|child| child.owner != VOICE_OWNER)
+            .map(|child| child.owner.clone())
+    }
+
     pub(crate) fn owner(&self, thread: &str) -> Option<String> {
         self.state
             .lock()
@@ -1995,7 +2051,12 @@ impl OrchestrationQueue {
         (!owner.starts_with('@')).then(|| owner.clone())
     }
 
-    pub(crate) fn should_create_followup_delegation(&self, owner: &str, thread: &str) -> bool {
+    pub(crate) fn should_create_followup_delegation(
+        &self,
+        owner: &str,
+        thread: &str,
+        restart: bool,
+    ) -> bool {
         let state = self.state.lock().unwrap();
         let Some(queue) = state
             .snapshot
@@ -2005,9 +2066,11 @@ impl OrchestrationQueue {
         else {
             return false;
         };
-        !queue.messages.iter().any(|m| {
-            m.owner == owner && (m.status.is_pending() || state.snapshot.waiting_for_children(m))
-        })
+        restart
+            || !queue.messages.iter().any(|m| {
+                m.owner == owner
+                    && (m.status.is_pending() || state.snapshot.waiting_for_children(m))
+            })
     }
 
     pub(crate) fn acknowledge_completed_child_on_read(
@@ -2397,7 +2460,7 @@ impl OrchestrationQueue {
     pub(crate) fn resume(&self, app: &AppHandle) {
         let mut projection_changed = self.projection_changed.subscribe();
         let app_for_projection = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             while projection_changed.changed().await.is_ok() {
                 let parents = app_for_projection
                     .state::<Self>()
@@ -2449,6 +2512,13 @@ impl OrchestrationQueue {
         _run_id: &str,
         interaction_id: &str,
     ) {
+        if !app
+            .state::<crate::state::AppState>()
+            .chat_interactions()
+            .is_public_question_pending(interaction_id)
+        {
+            return;
+        }
         let candidate = {
             let mut state = self.state.lock().unwrap();
             let Some(queue) = state
@@ -2485,7 +2555,7 @@ impl OrchestrationQueue {
         let app = app.clone();
         let child_thread = child_thread_id.to_owned();
         let interaction = interaction_id.to_owned();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let queue = app.state::<OrchestrationQueue>();
             let result = queue
                 .deliver_question_wake(
@@ -2640,7 +2710,7 @@ impl OrchestrationQueue {
                 continue;
             }
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::async_runtime::spawn(async move {
                 let queue = app.state::<OrchestrationQueue>();
                 let result = queue.deliver_parent_notices(&app, &parent).await;
                 queue.state.lock().unwrap().workers.remove(&worker);
@@ -2732,7 +2802,7 @@ impl OrchestrationQueue {
                 Some(title) => format!(
                     "Delegated task {} ({}) in child thread {} [{}]",
                     job.id,
-                    title.replace('\n', " "),
+                    title.replace(['\n', '\r'], " ").replace('`', "'"),
                     job.thread_id,
                     status
                 ),
@@ -3107,7 +3177,7 @@ impl OrchestrationQueue {
         }
         let thread = thread.to_string();
         let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let queue = app.state::<OrchestrationQueue>();
             if let Err(error) = queue.drain(&app, &thread).await {
                 queue.state.lock().unwrap().workers.remove(&thread);
@@ -3629,7 +3699,7 @@ fn bounded_text(mut text: String, limit: usize) -> (String, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4449,6 +4519,49 @@ mod tests {
         assert!(queue.claim_next("child", None, Ok(())).unwrap().is_none());
     }
 
+    pub(crate) fn start_claimed_message(queue: &OrchestrationQueue) -> QueuedMessage {
+        queue.register_thread("parent", "child").unwrap();
+        let message = enqueue(queue, "verify");
+        queue.claim_next("child", None, Ok(())).unwrap().unwrap();
+        message
+    }
+
+    #[test]
+    fn daemon_client_startup_preserves_claimed_work_and_fences_stale_finish() {
+        use crate::kivio_link::ownership::ServerOwnershipGuard;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("orchestration");
+        let guard = ServerOwnershipGuard::acquire(root.path()).unwrap();
+        let owner = crate::host::AppHandle::new(root.path().to_owned());
+        crate::host::lifecycle::install_host_work(&owner, root.path(), Some(&guard)).unwrap();
+        let queue = owner.state::<OrchestrationQueue>();
+        let message = start_claimed_message(&queue);
+        let before = fs::read(directory.join(FILE_NAME)).unwrap();
+        for _ in 0..2 {
+            let desktop = crate::host::AppHandle::new(root.path().to_owned());
+            crate::host::lifecycle::install_host_work(&desktop, root.path(), None).unwrap();
+            assert!(desktop.try_state::<OrchestrationQueue>().is_none());
+            assert_eq!(before, fs::read(directory.join(FILE_NAME)).unwrap());
+        }
+        drop(guard);
+        let replacement = ServerOwnershipGuard::acquire(root.path()).unwrap();
+        let restored =
+            OrchestrationQueue::load_owned(&directory, replacement.write_permit()).unwrap();
+        assert_eq!(
+            restored.get("parent", &message.id).unwrap().status,
+            QueueStatus::Interrupted
+        );
+        let recovered = fs::read(directory.join(FILE_NAME)).unwrap();
+        assert!(queue
+            .finish_turn(
+                "child",
+                &message.id,
+                AutomationTurnOutcome::Completed("stale".into()),
+            )
+            .is_err());
+        assert_eq!(recovered, fs::read(directory.join(FILE_NAME)).unwrap());
+    }
+
     #[test]
     fn restart_fences_admitted_messages_and_reuses_request_id() {
         let dir = tempfile::tempdir().unwrap();
@@ -5002,6 +5115,8 @@ mod tests {
             })
             .unwrap();
         queue.update_triage("parent", |t| t.unread = true).unwrap();
+        assert!(queue.is_marked_unread("parent"));
+        assert!(!queue.is_marked_unread(&child.id));
         queue.update_triage(&child.id, |t| t.unread = true).unwrap();
         queue
             .batch_item("parent", "batch-1", "digest", 1, 0)
@@ -5356,7 +5471,7 @@ mod tests {
 
         // Reading a settled child untruncated acknowledges its completion notice, and sending a new
         // turn to that settled child qualifies as a follow-up delegation.
-        assert!(queue.should_create_followup_delegation("parent", "child_1"));
+        assert!(queue.should_create_followup_delegation("parent", "child_1", false));
         assert!(queue
             .acknowledge_completed_child_on_read("parent", "child_1")
             .unwrap());
@@ -5392,7 +5507,6 @@ mod tests {
     }
 }
 
-// Wry requires the main thread on macOS. The desktop live check covers this path there.
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 #[path = "orchestration_queue_direct_tests.rs"]
 mod direct_tests;

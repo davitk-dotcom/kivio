@@ -4,11 +4,11 @@ use std::{
     time::Duration,
 };
 
+use crate::host::{AppHandle, Emitter, Manager};
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -136,11 +136,8 @@ impl Connection {
         let mut resp = resp;
         let mut buf = Vec::new();
         loop {
-            match tokio::time::timeout(
-                peer_handoff::DEFAULT_SILENT_STREAM_TIMEOUT,
-                resp.chunk(),
-            )
-            .await
+            match tokio::time::timeout(peer_handoff::DEFAULT_SILENT_STREAM_TIMEOUT, resp.chunk())
+                .await
             {
                 Ok(Ok(Some(chunk))) => {
                     buf.extend_from_slice(&chunk);
@@ -159,8 +156,7 @@ impl Connection {
                         }
                         if event_type == "thread" || event_type.is_empty() {
                             let payload = data_lines.join("\n");
-                            if let Ok(item) =
-                                serde_json::from_str::<PeerThreadStreamItem>(&payload)
+                            if let Ok(item) = serde_json::from_str::<PeerThreadStreamItem>(&payload)
                             {
                                 if let Some(term) = item.terminal_status() {
                                     return Ok(Some(term.to_owned()));
@@ -189,6 +185,7 @@ pub(crate) enum Action {
         requested_access: Option<PeerAccessLevel>,
     },
     Ping,
+    Bot { request: crate::bots::remote::Request },
     Catalog {
         name: String,
         arguments: Value,
@@ -247,7 +244,7 @@ impl Outgoing {
         // Note: Persistent links in `kivio_link/peers.json` survive CLI session restarts!
         // Only ephemeral loopback session links owned directly by `Outgoing` are unlinked on CLI drop.
         for link in links.into_values() {
-            tauri::async_runtime::spawn(async move {
+            crate::host::async_runtime::spawn(async move {
                 let _ = link.connection.post(&Action::Unlink).await;
             });
         }
@@ -324,7 +321,11 @@ impl Outgoing {
                             .await
                             {
                                 Ok(res) => Ok(res["status"].as_str().map(str::to_owned)),
-                                Err(e) if e.contains("HTTP 401") || e.contains("HTTP 403") || e.contains("expired") => {
+                                Err(e)
+                                    if e.contains("HTTP 401")
+                                        || e.contains("HTTP 403")
+                                        || e.contains("expired") =>
+                                {
                                     Err(true)
                                 }
                                 Err(_) => Ok(None),
@@ -360,14 +361,10 @@ impl Outgoing {
         }
 
         // Loopback link: stream SSE `/peer/v1/thread-stream` first, with clean status fallback.
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let mut backoff = Duration::from_millis(250);
             loop {
-                let is_still_waiting = outgoing
-                    .0
-                    .lock()
-                    .waiting
-                    .contains_key(&(environment, job));
+                let is_still_waiting = outgoing.0.lock().waiting.contains_key(&(environment, job));
                 if !is_still_waiting {
                     break;
                 }
@@ -407,11 +404,7 @@ impl Outgoing {
                         .links
                         .get(&environment)
                         .is_some_and(|l| l.expires > Instant::now())
-                        && outgoing
-                            .0
-                            .lock()
-                            .waiting
-                            .contains_key(&(environment, job));
+                        && outgoing.0.lock().waiting.contains_key(&(environment, job));
                     if pending {
                         let handle = format!("peer:{environment}:{job}");
                         let notice = format!(
@@ -442,7 +435,7 @@ impl Outgoing {
     }
 }
 
-async fn post_persistent_peer_action(
+pub(crate) async fn post_persistent_peer_action(
     store: &peer_handoff::PeerLinkStore,
     environment_id: Uuid,
     action: &Action,
@@ -456,11 +449,9 @@ async fn post_persistent_peer_action(
     } else {
         probe_timeout_for_url(&resolved.url).max(Duration::from_secs(15))
     };
-    let self_label_enc = percent_encoding::utf8_percent_encode(
-        &store.label(),
-        percent_encoding::NON_ALPHANUMERIC,
-    )
-    .to_string();
+    let self_label_enc =
+        percent_encoding::utf8_percent_encode(&store.label(), percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
 
     let mut req = client
         .post(format!("{}{PATH}", resolved.url))
@@ -875,10 +866,7 @@ async fn dispatch_with_app(
     dispatch(outgoing, name, args).await
 }
 
-fn infer_caller_mode_limit(
-    app: &AppHandle,
-    thread: &crate::chat::Conversation,
-) -> PeerAccessLevel {
+pub(crate) fn infer_caller_mode_limit(app: &AppHandle, thread: &crate::chat::Conversation) -> PeerAccessLevel {
     if orchestration::is_read_only(thread)
         || peer_handoff::thread_moved_to_in_app(app, &thread.id).is_some()
     {
@@ -895,6 +883,16 @@ fn infer_caller_mode_limit(
         };
     }
     PeerAccessLevel::FullAccess
+}
+
+fn notify_review(app: &AppHandle, kind: &str) {
+    #[cfg(feature = "desktop")]
+    if let Ok(desktop) = app.desktop() {
+        use tauri::Emitter as _;
+        let _ = desktop.emit_to("chat", "kivio-peer-review", kind);
+        return;
+    }
+    let _ = app.emit("kivio-peer-review", kind);
 }
 
 pub(super) async fn call(
@@ -947,7 +945,7 @@ pub(super) async fn call(
                         expires: Instant::now() + INVITE_TTL,
                     },
                 );
-                let _ = app.emit_to("chat", "kivio-peer-review", "link");
+                notify_review(app, "link");
                 id
             };
             Ok(
@@ -1198,7 +1196,7 @@ async fn redeem(invitation: &str, local: Option<u16>) -> Result<(Uuid, Linked), 
     ))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn kivio_peer_settings(
     app: AppHandle,
     action: SettingsAction,
@@ -1267,9 +1265,7 @@ pub(crate) async fn kivio_peer_settings(
                 };
                 let mut resolved_urls = urls.unwrap_or_default();
                 if resolved_urls.is_empty() {
-                    if let Some(gw) =
-                        app.try_state::<Arc<crate::remote_web::RemoteWebGateway>>()
-                    {
+                    if let Some(gw) = app.try_state::<Arc<crate::remote_web::RemoteWebGateway>>() {
                         if let Some(ep) = gw.kivio_link().connector().snapshot().endpoint {
                             if !ep.http_base_url.trim().is_empty() {
                                 resolved_urls.push(ep.http_base_url);
@@ -1396,10 +1392,8 @@ pub(crate) async fn kivio_peer_settings(
             }))
         }
         SettingsAction::Unlink { environment_id } => {
-            let (removed, ended_there) = handoff_svc
-                .store()
-                .unlink_outgoing(environment_id)
-                .await?;
+            let (removed, ended_there) =
+                handoff_svc.store().unlink_outgoing(environment_id).await?;
             Ok(json!({ "removed": removed, "endedThere": ended_there }))
         }
         SettingsAction::Connect {
@@ -1408,13 +1402,22 @@ pub(crate) async fn kivio_peer_settings(
             port,
         } => {
             let server = owner.running().await?;
-            connect(&server.owner.state.peers, &app, request_id, &invitation, port).await
+            connect(
+                &server.owner.state.peers,
+                &app,
+                request_id,
+                &invitation,
+                port,
+            )
+            .await
         }
         SettingsAction::Dismiss { request_id } => {
             let Some(server) = owner.server.get() else {
                 return Ok(json!({"dismissed": false}));
             };
-            Ok(json!({"dismissed": server.owner.state.peers.requests().remove(&request_id).is_some()}))
+            Ok(
+                json!({"dismissed": server.owner.state.peers.requests().remove(&request_id).is_some()}),
+            )
         }
         SettingsAction::Revoke { id } => {
             let mut revoked = handoff_svc.store().revoke_incoming(id);

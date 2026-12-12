@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::host::Emitter;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
-use tauri::Emitter;
 
 pub const TERMINAL_OUTPUT_EVENT: &str = "dock:terminal-output";
 pub const TERMINAL_EXIT_EVENT: &str = "dock:terminal-exit";
@@ -109,12 +109,12 @@ impl<T> SessionRegistry<T> {
 }
 
 pub struct TerminalService {
-    app_handle: tauri::AppHandle,
+    app_handle: crate::host::AppHandle,
     sessions: SessionRegistry<TerminalSession>,
 }
 
 impl TerminalService {
-    pub fn new(app_handle: tauri::AppHandle) -> Self {
+    pub fn new(app_handle: crate::host::AppHandle) -> Self {
         Self {
             app_handle,
             sessions: SessionRegistry::default(),
@@ -233,17 +233,19 @@ fn validate_workdir(workdir: &str) -> Result<std::path::PathBuf, String> {
 }
 
 /// 创建终端会话：起 PTY + 默认 shell，reader 线程推输出事件，watcher 线程报退出。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_terminal_create(
-    state: tauri::State<'_, Arc<TerminalService>>,
+    state: crate::host::State<'_, Arc<TerminalService>>,
     workdir: String,
     cols: u16,
     rows: u16,
 ) -> Result<TerminalCreateResult, String> {
     let service: Arc<TerminalService> = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || create_session(service, &workdir, cols, rows))
-        .await
-        .map_err(|e| format!("dock_terminal_create join: {e}"))?
+    crate::host::async_runtime::spawn_blocking(move || {
+        create_session(service, &workdir, cols, rows)
+    })
+    .await
+    .map_err(|e| format!("dock_terminal_create join: {e}"))?
 }
 
 fn create_session(
@@ -386,14 +388,14 @@ fn create_session(
 }
 
 /// 前端 xterm onData → 写 PTY（用户键盘输入）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_terminal_write(
-    state: tauri::State<'_, Arc<TerminalService>>,
+    state: crate::host::State<'_, Arc<TerminalService>>,
     session_id: String,
     data: String,
 ) -> Result<(), String> {
     let service: Arc<TerminalService> = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         service.sessions.with_mut(&session_id, |session| {
             session
                 .writer
@@ -411,15 +413,15 @@ pub async fn dock_terminal_write(
 }
 
 /// xterm FitAddon 量出的行列变化 → PTY resize（TIOCSWINSZ / ConPTY resize）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_terminal_resize(
-    state: tauri::State<'_, Arc<TerminalService>>,
+    state: crate::host::State<'_, Arc<TerminalService>>,
     session_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
     let service: Arc<TerminalService> = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         service.sessions.with_mut(&session_id, |session| {
             session
                 .master
@@ -438,13 +440,13 @@ pub async fn dock_terminal_resize(
 }
 
 /// 关闭会话：摘除 + drop（Drop impl 负责 kill 子进程）。幂等：不存在也返回 Ok。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_terminal_close(
-    state: tauri::State<'_, Arc<TerminalService>>,
+    state: crate::host::State<'_, Arc<TerminalService>>,
     session_id: String,
 ) -> Result<(), String> {
     let service: Arc<TerminalService> = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         service.remove_session(&session_id);
         Ok(())
     })

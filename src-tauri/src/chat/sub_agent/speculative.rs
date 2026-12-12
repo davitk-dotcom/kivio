@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::host::{AppHandle, Manager};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::task::{self, SpeculativeRun};

@@ -1,6 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub use kivio_agent_sdk::coding::shell::kill_process_group;
+#[cfg(test)]
+use kivio_agent_sdk::coding::shell::{capture_pipe, TAIL_MAX_BYTES, TAIL_MAX_LINES};
+use kivio_agent_sdk::coding::shell::{
+    format_command_output, run_foreground, tail_truncate, CommandOutput, OutputFilter,
+    OutputPolicy, MAX_INLINE_COMMAND_OUTPUT_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
@@ -117,17 +124,18 @@ pub(crate) fn apply_plugin_bin_path(cmd: &mut Command) {
 fn shell_output_redactions(
     state: Option<&AppState>,
     environment: &[(String, String)],
-) -> crate::bots::vault::VaultRedactions {
-    let redactions = crate::bots::vault::VaultRedactions::new(
+) -> Result<crate::bots::vault::VaultRedactions, String> {
+    let mut redactions = crate::bots::vault::VaultRedactions::new(
         environment
             .iter()
             .map(|(name, value)| (name.clone(), value.as_str())),
     );
-    match state {
+    redactions.extend(crate::bots::vault::all_redactions(None)?);
+    Ok(match state {
         Some(state) => redactions
             .with_playwright_token(&state.settings_read().chat_tools.playwright_extension_token),
         None => redactions,
-    }
+    })
 }
 
 /// Windows: the PowerShell executable to run agent shell commands through.
@@ -489,44 +497,6 @@ pub(crate) async fn run_command_with_outcome(
     ))
 }
 
-/// Above this size, a command's full output is written to a temp file and the
-/// returned text is tail-truncated. The full log path is noted in the head of
-/// the returned text so the model can read the complete output if needed.
-/// `files.rs` also cites it: a `head -c` bigger than this would be offloaded to
-/// a log the model then has to `read` — which is what it was escaping in the
-/// first place.
-pub(super) const MAX_INLINE_COMMAND_OUTPUT_BYTES: usize = 16 * 1024;
-
-/// Tail-truncation caps for the inline body: keep the END of the output (where
-/// errors and final results live), bounded by both a line count and a byte size,
-/// whichever hits first. Same budget as `read` — one shared pair of numbers so
-/// no tool can be the one that forgot its output ceiling (pi `truncate.ts`).
-const TAIL_MAX_LINES: usize = super::TOOL_OUTPUT_MAX_LINES;
-const TAIL_MAX_BYTES: usize = super::TOOL_OUTPUT_MAX_BYTES;
-
-/// Keep the LAST `TAIL_MAX_LINES` lines / `TAIL_MAX_BYTES` bytes of `text`,
-/// dropping earlier lines. Returns `(kept_text, dropped_line_count)` where a
-/// non-zero count means truncation happened. Whole lines only (never a partial
-/// line), and the byte budget is applied after the line budget.
-fn tail_truncate(text: &str) -> (String, usize) {
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    // First, cap by line count (keep the tail).
-    let mut start = total.saturating_sub(TAIL_MAX_LINES);
-    // Then walk backward dropping leading lines until the kept tail fits the byte
-    // budget (counting the trailing newline each line contributes).
-    let mut kept_bytes: usize = lines[start..].iter().map(|line| line.len() + 1).sum();
-    while kept_bytes > TAIL_MAX_BYTES && start < total {
-        kept_bytes -= lines[start].len() + 1;
-        start += 1;
-    }
-    if start == 0 {
-        return (text.to_string(), 0);
-    }
-    let kept = lines[start..].join("\n");
-    (kept, start)
-}
-
 fn offload_large_output(formatted: String) -> String {
     if formatted.len() <= MAX_INLINE_COMMAND_OUTPUT_BYTES {
         return formatted;
@@ -761,61 +731,6 @@ pub struct BackgroundCommand {
     pub reaped: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
-/// Kill an entire process group / tree given the leader pid. Unix: SIGTERM the
-/// process group then SIGKILL as a fallback. Windows: `taskkill /T /F` walks the
-/// child tree. macOS+Linux both spawn the group via `setsid`, so `-pid` targets
-/// the whole group.
-/// Dropped while still armed (user Stop / select cancel) → kill the process
-/// tree. `kill_on_drop` on the `Child` only reaps the shell leader.
-struct KillProcessGroupOnDrop {
-    pid: Option<u32>,
-    armed: bool,
-}
-
-impl KillProcessGroupOnDrop {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for KillProcessGroupOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            if let Some(pid) = self.pid {
-                kill_process_group(pid);
-            }
-        }
-    }
-}
-
-pub fn kill_process_group(pid: u32) {
-    #[cfg(unix)]
-    {
-        let gid = pid as libc::pid_t;
-        unsafe {
-            // Graceful first; if the group ignores SIGTERM, follow with SIGKILL.
-            libc::kill(-gid, libc::SIGTERM);
-            libc::kill(-gid, libc::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // /T kills the whole tree, /F forces it. Detached background commands
-        // are their own process group (CREATE_NEW_PROCESS_GROUP), so this
-        // reaches the children too. CREATE_NO_WINDOW suppresses the taskkill
-        // console flash.
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-    }
-}
-
 async fn run_shell_command_background(
     command: &str,
     cwd: PathBuf,
@@ -823,6 +738,8 @@ async fn run_shell_command_background(
     conversation_id: Option<&str>,
     environment: &[(String, String)],
 ) -> Result<(String, ShellToolOutcome), String> {
+    let redactions = shell_output_redactions(state, environment)?;
+    let display_command = redactions.redact(command);
     let job_id = uuid::Uuid::new_v4().to_string();
     let log_path = std::env::temp_dir().join(format!("{BG_CMD_LOG_PREFIX}{job_id}.log"));
 
@@ -846,7 +763,7 @@ async fn run_shell_command_background(
         .stdin(std::process::Stdio::null());
     apply_shell_tool_env(&mut cmd, state);
     cmd.envs(environment.iter().map(|(name, value)| (name, value)));
-    let logs = if !environment.is_empty() && state.is_some() {
+    let logs = if redactions.max_len() != 0 {
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         Some((stdout_file, stderr_file))
@@ -879,15 +796,25 @@ async fn run_shell_command_background(
     // No registry (e.g. headless kivio-code without an AppState): fall back to
     // the legacy fire-and-forget shape so behavior never regresses.
     let Some(state) = state else {
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|err| format!("Failed to start background command: {err}"))?;
         let pid_text = child
             .id()
             .map(|id| id.to_string())
             .unwrap_or_else(|| "unknown".to_string());
+        if let Some((stdout_file, stderr_file)) = logs {
+            let stdout = child.stdout.take().expect("piped background stdout");
+            let stderr = child.stderr.take().expect("piped background stderr");
+            crate::host::async_runtime::spawn(write_redacted_log(
+                stdout,
+                stdout_file,
+                redactions.clone(),
+            ));
+            crate::host::async_runtime::spawn(write_redacted_log(stderr, stderr_file, redactions));
+        }
         let content = format!(
-            "background: true\npid: {pid_text}\ncwd: {}\ncommand: {command}\n\nStarted in the background. (No job registry available in this context; the process keeps running and is not tracked.)\n",
+            "background: true\npid: {pid_text}\ncwd: {}\ncommand: {display_command}\n\nStarted in the background. (No job registry available in this context; the process keeps running and is not tracked.)\n",
             cwd.display()
         );
         return Ok((
@@ -903,8 +830,6 @@ async fn run_shell_command_background(
     // One-shot kill channel: the waiter task owns the live Child, so it is the
     // only place that can safely race a self-exit against a kill request. The
     // registry only holds the sender, never kills a pid directly.
-    let redactions = shell_output_redactions(Some(state), environment);
-    let display_command = redactions.redact(command);
     let started = state
         .background_commands_handle()
         .start(conversation_id, || {
@@ -944,12 +869,12 @@ async fn run_shell_command_background(
         let stdout = child.stdout.take().expect("piped background stdout");
         let stderr = child.stderr.take().expect("piped background stderr");
         [
-            tauri::async_runtime::spawn(write_redacted_log(
+            crate::host::async_runtime::spawn(write_redacted_log(
                 stdout,
                 stdout_file,
                 redactions.clone(),
             )),
-            tauri::async_runtime::spawn(write_redacted_log(stderr, stderr_file, redactions)),
+            crate::host::async_runtime::spawn(write_redacted_log(stderr, stderr_file, redactions)),
         ]
     });
     // Reap the child off-thread: race a self-exit against a kill request. The
@@ -958,7 +883,7 @@ async fn run_shell_command_background(
     // the log until the process exits.
     let waiter_state = state.background_commands_handle();
     let waiter_job = job_id.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let status = tokio::select! {
             reaped = child.wait() => match reaped {
                 Ok(exit) => BackgroundCommandStatus::Exited { code: exit.code() },
@@ -1251,22 +1176,9 @@ pub fn kill_background(
     Ok(format!("job_id: {job_id} killed."))
 }
 
-#[derive(Debug)]
-struct CommandOutput {
-    status_code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    stdout_offloaded: bool,
-    stderr_offloaded: bool,
-}
-
-struct PipeOutput {
-    text: String,
-    offloaded: bool,
-}
-
 /// Byte-based overlap keeps a secret split across reads out of both the
 /// retained tail and the complete log. No newline-sized allocation is used.
+#[derive(Clone)]
 struct OutputRedactor {
     redactions: crate::bots::vault::VaultRedactions,
     pending: Vec<u8>,
@@ -1279,7 +1191,9 @@ impl OutputRedactor {
             pending: Vec::new(),
         }
     }
+}
 
+impl OutputFilter for OutputRedactor {
     fn push(&mut self, chunk: &[u8], eof: bool) -> Vec<u8> {
         let max_len = self.redactions.max_len();
         if max_len == 0 {
@@ -1326,90 +1240,6 @@ async fn write_redacted_log(
     }
 }
 
-async fn capture_pipe<R: tokio::io::AsyncRead + Unpin>(
-    mut pipe: R,
-    redactions: crate::bots::vault::VaultRedactions,
-) -> Result<PipeOutput, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let path = std::env::temp_dir().join(format!("kivio-bash-{}.log", uuid::Uuid::new_v4()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(&path)
-        .map_err(|err| format!("Create output log {}: {err}", path.display()))?;
-    let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
-    let mut redactor = OutputRedactor::new(redactions);
-    let mut tail = Vec::new();
-    let mut total = 0usize;
-    let mut newlines = 0usize;
-    let mut last_byte = None;
-    let mut starts_at_line_boundary = true;
-    let mut chunk = [0u8; 8192];
-    loop {
-        let count = pipe
-            .read(&mut chunk)
-            .await
-            .map_err(|err| format!("Read output: {err}"))?;
-        let bytes = redactor.push(&chunk[..count], count == 0);
-        file.write_all(&bytes)
-            .await
-            .map_err(|err| format!("Write output log {}: {err}", path.display()))?;
-        total = total.saturating_add(bytes.len());
-        newlines = newlines.saturating_add(bytes.iter().filter(|&&byte| byte == b'\n').count());
-        if let Some(&byte) = bytes.last() {
-            last_byte = Some(byte);
-        }
-        tail.extend_from_slice(&bytes);
-        if tail.len() > TAIL_MAX_BYTES {
-            let cut = tail.len() - TAIL_MAX_BYTES;
-            starts_at_line_boundary = tail[cut - 1] == b'\n';
-            tail.drain(..cut);
-        }
-        if count == 0 {
-            break;
-        }
-    }
-    file.flush()
-        .await
-        .map_err(|err| format!("Flush output log {}: {err}", path.display()))?;
-    drop(file);
-    if !starts_at_line_boundary {
-        // Byte eviction may leave a fragment of an earlier line. Keep the
-        // original whole-line contract without buffering a giant line.
-        let cut = tail
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(tail.len(), |index| index + 1);
-        tail.drain(..cut);
-    }
-    let tail = String::from_utf8_lossy(&tail);
-    if total <= MAX_INLINE_COMMAND_OUTPUT_BYTES {
-        let _ = tokio::fs::remove_file(&path).await;
-        Ok(PipeOutput {
-            text: tail.into_owned(),
-            offloaded: false,
-        })
-    } else {
-        let lines = newlines + usize::from(last_byte.is_some_and(|byte| byte != b'\n'));
-        let (tail, _) = tail_truncate(&tail);
-        let dropped = lines.saturating_sub(tail.lines().count());
-        let omission = if dropped > 0 {
-            format!("[... {dropped} earlier lines truncated ...]\n")
-        } else {
-            String::new()
-        };
-        Ok(PipeOutput {
-            text: format!("[full output: {lines} lines, {total} bytes — complete log saved to {}]\n{omission}{tail}", path.display()),
-            offloaded: true,
-        })
-    }
-}
-
 async fn run_shell_command(
     command: &str,
     cwd: PathBuf,
@@ -1435,153 +1265,17 @@ async fn exec_shell_command_with_env(
     state: Option<&AppState>,
     environment: &[(String, String)],
 ) -> Result<CommandOutput, String> {
-    cmd.current_dir(cwd)
-        // stdin 必须为 null:coding-agent 的 shell 命令绝不能读交互终端的 stdin。
-        // 否则子进程会继承父进程(TUI 的 pty)stdin,抢占/消费它 → TUI 输入线程 EOF → 会话中途退出。
-        // null stdin 意味着任何尝试读 stdin 的命令立即得到 EOF,而非偷走 TUI 输入。
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
     apply_shell_tool_env(&mut cmd, state);
     cmd.envs(environment.iter().map(|(name, value)| (name, value)));
-    #[cfg(target_os = "windows")]
-    {
-        // 与后台路径同一组旗标：用户 Stop 会 drop 这个 future，KillProcessGroupOnDrop
-        // 走 taskkill /T，必须能按树杀掉 npm/python 子孙，不能只杀 cmd/powershell 组长。
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
-    // 必须 false：async 取消时 `wait` 与 guard 的 drop 顺序不保证。若 Child 先
-    // kill_on_drop 只杀掉组长，子孙会被系统过继，随后的 taskkill /T 就找不到树。
-    // 统一交给 KillProcessGroupOnDrop（成功/超时路径会 disarm）。
-    cmd.kill_on_drop(false);
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to start command: {err}"))?;
-    let child_pid = child.id();
-    let stdout = child.stdout.take().ok_or("Command stdout unavailable")?;
-    let stderr = child.stderr.take().ok_or("Command stderr unavailable")?;
-    let redactions = shell_output_redactions(state, environment);
-    let wait = async {
-        let (status, stdout, stderr) = tokio::try_join!(
-            async {
-                child
-                    .wait()
-                    .await
-                    .map_err(|err| format!("Command failed: {err}"))
-            },
-            capture_pipe(stdout, redactions.clone()),
-            capture_pipe(stderr, redactions)
-        )?;
-        Ok::<_, String>(CommandOutput {
-            status_code: status.code(),
-            stdout_offloaded: stdout.offloaded,
-            stderr_offloaded: stderr.offloaded,
-            stdout: stdout.text,
-            stderr: stderr.text,
-        })
-    };
-    tokio::pin!(wait);
-    // Declared after `wait` so cancel-drop kills the tree before Child drop.
-    let mut kill_on_cancel = KillProcessGroupOnDrop {
-        pid: child_pid,
-        armed: true,
-    };
-
-    let output = if let Some(timeout_ms) = timeout_ms {
-        tokio::select! {
-            result = &mut wait => {
-                let output = result.map_err(|err| format!("Command failed: {err}"))?;
-                kill_on_cancel.disarm();
-                output
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {
-                if let Some(pid) = child_pid {
-                    kill_process_group(pid);
-                }
-                kill_on_cancel.disarm();
-                return match tokio::time::timeout(std::time::Duration::from_secs(2), wait).await {
-                    Ok(Ok(output)) => Err(format_timeout_with_partial(timeout_ms, &output)),
-                    Ok(Err(err)) => Err(format!(
-                        "Command timed out after {timeout_ms}ms and was killed ({err})"
-                    )),
-                    Err(_) => Err(format!(
-                        "Command timed out after {timeout_ms}ms and was killed."
-                    )),
-                };
-            }
-        }
-    } else {
-        let result = wait.await.map_err(|err| format!("Command failed: {err}"))?;
-        kill_on_cancel.disarm();
-        result
-    };
-
-    Ok(output)
-}
-
-fn format_timeout_with_partial(timeout_ms: u64, output: &CommandOutput) -> String {
-    let body = format_command_output(output);
-    if body.trim().is_empty() {
-        format!("Command timed out after {timeout_ms}ms and was killed.")
-    } else {
-        format!("Command timed out after {timeout_ms}ms and was killed.\n{body}")
-    }
-}
-
-fn format_command_output(output: &CommandOutput) -> String {
-    let mut notes = Vec::new();
-    let mut stream = |text: &str, offloaded: bool| -> String {
-        if offloaded {
-            if let Some((note, body)) = text.split_once('\n') {
-                notes.push(note.to_string());
-                return body.to_string();
-            }
-        }
-        text.to_string()
-    };
-    let stdout = stream(&output.stdout, output.stdout_offloaded);
-    let stderr = stream(&output.stderr, output.stderr_offloaded);
-    let mut out = String::new();
-    if let Some(code) = output.status_code {
-        out.push_str(&format!("exit_code: {code}\n"));
-    }
-    if !stdout.is_empty() {
-        out.push_str("stdout:\n");
-        out.push_str(&stdout);
-        if !stdout.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    if !stderr.is_empty() {
-        out.push_str("stderr:\n");
-        out.push_str(&stderr);
-        if !stderr.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    if out.trim().is_empty() {
-        out.push_str("(no output)\n");
-    }
-    if notes.is_empty() {
-        return out;
-    }
-    let (tail, dropped) = tail_truncate(&out);
-    let omission = if dropped > 0 {
-        format!("[... {dropped} earlier lines truncated ...]\n")
-    } else {
-        String::new()
-    };
-    format!("{}\n{omission}{tail}", notes.join("\n"))
+    let redactions = shell_output_redactions(state, environment)?;
+    run_foreground(
+        cmd,
+        cwd,
+        timeout_ms,
+        OutputPolicy::KeepLargeLog,
+        OutputRedactor::new(redactions),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1603,7 +1297,10 @@ mod tests {
         });
         let captured = capture_pipe(
             reader,
-            crate::bots::vault::VaultRedactions::default().with_playwright_token(secret),
+            OutputPolicy::KeepLargeLog,
+            OutputRedactor::new(
+                crate::bots::vault::VaultRedactions::default().with_playwright_token(secret),
+            ),
         )
         .await
         .unwrap()

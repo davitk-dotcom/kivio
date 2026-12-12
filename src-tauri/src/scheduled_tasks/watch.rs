@@ -9,11 +9,11 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::execution::TaskHost;
 use notify::{
     event::ModifyKind, Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
 use parking_lot::Mutex;
-use tauri::AppHandle;
 use uuid::Uuid;
 
 use super::types::{
@@ -66,7 +66,7 @@ pub(super) struct FileWatchRegistry {
 
 impl FileWatchRegistry {
     /// Reconciles live OS watchers with the current enabled `FileWatch` tasks.
-    pub(super) fn reconcile(&self, app: &AppHandle, tasks: &[ScheduledTask]) {
+    pub(super) fn reconcile(&self, host: &impl TaskHost, tasks: &[ScheduledTask]) {
         let desired: HashMap<&str, &ScheduledTask> = tasks
             .iter()
             .filter(|t| {
@@ -95,8 +95,8 @@ impl FileWatchRegistry {
             if active.contains_key(task_id) {
                 continue;
             }
-            let base_cwd = super::resolve_precheck_cwd(app, &task.conversation_id);
-            if let Some(started) = spawn_task_watcher(app.clone(), task.clone(), &base_cwd) {
+            let base_cwd = host.working_directory(&task.conversation_id);
+            if let Some(started) = spawn_task_watcher(host.clone(), task.clone(), &base_cwd) {
                 active.insert(task_id.to_string(), started);
             }
         }
@@ -126,7 +126,7 @@ pub(crate) fn resolve_watch_path(base_cwd: &Path, raw_path: &str) -> PathBuf {
 }
 
 fn spawn_task_watcher(
-    app: AppHandle,
+    host: impl TaskHost,
     task: ScheduledTask,
     base_cwd: &Path,
 ) -> Option<ActiveWatcher> {
@@ -143,7 +143,12 @@ fn spawn_task_watcher(
     let target = resolve_watch_path(base_cwd, path);
     // Watch a single target file via its parent directory so atomic editor temp-rename saves
     // continue firing after inode replacement.
-    let (watch_dir, single_file_name, mode) = if target.is_file() {
+    let (watch_dir, single_file_name, mode) = if target.is_file()
+        || (target
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && target.parent().is_some_and(Path::is_dir))
+    {
         let parent = target.parent()?.to_path_buf();
         let file_name = target.file_name()?.to_string_lossy().into_owned();
         (parent, Some(file_name), RecursiveMode::NonRecursive)
@@ -159,7 +164,16 @@ fn spawn_task_watcher(
     };
 
     let canonical_dir = fs::canonicalize(&watch_dir).ok();
-    let is_bot_home_root = watch_dir.join(".bot-owner").exists();
+    let watch_root = canonical_dir.as_deref().unwrap_or(&watch_dir);
+    let bot_home_prefix = watch_root
+        .ancestors()
+        .find(|dir| {
+            dir.join("bot.json")
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+        })
+        .and_then(|home| watch_root.strip_prefix(home).ok())
+        .map(Path::to_path_buf);
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Event>(MAX_EVENT_CHANNEL_CAPACITY);
     let dropped_events = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dropped_events_cb = dropped_events.clone();
@@ -193,7 +207,7 @@ fn spawn_task_watcher(
     ));
     let max_batch_wait = (debounce * 4).max(Duration::from_secs(15));
 
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let mut event_rx = event_rx;
         let mut pending: BTreeSet<String> = BTreeSet::new();
         let mut parent_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
@@ -213,9 +227,7 @@ fn spawn_task_watcher(
 
             tokio::select! {
                 _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
-                        break;
-                    }
+                    break;
                 }
                 maybe_ev = event_rx.recv() => {
                     let Some(ev) = maybe_ev else {
@@ -226,7 +238,7 @@ fn spawn_task_watcher(
                         &watch_dir,
                         canonical_dir.as_deref(),
                         single_file_name.as_deref(),
-                        is_bot_home_root,
+                        bot_home_prefix.as_deref(),
                         &patterns,
                         &mut parent_cache,
                     );
@@ -262,7 +274,7 @@ fn spawn_task_watcher(
                     if live_files.is_empty() {
                         continue;
                     }
-                    let Ok(latest) = super::service(&app).get(&task.id) else {
+                    let Ok(latest) = host.tasks().get(&task.id) else {
                         break;
                     };
                     if !latest.enabled || latest.revision != task.revision {
@@ -275,8 +287,8 @@ fn spawn_task_watcher(
                         &live_files,
                         frame_id,
                     );
-                    let _ = super::start_run_with_prompt(
-                        &app,
+                    let _ = super::execution::start(
+                        &host,
                         latest,
                         RunTrigger::FileWatch,
                         None,
@@ -320,7 +332,7 @@ pub(crate) fn collect_matching_relative_paths(
         watch_dir,
         canonical_dir,
         single_file_name,
-        is_bot_home_root,
+        is_bot_home_root.then(|| Path::new("")),
         patterns,
         &mut cache,
     )
@@ -331,7 +343,7 @@ fn collect_matching_relative_paths_cached(
     watch_dir: &Path,
     canonical_dir: Option<&Path>,
     single_file_name: Option<&str>,
-    is_bot_home_root: bool,
+    bot_home_prefix: Option<&Path>,
     patterns: &[String],
     parent_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
 ) -> Vec<String> {
@@ -353,7 +365,10 @@ fn collect_matching_relative_paths_cached(
                 continue;
             }
         }
-        if is_ignored_relative_path(&rel, is_bot_home_root, patterns) {
+        if is_ignored_relative_path(&rel, false, patterns)
+            || bot_home_prefix
+                .is_some_and(|prefix| is_ignored_relative_path(&prefix.join(&rel), true, patterns))
+        {
             continue;
         }
         let rel_norm = normalize_rel_slashes(&rel);
@@ -437,7 +452,10 @@ pub(crate) fn is_ignored_relative_path(
 
     let file_name = &components[components.len() - 1];
     let file_lower = file_name.to_ascii_lowercase();
-    if IGNORED_EXACT_FILES.contains(&file_lower.as_str()) || file_name.starts_with(".#") {
+    if IGNORED_EXACT_FILES.contains(&file_lower.as_str())
+        || file_name.starts_with(".#")
+        || (file_name.starts_with('.') && file_name.contains(".tmp-"))
+    {
         return true;
     }
     if IGNORED_SUFFIXES
@@ -450,6 +468,12 @@ pub(crate) fn is_ignored_relative_path(
     // Prevent a Bot watching `.` (its own home directory) from self-retriggering whenever it
     // updates SOUL.md / MEMORY.md / memory/*.md during a turn.
     if is_bot_home_root {
+        if (components.len() == 1
+            && matches!(file_lower.as_str(), "bot.json" | "agents.md" | "claude.md"))
+            || components[0].eq_ignore_ascii_case("pages")
+        {
+            return true;
+        }
         let is_bot_internal = (components.len() == 1
             && matches!(file_lower.as_str(), "soul.md" | "memory.md" | "setup.json"))
             || components[0].eq_ignore_ascii_case("memory");
@@ -666,6 +690,18 @@ mod tests {
 
     #[test]
     fn noise_shield_ignores_vcs_temp_files_and_bot_internal_memory_loops() {
+        for path in [
+            "bot.json",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "pages/brief.html",
+            ".memory.md.tmp-42",
+        ] {
+            assert!(
+                is_ignored_relative_path(Path::new(path), true, &[path.to_owned()]),
+                "{path}"
+            );
+        }
         assert!(is_ignored_relative_path(
             Path::new(".git/objects/aa/bb"),
             false,

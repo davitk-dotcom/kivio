@@ -94,7 +94,7 @@ pub(super) async fn send_now(
 ) -> Result<QueuedMessage, String> {
     // A disconnected MCP client must not strand the reserved message in Steering.
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let queue = app.state::<OrchestrationQueue>();
         let _effect = queue.steering_effects.read().await;
         let deliver = async {

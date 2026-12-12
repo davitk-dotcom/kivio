@@ -302,9 +302,6 @@ pub fn enabled(app: &AppHandle) -> bool {
 
 #[tauri::command]
 pub fn desktop_pet_get_enabled(app: AppHandle) -> Result<bool, String> {
-    if crate::is_headless_daemon(&app) {
-        return Ok(false);
-    }
     let state = state(&app).ok_or("Desktop pet is not initialized")?;
     let enabled = state.inner.lock().preferences.enabled;
     Ok(enabled)
@@ -312,9 +309,6 @@ pub fn desktop_pet_get_enabled(app: AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn desktop_pet_set_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
-    if crate::is_headless_daemon(&app) {
-        return Ok(false);
-    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = app.clone();
     app.run_on_main_thread(move || {
@@ -759,6 +753,7 @@ mod tests {
                 ChatRunEvent::RunCompleted {
                     full: String::new(),
                     conversation_revision: 0,
+                    withdrawn: None,
                 },
             ),
             now,
@@ -893,6 +888,7 @@ mod tests {
                 ChatRunEvent::RunCompleted {
                     full: String::new(),
                     conversation_revision: 0,
+                    withdrawn: None,
                 },
             ),
             now,
@@ -943,6 +939,7 @@ mod tests {
                 ChatRunEvent::RunCompleted {
                     full: String::new(),
                     conversation_revision: 0,
+                    withdrawn: None,
                 },
             ),
             later,

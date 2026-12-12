@@ -617,7 +617,25 @@ pub(crate) fn redact_stderr_secrets(raw: &str) -> String {
             r#"|\b[a-z0-9_]*_API_KEY=[^\s]+"#,
         )).expect("valid stderr credential patterns")
     });
-    SECRETS.replace_all(raw, "[redacted]").into_owned()
+    let validation_url = super::errors::validation_url_in_text(raw);
+    SECRETS
+        .replace_all(raw, |matched: &regex::Captures<'_>| {
+            let value = matched.get(0).expect("complete match").as_str();
+            if validation_url == Some(value.trim_end_matches('.')) {
+                value.to_owned()
+            } else {
+                "[redacted]".to_owned()
+            }
+        })
+        .into_owned()
+}
+
+pub(super) fn redact_stderr_diagnostic(raw: &str) -> String {
+    let sanitized = crate::utils::strip_control_chars(raw);
+    match super::errors::validation_url_in_text(&sanitized) {
+        Some(url) => redact_stderr_secrets(&sanitized.replace(url, "[redacted]")),
+        None => redact_stderr_secrets(&sanitized),
+    }
 }
 
 /// Append a drained stderr tail to an error message when non-empty (for R2 diagnostics).

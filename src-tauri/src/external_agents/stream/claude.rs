@@ -1532,8 +1532,10 @@ impl ClaudeStreamState {
             }
             _ => None,
         };
-        let structured_content =
-            structured_content.or_else(|| status.map(|status| json!({ "status": status })));
+        let mut structured_content = structured_content;
+        if let Some(status) = status {
+            structured_content.get_or_insert_with(|| json!({}))["status"] = json!(status);
+        }
         sink(UnifiedAgentEvent::ToolResult {
             tool_use_id: id.to_owned(),
             content,

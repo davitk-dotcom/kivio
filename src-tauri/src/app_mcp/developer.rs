@@ -4,8 +4,8 @@ use std::{
     time::Duration,
 };
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::ToolOutput;

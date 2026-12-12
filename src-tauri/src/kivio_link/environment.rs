@@ -18,7 +18,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{OnceCell, Semaphore};
 use ts_rs::TS;
 
-use super::storage::{kivio_link_dir, load_or_init_environment_id, read_private_json, write_private_json};
+use super::storage::{
+    kivio_link_dir, load_or_init_environment_id, read_private_json, write_private_json,
+};
 
 pub const UPTIME_HISTORY_FILE: &str = "uptime_history.json";
 pub const SLOT_MILLIS: i64 = 5 * 60_000;
@@ -335,7 +337,9 @@ pub fn resolve_bound_direct_endpoints(
         for name in names {
             let entries = &interfaces[&name];
             let is_ts = is_tailscale_interface(&name, entries);
-            if !is_ts && (is_virtual_interface_name(&name, platform) || isolated_bridges.contains(&name)) {
+            if !is_ts
+                && (is_virtual_interface_name(&name, platform) || isolated_bridges.contains(&name))
+            {
                 continue;
             }
             // Skip non-Tailscale utun interfaces on macOS (VPN/system tunnels).
@@ -371,7 +375,11 @@ pub fn resolve_bound_direct_endpoints(
 
     candidates
         .into_iter()
-        .filter(|ip| !on_cloud_vm || tailscale_addrs.contains(ip) || matches!(ip, IpAddr::V4(v4) if is_tailnet_ipv4(*v4)))
+        .filter(|ip| {
+            !on_cloud_vm
+                || tailscale_addrs.contains(ip)
+                || matches!(ip, IpAddr::V4(v4) if is_tailnet_ipv4(*v4))
+        })
         .map(|ip| {
             let is_ts = tailscale_addrs.contains(&ip)
                 || matches!(ip, IpAddr::V4(v4) if is_tailnet_ipv4(v4))
@@ -587,6 +595,7 @@ pub fn default_capabilities(agent_activity_publishing: bool) -> BTreeMap<String,
     caps.insert("shellThreadFamilies".into(), json!(true));
     caps.insert("shellOlderSettled".into(), json!(true));
     caps.insert("commandReceipts".into(), json!(true));
+    caps.insert("commandStatusLookup".into(), json!(true));
     caps.insert("hostResources".into(), json!(true));
     caps.insert("previewTunnel".into(), json!(true));
     caps.insert("previewTunnelSetting".into(), json!(true));
@@ -743,8 +752,9 @@ impl EnvironmentDescriptorService {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let always_on = read_always_on(&app_data_dir, now_ms);
                 let link_cfg_path = kivio_link_dir(&app_data_dir).join("cloud_link.json");
-                let link_val: Option<Value> =
-                    read_private_json(&link_cfg_path, "cloud_link").ok().flatten();
+                let link_val: Option<Value> = read_private_json(&link_cfg_path, "cloud_link")
+                    .ok()
+                    .flatten();
                 let custom_label = link_val
                     .as_ref()
                     .and_then(|v| v.get("label"))
@@ -1142,10 +1152,8 @@ mod tests {
         fs::create_dir_all(sysfs.path().join("bond0/lower_eth0")).unwrap();
         fs::create_dir_all(sysfs.path().join("eth0/device")).unwrap();
 
-        let isolated = read_isolated_linux_bridges(
-            &["br-isolated".into(), "br0".into()],
-            sysfs.path(),
-        );
+        let isolated =
+            read_isolated_linux_bridges(&["br-isolated".into(), "br0".into()], sysfs.path());
         assert!(isolated.contains("br-isolated"));
         assert!(!isolated.contains("br0"));
 
@@ -1194,10 +1202,12 @@ mod tests {
         );
         assert!(linux_eps
             .iter()
-            .any(|e| e.kind == DirectEndpointKind::Lan && e.http_base_url == "http://192.168.1.50:3773/"));
+            .any(|e| e.kind == DirectEndpointKind::Lan
+                && e.http_base_url == "http://192.168.1.50:3773/"));
         assert!(linux_eps
             .iter()
-            .any(|e| e.kind == DirectEndpointKind::Tailnet && e.http_base_url == "http://100.90.10.5:3773/"));
+            .any(|e| e.kind == DirectEndpointKind::Tailnet
+                && e.http_base_url == "http://100.90.10.5:3773/"));
         assert!(!linux_eps
             .iter()
             .any(|e| e.http_base_url.contains("172.18.0.1")));
@@ -1232,9 +1242,8 @@ mod tests {
     #[tokio::test]
     async fn descriptor_single_flight_timeout_falls_back_to_last_cached_fields() {
         let dir = tempfile::tempdir().unwrap();
-        let svc =
-            EnvironmentDescriptorService::new(dir.path().to_path_buf(), "Studio Mac".into())
-                .unwrap();
+        let svc = EnvironmentDescriptorService::new(dir.path().to_path_buf(), "Studio Mac".into())
+            .unwrap();
 
         let fast = svc
             .read_runtime_fields_with_loader(Duration::from_millis(200), || {

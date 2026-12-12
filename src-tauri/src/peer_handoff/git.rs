@@ -173,7 +173,8 @@ impl fmt::Display for HandoffGitError {
 
 impl std::error::Error for HandoffGitError {}
 
-type UndoStep = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+type UndoStep =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
 /// Idempotent LIFO rollback closure returned by `HandoffGit::apply`.
 /// Running `rollback().await` undoes the worktree, reverts fast-forwarded/created branch refs,
@@ -199,9 +200,7 @@ impl HandoffUndo {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.steps
-            .lock()
-            .push(Box::new(move || Box::pin(step())));
+        self.steps.lock().push(Box::new(move || Box::pin(step())));
     }
 
     pub async fn rollback(&self) {
@@ -236,7 +235,11 @@ fn handoff_ref(handoff_id: &str, suffix: &str) -> String {
     format!("refs/kivio/handoff/{handoff_id}/{suffix}")
 }
 
-pub fn moved_subagent_branch(handoff_id: &str, index: usize, original_branch: Option<&str>) -> String {
+pub fn moved_subagent_branch(
+    handoff_id: &str,
+    index: usize,
+    original_branch: Option<&str>,
+) -> String {
     let raw = original_branch.unwrap_or("");
     let mut slug = String::new();
     let mut prev_dash = false;
@@ -319,7 +322,10 @@ async fn run_git(
         .await
         .map_err(|_| HandoffGitError::Step {
             step: step_name.clone(),
-            detail: format!("git {step_name} timed out after {}s.", GIT_STEP_TIMEOUT.as_secs()),
+            detail: format!(
+                "git {step_name} timed out after {}s.",
+                GIT_STEP_TIMEOUT.as_secs()
+            ),
         })?
         .map_err(|err| HandoffGitError::Step {
             step: step_name.clone(),
@@ -380,9 +386,9 @@ pub fn is_safe_submodule_name(name: &str) -> bool {
         && !name.contains('\\')
         && !name.starts_with('/')
         && !name.ends_with('/')
-        && !name.split('/').any(|seg| {
-            seg.is_empty() || seg == "." || seg == ".." || is_git_metadata_segment(seg)
-        })
+        && !name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || is_git_metadata_segment(seg))
 }
 
 pub fn is_safe_submodule_url(url: &str) -> bool {
@@ -392,9 +398,7 @@ pub fn is_safe_submodule_url(url: &str) -> bool {
 fn paths_overlap_case_insensitive(a: &str, b: &str) -> bool {
     let la = a.to_ascii_lowercase();
     let lb = b.to_ascii_lowercase();
-    la == lb
-        || la.starts_with(&format!("{lb}/"))
-        || lb.starts_with(&format!("{la}/"))
+    la == lb || la.starts_with(&format!("{lb}/")) || lb.starts_with(&format!("{la}/"))
 }
 
 #[allow(dead_code)]
@@ -492,7 +496,9 @@ async fn read_gitmodules_at_rev(
         {
             return Err(HandoffGitError::Step {
                 step: "submodule".into(),
-                detail: format!("Submodule path {normalized} overlaps another entry in .gitmodules."),
+                detail: format!(
+                    "Submodule path {normalized} overlaps another entry in .gitmodules."
+                ),
             });
         }
         if seen_names
@@ -586,7 +592,10 @@ struct IndexInspection {
     unmerged_paths: Vec<String>,
 }
 
-async fn inspect_index(repo_root: &Path, index_path: &Path) -> Result<IndexInspection, HandoffGitError> {
+async fn inspect_index(
+    repo_root: &Path,
+    index_path: &Path,
+) -> Result<IndexInspection, HandoffGitError> {
     let idx_str = index_path.to_string_lossy().into_owned();
     let out = run_git(
         repo_root,
@@ -747,8 +756,15 @@ fn verify_clean_submodule_box<'a>(
         let nested_gitlinks = list_tree_gitlinks(sub_dir, "HEAD").await?;
         if !nested_gitlinks.is_empty() {
             let decls = read_gitmodules_at_rev(sub_dir, "HEAD").await?;
-            verify_tree_gitlinks(sub_dir, &nested_gitlinks, &decls, None, display_path, depth + 1)
-                .await?;
+            verify_tree_gitlinks(
+                sub_dir,
+                &nested_gitlinks,
+                &decls,
+                None,
+                display_path,
+                depth + 1,
+            )
+            .await?;
         }
         Ok(())
     })
@@ -860,9 +876,14 @@ async fn snapshot_working_tree(
     ]);
 
     let idx_env_val = private_index_path.to_string_lossy().into_owned();
-    let tip_tree = run_git(top_level, &["rev-parse", &format!("{tip}^{{tree}}")], &[], false)
-        .await?
-        .stdout_trimmed();
+    let tip_tree = run_git(
+        top_level,
+        &["rev-parse", &format!("{tip}^{{tree}}")],
+        &[],
+        false,
+    )
+    .await?
+    .stdout_trimmed();
 
     let user_index_str = run_git(
         top_level,
@@ -1166,7 +1187,8 @@ async fn verify_lfs_on_remote(
                     let cols: Vec<&str> = s.split(' ').collect();
                     if cols.len() >= 4 {
                         let (before, after) = (cols[2], cols[3]);
-                        if before != after && (pointers.contains(before) || pointers.contains(after))
+                        if before != after
+                            && (pointers.contains(before) || pointers.contains(after))
                         {
                             return Err(HandoffGitError::Step {
                                 step: "lfs".into(),
@@ -1293,7 +1315,9 @@ pub async fn resolve_canonical_repo_identity(cwd: &Path) -> Option<CanonicalRepo
         return None;
     }
     let top_level = PathBuf::from(top_out.stdout_line());
-    let top_canon = top_level.canonicalize().unwrap_or_else(|_| top_level.clone());
+    let top_canon = top_level
+        .canonicalize()
+        .unwrap_or_else(|_| top_level.clone());
     let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let relative_subpath = cwd_canon
         .strip_prefix(&top_canon)
@@ -1321,7 +1345,10 @@ pub async fn resolve_canonical_repo_identity(cwd: &Path) -> Option<CanonicalRepo
                 .map(str::trim)
                 .find(|s| !s.is_empty())
             {
-                chosen_url = read_remote_url(&top_level, first_remote).await.ok().flatten();
+                chosen_url = read_remote_url(&top_level, first_remote)
+                    .await
+                    .ok()
+                    .flatten();
             }
         }
     }
@@ -1393,7 +1420,8 @@ impl HandoffGit {
             if !folder_path.exists() {
                 continue;
             }
-            let other_top = run_git(folder_path, &["rev-parse", "--show-toplevel"], &[], true).await?;
+            let other_top =
+                run_git(folder_path, &["rev-parse", "--show-toplevel"], &[], true).await?;
             if other_top.exit_code != 0 || other_top.stdout_line() == top_level_str {
                 continue;
             }
@@ -1496,7 +1524,10 @@ impl HandoffGit {
                 .await
                 .unwrap_or_else(|err| HandoffExtra {
                     branch: extra_in.branch.clone(),
-                    cwd: extra_in.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    cwd: extra_in
+                        .cwd
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
                     commit: None,
                     uncommitted: false,
                     pushed_commit: None,
@@ -1529,8 +1560,9 @@ impl HandoffGit {
                     extra.commit = None;
                     extra.uncommitted = false;
                     extra.lfs = false;
-                    extra.left =
-                        Some("Omitted because subagent branches exceeded the 50 MiB bundle cap.".into());
+                    extra.left = Some(
+                        "Omitted because subagent branches exceeded the 50 MiB bundle cap.".into(),
+                    );
                 }
             }
             bundle_bytes = write_handoff_bundle(
@@ -1573,10 +1605,7 @@ impl HandoffGit {
         out_dir: &Path,
         index_suffix: &str,
     ) -> Result<HandoffExtra, HandoffGitError> {
-        let cwd_display = extra
-            .cwd
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned());
+        let cwd_display = extra.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
         let empty = HandoffExtra {
             branch: extra.branch.clone(),
             cwd: cwd_display.clone(),
@@ -1604,8 +1633,8 @@ impl HandoffGit {
                 });
             }
             let commit = found.stdout_trimmed();
-            let lfs =
-                verify_lfs_on_remote(main_top_level, &commit, remote_name, &[&commit], None).await?;
+            let lfs = verify_lfs_on_remote(main_top_level, &commit, remote_name, &[&commit], None)
+                .await?;
             return Ok(HandoffExtra {
                 commit: Some(commit),
                 lfs,
@@ -1657,7 +1686,12 @@ impl HandoffGit {
         if !taken.uncommitted {
             let ancestor = run_git(
                 main_top_level,
-                &["merge-base", "--is-ancestor", &taken.snapshot, main_snapshot],
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    &taken.snapshot,
+                    main_snapshot,
+                ],
                 &[],
                 true,
             )
@@ -1722,9 +1756,14 @@ impl HandoffGit {
                 cwd: input.repo_root.to_string_lossy().into_owned(),
             });
         }
-        let repo_root_str = run_git(&input.repo_root, &["rev-parse", "--show-toplevel"], &[], false)
-            .await?
-            .stdout_line();
+        let repo_root_str = run_git(
+            &input.repo_root,
+            &["rev-parse", "--show-toplevel"],
+            &[],
+            false,
+        )
+        .await?
+        .stdout_line();
         let repo_root = PathBuf::from(&repo_root_str);
         let common_dir = run_git(
             &repo_root,
@@ -1738,7 +1777,9 @@ impl HandoffGit {
         let repo_lock = self.lock_for_repo(&common_dir);
         let undo = HandoffUndo::new(Arc::clone(&repo_lock));
 
-        let result = self.apply_inner(&repo_root, &repo_lock, &undo, &input).await;
+        let result = self
+            .apply_inner(&repo_root, &repo_lock, &undo, &input)
+            .await;
         if let Err(err) = result {
             undo.rollback().await;
             return Err(err);
@@ -1769,7 +1810,8 @@ impl HandoffGit {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
-            let preferred = read_configured_branch_remote(repo_root, input.branch.as_deref()).await?;
+            let preferred =
+                read_configured_branch_remote(repo_root, input.branch.as_deref()).await?;
             let mut ordered = Vec::new();
             if let Some(pref) = preferred {
                 if remotes.contains(&pref) {
@@ -1965,9 +2007,10 @@ impl HandoffGit {
                             });
                         }
                         if input.fenced {
-                            let matches_trusted = trusted_head_decls
-                                .get(&norm)
-                                .is_some_and(|head_d| head_d.name == decl.name && head_d.url == decl.url);
+                            let matches_trusted =
+                                trusted_head_decls.get(&norm).is_some_and(|head_d| {
+                                    head_d.name == decl.name && head_d.url == decl.url
+                                });
                             if !matches_trusted {
                                 return Err(HandoffGitError::Step {
                                     step: "submodule".into(),
@@ -2283,7 +2326,9 @@ impl HandoffGit {
     }
 }
 
-async fn list_checked_out_branch_refs(repo_root: &Path) -> Result<HashSet<String>, HandoffGitError> {
+async fn list_checked_out_branch_refs(
+    repo_root: &Path,
+) -> Result<HashSet<String>, HandoffGitError> {
     let out = run_git(
         repo_root,
         &["worktree", "list", "--porcelain", "-z"],

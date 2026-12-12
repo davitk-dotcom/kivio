@@ -579,7 +579,7 @@ fn build_markdown_card(markdown: &str, streaming_mode: bool, show_generating: bo
     card.to_string()
 }
 
-fn build_approval_card(text: &str, actions: &[ImApprovalAction]) -> String {
+fn build_approval_card(text: &str, thread_key: &str, actions: &[ImApprovalAction]) -> String {
     let buttons: Vec<Value> = actions
         .iter()
         .enumerate()
@@ -595,7 +595,7 @@ fn build_approval_card(text: &str, actions: &[ImApprovalAction]) -> String {
                 "tag": "button",
                 "text": { "tag": "plain_text", "content": action.label },
                 "type": btn_type,
-                "value": { "kivio_action": action.payload },
+                "value": { "kivio_action": action.payload, "thread_key": thread_key },
             })
         })
         .collect();
@@ -812,7 +812,8 @@ impl ImOutboundClient for FeishuOutbound {
         actions: &'a [ImApprovalAction],
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let card = build_approval_card(card_markdown_prefix(text), actions);
+            let thread_key = feishu_thread_key(&target.chat_id, target.thread_id.as_deref());
+            let card = build_approval_card(card_markdown_prefix(text), &thread_key, actions);
             self.send_im_message(&target.chat_id, "interactive", card)
                 .await?;
             Ok(())
@@ -951,7 +952,7 @@ pub fn spawn(
     let channel_id = ctx.config.id.clone();
     let runner_out = Arc::clone(&outbound);
 
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let mut attempt = 0u32;
         let mut chat_types = ChatTypes::default();
         loop {
@@ -1292,6 +1293,13 @@ fn parse_post(
     )
 }
 
+fn feishu_thread_key(chat_id: &str, root_id: Option<&str>) -> String {
+    match root_id {
+        Some(root_id) => format!("fs:{chat_id}:{root_id}"),
+        None => format!("fs:{chat_id}"),
+    }
+}
+
 fn parse_feishu_event(
     channel_id: &str,
     payload: &Value,
@@ -1319,13 +1327,20 @@ fn parse_feishu_event(
             .filter(|id| !id.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let base_thread = feishu_thread_key(&chat_id, None);
+        let thread_id = event
+            .pointer("/action/value/thread_key")
+            .and_then(Value::as_str)
+            .and_then(|key| key.strip_prefix(&base_thread)?.strip_prefix(':'))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         return Some(ImInboundMessage {
             pending_attachments: Vec::new(),
             channel_id: channel_id.to_owned(),
             platform: ImPlatform::Feishu,
             platform_message_id: format!("card_{event_id}"),
-            thread_key: format!("fs:{chat_id}"),
-            thread_id: None,
+            thread_key: feishu_thread_key(&chat_id, thread_id.as_deref()),
+            thread_id,
             is_group: chat_types.is_group(&chat_id),
             chat_id,
             mentioned_bot: true,
@@ -1421,10 +1436,11 @@ fn parse_feishu_event(
         return None;
     }
 
-    let thread_key = match msg["root_id"].as_str().filter(|id| !id.is_empty()) {
-        Some(root_id) => format!("fs:{chat_id}:{root_id}"),
-        None => format!("fs:{chat_id}"),
-    };
+    let thread_id = msg["root_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let thread_key = feishu_thread_key(&chat_id, thread_id.as_deref());
     Some(ImInboundMessage {
         pending_attachments,
         channel_id: channel_id.to_owned(),
@@ -1432,7 +1448,7 @@ fn parse_feishu_event(
         platform_message_id: message_id.clone(),
         chat_id,
         thread_key,
-        thread_id: None,
+        thread_id,
         is_group,
         mentioned_bot,
         is_at_all: is_group && is_at_all,
@@ -1653,6 +1669,34 @@ mod tests {
                 "action": { "value": { "kivio_action": "approve:decision" } },
             },
         })
+    }
+
+    #[test]
+    fn card_action_round_trips_the_thread_of_the_approval() {
+        let card = build_approval_card(
+            "Review changes",
+            "fs:oc_group:om_root",
+            &[ImApprovalAction {
+                label: "Approve".into(),
+                payload: "approve:decision".into(),
+            }],
+        );
+        let value = serde_json::from_str::<Value>(&card).unwrap();
+        let button = value["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|element| {
+                element["actions"]
+                    .as_array()
+                    .and_then(|actions| actions.first())
+            })
+            .unwrap();
+        let mut event = card_action("oc_group", "evt_thread");
+        event["event"]["action"]["value"] = button["value"].clone();
+        let click = parse_feishu_event("channel", &event, None, &mut ChatTypes::default()).unwrap();
+        assert_eq!(click.thread_key, "fs:oc_group:om_root");
+        assert_eq!(click.thread_id.as_deref(), Some("om_root"));
     }
 
     #[test]

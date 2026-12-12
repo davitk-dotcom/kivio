@@ -1,0 +1,490 @@
+//! Bot-to-Bot requests over existing persistent host links. The destination owns
+//! execution and reply text. The source retains only correlation and routing data.
+use super::{
+    peer, routing,
+    store::{now_secs, BotStore},
+    tools::BotSendCallArgs,
+};
+use crate::{
+    app_mcp::peers::{infer_caller_mode_limit, post_persistent_peer_action, Action},
+    chat::{
+        orchestration, orchestration_queue::OrchestrationQueue, storage::load_conversation,
+        Conversation,
+    },
+    host::{AppHandle, Manager},
+    peer_handoff::{
+        self, ensure_service, AuthenticatedIncomingLink, LinkedSenderThread, PeerAccessLevel,
+    },
+};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Request {
+    Directory,
+    Send {
+        operation: String,
+        to: String,
+        purpose: String,
+        subject: String,
+        body: String,
+    },
+    Status {
+        operation: String,
+    },
+}
+
+fn digest(parts: &[&str]) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(parts).expect("strings serialize"))
+    )
+}
+
+// Chat accepts host-issued msg_peer_<UUID> only. Local mail uses random v4
+// IDs. Use custom v8 UUIDs for deterministic, loop-detectable remote mail.
+fn message_id(parts: &[&str]) -> String {
+    let digest = Sha256::digest(serde_json::to_vec(parts).expect("strings serialize"));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    let uuid = uuid::Builder::from_bytes(bytes)
+        .with_variant(uuid::Variant::RFC4122)
+        .with_version(uuid::Version::Custom)
+        .into_uuid();
+    format!("msg_peer_{uuid}")
+}
+
+pub(super) fn is_remote_message(id: &str) -> bool {
+    id.strip_prefix("msg_peer_")
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .is_some_and(|id| id.get_version_num() == 8)
+}
+
+pub(super) fn is_origin(id: &str) -> bool {
+    id.strip_prefix("remote_bot:")
+        .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn eligible(link: &peer_handoff::PeerLinkRecord) -> bool {
+    link.access == PeerAccessLevel::FullAccess
+        && link.repeatable_task.is_none()
+        && peer_handoff::parse_rfc3339_ms(&link.expires_at)
+            .is_some_and(|expiry| expiry > chrono::Utc::now().timestamp_millis())
+}
+
+fn authorize(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
+    let bot = thread.bot_id.as_deref().ok_or("跨设备发信需要 Bot 会话")?;
+    if thread.archived
+        || infer_caller_mode_limit(app, thread) != PeerAccessLevel::FullAccess
+        || app
+            .try_state::<OrchestrationQueue>()
+            .is_none_or(|q| q.owner(&thread.id).is_some())
+        || super::service(app).store.get_bot(bot)?.paused
+    {
+        return Err("当前会话没有跨设备发信权限".into());
+    }
+    peer_handoff::assert_not_fenced(
+        peer_handoff::resolve_fencing_origin_in_app(app, &thread.id)?.as_ref(),
+        "use linked Bots",
+    )?;
+    Ok(bot.to_owned())
+}
+
+pub(super) fn available(app: &AppHandle, thread: &Conversation) -> Vec<Value> {
+    if thread.bot_id.is_none() || authorize(app, thread).is_err() {
+        return vec![];
+    }
+    let Ok(svc) = ensure_service(app) else {
+        return vec![];
+    };
+    svc.store()
+        .outgoing_names()
+        .into_iter()
+        .filter_map(|(id, label)| {
+            let link = svc.store().get_outgoing(id)?;
+            eligible(&link).then(|| json!({"environment_id":id,"label":label}))
+        })
+        .collect()
+}
+
+async fn post(
+    app: &AppHandle,
+    thread: &Conversation,
+    env: Uuid,
+    req: Request,
+) -> Result<Value, String> {
+    let bot = authorize(app, thread)?;
+    let service = ensure_service(app)?;
+    let sender = LinkedSenderThread {
+        environment_id: service.store().environment_id().to_string(),
+        thread_id: thread.id.clone(),
+        title: super::service(app).store.get_bot(&bot)?.name,
+    };
+    post_persistent_peer_action(
+        service.store(),
+        env,
+        &Action::Bot { request: req },
+        Some(infer_caller_mode_limit(app, thread)),
+        Some(&sender),
+    )
+    .await
+}
+
+pub(super) async fn call(
+    app: &AppHandle,
+    thread: &Conversation,
+    env: Uuid,
+    args: &BotSendCallArgs,
+) -> Result<Value, String> {
+    let bot = authorize(app, thread)?;
+    let svc = ensure_service(app)?;
+    let link = svc
+        .store()
+        .get_outgoing(env)
+        .filter(eligible)
+        .ok_or("该设备没有可用的完整宿主连接")?;
+    if args.action == "list" {
+        return post(app, thread, env, Request::Directory).await;
+    }
+    if args.action != "send" || args.destination()? != routing::SendDestination::Home {
+        return Err("跨设备仅支持 list 和向 Bot 主话题 send".into());
+    }
+    let last = thread.messages.iter().rev().find(|m| m.role == "user");
+    if last.is_some_and(|m| is_remote_message(&m.id)) {
+        return Err("请直接答复本次跨设备协作，避免循环转交".into());
+    }
+    let required = |v: &Option<String>| {
+        v.clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("缺少目标 ID、用途、主题、正文或 operation_key")
+    };
+    let (to, purpose, subject, body, key) = (
+        required(&args.to)?,
+        required(&args.purpose)?,
+        required(&args.subject)?,
+        required(&args.body)?,
+        required(&args.operation_key)?,
+    );
+    validate(&to, &purpose, &subject, &body)?;
+    let operation = digest(&[&thread.id, &bot, &key]);
+    let fingerprint = digest(&[
+        &env.to_string(),
+        &link.linked_at,
+        &to,
+        &purpose,
+        &subject,
+        &body,
+    ]);
+    let store = &super::service(app).store;
+    let (fresh, mut phase) = reserve(
+        store,
+        &operation,
+        &fingerprint,
+        env,
+        &link.linked_at,
+        &thread.id,
+        &bot,
+    )?;
+    if fresh {
+        // Lost acknowledgements are resolved by lookup only, never a second send.
+        let response = post(
+            app,
+            thread,
+            env,
+            Request::Send {
+                operation: operation.clone(),
+                to,
+                purpose,
+                subject,
+                body,
+            },
+        )
+        .await;
+        if response.is_err() {
+            phase = "unconfirmed".into();
+        }
+    }
+    let note = match phase.as_str() {
+        "pending" => "对端已受理，结果会自动返回本话题，请结束本轮等待。",
+        "unconfirmed" => "未确认对端是否已受理，请勿重复发送或报告完成。",
+        "queued" | "delivered" => "答复已进入本话题，请查看回执。",
+        _ => "协作已停止，连接或发起话题已变更。",
+    };
+    Ok(json!({"operation":operation,"status":phase,"environment_id":env,"note":note}))
+}
+
+fn validate(to: &str, purpose: &str, subject: &str, body: &str) -> Result<(), String> {
+    if !matches!(purpose, "question" | "handoff")
+        || to.trim().is_empty()
+        || to.len() > 256
+        || subject.trim().is_empty()
+        || subject.chars().count() > 200
+        || body.trim().is_empty()
+        || body.len() > 32 * 1024
+    {
+        return Err("无效的跨设备请求".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn receive(
+    app: &AppHandle,
+    link: &AuthenticatedIncomingLink,
+    request: Request,
+) -> Result<Value, String> {
+    let sender = link.sender_thread.as_ref().ok_or("Missing sender")?;
+    if link.effective_access != PeerAccessLevel::FullAccess
+        || link.link_access != PeerAccessLevel::FullAccess
+        || link.repeatable_task.is_some()
+        || link.anchor_thread_id.is_some()
+        || sender.thread_id.is_empty()
+        || link.peer_environment_id.is_none()
+        || sender.environment_id.parse::<Uuid>().ok() != link.peer_environment_id
+    {
+        return Err("Bot messaging requires an unrestricted host link".into());
+    }
+    let bots = super::try_service(app).ok_or("Bots unavailable")?;
+    let svc = ensure_service(app)?;
+    let active = || {
+        if svc.store().is_incoming_active(link.link_id) {
+            Ok(())
+        } else {
+            Err("Link revoked")
+        }
+    };
+    active()?;
+    let store = &bots.store;
+    let operation = match &request {
+        Request::Directory => {
+            let entries: Vec<_> = store
+                .list_bots()
+                .into_iter()
+                .filter(|bot| bot.home_conversation_id.is_some())
+                .map(|bot| json!({"id":bot.id, "name":bot.name, "paused":bot.paused}))
+                .collect();
+            return Ok(json!({"bots":entries}));
+        }
+        Request::Send { operation, .. } | Request::Status { operation } => operation,
+    };
+    if operation.len() != 64 || !operation.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid operation".into());
+    }
+    let origin = format!(
+        "remote_bot:{}",
+        digest(&[&link.link_id.to_string(), &sender.thread_id])
+    );
+    let id = message_id(&["request", &origin, operation]);
+    let Request::Send {
+        to,
+        purpose,
+        subject,
+        body,
+        ..
+    } = request
+    else {
+        let status = peer::request_status(store, &id, Some(&origin))?;
+        return Ok(match status {
+            Some(s) => json!({"phase":s.phase,"detail":s.detail}),
+            None => json!({"phase":"unconfirmed"}),
+        });
+    };
+    validate(&to, &purpose, &subject, &body)?;
+    let _lock = bots.peer_send_lock.lock().await;
+    active()?;
+    let target = store.get_bot(&to)?;
+    let home = target
+        .home_conversation_id
+        .as_deref()
+        .ok_or("No home topic")?;
+    bots.ensure_available(&target.id)?;
+    routing::validate_binding(&load_conversation(app, home)?, &target.id)?;
+    let label = format!("{} · {}", link.peer_label, sender.title)
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"'))
+        .take(120)
+        .collect();
+    let args = peer::PeerSendArgs {
+        from_bot_id: None,
+        from_label: Some(label),
+        from_conversation_id: origin.clone(),
+        triggering_message_id: None,
+        to_target: target.id.clone(),
+        purpose,
+        subject,
+        body,
+        destination: routing::SendDestination::Home,
+    };
+    let admitted = peer::admit_peer_send(store, &args)?.map_err(|_| "Unexpected duplicate")?;
+    if admitted.to_bot_id != target.id {
+        return Err("Bot changed".into());
+    }
+    active()?;
+    peer::record_peer_request(store, &id, &origin, home, &admitted)?;
+    bots.peer_mail_changed.notify_one();
+    Ok(json!({"phase":"queued"}))
+}
+
+fn reserve(
+    store: &BotStore,
+    operation: &str,
+    fingerprint: &str,
+    env: Uuid,
+    linked_at: &str,
+    thread: &str,
+    bot: &str,
+) -> Result<(bool, String), String> {
+    store.with_conn(|conn| {
+        let now = now_secs();
+        let fresh = conn.execute("INSERT OR IGNORE INTO bot_remote_receipts
+            (operation,fingerprint,environment,linked_at,conversation,bot,phase,next_check,created_at)
+            VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8)",
+            params![operation, fingerprint, env.to_string(), linked_at, thread, bot, now+2, now],
+        ).map_err(|e| e.to_string())? > 0;
+        let phase = conn.query_row(
+            "SELECT phase FROM bot_remote_receipts WHERE operation=?1 AND fingerprint=?2",
+            params![operation, fingerprint], |r| r.get::<_,String>(0),
+        ).optional().map_err(|e| e.to_string())?
+            .ok_or("operation_key 已用于不同的协作请求")?;
+        Ok((fresh, phase))
+    })
+}
+
+struct Pending {
+    operation: String,
+    environment: String,
+    linked_at: String,
+    thread: String,
+    bot: String,
+    created: i64,
+}
+fn pending(store: &BotStore) -> Result<Vec<Pending>, String> {
+    store.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT operation,environment,linked_at,conversation,bot,created_at
+             FROM bot_remote_receipts WHERE phase='pending' AND next_check<=?1
+             ORDER BY next_check LIMIT 8",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([now_secs()], |r| {
+                Ok(Pending {
+                    operation: r.get(0)?,
+                    environment: r.get(1)?,
+                    linked_at: r.get(2)?,
+                    thread: r.get(3)?,
+                    bot: r.get(4)?,
+                    created: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    })
+}
+
+async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String> {
+    let env = item
+        .environment
+        .parse::<Uuid>()
+        .map_err(|e| e.to_string())?;
+    let svc = ensure_service(app)?;
+    let still_linked = || {
+        svc.store()
+            .get_outgoing(env)
+            .is_some_and(|l| l.linked_at == item.linked_at && eligible(&l))
+    };
+    if !still_linked() {
+        return Ok("revoked");
+    }
+    let thread = load_conversation(app, &item.thread)?;
+    if thread.archived || thread.bot_id.as_deref() != Some(&item.bot) {
+        return Ok("detached");
+    }
+    let id = message_id(&["reply", &item.operation]);
+    if thread.messages.iter().any(|m| m.id == id) {
+        return Ok("delivered");
+    }
+    let result = post(
+        app,
+        &thread,
+        env,
+        Request::Status {
+            operation: item.operation.clone(),
+        },
+    )
+    .await?;
+    let phase = result["phase"].as_str().unwrap_or_default();
+    if !matches!(phase, "completed" | "failed" | "needs_input") {
+        if phase == "unconfirmed" && now_secs() - item.created >= 90 {
+            return Ok("unconfirmed");
+        }
+        return Ok("pending");
+    }
+    if !still_linked() {
+        return Ok("revoked");
+    }
+    let source = load_conversation(app, &item.thread)?;
+    if authorize(app, &source)? != item.bot {
+        return Ok("detached");
+    }
+    let text = result["detail"]
+        .as_str()
+        .unwrap_or("目标未能完成请求")
+        .replace("</peer_bot_reply", "</peer_bot\u{2060}_reply");
+    let asking = phase == "needs_input";
+    let id = if asking {
+        let question_id = message_id(&["question", &item.operation, &text]);
+        if source.messages.iter().any(|m| m.id == question_id) {
+            return Ok("pending");
+        }
+        question_id
+    } else {
+        id
+    };
+    let message = format!("[跨设备 Bot 协作回执 · {phase} · {} · {}]\n以下是对方的回复，请结合原任务继续处理。\n\n<peer_bot_reply>\n{text}\n</peer_bot_reply>",
+        item.environment, item.operation,
+    );
+    orchestration::enqueue_peer_bot_message(app, Some(&item.bot), &item.thread, &message, &id)
+        .await?;
+    Ok(if asking { "pending" } else { "queued" })
+}
+
+pub(super) fn watch_replies(app: AppHandle) {
+    crate::host::async_runtime::spawn(async move {
+        let Some(bots) = super::try_service(&app) else {
+            return;
+        };
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let Ok(batch) = pending(&bots.store) else {
+                continue;
+            };
+            let outcomes =
+                futures::future::join_all(batch.iter().map(|item| settle(&app, item))).await;
+            for (item, outcome) in batch.iter().zip(outcomes) {
+                let now = now_secs();
+                let delay = if outcome.is_err() {
+                    30
+                } else if now - item.created > 120 {
+                    15
+                } else {
+                    3
+                };
+                let phase = outcome.unwrap_or_else(|_| "pending");
+                let _ = bots.store.with_conn(|c| {
+                    c.execute(
+                        "UPDATE bot_remote_receipts SET phase=?1,next_check=?2 WHERE operation=?3",
+                        params![phase, now + delay, item.operation],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                });
+            }
+        }
+    });
+}

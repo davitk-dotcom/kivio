@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 
 use crate::bots::peer::{automation_handoff_origin, automation_handoff_status};
 

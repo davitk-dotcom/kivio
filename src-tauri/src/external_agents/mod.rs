@@ -38,7 +38,6 @@ pub mod types;
 pub mod workspace;
 pub mod wsl;
 
-pub(crate) use run::run_external_cli_reply_in;
 pub use run::{run_external_cli_reply, run_external_cli_slash_command, ExternalCliTurnOutcome};
 
 #[cfg(test)]

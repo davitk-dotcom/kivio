@@ -1,8 +1,8 @@
 use std::{collections::HashMap, io::Write, sync::Arc, time::Duration};
 
+use crate::host::{AppHandle, Manager};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use tempfile::NamedTempFile;
 
 use crate::chat::{
@@ -151,12 +151,24 @@ impl ClientTool {
             Self::Feedback => "kivio_feedback",
         }
     }
-    pub(super) fn find(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|tool| tool.name() == name)
-    }
-    pub(super) fn definitions(gemini: bool, writable: bool) -> impl Iterator<Item = Value> {
+    fn available(_app: &AppHandle) -> impl Iterator<Item = Self> {
+        #[cfg(feature = "desktop")]
+        let browser = _app.desktop().is_ok();
+        #[cfg(not(feature = "desktop"))]
+        let browser = false;
         Self::ALL
             .into_iter()
+            .filter(move |tool| browser || *tool != Self::Feedback)
+    }
+    pub(super) fn find(app: &AppHandle, name: &str) -> Option<Self> {
+        Self::available(app).find(|tool| tool.name() == name)
+    }
+    pub(super) fn definitions(
+        app: &AppHandle,
+        gemini: bool,
+        writable: bool,
+    ) -> impl Iterator<Item = Value> {
+        Self::available(app)
             .filter(move |tool| {
                 (!gemini || *tool != Self::Ask) && (writable || !tool.requires_write())
             })
@@ -438,6 +450,16 @@ impl Drop for PromptGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_offers_questions_but_cannot_open_a_feedback_draft() {
+        let app = AppHandle::new(std::env::temp_dir());
+        let mut tools = ClientTool::definitions(&app, false, true);
+        assert!(!tools.any(|tool| tool["name"] == "kivio_feedback"));
+        assert!(ClientTool::find(&app, "kivio_feedback").is_none());
+        assert!(ClientTool::find(&app, "kivio_ask_user").is_some());
+    }
+
     #[cfg(windows)]
     #[test]
     fn chat_credential_routes_question_answers_and_keeps_secret_out_of_the_tool_result() {

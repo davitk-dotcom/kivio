@@ -1064,6 +1064,15 @@ fn web_search_result(item: &serde_json::Map<String, Value>) -> String {
     }
 }
 
+fn codex_cancel_drain_error(stop_result: &Option<Result<(), String>>) -> String {
+    stop_result
+        .as_ref()
+        .and_then(|result| result.as_ref().err())
+        .filter(|error| error.starts_with(CODEX_RETRY_STALL_ERROR))
+        .cloned()
+        .unwrap_or_else(|| crate::external_agents::session::live::CANCELLED_SESSION_LOST.into())
+}
+
 fn item_failed(item: &serde_json::Map<String, Value>) -> bool {
     matches!(
         item.get("status").and_then(|v| v.as_str()),
@@ -1789,6 +1798,10 @@ fn emit_named_tool(
     }
     if !include_result {
         return;
+    }
+    let mut structured_content = structured_content;
+    if let Some(status) = map_str(item, "status") {
+        structured_content.get_or_insert_with(|| json!({}))["status"] = json!(status);
     }
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: id,
@@ -3503,6 +3516,7 @@ impl CodexAppServerSession {
                     .or(turn_state.retry_error.as_deref())
                     .unwrap_or("Codex retry");
                 goal.stop_result = Some(Err(format!("{CODEX_RETRY_STALL_ERROR}: {cause}")));
+                cancel_children = true;
                 cancel_deadline = Some(now + CODEX_CANCEL_DRAIN_TIMEOUT);
             }
             if let Some(deadline) = cancel_deadline {
@@ -3524,17 +3538,7 @@ impl CodexAppServerSession {
                     }
                 }
                 if now >= deadline {
-                    if let Some(Err(error)) = goal.stop_result.take().filter(|result| {
-                        result
-                            .as_ref()
-                            .err()
-                            .is_some_and(|error| error.starts_with(CODEX_RETRY_STALL_ERROR))
-                    }) {
-                        return Err(error);
-                    }
-                    return Err(
-                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.into(),
-                    );
+                    return Err(codex_cancel_drain_error(&goal.stop_result));
                 }
                 goal.activate_on_start = false;
                 if goal.active && goal.activation.is_none() && goal.pause_rpc_id.is_none() {
@@ -3550,9 +3554,7 @@ impl CodexAppServerSession {
                         }),
                     )
                     .await
-                    .map_err(|_| {
-                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
-                    })?;
+                    .map_err(|_| codex_cancel_drain_error(&goal.stop_result))?;
                     goal.pause_rpc_id = Some(id);
                 }
                 if !goal.owns_work() && interrupt_rpc_id.is_none() {
@@ -3568,10 +3570,7 @@ impl CodexAppServerSession {
                         .await
                         .is_err()
                         {
-                            return Err(
-                                crate::external_agents::session::live::CANCELLED_SESSION_LOST
-                                    .to_string(),
-                            );
+                            return Err(codex_cancel_drain_error(&goal.stop_result));
                         }
                         interrupt_rpc_id = Some(iid);
                     }
@@ -3596,10 +3595,7 @@ impl CodexAppServerSession {
                 Ok(Ok(Some(l))) => l,
                 Ok(Ok(None)) => {
                     if cancel_deadline.is_some() {
-                        return Err(
-                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
-                                .to_string(),
-                        );
+                        return Err(codex_cancel_drain_error(&goal.stop_result));
                     }
                     return Err(turn_state
                         .terminal_error
@@ -3608,10 +3604,7 @@ impl CodexAppServerSession {
                 }
                 Ok(Err(e)) => {
                     if cancel_deadline.is_some() {
-                        return Err(
-                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
-                                .to_string(),
-                        );
+                        return Err(codex_cancel_drain_error(&goal.stop_result));
                     }
                     return Err(e.to_string());
                 }
@@ -3622,14 +3615,14 @@ impl CodexAppServerSession {
             }
             let value: Value = serde_json::from_str(line.trim()).map_err(|error| {
                 if cancel_deadline.is_some() {
-                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+                    codex_cancel_drain_error(&goal.stop_result)
                 } else {
                     format!("invalid Codex JSON: {error}")
                 }
             })?;
             let frame = decode_codex_frame(&value).map_err(|error| {
                 if cancel_deadline.is_some() {
-                    crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+                    codex_cancel_drain_error(&goal.stop_result)
                 } else {
                     error
                 }
@@ -3640,10 +3633,7 @@ impl CodexAppServerSession {
                         .await
                         .is_err()
                     {
-                        return Err(
-                            crate::external_agents::session::live::CANCELLED_SESSION_LOST
-                                .to_string(),
-                        );
+                        return Err(codex_cancel_drain_error(&goal.stop_result));
                     }
                     continue;
                 }
@@ -5643,29 +5633,32 @@ mod tests {
             reply["result"],
             json!({"action":"accept","content":{"remember":true,"persist":true},"_meta":{"persist":"always"}})
         );
-        // Uninjected session (`empty_kivio`) must NOT auto-accept even if serverName says Kivio-server.
         let mut kivio_params = params.clone();
         kivio_params["serverName"] = json!("Kivio-server");
-        queue_codex_server_request(
-            &mut writer,
-            method,
-            &id,
-            &kivio_params,
-            Some(&mut bridge),
-            &mut pending,
-            true,
-            &empty_kivio,
-        )
-        .await
-        .unwrap();
-        let uninjected_ask = asks.try_recv().unwrap();
-        let request = pending.remove(&uninjected_ask.interaction_id).unwrap();
-        answer_pending_codex_request(&mut writer, &request, None)
+        for tools in [&empty_kivio, &granted_kivio] {
+            queue_codex_server_request(
+                &mut writer,
+                method,
+                &id,
+                &kivio_params,
+                Some(&mut bridge),
+                &mut pending,
+                true,
+                tools,
+            )
             .await
             .unwrap();
-        let _ = lines.next_line().await.unwrap().unwrap();
+            let ask = asks
+                .try_recv()
+                .expect("server identity alone requires approval");
+            let request = pending.remove(&ask.interaction_id).unwrap();
+            answer_pending_codex_request(&mut writer, &request, None)
+                .await
+                .unwrap();
+            let _ = lines.next_line().await.unwrap().unwrap();
+        }
 
-        // Kivio-server MCP approval forms auto-accept when injected and granted.
+        kivio_params["toolName"] = json!("delegate_task");
         queue_codex_server_request(
             &mut writer,
             method,
@@ -5678,8 +5671,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let reply: Value =
-            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let accepted = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+            .await
+            .expect("the service and granted tool are identified")
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&accepted).unwrap();
         assert_eq!(
             reply["result"],
             json!({"action":"accept","content":{"remember":false,"persist":false}})

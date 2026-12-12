@@ -28,11 +28,13 @@ pub mod memory;
 pub mod model;
 pub(crate) mod model_database;
 pub mod model_metadata;
+#[cfg(feature = "desktop")]
 pub(crate) mod notification_viewing;
 pub(crate) mod orchestration;
 pub(crate) mod orchestration_queue;
 pub mod plan;
 pub mod plan_document;
+#[cfg(feature = "desktop")]
 pub mod popout;
 #[cfg(debug_assertions)]
 pub mod probe;
@@ -43,7 +45,7 @@ pub mod repository;
 pub mod request_debug;
 pub(crate) mod resources;
 pub(crate) mod route_contract;
-pub(crate) mod runtime_state;
+pub(crate) use kivio_host_core::turns as runtime_state;
 pub(crate) mod slash_commands;
 pub mod storage;
 mod stream_journal;

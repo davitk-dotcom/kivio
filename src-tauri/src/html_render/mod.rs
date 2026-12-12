@@ -12,12 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::host::{AppHandle, Manager};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
 pub(crate) const HTML_RENDER_TOOL: &str = "html_render";
 pub(crate) const HTML_PREVIEW_TOOL: &str = "html_preview";
@@ -1185,6 +1185,9 @@ fn conversation_image_paths(
     conversation: &crate::chat::Conversation,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    if let Some(worktree) = &conversation.worktree {
+        paths.push(PathBuf::from(&worktree.path));
+    }
     if let Some(bot_id) = conversation.bot_id.as_deref() {
         if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
             if home.symlink_metadata().is_ok_and(|meta| meta.is_dir())
@@ -1199,14 +1202,24 @@ fn conversation_image_paths(
         .then(|| crate::external_agents::session::load_live_handle(app, &conversation.id))
         .flatten()
         .map(|handle| handle.cwd)
-        .filter(|cwd| !cwd.trim().is_empty());
+        .filter(|cwd| !cwd.trim().is_empty())
+        .or_else(|| {
+            conversation
+                .external_cwd
+                .clone()
+                .filter(|cwd| !cwd.trim().is_empty())
+        });
     match crate::chat::storage::resolve_conversation_project(app, conversation) {
-        Ok(Some(project)) => {
+        Ok(Some(project)) if conversation.worktree.is_none() => {
             if let Some(root) = project.root_path {
                 paths.push(PathBuf::from(root.trim()));
             }
         }
-        Ok(None) if cwd.is_none() => {
+        Ok(None)
+            if cwd.is_none()
+                && conversation.bot_id.is_none()
+                && conversation.worktree.is_none() =>
+        {
             let legacy = if external {
                 external_legacy_root(app, &conversation.id)
             } else {
@@ -1243,17 +1256,22 @@ fn conversation_image_paths(
     paths
 }
 
-fn resolve_source_html(source: HtmlSourceOwned, paths: &[PathBuf]) -> Result<String, String> {
-    match source {
+fn resolve_source_html(
+    source: HtmlSourceOwned,
+    paths: &[PathBuf],
+    redactions: &crate::bots::vault::VaultRedactions,
+) -> Result<String, String> {
+    let html = match source {
         HtmlSourceOwned::Inline(html) => {
             validate_html(&html)?;
-            Ok(html)
+            html
         }
         HtmlSourceOwned::Path(path) => {
             let roots = image_roots(paths.to_vec());
-            load_local_html(&path, &roots)
+            load_local_html(&path, &roots)?
         }
-    }
+    };
+    Ok(redactions.redact(&html))
 }
 
 enum HtmlSourceOwned {
@@ -1294,10 +1312,11 @@ async fn publish(
     };
     let owned = source.to_owned();
     let app_for_prepare = app.clone();
-    let html = tauri::async_runtime::spawn_blocking(move || {
+    let html = crate::host::async_runtime::spawn_blocking(move || {
         let paths = conversation_image_paths(&app_for_prepare, &conversation);
-        let input = resolve_source_html(owned, &paths)?;
-        prepare_render(input, paths)
+        let redactions = crate::bots::vault::all_redactions(Some(&app_for_prepare))?;
+        let input = resolve_source_html(owned, &paths, &redactions)?;
+        prepare_render(input, paths).map(|html| redactions.redact(&html))
     })
     .await
     .map_err(|error| format!("HTML render task failed: {error}"))??;
@@ -1320,7 +1339,7 @@ async fn publish(
         let title = title.trim().to_owned();
         let app = app.clone();
         let conversation_id = conversation_id.to_owned();
-        let page = tauri::async_runtime::spawn_blocking(move || {
+        let page = crate::host::async_runtime::spawn_blocking(move || {
             let bots = crate::bots::try_service(&app).ok_or("Bots service is unavailable")?;
             let page =
                 bots.store
@@ -1354,8 +1373,17 @@ fn default_preview_dark(app: &AppHandle) -> bool {
             }
         }
     }
-    app.get_webview_window("chat")
-        .or_else(|| app.get_webview_window("main"))
+    #[cfg(not(feature = "desktop"))]
+    return false;
+    #[cfg(feature = "desktop")]
+    app.desktop()
+        .ok()
+        .and_then(|desktop| {
+            use tauri::Manager as _;
+            desktop
+                .get_webview_window("chat")
+                .or_else(|| desktop.get_webview_window("main"))
+        })
         .and_then(|window| window.theme().ok())
         .is_some_and(|theme| theme == tauri::Theme::Dark)
 }
@@ -1423,13 +1451,14 @@ async fn prepare_preview_page(
         )
     };
     let app_for_prepare = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let paths = conversation
             .as_ref()
             .map(|conversation| conversation_image_paths(&app_for_prepare, conversation))
             .unwrap_or_default();
-        let input = resolve_source_html(owned, &paths)?;
-        prepare(input, paths)
+        let redactions = crate::bots::vault::all_redactions(Some(&app_for_prepare))?;
+        let input = resolve_source_html(owned, &paths, &redactions)?;
+        prepare(input, paths).map(|(html, missing)| (redactions.redact(&html), missing))
     })
     .await
     .map_err(|error| format!("HTML preview task failed: {error}"))?
@@ -1544,9 +1573,9 @@ pub(crate) async fn call_render_in_directory(
     let owned = source.to_owned();
     let title = title.trim().to_owned();
     let directory = directory.to_path_buf();
-    let reference = tauri::async_runtime::spawn_blocking(move || {
+    let reference = crate::host::async_runtime::spawn_blocking(move || {
         let paths = vec![directory.clone()];
-        let input = resolve_source_html(owned, &paths)?;
+        let input = resolve_source_html(owned, &paths, &Default::default())?;
         let html = prepare_render(input, paths)?;
         let attachment_id = format!("htmlrender-{}", uuid::Uuid::new_v4());
         crate::chat::storage::atomic_write(
@@ -1757,7 +1786,7 @@ fn record_preview_streak(conversation_id: &str, is_clean: bool, now: Instant) ->
     (entry.total, entry.clean)
 }
 
-fn clear_preview_streak(conversation_id: &str) {
+pub(crate) fn clear_preview_streak(conversation_id: &str) {
     preview_streaks().lock().remove(conversation_id);
 }
 
@@ -1850,7 +1879,7 @@ mod tests {
         use crate::external_agents::run::regression_tests::{
             conversation, isolated_peer_test, mcp_initialize, mcp_rpc, run_peer, with_acp_peer,
         };
-        use tauri::Manager;
+        use crate::host::Manager;
 
         if isolated_peer_test() {
             return;
@@ -1945,7 +1974,7 @@ mod tests {
                 assert_eq!(preview.revision, 2);
                 assert_eq!(preview.title, "Second");
                 let request = || {
-                    tauri::http::Request::get(&preview.url)
+                    axum::http::Request::get(&preview.url)
                         .body(Vec::new())
                         .unwrap()
                 };

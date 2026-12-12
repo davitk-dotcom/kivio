@@ -1,6 +1,6 @@
 //! Explicit Bot-to-Bot mail. The chat queue runs each recipient independently.
+use crate::host::{AppHandle, Emitter, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 
 use crate::chat::{
     orchestration::{enqueue_peer_bot_message, BOT_EVENT_OWNER},

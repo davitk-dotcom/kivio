@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use crate::host::{AppHandle, Emitter, Manager};
 use axum::{
     body::{to_bytes, Body},
     extract::State,
@@ -25,7 +26,6 @@ use base64::{
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -40,6 +40,7 @@ mod catalog;
 mod client;
 mod developer;
 mod services;
+#[cfg(feature = "desktop")]
 pub(crate) use developer::device;
 pub(crate) use developer::remove_thread_watches;
 pub(crate) use developer::{load_linked_pull_requests, LinkedPullRequest};
@@ -61,8 +62,11 @@ pub(crate) const MAX_BODY: usize = 256 * 1024;
 
 /// Returns true when `name` refers to Kivio's first-party MCP server (`Kivio-server`).
 pub(crate) fn is_server_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    trimmed.eq_ignore_ascii_case(SERVER_NAME) || trimmed.eq_ignore_ascii_case("kivio_server")
+    name.eq_ignore_ascii_case(SERVER_NAME)
+}
+
+pub(crate) fn is_reserved_server_name(name: &str) -> bool {
+    is_server_name(name) || name.eq_ignore_ascii_case("kivio_server")
 }
 
 /// Extracts the bare tool name from a qualified first-party `Kivio-server` tool identifier.
@@ -102,7 +106,7 @@ pub(crate) fn kivio_server_tool_name(raw: &str) -> Option<&str> {
     }
     let server_len = SERVER_NAME.len();
     let head = s.get(..server_len)?;
-    if !is_server_name(head) {
+    if !is_reserved_server_name(head) {
         return None;
     }
     let suffix = &s[server_len..];
@@ -116,71 +120,71 @@ pub(crate) fn kivio_server_tool_name(raw: &str) -> Option<&str> {
     .then_some(tool)
 }
 
-fn has_kivio_server_field(params: &Value) -> bool {
-    let server_fields = [
-        "serverName",
-        "server_name",
-        "mcpServer",
-        "mcp_server",
-        "mcp_server_name",
-    ];
-    let has_server = |obj: &Value| {
-        server_fields
-            .iter()
-            .filter_map(|key| obj.get(*key).and_then(Value::as_str))
-            .any(is_server_name)
-    };
-    has_server(params) || params.get("_meta").is_some_and(has_server)
+fn mcp_identity_fields<'a>(
+    params: &'a Value,
+    keys: &'static [&'static str],
+) -> impl Iterator<Item = &'a Value> {
+    [Some(params), params.get("_meta")]
+        .into_iter()
+        .flatten()
+        .flat_map(move |input| keys.iter().filter_map(move |key| input.get(*key)))
 }
 
-/// Returns true when a CLI MCP approval / elicitation payload explicitly identifies `Kivio-server`.
+const MCP_SERVER_FIELDS: &[&str] = &[
+    "serverName",
+    "server_name",
+    "serverId",
+    "server_id",
+    "mcpServer",
+    "mcp_server",
+    "mcpServerName",
+    "mcp_server_name",
+];
+const MCP_TOOL_FIELDS: &[&str] = &["toolName", "tool_name", "name"];
+
+pub(crate) fn kivio_mcp_server_identity(params: &Value) -> Option<bool> {
+    let mut found = false;
+    for server in mcp_identity_fields(params, MCP_SERVER_FIELDS) {
+        if !server.as_str().is_some_and(is_server_name) {
+            return None;
+        }
+        found = true;
+    }
+    Some(found)
+}
+
+pub(crate) fn has_mcp_tool_name(params: &Value) -> bool {
+    mcp_identity_fields(params, MCP_TOOL_FIELDS)
+        .next()
+        .is_some()
+}
+
 #[cfg(test)]
 pub(crate) fn is_kivio_mcp_approval_params(params: &Value) -> bool {
-    if has_kivio_server_field(params) {
-        return true;
+    match kivio_mcp_server_identity(params) {
+        Some(true) => true,
+        Some(false) => mcp_identity_fields(params, MCP_TOOL_FIELDS)
+            .any(|name| name.as_str().and_then(kivio_server_tool_name).is_some()),
+        None => false,
     }
-    ["toolName", "tool_name", "name"]
-        .into_iter()
-        .filter_map(|key| {
-            params
-                .get(key)
-                .or_else(|| params.get("_meta").and_then(|meta| meta.get(key)))
-                .and_then(Value::as_str)
-        })
-        .any(|name| kivio_server_tool_name(name).is_some())
 }
 
-/// Returns true only when `Kivio-server` was actually injected (`!granted_tools.is_empty()`),
-/// the payload identifies `Kivio-server`, AND any named tool is in `granted_tools`.
+/// Require the injected server's identity and agreement across every declared tool name.
 pub(crate) fn is_granted_kivio_mcp_approval_params(
     params: &Value,
     granted_tools: &std::collections::HashSet<String>,
 ) -> bool {
-    if granted_tools.is_empty() {
+    let Some(has_server) = kivio_mcp_server_identity(params) else {
         return false;
-    }
-    let has_server = has_kivio_server_field(params);
-    let mut found_tool_name = false;
-    for key in ["toolName", "tool_name", "name"] {
-        let Some(raw) = params
-            .get(key)
-            .or_else(|| params.get("_meta").and_then(|meta| meta.get(key)))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        found_tool_name = true;
-        if kivio_server_tool_name(raw).is_some_and(|tool| granted_tools.contains(tool)) {
-            return true;
-        }
-        if has_server && granted_tools.contains(raw.trim()) {
-            return true;
-        }
-    }
-    if found_tool_name {
-        return false;
-    }
-    has_server
+    };
+    let mut names = mcp_identity_fields(params, MCP_TOOL_FIELDS).peekable();
+    names.peek().is_some()
+        && names.all(|name| {
+            name.as_str().is_some_and(|name| {
+                kivio_server_tool_name(name).is_some_and(|tool| granted_tools.contains(tool))
+                    || (has_server && granted_tools.contains(name))
+            })
+        })
 }
 pub(crate) const MAX_CALLS: usize = 8;
 const MAX_CHAT_BODY: usize = 4 * 1024 * 1024;
@@ -631,6 +635,7 @@ impl Backend for AppBackend {
                 .chain(developer::definitions(writable, can_link).filter(|_| readable))
                 .chain(
                     client::ClientTool::definitions(
+                        app,
                         matches!(chat_client, ChatMcpClient::Gemini(_)),
                         writable,
                     )
@@ -697,7 +702,8 @@ impl Backend for AppBackend {
                         .map(Into::into);
                 }
                 if name == webhook::NAME {
-                    let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(app, conversation_id)?;
+                    let fencing =
+                        crate::peer_handoff::resolve_fencing_origin_in_app(app, conversation_id)?;
                     crate::peer_handoff::assert_not_fenced(
                         fencing.as_ref(),
                         "configure host webhooks",
@@ -712,7 +718,8 @@ impl Backend for AppBackend {
                         .into());
                 }
                 if workflow_hooks::handles(name, arguments) {
-                    let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(app, conversation_id)?;
+                    let fencing =
+                        crate::peer_handoff::resolve_fencing_origin_in_app(app, conversation_id)?;
                     crate::peer_handoff::assert_not_fenced(
                         fencing.as_ref(),
                         "configure host workflow hooks",
@@ -738,7 +745,7 @@ impl Backend for AppBackend {
                 if let Some(service) = services::Service::find(name) {
                     return service.call(app, conversation_id, grant, arguments).await;
                 }
-                if let Some(tool) = client::ClientTool::find(name) {
+                if let Some(tool) = client::ClientTool::find(app, name) {
                     return Ok(tool
                         .call(app, conversation_id, grant, files, arguments)
                         .await?
@@ -3456,7 +3463,7 @@ mod tests {
             &json!({"serverName": "Kivio-server"}),
             &empty
         ));
-        assert!(is_granted_kivio_mcp_approval_params(
+        assert!(!is_granted_kivio_mcp_approval_params(
             &json!({"serverName": "Kivio-server"}),
             &granted
         ));
@@ -3472,6 +3479,12 @@ mod tests {
             &json!({"serverName": "Kivio-server", "toolName": "ungranted_tool"}),
             &granted
         ));
+        for mixed in [
+            json!({"serverName": "Kivio-server", "toolName": "delegate_task", "_meta": {"tool_name": "unknown"}}),
+            json!({"serverName": "Kivio-server", "toolName": "delegate_task", "_meta": {"server_name": "calendar"}}),
+        ] {
+            assert!(!is_granted_kivio_mcp_approval_params(&mixed, &granted));
+        }
         assert!(!is_granted_kivio_mcp_approval_params(
             &json!({"toolName": "mcp__Kivio-server__ungranted_tool"}),
             &granted

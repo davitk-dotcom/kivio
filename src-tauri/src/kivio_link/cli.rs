@@ -16,10 +16,10 @@ use crate::remote_web::types::{RemoteWebBindMode, RemoteWebConfig};
 use super::auth::EnvironmentAuthStore;
 use super::environment::EnvironmentDescriptorService;
 use super::ownership::{
-    is_server_ownership_held, load_or_init_local_admin_token, read_local_admin_token,
-    read_persisted_server_runtime, OwnershipError, ServerOwnershipGuard,
+    is_server_ownership_held, load_or_init_local_admin_token, probe_descriptor,
+    read_local_admin_token, read_persisted_server_runtime, OwnershipError, ServerOwnershipGuard,
 };
-use super::storage::load_or_init_environment_id;
+use super::storage::{load_or_init_environment_id, read_environment_id};
 use super::tunnel::{KivioLinkHostConnector, KivioLinkHostUpdateInput, DEFAULT_KIVIO_LINK_URL};
 
 #[derive(Clone, Debug)]
@@ -405,10 +405,18 @@ async fn call_running_local_rpc(
     cmd: &str,
     args: Value,
 ) -> Result<Option<Value>, String> {
+    // SIGKILL can leave discovery metadata behind. A stale port alone is
+    // never sufficient authority to dispatch a command.
+    if !is_server_ownership_held(data_dir) {
+        return Ok(None);
+    }
     let Some(runtime) = read_persisted_server_runtime(data_dir)? else {
         return Ok(None);
     };
-    if runtime.port == 0 {
+    if runtime.port == 0
+        || runtime.owner_id.is_empty()
+        || read_environment_id(data_dir)?.as_ref() != Some(&runtime.environment_id)
+    {
         return Ok(None);
     }
     let Some(admin_token) = read_local_admin_token(data_dir) else {
@@ -416,23 +424,27 @@ async fn call_running_local_rpc(
     };
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = match client
-        .post(format!("http://127.0.0.1:{}/api/v1/rpc", runtime.port))
-        .bearer_auth(admin_token)
+    let url = format!("http://127.0.0.1:{}/api/v1/rpc", runtime.port);
+    let proof = super::auth::sign_local_request(
+        &admin_token,
+        &runtime.owner_id,
+        "POST",
+        &url,
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let resp = client
+        .post(url)
+        .header(reqwest::header::AUTHORIZATION, proof)
         .json(&json!({ "cmd": cmd, "args": args }))
         .send()
         .await
-    {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
+        .map_err(|err| format!("Local Kivio server did not confirm the request: {err}"))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Local Kivio server returned {status}: {body}"));
+        return Err(format!("Local Kivio server returned {}", resp.status()));
     }
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
     Ok(Some(val))
@@ -474,32 +486,23 @@ async fn exec_status(opts: StatusOptions) -> Result<(), String> {
     let env_id = load_or_init_environment_id(&data_dir)?;
     let locked = is_server_ownership_held(&data_dir);
     let runtime = read_persisted_server_runtime(&data_dir)?;
-    let mut live_descriptor = None;
-
-    if let Some(rt) = &runtime {
-        if rt.port > 0 {
-            if let Ok(client) = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_millis(1500))
-                .build()
-            {
-                if let Ok(resp) = client
-                    .get(format!("http://127.0.0.1:{}/api/v1/descriptor", rt.port))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        live_descriptor = resp.json::<Value>().await.ok();
-                    }
-                }
-            }
+    let live_descriptor = match &runtime {
+        Some(rt) if locked && rt.port > 0 && rt.environment_id == env_id => {
+            probe_descriptor(rt.port, &env_id).await
         }
-    }
+        _ => None,
+    };
+    let running = live_descriptor.is_some();
 
-    let link_snapshot = if let Ok(Some(snap)) =
-        call_running_local_rpc(&data_dir, "kivio_link_host_snapshot", json!({})).await
-    {
-        Some(snap)
+    let link_snapshot = if running {
+        call_running_local_rpc(&data_dir, "kivio_link_host_snapshot", json!({}))
+            .await
+            .ok()
+            .flatten()
+    } else if locked {
+        // An owner is still starting or has disabled its listener. Don't
+        // initialize a competing copy of its mutable services.
+        None
     } else {
         let auth = Arc::new(EnvironmentAuthStore::load_or_init(&data_dir)?);
         let desc = Arc::new(EnvironmentDescriptorService::new(
@@ -513,7 +516,7 @@ async fn exec_status(opts: StatusOptions) -> Result<(), String> {
     let report = json!({
         "environmentId": env_id,
         "dataDir": data_dir,
-        "running": locked && live_descriptor.is_some(),
+        "running": running,
         "ownershipLockHeld": locked,
         "runtime": runtime,
         "descriptor": live_descriptor,
@@ -530,9 +533,10 @@ async fn exec_status(opts: StatusOptions) -> Result<(), String> {
             "Environment ID: {}\nData Dir:       {}\nServer Running: {}\nHTTP Endpoint:  {}\nKivio Link:     {}",
             env_id,
             data_dir.display(),
-            report["running"].as_bool().unwrap_or(false),
+            running,
             runtime
                 .as_ref()
+                .filter(|_| running)
                 .map(|r| r.http_base_url.as_str())
                 .unwrap_or("stopped"),
             if report["kivioLink"]["linked"].as_bool().unwrap_or(false) {
@@ -728,9 +732,7 @@ async fn perform_cli_device_login(
             continue;
         }
         if status.as_u16() == 400 && oauth_err == "expired_token" {
-            return Err(
-                "Device verification code expired. Run `kivio link login` again.".into(),
-            );
+            return Err("Device verification code expired. Run `kivio link login` again.".into());
         }
         let detail = err_json
             .get("message")
@@ -810,6 +812,7 @@ async fn exec_link(mut opts: LinkOptions) -> Result<(), String> {
         {
             val
         } else {
+            let _owner = ServerOwnershipGuard::acquire(&data_dir).map_err(|e| e.to_string())?;
             let auth = EnvironmentAuthStore::load_or_init(&data_dir)?;
             serde_json::to_value(auth.approve_connect_device(code_or_jkt)?)
                 .map_err(|e| e.to_string())?
@@ -836,6 +839,7 @@ async fn exec_link(mut opts: LinkOptions) -> Result<(), String> {
         {
             val
         } else {
+            let _owner = ServerOwnershipGuard::acquire(&data_dir).map_err(|e| e.to_string())?;
             let auth = EnvironmentAuthStore::load_or_init(&data_dir)?;
             let _ = auth.revoke_connect_device(jkt)?;
             json!({ "ok": true, "revokedThumbprint": jkt })
@@ -880,6 +884,7 @@ async fn exec_link(mut opts: LinkOptions) -> Result<(), String> {
         {
             val
         } else {
+            let _owner = ServerOwnershipGuard::acquire(&data_dir).map_err(|e| e.to_string())?;
             let auth = Arc::new(EnvironmentAuthStore::load_or_init(&data_dir)?);
             let desc = Arc::new(EnvironmentDescriptorService::new(
                 data_dir.clone(),
@@ -906,7 +911,10 @@ async fn exec_link(mut opts: LinkOptions) -> Result<(), String> {
     if let Some(ref outcome) = login_outcome {
         if let Some(obj) = snap_val.as_object_mut() {
             obj.insert("signedInUser".into(), outcome.user.clone());
-            obj.insert("verificationUrl".into(), Value::String(outcome.launch_url.clone()));
+            obj.insert(
+                "verificationUrl".into(),
+                Value::String(outcome.launch_url.clone()),
+            );
             obj.insert("userCode".into(), Value::String(outcome.user_code.clone()));
         }
     }
@@ -946,17 +954,17 @@ async fn exec_link(mut opts: LinkOptions) -> Result<(), String> {
 }
 
 /// Pre-flight helper for `kivio up`: acquires `server-owner.sqlite` and prepares
-/// `RemoteWebConfig` before initializing headless Tauri services.
+/// `RemoteWebConfig` before initializing the standalone host.
 pub fn prepare_headless_up(
     opts: &UpOptions,
 ) -> Result<(PathBuf, ServerOwnershipGuard, RemoteWebConfig), (ExitCode, String)> {
     let data_dir =
         resolve_cli_data_dir(opts.data_dir.as_deref()).map_err(|e| (ExitCode::FAILURE, e))?;
-    let _ = load_or_init_local_admin_token(&data_dir).map_err(|e| (ExitCode::FAILURE, e))?;
     let guard = ServerOwnershipGuard::acquire(&data_dir).map_err(|err| match err {
         OwnershipError::AlreadyOwned { .. } => (ExitCode::from(75), err.to_string()),
         OwnershipError::Io(msg) => (ExitCode::FAILURE, msg),
     })?;
+    let _ = load_or_init_local_admin_token(&data_dir).map_err(|e| (ExitCode::FAILURE, e))?;
     let config = RemoteWebConfig {
         enabled: true,
         auto_start: true,
@@ -974,12 +982,39 @@ pub fn prepare_headless_up(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use axum::{
         http::StatusCode,
         routing::{get, post},
         Json, Router,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn stale_runtime_cannot_receive_cli_requests_after_owner_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let env = load_or_init_environment_id(dir.path()).unwrap();
+        load_or_init_local_admin_token(dir.path()).unwrap();
+        let guard = ServerOwnershipGuard::acquire(dir.path()).unwrap();
+        let runtime = guard
+            .publish_runtime(
+                "127.0.0.1",
+                listener.local_addr().unwrap().port(),
+                &env,
+                "headless",
+                env!("CARGO_PKG_VERSION"),
+            )
+            .unwrap();
+        drop(guard);
+        // Reproduce the descriptor left on disk by an unclean shutdown.
+        super::super::ownership::persist_server_runtime(dir.path(), &runtime).unwrap();
+        tokio::select! {
+            _ = listener.accept() => panic!("unowned port received a CLI request"),
+            result = call_running_local_rpc(dir.path(), "kivio_link_host_snapshot", json!({})) => {
+                assert!(result.unwrap().is_none());
+            }
+        }
+    }
 
     #[test]
     fn parses_kivio_link_login_with_and_without_provider() {
@@ -1000,19 +1035,15 @@ mod tests {
                 "--no-open".into(),
             ],
         )
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected Link command");
         };
         assert!(google_login.login);
         assert_eq!(google_login.provider, Some(OAuthLoginProvider::Google));
         assert!(google_login.no_open);
 
-        let Some(HeadlessCliCommand::Link(github_login)) = parse_headless_cli(
-            "link",
-            vec!["login".into(), "--provider=GitHub".into()],
-        )
-        .unwrap()
+        let Some(HeadlessCliCommand::Link(github_login)) =
+            parse_headless_cli("link", vec!["login".into(), "--provider=GitHub".into()]).unwrap()
         else {
             panic!("expected Link command");
         };
@@ -1149,14 +1180,10 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let relay_url = format!("http://{addr}/kivio-link");
-        let outcome = perform_cli_device_login(
-            &relay_url,
-            Some(OAuthLoginProvider::Google),
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            perform_cli_device_login(&relay_url, Some(OAuthLoginProvider::Google), false, true)
+                .await
+                .unwrap();
 
         assert_eq!(polls.load(Ordering::SeqCst), 2);
         assert_eq!(

@@ -1,8 +1,8 @@
 use super::*;
 use crate::chat::repository::repository;
+use crate::host::Manager;
 use serde_json::{json, Value};
 use std::path::Path;
-use tauri::Manager;
 
 #[path = "live_orchestration_test.rs"]
 pub(crate) mod live_orchestration_test;
@@ -157,7 +157,7 @@ pub(crate) fn isolated_peer_test() -> bool {
 }
 
 pub(crate) fn run_peer<F: std::future::Future>(run: F) -> F::Output {
-    tauri::async_runtime::block_on(async {
+    crate::host::async_runtime::block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(30), run)
             .await
             .expect("controlled ACP caller did not settle within 30 seconds")
@@ -265,17 +265,11 @@ fn with_acp_peer_at(mode: &str, directory: &Path, test: impl FnOnce(&AppHandle, 
         .unwrap(),
     )
     .unwrap();
-    let mut context = tauri::generate_context!();
-    context.config_mut().identifier = data.to_string_lossy().into_owned();
-    context.config_mut().app.windows.clear();
-    let application = tauri::Builder::default()
-        .any_thread()
-        .manage(state)
-        .manage(crate::chat::repository::ConversationRepository::default())
-        .manage(crate::app_mcp::KivioServer::default())
-        .build(context)
-        .unwrap();
-    test(application.handle(), directory);
+    let app = &crate::host::AppHandle::new(data);
+    app.manage(state);
+    app.manage(crate::chat::repository::ConversationRepository::default());
+    app.manage(crate::app_mcp::KivioServer::default());
+    test(app, directory);
 }
 
 pub(crate) fn conversation(id: &str) -> Conversation {
@@ -2443,7 +2437,9 @@ fn subagent_completion_waits_for_the_parent_message_to_be_saved() {
             .is_err());
 
             let runtime = state.chat_runtime();
-            let generation = runtime.begin_reply_generation(id).unwrap();
+            let reply =
+                crate::chat::commands::ChatReplyGuard::admit(&state, id, |_| "parent".into())
+                    .unwrap();
             let saving = persist_subagent_card(app, id, &identity, &key, &update);
             let (_, next) = tokio::join!(biased; saving, async {
                 repo.mutate(app, id, |conversation| {
@@ -2455,8 +2451,8 @@ fn subagent_completion_waits_for_the_parent_message_to_be_saved() {
                 conversation.messages.push(parent);
                 Ok(())
                 }).await.unwrap();
-                runtime.end_generation(id, generation);
-                runtime.begin_reply_generation(id).unwrap()
+                drop(reply);
+                crate::chat::commands::ChatReplyGuard::admit(&state, id, |_| "next".into()).unwrap()
             });
             let stored = repo.get(app, id).await.unwrap();
             let record = &stored.messages[0].tool_calls[0];
@@ -2467,8 +2463,8 @@ fn subagent_completion_waits_for_the_parent_message_to_be_saved() {
                 record.structured_content.as_ref().unwrap()["resumedSubagent"]["taskId"],
                 "child"
             );
-            assert!(runtime.is_generation_active(id, next));
-            runtime.end_generation(id, next);
+            assert!(runtime.is_generation_active(id, next.generation()));
+            drop(next);
 
             let stale = SubagentCardUpdate {
                 status: "running".into(),
@@ -2709,6 +2705,9 @@ fn failed_or_cancelled_external_turn_preserves_partial_answer() {
                     AgentRunEntry::Send,
                 )
                 .await;
+                let state = app.state::<AppState>();
+                assert!(!state.chat_runtime().has_active_reply(&conversation.id));
+                assert!(!state.chat_runtime().has_active_generation(&conversation.id));
                 app.state::<AppState>()
                     .external_live_sessions()
                     .close_all()

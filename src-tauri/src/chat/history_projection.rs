@@ -8,10 +8,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::host::AppHandle;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
-use tauri::AppHandle;
 
 use super::commands::{
     catalog,

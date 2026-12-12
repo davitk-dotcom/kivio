@@ -1470,17 +1470,17 @@ fn take_user_question_call(
     questions: &Value,
     request_id: &str,
 ) -> (String, String) {
+    let expected = expected_ask_tool_name(questions);
     let ask_ids = question_ids(Some(questions));
     if !ask_ids.is_empty() {
-        if let Some(index) = pending
-            .iter()
-            .position(|call| !call.question_ids.is_empty() && call.question_ids == ask_ids)
-        {
+        if let Some(index) = pending.iter().position(|call| {
+            call.question_ids == ask_ids
+                && (expected != EXIT_PLAN_MODE_TOOL || names_match(&call.name, expected))
+        }) {
             let call = pending.remove(index).expect("index from position");
             return (call.id, call.name);
         }
     }
-    let expected = expected_ask_tool_name(questions);
     if let Some(index) = pending
         .iter()
         .position(|call| names_match(&call.name, expected))
@@ -1488,8 +1488,10 @@ fn take_user_question_call(
         let call = pending.remove(index).expect("index from position");
         return (call.id, call.name);
     }
-    if let Some(call) = pending.pop_front() {
-        return (call.id, call.name);
+    if expected != EXIT_PLAN_MODE_TOOL {
+        if let Some(call) = pending.pop_front() {
+            return (call.id, call.name);
+        }
     }
     (request_id.to_string(), expected.to_string())
 }
@@ -1616,9 +1618,7 @@ async fn handle_incoming_request(
             .await;
         }
         let tool_name = tool_name.expect("validated tool name");
-        if crate::app_mcp::kivio_server_tool_name(tool_name)
-            .is_some_and(|tool| kivio_tools.contains(tool))
-        {
+        if crate::app_mcp::is_granted_kivio_mcp_approval_params(params, kivio_tools) {
             return write_rpc_result(stdin, &id, json!({ "outcome": "allowed-once" })).await;
         }
         let Some(bridge) = approvals else {

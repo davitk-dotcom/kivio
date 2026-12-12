@@ -1,9 +1,9 @@
 use std::{path::Path, time::Duration};
 
+use crate::host::{AppHandle, Manager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
 
 use super::{executable, links, load_json, save_json, Context, DeveloperTool, Repository, PULLS};
 use crate::{
@@ -285,7 +285,7 @@ fn remove_watches_at(path: &Path, thread_ids: &[String]) -> Result<usize, String
     Ok(before - watches.len())
 }
 
-pub(in crate::app_mcp) struct WatchWorker(tauri::async_runtime::JoinHandle<()>);
+pub(in crate::app_mcp) struct WatchWorker(crate::host::async_runtime::JoinHandle<()>);
 
 impl Drop for WatchWorker {
     fn drop(&mut self) {
@@ -300,7 +300,7 @@ pub(in crate::app_mcp) fn resume(app: &AppHandle) -> Result<Option<WatchWorker>,
         return Ok(None);
     }
     let app = app.clone();
-    let job = tauri::async_runtime::spawn(async move {
+    let job = crate::host::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(WATCH_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

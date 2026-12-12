@@ -19,8 +19,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
+use crate::host::{AppHandle, Manager};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
 
 use crate::chat::tools::{call_typed, ArgumentPolicy, ToolTimeout};
 use crate::native_tools::{
@@ -2006,16 +2006,9 @@ mod tests {
         use serde_json::json;
 
         let directory = tempfile::tempdir().unwrap();
-        let mut context = tauri::generate_context!();
-        context.config_mut().identifier = directory.path().to_string_lossy().into_owned();
-        context.config_mut().app.windows.clear();
-        let application = tauri::Builder::default()
-            .any_thread()
-            .manage(crate::state::test_app_state())
-            .build(context)
-            .unwrap();
-        let app = application.handle();
-        tauri::async_runtime::block_on(async {
+        let app = &crate::host::AppHandle::new(directory.path().to_path_buf());
+        app.manage(crate::state::test_app_state());
+        crate::host::async_runtime::block_on(async {
             let state = app.state::<AppState>();
             let bash = native_run_command_tool();
             let output = native_bash_output_tool();

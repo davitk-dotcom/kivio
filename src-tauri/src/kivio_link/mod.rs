@@ -11,9 +11,8 @@ pub mod commands;
 pub mod crypto;
 pub mod environment;
 pub mod ownership;
-pub mod shell;
+pub use kivio_host_core::{shell, storage};
 pub mod ssh_and_preview;
-pub mod storage;
 pub mod tunnel;
 
 use std::path::{Path, PathBuf};
@@ -29,7 +28,22 @@ use self::shell::ShellStateStore;
 use self::ssh_and_preview::{PreviewTunnelManager, SshEnvironmentManager};
 use self::tunnel::KivioLinkHostConnector;
 
-/// Encapsulates all multi-device host & desktop remote runtime services behind narrow methods.
+/// Desktop client services can run without opening the daemon's credential stores,
+/// shell database, or relay process ledger.
+#[derive(Default)]
+pub struct ClientTunnels {
+    ssh: SshEnvironmentManager,
+    preview: PreviewTunnelManager,
+}
+
+impl ClientTunnels {
+    pub async fn shutdown(&self) {
+        self.preview.shutdown_all();
+        self.ssh.shutdown_all().await;
+    }
+}
+
+/// Host-only multi-device services.
 pub struct KivioLinkEngine {
     app_data_dir: PathBuf,
     descriptor: Arc<EnvironmentDescriptorService>,
@@ -37,19 +51,21 @@ pub struct KivioLinkEngine {
     asset_signer: AssetSigner,
     shell: Arc<ShellStateStore>,
     connector: Arc<KivioLinkHostConnector>,
-    ssh: SshEnvironmentManager,
-    preview: PreviewTunnelManager,
 }
 
 impl KivioLinkEngine {
-    pub fn load(app_data_dir: PathBuf, default_label: String) -> Result<Arc<Self>, String> {
+    pub(crate) fn load(
+        app_data_dir: PathBuf,
+        default_label: String,
+        shell: ShellStateStore,
+    ) -> Result<Arc<Self>, String> {
         let descriptor = Arc::new(EnvironmentDescriptorService::new(
             app_data_dir.clone(),
             default_label,
         )?);
         let auth = Arc::new(EnvironmentAuthStore::load_or_init(&app_data_dir)?);
         let asset_signer = AssetSigner::load_or_init(&app_data_dir)?;
-        let shell = Arc::new(ShellStateStore::open(&app_data_dir)?);
+        let shell = Arc::new(shell);
         let connector = KivioLinkHostConnector::load(
             app_data_dir.clone(),
             Arc::clone(&descriptor),
@@ -63,8 +79,6 @@ impl KivioLinkEngine {
             asset_signer,
             shell,
             connector,
-            ssh: SshEnvironmentManager::default(),
-            preview: PreviewTunnelManager::default(),
         }))
     }
 
@@ -86,14 +100,6 @@ impl KivioLinkEngine {
 
     pub fn connector(&self) -> &Arc<KivioLinkHostConnector> {
         &self.connector
-    }
-
-    pub fn ssh(&self) -> &SshEnvironmentManager {
-        &self.ssh
-    }
-
-    pub fn preview(&self) -> &PreviewTunnelManager {
-        &self.preview
     }
 
     pub fn sign_asset_url(
@@ -136,7 +142,5 @@ impl KivioLinkEngine {
 
     pub async fn shutdown(&self) {
         self.connector.shutdown();
-        self.preview.shutdown_all();
-        self.ssh.shutdown_all().await;
     }
 }

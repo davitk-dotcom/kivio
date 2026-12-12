@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::host::{AppHandle, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
@@ -2840,7 +2840,7 @@ async fn prepare(
         let parent = current_cwd.clone();
         let artifacts = registry::artifacts_dir(app, &host.record.root)?;
         Some(Arc::new(Mutex::new(
-            host.until_inactive(tauri::async_runtime::spawn_blocking(move || {
+            host.until_inactive(crate::host::async_runtime::spawn_blocking(move || {
                 super::isolation::IsolationLease::prepare(&parent, &artifacts)
             }))
             .await?
@@ -2877,7 +2877,7 @@ async fn prepare(
         return Err("Saved subagent directory is no longer authorized by its owner".into());
     }
     let resources = host
-        .until_inactive(state.chat_runtime().resource_catalog(
+        .until_inactive(state.chat_resources().resource_catalog(
             app,
             &host.record.root,
             &settings.chat_tools.skill_scan_paths,
@@ -2901,7 +2901,7 @@ async fn prepare(
     let catalog = skills.clone();
     let selected = definition.skills.clone();
     let loaded = host
-        .until_inactive(tauri::async_runtime::spawn_blocking(move || {
+        .until_inactive(crate::host::async_runtime::spawn_blocking(move || {
             crate::skills::read_selected(&catalog, &selected)
         }))
         .await?
@@ -3083,7 +3083,7 @@ async fn prepare(
                 .ok_or("Historical consultation requires a source session")?;
             let destination = host.record.session_file.with_extension("evidence");
             let history = host
-                .until_inactive(tauri::async_runtime::spawn_blocking(move || {
+                .until_inactive(crate::host::async_runtime::spawn_blocking(move || {
                     let source = super::seance::read_source(std::path::Path::new(&source))?;
                     super::seance::fork_source(&source, &destination)?;
                     Ok::<_, String>(source.history)
@@ -3378,12 +3378,11 @@ async fn execute(
         effective_chat_tools: effective,
         bot_tools: crate::chat::storage::load_conversation(app, &host.record.root)
             .ok()
-            .and_then(|conversation| {
-                crate::chat::tool_runtime::BotToolScope::for_conversation(
-                    app,
-                    conversation.bot_id.as_deref(),
-                )
-            }),
+            .map(|conversation| {
+                crate::chat::tool_runtime::BotToolScope::for_conversation(app, &conversation)
+            })
+            .transpose()?
+            .flatten(),
         language,
         thinking_enabled,
         thinking_level,
@@ -3718,7 +3717,7 @@ pub(crate) async fn prepare_idle(
     let state = app.state::<AppState>();
     let settings = state.settings_read().clone();
     let catalog = state
-        .chat_runtime()
+        .chat_resources()
         .resource_catalog(
             app,
             &record.root,
@@ -3844,7 +3843,6 @@ impl Drop for WakeReservation {
 struct CancelInlineOnDrop {
     app: AppHandle,
     root: String,
-    owner: String,
     job: String,
 }
 
@@ -3854,17 +3852,18 @@ impl Drop for CancelInlineOnDrop {
             .state::<AppState>()
             .sub_agents
             .jobs
-            .cancel(&self.root, &self.job, &self.owner);
+            .discard_inline(&self.root, &self.job);
     }
 }
 
 pub(crate) async fn run_inline_followup(
-    app: &AppHandle,
+    context: &super::eval::Context,
     record: &registry::AgentRecord,
     task: String,
     completion: super::spawn::CompletionPolicy,
     items: Vec<String>,
 ) -> Result<super::jobs::JobSnapshot, String> {
+    let app = &context.app;
     let record =
         super::lifecycle::ensure_live(app, &record.root, &record.id, record.generation).await?;
     let state = app.state::<AppState>();
@@ -3903,23 +3902,23 @@ pub(crate) async fn run_inline_followup(
             .contract
             .clone()
             .ok_or("Worker contract is unavailable")?;
+        let (job, mut cancel) = state.sub_agents.register_turn_job(
+            state.chat_runtime(),
+            context.job_origin(),
+            &record.id,
+            &task,
+            true,
+        )?;
+        let _cancel = CancelInlineOnDrop {
+            app: app.clone(),
+            root: record.root.clone(),
+            job: job.clone(),
+        };
         worker.history.push(json!({"role":"user","content":task}));
         session::append_context(&record.session_file, &worker.history).await?;
         let mut options = saved.options;
         options.workpool_items = items;
         options.completion = completion;
-        let (job, mut cancel) = state.sub_agents.jobs.register_inline(
-            &record.root,
-            &record.parent_id,
-            &record.id,
-            &task,
-        );
-        let _cancel = CancelInlineOnDrop {
-            app: app.clone(),
-            root: record.root.clone(),
-            owner: record.parent_id.clone(),
-            job: job.clone(),
-        };
         drop(guard);
         let permit = state
             .sub_agents
@@ -3949,7 +3948,7 @@ pub(crate) async fn run_inline_followup(
             permit,
         };
         let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let _reservation = reservation;
             run_turn(handle, request, false).await;
         })
@@ -4167,7 +4166,10 @@ async fn run_turn(app: AppHandle, req: Request, accept_irc: bool) {
             });
             match host.append_journal(&[start]).await {
                 Ok(()) => {
-                    state.sub_agents.jobs.mark_execution_started(&host.job_id);
+                    state
+                        .sub_agents
+                        .jobs
+                        .mark_execution_started(&host.job_id, generation);
                     crate::chat::protocol::record_subagent_started(
                         &app,
                         &host.record,
@@ -4222,7 +4224,7 @@ async fn run_turn(app: AppHandle, req: Request, accept_irc: bool) {
     {
         if let super::spawn::WorkspacePolicy::Isolated { mode, apply } = host.options.workspace {
             let cancelled = outcome.is_err() || host.cancelled() || !host.owns_turn();
-            let finalized = tauri::async_runtime::spawn_blocking(move || {
+            let finalized = crate::host::async_runtime::spawn_blocking(move || {
                 isolation
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())

@@ -133,6 +133,7 @@ impl Pending {
                 active_skill_id: None,
                 run_entry: None,
                 stream_outcome: None,
+                external_possibly_sent: None,
                 degraded: None,
                 usage: None,
                 anchor_usage: None,
@@ -926,7 +927,7 @@ fn parse_acp_history(
             .unwrap_or("");
         if matches!(
             kind,
-            "user_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
+            "user_message_chunk" | "agent_thought_chunk" | "tool_call"
         ) {
             if let Some(filter) = &mut antigravity_text {
                 append_acp_text(&mut pending, filter.finish(), false);

@@ -142,7 +142,7 @@ pub fn spawn(
         identity: OnceCell::new(),
     });
     let inbound = Arc::clone(&client);
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         tokio::select! {
             _ = cancel.cancelled() => {}
             _ = events.closed() => {}

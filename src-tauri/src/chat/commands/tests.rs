@@ -972,12 +972,12 @@ fn format_tool_approval_summary_highlights_run_command() {
 async fn third_party_schedule_approval_accepts_late_decisions_and_withdraws_on_cancel() {
     use super::interaction::{chat_confirm_tool_call, request_tool_approval_outcome};
     use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+    use crate::host::Manager;
     use crate::state::{test_app_state, AppState};
-    use tauri::Manager;
 
-    let app = tauri::test::mock_app();
+    let temp = tempfile::tempdir().unwrap();
+    let app = &crate::host::AppHandle::new(temp.path().to_path_buf());
     app.manage(test_app_state());
-    let app = app.handle();
     let state = app.state::<AppState>();
     let generation = state.chat_runtime().begin_generation("conv");
     register_run(app, "conv", "run", "message", 0);
@@ -1863,6 +1863,7 @@ fn editing_assistant_reply_replaces_final_text_segments_only() {
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -1975,6 +1976,7 @@ fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -2021,6 +2023,7 @@ fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> Cha
         active_skill_id: None,
         run_entry: None,
         stream_outcome: None,
+        external_possibly_sent: None,
         usage: None,
         anchor_usage: None,
         cache_pair_input: None,
@@ -3405,6 +3408,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 active_skill_id: None,
                 run_entry: None,
                 stream_outcome: None,
+                external_possibly_sent: None,
                 usage: None,
                 anchor_usage: None,
                 cache_pair_input: None,
@@ -3461,6 +3465,7 @@ fn build_chat_api_messages_replays_hidden_tool_transcript() {
                 active_skill_id: Some("doc".to_string()),
                 run_entry: None,
                 stream_outcome: None,
+                external_possibly_sent: None,
                 usage: None,
                 anchor_usage: None,
                 cache_pair_input: None,
@@ -3608,6 +3613,7 @@ fn build_chat_api_messages_sanitizes_image_payloads_in_replayed_history() {
                     active_skill_id: None,
                     run_entry: None,
                     stream_outcome: None,
+                    external_possibly_sent: None,
                     usage: None,
                     anchor_usage: None,
                     cache_pair_input: None,
@@ -4372,26 +4378,17 @@ fn remove_assistant_answer_keeps_selection_when_another_sibling_is_deleted() {
 
 // ===== 对话分支（方案 B）=====
 
-// Wry supports creating the desktop app off the main thread on Windows.
-#[cfg(windows)]
 #[test]
 fn fork_saved_history_while_source_is_generating() {
     use crate::chat::repository::{repository, ConversationRepository};
+    use crate::host::Manager;
     use crate::state::{test_app_state, AppState};
-    use tauri::{utils::config::AppDirectoriesOverride, Manager};
 
     let directory = tempfile::tempdir().unwrap();
-    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.config_mut().app.app_directories_override =
-        Some(AppDirectoriesOverride::Root(directory.path().to_path_buf()));
-    let application = tauri::Builder::<tauri::Wry>::default()
-        .any_thread()
-        .manage(test_app_state())
-        .manage(ConversationRepository::default())
-        .build(context)
-        .unwrap();
-    let app = application.handle();
-    tauri::async_runtime::block_on(async {
+    let app = &crate::host::AppHandle::new(directory.path().to_path_buf());
+    app.manage(test_app_state());
+    app.manage(ConversationRepository::default());
+    crate::host::async_runtime::block_on(async {
         let mut source = test_conversation_with_messages(vec![
             test_chat_message("question", "user", "q1", 1),
             test_chat_message("anchor", "assistant", "a1", 2),
@@ -5658,14 +5655,13 @@ fn completed_answer_promotion_distinguishes_handoffs_from_settled_or_substantive
 async fn bot_irreversible_approval_is_once_even_with_a_prior_tool_grant() {
     use super::interaction::{chat_confirm_tool_call, request_bot_tool_approval};
     use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+    use crate::host::Manager;
     use crate::state::{test_app_state, AppState};
-    use tauri::Manager;
 
-    let app = tauri::test::mock_app();
     let temp = tempfile::tempdir().unwrap();
+    let app = &crate::host::AppHandle::new(temp.path().to_path_buf());
     app.manage(test_app_state());
     app.manage(crate::bots::Bots::load(temp.path().join("bots")).unwrap());
-    let app = app.handle();
     let state = app.state::<AppState>();
     let bots = crate::bots::service(app);
     let (bot, _) = bots

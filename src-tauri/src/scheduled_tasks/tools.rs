@@ -4,10 +4,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::host::{AppHandle, Manager, Runtime};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, Runtime};
 
 use crate::chat::commands::send::validate_automation_prompt;
 use crate::mcp::native_registry::NativeToolFuture;
@@ -262,12 +262,6 @@ impl ToolBoundary {
             .native_tools
             .working_directory
             .clone();
-        let approval_policy = app
-            .state::<AppState>()
-            .settings_read()
-            .chat_tools
-            .approval_policy
-            .clone();
         fn push_root(roots: &mut Vec<PathBuf>, path: PathBuf) {
             if !path.as_os_str().is_empty() && !roots.contains(&path) {
                 roots.push(path);
@@ -277,6 +271,14 @@ impl ToolBoundary {
         let mut allow_precheck = !enforce_unrestricted_precheck;
         if let Ok(conv) = crate::chat::storage::load_conversation(app, conversation_id) {
             if enforce_unrestricted_precheck {
+                let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
+                let builtin_unrestricted = crate::chat::orchestration::builtin_approval_policy_for(
+                    app,
+                    queue.as_deref(),
+                    &conv,
+                )
+                .is_ok_and(|policy| policy == "auto");
+                let bot = crate::chat::tool_runtime::BotToolScope::for_conversation(app, &conv);
                 allow_precheck = if conv.agent_runtime.is_external() {
                     conv.agent_runtime
                         .external_agent_id
@@ -287,9 +289,9 @@ impl ToolBoundary {
                                 .authority(conv.agent_runtime.external_sandbox.as_deref())
                                 == crate::external_agents::delegation::Authority::Unrestricted
                         })
+                        && bot.is_ok_and(|bot| bot.is_none() || builtin_unrestricted)
                 } else {
-                    crate::external_agents::delegation::Authority::builtin(&approval_policy)
-                        == crate::external_agents::delegation::Authority::Unrestricted
+                    builtin_unrestricted
                 };
             }
             if let Some(worktree) = conv.worktree.as_ref() {
@@ -793,8 +795,8 @@ mod tests {
     use crate::scheduled_tasks::ScheduledTasks;
     use crate::settings::Settings;
 
-    fn test_app(dir: &std::path::Path, enabled: bool) -> tauri::App<tauri::test::MockRuntime> {
-        let app = tauri::test::mock_app();
+    fn test_app(dir: &std::path::Path, enabled: bool) -> AppHandle {
+        let app = AppHandle::new(dir.to_owned());
         let mut settings = Settings::default();
         settings.chat_tools.native_tools.scheduled_tasks = enabled;
         app.manage(AppState::new_headless(settings, dir.join("usage")));
@@ -803,7 +805,7 @@ mod tests {
     }
 
     fn call_mcp(
-        app: &AppHandle<tauri::test::MockRuntime>,
+        app: &AppHandle,
         conversation_id: &str,
         read_only: bool,
         arguments: Value,
@@ -827,9 +829,9 @@ mod tests {
     fn mcp_schedules_respect_the_live_setting() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), false);
-        assert!(!mcp_enabled(app.handle()));
+        assert!(!mcp_enabled(&app));
         assert_eq!(
-            call_mcp(app.handle(), "conv", false, json!({ "action": "list" })).unwrap_err(),
+            call_mcp(&app, "conv", false, json!({ "action": "list" })).unwrap_err(),
             "定时任务工具已关闭"
         );
     }
@@ -838,7 +840,7 @@ mod tests {
     fn mcp_schedules_follow_the_caller_and_the_normal_due_path() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
         let call = |conversation, read_only, args| call_mcp(app, conversation, read_only, args);
         let svc = service(app);
         let create = json!({
@@ -908,7 +910,7 @@ mod tests {
             .unwrap();
         let other_task = call("caller", false, create.clone()).unwrap();
         let other_task_id = other_task["created"]["id"].as_str().unwrap();
-        assert!(svc.begin_send(&fire.task, &run.id, None));
+        assert!(svc.begin_send(&fire.task, &run.id, "test-reservation", || false));
         assert!(call("caller", false, create)
             .unwrap_err()
             .contains("定时任务触发"));
@@ -930,7 +932,7 @@ mod tests {
     fn daily_request_creates_a_local_schedule_without_starting_a_run() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
         let created = call_mcp(
             app,
             "caller",
@@ -975,7 +977,7 @@ mod tests {
     fn run_now_records_a_manual_run_without_advancing_the_schedule() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
         let created = call_mcp(
             app,
             "caller",
@@ -1035,7 +1037,7 @@ mod tests {
     fn native_write_validates_automation_prompt_on_create_and_update() {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
         let boundary = ToolBoundary::from_app_settings(app, true);
         let call_native = |arguments: Value| {
             dispatch(
@@ -1170,7 +1172,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
 
         let app = test_app(dir.path(), true);
-        let app = app.handle();
+        let app = &app;
         let boundary = ToolBoundary {
             base_cwd: workspace.clone(),
             allowed_watch_roots: vec![workspace.clone()],

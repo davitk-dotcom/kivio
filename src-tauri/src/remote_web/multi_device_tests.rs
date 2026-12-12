@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::host::AppHandle;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State as AxumState;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -15,7 +16,6 @@ use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use reqwest::Client;
 use serde_json::{json, Value};
-use tauri::{ipc::InvokeResponseBody, test::MockRuntime, AppHandle};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -33,17 +33,19 @@ use crate::kivio_link::auth::{
     TOKEN_TYPE_BOOTSTRAP,
 };
 use crate::kivio_link::crypto::{
-    compute_dpop_access_token_hash, env_issuer, DpopClientKeyPair, EnvironmentSigningKey,
-    MINT_REQUEST_TYP, MINT_RESPONSE_TYP, TUNNEL_AUTH_TYP, verify_relay_ed25519_jwt,
+    compute_dpop_access_token_hash, env_issuer, verify_relay_ed25519_jwt, DpopClientKeyPair,
+    EnvironmentSigningKey, MINT_REQUEST_TYP, MINT_RESPONSE_TYP, TUNNEL_AUTH_TYP,
 };
 use crate::kivio_link::shell::{
     build_trimmed_shell_snapshot, ShellAggregateChange, ShellAggregateKind, ShellConversationRow,
     ShellResolvedChangeRow, ShellSnapshot,
 };
 use crate::kivio_link::ssh_and_preview::{PreviewTunnelManager, RemotePreviewDialConfig};
-use crate::kivio_link::tunnel::{KivioLinkHostUpdateInput, TunnelFrame, INITIAL_TUNNEL_STREAM_WINDOW};
+use crate::kivio_link::tunnel::{
+    KivioLinkHostUpdateInput, TunnelFrame, INITIAL_TUNNEL_STREAM_WINDOW,
+};
 
-use super::backend::{listen_event, ApiResult, EventHandler, RemoteBackend, Unlisten};
+use super::backend::{listen_event, ApiResult, EventHandler, RemoteBackend, RpcBody, Unlisten};
 use super::server::serve;
 use super::RemoteWebGateway;
 
@@ -51,17 +53,19 @@ type ClientWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Clone)]
 struct StatefulTestBackend {
-    app: AppHandle<MockRuntime>,
+    app: AppHandle,
     rpc_count: Arc<AtomicUsize>,
+    hold_send: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     threads: Arc<Mutex<Vec<ShellConversationRow>>>,
     projects: Arc<Mutex<Vec<Value>>>,
 }
 
 impl StatefulTestBackend {
-    fn new(app: AppHandle<MockRuntime>) -> Self {
+    fn new(app: AppHandle) -> Self {
         Self {
             app,
             rpc_count: Arc::new(AtomicUsize::new(0)),
+            hold_send: Arc::default(),
             threads: Arc::new(Mutex::new(Vec::new())),
             projects: Arc::new(Mutex::new(vec![json!({
                 "id": "proj_1",
@@ -77,8 +81,23 @@ impl RemoteBackend for StatefulTestBackend {
         cmd: String,
         args: Value,
         is_local_admin: bool,
-    ) -> ApiResult<InvokeResponseBody> {
+        reserved_creation_id: Option<String>,
+    ) -> ApiResult<RpcBody> {
         let call_no = self.rpc_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if cmd == "chat_send_message" {
+            let release = self.hold_send.lock().take();
+            if let Some(release) = release {
+                assert!(args["userMessageId"].as_str().unwrap().starts_with("msg_"));
+                release.await.unwrap();
+                return Ok(RpcBody::Json(json!({"success": true}).to_string()));
+            }
+        }
+        if cmd == "chat_create_conversation" {
+            if let Some(id) = reserved_creation_id {
+                tokio::task::yield_now().await;
+                return Ok(RpcBody::Json(json!({"id": id}).to_string()));
+            }
+        }
         let out = json!({
             "cmd": cmd,
             "args": args,
@@ -86,7 +105,7 @@ impl RemoteBackend for StatefulTestBackend {
             "isLocalAdmin": is_local_admin,
             "id": format!("conv_{call_no}"),
         });
-        Ok(InvokeResponseBody::Json(out.to_string()))
+        Ok(RpcBody::Json(out.to_string()))
     }
 
     fn listen(&self, event: &str, handler: EventHandler) -> Unlisten {
@@ -112,35 +131,26 @@ impl RemoteBackend for StatefulTestBackend {
         ))
     }
 
-    async fn all_shell_conversation_rows(&self) -> Vec<ShellConversationRow> {
-        self.threads.lock().clone()
+    async fn shell_lineage_rows(&self, _id: &str) -> ApiResult<Vec<ShellConversationRow>> {
+        Ok(self.threads.lock().clone())
     }
 
     async fn resolve_shell_change_rows(
         &self,
-        changes: Vec<ShellAggregateChange>,
-    ) -> Vec<ShellResolvedChangeRow> {
-        let by_id: HashMap<String, Value> = self
+        changes: &[ShellAggregateChange],
+    ) -> ApiResult<Option<Vec<ShellResolvedChangeRow>>> {
+        let rows = self
             .threads
             .lock()
             .iter()
-            .map(|r| (r.id.clone(), serde_json::to_value(r).unwrap()))
-            .collect();
-        changes
-            .into_iter()
-            .map(|ch| {
-                let row = by_id.get(&ch.aggregate_id).cloned();
-                ShellResolvedChangeRow {
-                    aggregate_kind: ch.aggregate_kind,
-                    aggregate_id: ch.aggregate_id,
-                    sequence: ch.sequence,
-                    deleted: row.is_none(),
-                    row,
-                    acknowledges_command: ch.acknowledged_sequence == ch.sequence
-                        && ch.acknowledged_sequence > 0,
-                }
+            .map(|r| {
+                (
+                    (ShellAggregateKind::Conversation, r.id.clone()),
+                    serde_json::to_value(r).unwrap(),
+                )
             })
-            .collect()
+            .collect();
+        super::backend::resolve_changes(changes, rows)
     }
 }
 
@@ -152,15 +162,15 @@ struct MultiDeviceHarness {
     client: Client,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
-    _app: tauri::App<MockRuntime>,
+    _app: AppHandle,
 }
 
 impl MultiDeviceHarness {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let gateway = Arc::new(RemoteWebGateway::load(dir.path().join("remote_web")).unwrap());
-        let app = tauri::test::mock_app();
-        let backend = StatefulTestBackend::new(app.handle().clone());
+        let app = AppHandle::new(dir.path().to_owned());
+        let backend = StatefulTestBackend::new(app.clone());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
@@ -389,7 +399,8 @@ async fn dpop_exchange_clock_skew_in_place_renewal_live_ws_continuity_and_sessio
         .to_owned();
 
     // Upgrading without `?dpop=` proof fails closed and burns the single-use ticket
-    let missing_dpop_ws = connect_async(format!("{}/ws/v1?ticket={ticket_1}", h.ws_base_url())).await;
+    let missing_dpop_ws =
+        connect_async(format!("{}/ws/v1?ticket={ticket_1}", h.ws_base_url())).await;
     assert!(
         matches!(missing_dpop_ws, Err(WsError::Http(resp)) if resp.status() == StatusCode::UNAUTHORIZED)
     );
@@ -432,9 +443,11 @@ async fn dpop_exchange_clock_skew_in_place_renewal_live_ws_continuity_and_sessio
     assert_eq!(hello["ackWindow"], 16);
 
     // Verify `{ _tag: "Ping" }` -> `{ _tag: "Pong", serverTimeMs }` and `ServerProbe`
-    ws.send(WsMessage::Text(json!({ "_tag": "Ping" }).to_string().into()))
-        .await
-        .unwrap();
+    ws.send(WsMessage::Text(
+        json!({ "_tag": "Ping" }).to_string().into(),
+    ))
+    .await
+    .unwrap();
     let pong = recv_ws_json(&mut ws).await;
     assert_eq!(pong["_tag"], "Pong");
     assert!(pong["serverTimeMs"].as_i64().unwrap() > 0);
@@ -474,9 +487,11 @@ async fn dpop_exchange_clock_skew_in_place_renewal_live_ws_continuity_and_sessio
     assert_eq!(tok2["sessionId"], session_id_1);
 
     // Live WebSocket opened before renewal is STILL alive and answers Ping + RPC!
-    ws.send(WsMessage::Text(json!({ "_tag": "Ping" }).to_string().into()))
-        .await
-        .unwrap();
+    ws.send(WsMessage::Text(
+        json!({ "_tag": "Ping" }).to_string().into(),
+    ))
+    .await
+    .unwrap();
     assert_eq!(recv_ws_json(&mut ws).await["_tag"], "Pong");
 
     // 5. `bindToSessionKey` 1-click LAN route upgrade bound strictly to `dpop_key`!
@@ -590,7 +605,10 @@ async fn device_approval_short_code_and_cloud_connect_non_renewable_rule() {
     assert_eq!(pending_resp.status(), StatusCode::FORBIDDEN);
     let pending_json: Value = pending_resp.json().await.unwrap();
     assert_eq!(pending_json["error"], "approval_pending");
-    let short_code = pending_json["verificationCode"].as_str().unwrap().to_owned();
+    let short_code = pending_json["verificationCode"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(short_code.len(), 9);
 
     // 2. Host owner approves the device by its 8-char short code
@@ -686,7 +704,10 @@ async fn signed_assets_30m_bucketing_inode_swap_denylist_and_html_sandbox_over_h
         .await
         .unwrap();
     assert_eq!(img_resp.status(), StatusCode::OK);
-    assert_eq!(img_resp.headers()[header::CACHE_CONTROL], "private, max-age=1800");
+    assert_eq!(
+        img_resp.headers()[header::CACHE_CONTROL],
+        "private, max-age=1800"
+    );
     assert_eq!(
         img_resp.headers()["cross-origin-resource-policy"],
         "cross-origin"
@@ -748,6 +769,80 @@ async fn signed_assets_30m_bucketing_inode_swap_denylist_and_html_sandbox_over_h
         .unwrap();
     assert_eq!(sub_js.status(), StatusCode::OK);
     assert_eq!(sub_js.text().await.unwrap(), "console.log('sandboxed');");
+}
+
+#[tokio::test]
+async fn incremental_shell_requires_a_tombstone_before_reporting_deletion() {
+    let h = MultiDeviceHarness::start().await;
+    let link = h.gateway.kivio_link();
+    let shell = link.shell();
+    let start = shell.latest_sequence();
+    let fetch = || {
+        h.client
+            .get(format!("{}/api/v1/shell?resumeFrom={start}", h.base_url()))
+            .bearer_auth(link.auth().local_admin_token())
+            .send()
+    };
+    // Force changes mode for just one ID. The fixture has no matching row.
+    for _ in 0..=crate::kivio_link::shell::SHELL_RESUME_MAX_GAP {
+        shell
+            .record_event(
+                ShellAggregateKind::Conversation,
+                "unknown",
+                "conversation.updated",
+                json!({}),
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+    }
+    let unavailable = fetch().await.unwrap();
+    assert_eq!(unavailable.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!unavailable.text().await.unwrap().contains("deleted"));
+    shell
+        .record_event(
+            ShellAggregateKind::Conversation,
+            "unknown",
+            "conversation.deleted",
+            json!({"deleted":true}),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    let response = fetch()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(response["mode"], "changes");
+    assert_eq!(response["rows"][0]["deleted"], true);
+    assert_eq!(response["rows"][0]["aggregateId"], "unknown");
+    shell
+        .record_event(
+            ShellAggregateKind::Project,
+            "projects",
+            "chat_reorder_projects",
+            json!({}),
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    let refresh = fetch()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(refresh["mode"], "snapshot");
+    assert_eq!(refresh["snapshot"]["projects"][0]["id"], "proj_1");
 }
 
 #[tokio::test]
@@ -851,8 +946,11 @@ async fn three_tier_shell_stream_wakeup_ancestor_backfill_ack_window_and_command
         .to_str()
         .unwrap()
         .to_owned();
-    assert!(!first_rpc.headers().contains_key("x-kivio-command-deduplicated"));
+    assert!(!first_rpc
+        .headers()
+        .contains_key("x-kivio-command-deduplicated"));
     let first_body: Value = first_rpc.json().await.unwrap();
+    assert!(first_body["id"].as_str().unwrap().starts_with("conv_"));
     assert_eq!(h.backend.rpc_count.load(Ordering::SeqCst), 1);
 
     // Retry with the exact same `commandId` MUST NOT execute backend a second time!
@@ -911,7 +1009,9 @@ async fn three_tier_shell_stream_wakeup_ancestor_backfill_ack_window_and_command
     let threads = snap_frame["snapshot"]["threads"].as_array().unwrap();
     // 25 newest settled + 1 running `root_1` = 26 (idle `mid_sub` & `leaf_sub` omitted, 5 older settled folded!)
     assert_eq!(threads.len(), 26);
-    assert!(!threads.iter().any(|t| t["id"] == "mid_sub" || t["id"] == "leaf_sub"));
+    assert!(!threads
+        .iter()
+        .any(|t| t["id"] == "mid_sub" || t["id"] == "leaf_sub"));
     assert_eq!(
         snap_frame["snapshot"]["olderSettled"]["counts"][0]["count"],
         json!(5)
@@ -984,11 +1084,9 @@ async fn three_tier_shell_stream_wakeup_ancestor_backfill_ack_window_and_command
     let frame_ev2 = recv_ws_json(&mut ws).await;
     assert_eq!(frame_ev2["sequence"], ev2.sequence);
     // `ev3` is held back while unacked == 2
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), ws.next())
-            .await
-            .is_err()
-    );
+    assert!(tokio::time::timeout(Duration::from_millis(80), ws.next())
+        .await
+        .is_err());
 
     // Send `shell_ack` through `ev2.sequence` -> `ev3` flushes immediately!
     ws.send(WsMessage::Text(
@@ -1215,39 +1313,36 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
     let env_id = link_snap.environment_id.clone();
 
     // Helper to send a tunnelled HTTP request from the mock relay into the host!
-    let send_tunnel_http = |stream_id: u32,
-                            method: &str,
-                            path: &str,
-                            headers: Vec<[String; 2]>,
-                            body: Vec<u8>| {
-        let st = relay_state.clone();
-        let method = method.to_owned();
-        let path = path.to_owned();
-        async move {
-            let (resp_tx, resp_rx) = oneshot::channel();
-            st.responses.lock().insert(stream_id, resp_tx);
-            let tx = st.outbound_tx.lock().clone().expect("tunnel tx");
-            let has_body = !body.is_empty();
-            tx.send(TunnelFrame::HttpRequestStart {
-                stream_id,
-                method,
-                path_and_query: path,
-                headers,
-                end_stream: !has_body,
-            })
-            .await
-            .unwrap();
-            if has_body {
-                tx.send(TunnelFrame::http_request_body(stream_id, body, true))
-                    .await
-                    .unwrap();
-            }
-            tokio::time::timeout(Duration::from_secs(5), resp_rx)
+    let send_tunnel_http =
+        |stream_id: u32, method: &str, path: &str, headers: Vec<[String; 2]>, body: Vec<u8>| {
+            let st = relay_state.clone();
+            let method = method.to_owned();
+            let path = path.to_owned();
+            async move {
+                let (resp_tx, resp_rx) = oneshot::channel();
+                st.responses.lock().insert(stream_id, resp_tx);
+                let tx = st.outbound_tx.lock().clone().expect("tunnel tx");
+                let has_body = !body.is_empty();
+                tx.send(TunnelFrame::HttpRequestStart {
+                    stream_id,
+                    method,
+                    path_and_query: path,
+                    headers,
+                    end_stream: !has_body,
+                })
                 .await
-                .unwrap()
-                .unwrap()
-        }
-    };
+                .unwrap();
+                if has_body {
+                    tx.send(TunnelFrame::http_request_body(stream_id, body, true))
+                        .await
+                        .unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(5), resp_rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
 
     // 1. Relay sends Ed25519-signed `/api/v1/cloud/mint` over the reverse tunnel!
     let client_dpop = DpopClientKeyPair::generate().unwrap();
@@ -1284,7 +1379,11 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
     // Verify host signed the mint response with its Ed25519 host key!
     let (_verified_mint_claims, _): (Value, String) = verify_relay_ed25519_jwt(
         mint_json["proof"].as_str().unwrap(),
-        &h.gateway.kivio_link().connector().signing_key().public_key_pem(),
+        &h.gateway
+            .kivio_link()
+            .connector()
+            .signing_key()
+            .public_key_pem(),
         MINT_RESPONSE_TYP,
         Some(&env_issuer(&env_id)),
         Some(&relay_base),
@@ -1293,9 +1392,8 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
     )
     .unwrap();
 
-    // 2. Client exchanges `bootstrap_cred` over the Kivio Link tunnel URL!
-    let external_oauth_url =
-        format!("https://link.kivio-desktop.xyz/t/{env_id}/oauth/token");
+    // 2. Client exchanges `bootstrap_cred` over the public tunnel URL.
+    let external_oauth_url = format!("https://link.kivio-desktop.xyz/t/{env_id}/oauth/token");
     let tunnel_dpop_proof = client_dpop
         .sign_proof("POST", &external_oauth_url, now_sec, None, None)
         .unwrap();
@@ -1307,10 +1405,7 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
             ["host".into(), "link.kivio-desktop.xyz".into()],
             ["x-forwarded-proto".into(), "https".into()],
             ["x-forwarded-host".into(), "link.kivio-desktop.xyz".into()],
-            [
-                "x-forwarded-prefix".into(),
-                format!("/t/{env_id}"),
-            ],
+            ["x-forwarded-prefix".into(), format!("/t/{env_id}")],
             ["x-kivio-original-url".into(), external_oauth_url.clone()],
             ["content-type".into(), "application/json".into()],
             ["dpop".into(), tunnel_dpop_proof],
@@ -1385,13 +1480,17 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(ack_frame, TunnelFrame::WsOpenAck { status: 101, .. }));
+    assert!(matches!(
+        ack_frame,
+        TunnelFrame::WsOpenAck { status: 101, .. }
+    ));
 
     let hello_ws_frame = tokio::time::timeout(Duration::from_secs(5), ws_in_rx.recv())
         .await
         .unwrap()
         .unwrap();
-    let hello_json: Value = serde_json::from_slice(&hello_ws_frame.payload_bytes().unwrap()).unwrap();
+    let hello_json: Value =
+        serde_json::from_slice(&hello_ws_frame.payload_bytes().unwrap()).unwrap();
     assert_eq!(hello_json["type"], "hello");
 
     tunnel_tx
@@ -1537,7 +1636,13 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
     // Acquire exclusive `server-owner.sqlite` lock & publish `server-runtime.json` as `kivio up` daemon
     let guard = ServerOwnershipGuard::acquire(h.dir.path()).unwrap();
     guard
-        .publish_runtime("127.0.0.1", h.addr.port(), &env_id, "daemon")
+        .publish_runtime(
+            "127.0.0.1",
+            h.addr.port(),
+            &env_id,
+            "daemon",
+            env!("CARGO_PKG_VERSION"),
+        )
         .unwrap();
 
     // Desktop Kivio attempting to acquire the same `app_data_dir()` sees `AlreadyOwned`...
@@ -1552,27 +1657,80 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
         .expect("Desktop should reuse running same-version local kivio up daemon");
     assert!(reused.reused_daemon);
     assert_eq!(reused.environment_id, env_id);
-    assert_eq!(reused.http_base_url, format!("http://127.0.0.1:{}", h.addr.port()));
-    let local_bearer = reused
-        .bearer_token
-        .as_deref()
-        .expect("local admin bearer token should be returned");
+    assert_eq!(
+        reused.http_base_url,
+        format!("http://127.0.0.1:{}", h.addr.port())
+    );
+    let owner = guard.owner_id().to_owned();
+    h.gateway.attach_ownership_guard(guard, "headless");
+    let auth = h.gateway.kivio_link().auth();
+    for bootstrap in [reused.clone(), h.gateway.primary_local_info().await] {
+        let snapshot = serde_json::to_string(&bootstrap).unwrap();
+        assert!(!snapshot.contains("bearerToken"));
+        assert!(!snapshot.contains(auth.local_admin_token()));
+    }
+    assert!(reused
+        .primary_local_proof(h.dir.path(), "POST", "https://elsewhere.invalid/api/v1/rpc")
+        .is_err());
+    let proof = |path: &str| {
+        reused
+            .primary_local_proof(
+                h.dir.path(),
+                "POST",
+                &format!("{}{path}", reused.http_base_url),
+            )
+            .unwrap()
+    };
+    let rpc_url = format!("{}/api/v1/rpc", reused.http_base_url);
+    let one_use = proof("/api/v1/rpc");
+    let now = Utc::now().timestamp_millis();
+    let check = |proof: &str, method: &str, url: &str, ip: &str, at| {
+        auth.authenticate_header_request(proof, None, method, url, Some(ip.parse().unwrap()), at)
+    };
+    assert!(check(&one_use, "GET", &rpc_url, "127.0.0.1", now).is_err());
+    assert!(check(&one_use, "POST", &rpc_url, "192.168.0.2", now).is_err());
+    assert!(check(&one_use, "POST", &rpc_url, "127.0.0.1", now + 20_000).is_err());
+    assert!(check(
+        &one_use,
+        "POST",
+        "http://127.0.0.1:1/api/v1/rpc",
+        "127.0.0.1",
+        now
+    )
+    .is_err());
+    let prior = crate::kivio_link::auth::sign_local_request(
+        auth.local_admin_token(),
+        &format!("{owner}-old"),
+        "POST",
+        &rpc_url,
+        now,
+    );
+    assert!(check(&prior, "POST", &rpc_url, "127.0.0.1", now).is_err());
+    assert!(!super::backend::local_admin_rpc_allowed(
+        "remote_web_reveal_master_token"
+    ));
+    assert!(!super::backend::local_admin_rpc_allowed(
+        "remote_web_copy_master_token"
+    ));
+    assert!(!super::backend::local_admin_rpc_allowed(
+        "kivio_primary_local_proof"
+    ));
 
-    // Verify Desktop's local admin bearer token works over `/api/v1/rpc` (including local-admin-only RPCs!) AND `/ws/v1`!
     let rpc_resp = h
         .client
         .post(format!("{}/api/v1/rpc", reused.http_base_url))
-        .bearer_auth(local_bearer)
+        .header(header::AUTHORIZATION, &one_use)
         .json(&json!({ "cmd": "chat_get_conversations" }))
         .send()
         .await
         .unwrap();
     assert_eq!(rpc_resp.status(), StatusCode::OK);
+    assert!(check(&one_use, "POST", &rpc_url, "127.0.0.1", now).is_err());
 
     let admin_only_resp = h
         .client
         .post(format!("{}/api/v1/rpc", reused.http_base_url))
-        .bearer_auth(local_bearer)
+        .header(header::AUTHORIZATION, proof("/api/v1/rpc"))
         .json(&json!({ "cmd": "kivio_link_host_snapshot" }))
         .send()
         .await
@@ -1582,7 +1740,7 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
     let ticket_resp = h
         .client
         .post(format!("{}/api/v1/auth/ws-ticket", reused.http_base_url))
-        .bearer_auth(local_bearer)
+        .header(header::AUTHORIZATION, proof("/api/v1/auth/ws-ticket"))
         .send()
         .await
         .unwrap();
@@ -1590,15 +1748,213 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
     let ticket_json: Value = ticket_resp.json().await.unwrap();
     let ticket = ticket_json["ticket"].as_str().unwrap();
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-        "{}/ws/v1?ticket={ticket}",
-        reused.ws_base_url
-    ))
-    .await
-    .unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{}/ws/v1?ticket={ticket}", reused.ws_base_url))
+            .await
+            .unwrap();
     let hello = recv_ws_json(&mut ws).await;
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["environmentId"], env_id);
 
-    drop(guard);
+    let before_loss = proof("/api/v1/rpc");
+    crate::kivio_link::ownership::clear_persisted_server_runtime(h.dir.path()).unwrap();
+    assert!(reused
+        .primary_local_proof(h.dir.path(), "POST", &rpc_url)
+        .is_err());
+    std::fs::remove_file(
+        h.dir
+            .path()
+            .join(crate::kivio_link::ownership::SERVER_OWNER_SQLITE_FILE),
+    )
+    .unwrap();
+    let rejected = h
+        .client
+        .post(rpc_url)
+        .header(header::AUTHORIZATION, before_loss)
+        .json(&json!({ "cmd": "chat_get_conversations" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn daemon_client_startup_in_fresh_processes_leaves_live_work_untouched() {
+    use crate::chat::orchestration_queue::{self, OrchestrationQueue, QueueStatus};
+    use crate::host::Manager;
+    use crate::kivio_link::ownership::{
+        probe_reusable_local_daemon, OwnershipError, ServerOwnershipGuard,
+    };
+    use crate::scheduled_tasks::{self, types::RunStatus, ScheduledTasks};
+
+    const CHILD: &str = "KIVIO_TEST_ATTACH_TO_DAEMON";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = std::path::Path::new(&path);
+        assert!(matches!(
+            ServerOwnershipGuard::acquire(root),
+            Err(OwnershipError::AlreadyOwned { .. })
+        ));
+        let client = probe_reusable_local_daemon(root).await.unwrap();
+        let app = AppHandle::new(root.to_owned());
+        crate::host::lifecycle::install_host_work(&app, root, None).unwrap();
+        assert!(app.try_state::<ScheduledTasks>().is_none());
+        assert!(app.try_state::<OrchestrationQueue>().is_none());
+        let url = format!("{}/api/v1/rpc", client.http_base_url);
+        let proof = client.primary_local_proof(root, "POST", &url).unwrap();
+        let response = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post(url)
+            .header(header::AUTHORIZATION, proof)
+            .json(&json!({"cmd":"chat_get_conversations"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        return;
+    }
+
+    let h = MultiDeviceHarness::start().await;
+    let root = h.dir.path();
+    let guard = ServerOwnershipGuard::acquire(root).unwrap();
+    crate::host::lifecycle::install_host_work(&h._app, root, Some(&guard)).unwrap();
+    let tasks = h._app.state::<ScheduledTasks>();
+    let queue = h._app.state::<OrchestrationQueue>();
+    let (task, run) = scheduled_tasks::tests::start_running_job(&tasks);
+    let message = orchestration_queue::tests::start_claimed_message(&queue);
+    let queue_file = root.join("orchestration/orchestration-queue.json");
+    let before = std::fs::read(&queue_file).unwrap();
+    let env_id = h
+        .gateway
+        .kivio_link()
+        .descriptor_service()
+        .environment_id()
+        .to_owned();
+    guard
+        .publish_runtime(
+            "127.0.0.1",
+            h.addr.port(),
+            &env_id,
+            "daemon",
+            env!("CARGO_PKG_VERSION"),
+        )
+        .unwrap();
+    h.gateway.attach_ownership_guard(guard, "headless");
+    for n in 1..=2 {
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "remote_web::multi_device_tests::daemon_client_startup_in_fresh_processes_leaves_live_work_untouched"])
+            .env(CHILD, root).kill_on_drop(true).status().await.unwrap();
+        assert!(status.success());
+        assert_eq!(h.backend.rpc_count.load(Ordering::SeqCst), n);
+        let runs = tasks.runs(&task.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run.id);
+        assert_eq!(runs[0].status, RunStatus::Running);
+        assert_eq!(
+            queue.get("parent", &message.id).unwrap().status,
+            QueueStatus::Running
+        );
+        assert_eq!(std::fs::read(&queue_file).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn command_lookup_never_executes_and_duplicate_delivery_cannot_launch_twice() {
+    let h = MultiDeviceHarness::start().await;
+    let token = h.gateway.kivio_link().auth().local_admin_token();
+    let post = |body: Value| {
+        h.client
+            .post(format!("{}/api/v1/rpc", h.base_url()))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+    };
+    let cmd = json!({
+        "cmd":"chat_create_conversation","commandId":"test-unique-command",
+        "args":{"projectId":"sample","folder":"a"}
+    });
+    let lookup = json!({"cmd":"kivio_command_status","args":cmd});
+    assert_eq!(
+        post(lookup.clone()).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.backend.rpc_count.load(Ordering::SeqCst), 0);
+
+    let (a, b) = tokio::join!(post(cmd.clone()), post(cmd.clone()));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (first, other) = if a.headers().contains_key("x-kivio-command-deduplicated")
+        || a.status() == StatusCode::CONFLICT
+    {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    assert_eq!(first.status(), StatusCode::OK);
+    let result = first.json::<Value>().await.unwrap();
+    if other.status() == StatusCode::OK {
+        assert_eq!(other.headers()["x-kivio-command-deduplicated"], "1");
+        assert_eq!(other.json::<Value>().await.unwrap(), result);
+    } else {
+        assert_eq!(other.status(), StatusCode::CONFLICT);
+    }
+    let recovered = post(lookup).await.unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+    assert_eq!(recovered.json::<Value>().await.unwrap(), result);
+    let mut changed = cmd.clone();
+    changed["args"]["folder"] = json!("b");
+    assert_eq!(post(changed).await.unwrap().status(), StatusCode::CONFLICT);
+    let mut changed = cmd;
+    changed["cmd"] = json!("chat_delete_conversation");
+    assert_eq!(post(changed).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(h.backend.rpc_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn disconnect_during_send_preserves_one_inflight_command() {
+    let h = MultiDeviceHarness::start().await;
+    let (release, wait) = oneshot::channel();
+    *h.backend.hold_send.lock() = Some(wait);
+    let cmd = json!({"cmd":"chat_send_message","commandId":"send-once",
+        "args":{"conversationId":"conv_test","content":"hello"}});
+    let post = |body: &Value| {
+        h.client
+            .post(format!("{}/api/v1/rpc", h.base_url()))
+            .bearer_auth(h.gateway.kivio_link().auth().local_admin_token())
+            .json(body)
+            .send()
+    };
+    let first = tokio::spawn(post(&cmd));
+    let lookup = json!({"cmd":"kivio_command_status","args":cmd});
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.backend.rpc_count.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert_eq!(post(&cmd).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(post(&lookup).await.unwrap().status(), StatusCode::CONFLICT);
+    release.send(()).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = post(&lookup).await.unwrap();
+            if response.status() != StatusCode::CONFLICT {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-kivio-command-deduplicated"], "1");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"success":true})
+    );
+    assert_eq!(h.backend.rpc_count.load(Ordering::SeqCst), 1);
 }

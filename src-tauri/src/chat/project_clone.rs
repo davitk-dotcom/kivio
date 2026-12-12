@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 
 use crate::chat::{
     storage::{projects_file_path, register_project, validate_folder_name, ProjectRoot},

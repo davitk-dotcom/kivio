@@ -38,25 +38,57 @@ pub trait ToolDispatcher: Send + Sync {
 
 #[derive(Clone)]
 pub(crate) struct BotToolScope {
-    pub(crate) app: tauri::AppHandle,
+    pub(crate) app: crate::host::AppHandle,
     pub(crate) bot_id: String,
     pub(crate) policy: crate::bots::types::BotToolPolicy,
+    direct: bool,
 }
 
 impl BotToolScope {
-    pub(crate) fn for_conversation(app: &tauri::AppHandle, bot_id: Option<&str>) -> Option<Self> {
-        let bot = crate::bots::try_service(app)?.store.get_bot(bot_id?).ok()?;
-        Some(Self {
+    pub(crate) fn for_conversation(
+        app: &crate::host::AppHandle,
+        conversation: &crate::chat::Conversation,
+    ) -> Result<Option<Self>, String> {
+        use crate::host::Manager;
+        let bot_id = match app.try_state::<super::orchestration_queue::OrchestrationQueue>() {
+            Some(queue) => super::orchestration::effective_bot_scope(app, &queue, conversation)?,
+            None => conversation.bot_id.clone(),
+        };
+        bot_id
+            .map(|bot_id| {
+                let direct = conversation.bot_id.as_deref() == Some(bot_id.as_str());
+                Self::for_bot(app, &bot_id, direct)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn for_bot(
+        app: &crate::host::AppHandle,
+        bot_id: &str,
+        direct: bool,
+    ) -> Result<Self, String> {
+        let bot = crate::bots::try_service(app)
+            .ok_or("Bots service unavailable")?
+            .store
+            .get_bot(bot_id)?;
+        Ok(Self {
             app: app.clone(),
             bot_id: bot.id,
             policy: bot.tool_policy,
+            direct,
         })
     }
 
     fn current_policy(&self) -> crate::bots::types::BotToolPolicy {
         crate::bots::try_service(&self.app)
             .and_then(|bots| bots.store.get_bot(&self.bot_id).ok())
-            .map_or_else(|| self.policy.clone(), |bot| bot.tool_policy)
+            .map_or_else(
+                || crate::bots::types::BotToolPolicy {
+                    approval_policy: "always_confirm".into(),
+                    ..Default::default()
+                },
+                |bot| bot.tool_policy,
+            )
     }
 }
 
@@ -289,12 +321,14 @@ async fn before_tool_call(
     }
     let bot_policy = ctx.bot_tools.map(BotToolScope::current_policy);
     let (irreversible, bot_allowed) = bot_tool_approval(bot_policy.as_ref(), tool, &call.arguments);
+    let policy = bot_policy.as_ref().map_or(ctx.approval_policy, |policy| {
+        policy.effective_approval(ctx.approval_policy)
+    });
     let requires_approval =
-        !bot_allowed && tool_call_requires_approval(settings, tool, &call.arguments);
+        !bot_allowed && tool_call_requires_approval(policy, tool, &call.arguments);
     let interactive_approval =
         host.supports_interactive_approval() && (!irreversible || ctx.interactive_host);
     let asks_user = tool.source == "native" && ask_user::is_ask_user_tool_name(&tool.name);
-    let policy = settings.chat_tools.approval_policy.as_str();
     let mut needs_consent = !bot_allowed
         && crate::chat::agent_preparation::tool_requires_session_consent(tool)
         && !matches!(policy, "auto" | "always_confirm");
@@ -502,13 +536,97 @@ pub(crate) fn is_irreversible_external_action(
     !verbs.iter().any(|prefix| name.starts_with(prefix)) && MUTATION.is_match(&name)
 }
 
+// Scan substitutions before splitting shell words, while quote and escape information
+// is still available. Replace checked substitutions with an inert word in the outer scan.
+fn scan_shell_command(
+    input: &str,
+    cursor: &mut usize,
+    terminator: Option<u8>,
+    depth: u8,
+) -> Option<(String, bool)> {
+    if depth > 8 {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let start = *cursor;
+    let mut retained = start;
+    let mut sanitized = String::new();
+    let mut quote = None;
+    while let Some(&byte) = bytes.get(*cursor) {
+        let position = *cursor;
+        *cursor += 1;
+        if quote == Some(b'\'') {
+            if byte == b'\'' {
+                quote = None;
+            }
+            continue;
+        }
+        if byte == b'\\' {
+            if bytes.get(*cursor) == Some(&b'\n') {
+                sanitized.push_str(input.get(retained..position)?);
+                *cursor += 1;
+                retained = *cursor;
+            } else if terminator == Some(b'`') && bytes.get(*cursor) == Some(&b'`') {
+                return None;
+            } else if quote.is_none()
+                || bytes
+                    .get(*cursor)
+                    .is_some_and(|next| b"\"$\\`".contains(next))
+            {
+                *cursor += 1;
+            }
+            continue;
+        }
+        if quote.is_none() && terminator == Some(byte) {
+            sanitized.push_str(input.get(retained..position)?);
+            return Some((sanitized, false));
+        }
+        if byte == b'"' {
+            quote = if quote.is_none() { Some(byte) } else { None };
+            continue;
+        }
+        if byte == b'\'' && quote.is_none() {
+            quote = Some(byte);
+            continue;
+        }
+        let close = match byte {
+            b'`' => Some(b'`'),
+            b'$' | b'<' | b'>' if bytes.get(*cursor) == Some(&b'(') => {
+                *cursor += 1;
+                Some(b')')
+            }
+            _ => None,
+        };
+        if let Some(close) = close {
+            let (inner, irreversible) = scan_shell_command(input, cursor, Some(close), depth + 1)?;
+            if irreversible || irreversible_shell(&inner, depth + 1) {
+                return Some((String::new(), true));
+            }
+            sanitized.push_str(input.get(retained..position)?);
+            sanitized.push_str("substitution");
+            retained = *cursor;
+        } else if quote.is_none() && matches!(byte, b'(' | b')') {
+            // Grouping and arithmetic need a full shell parser to inspect safely.
+            return None;
+        }
+    }
+    if terminator.is_some() || quote.is_some() || *cursor > bytes.len() {
+        return None;
+    }
+    sanitized.push_str(input.get(retained..)?);
+    Some((sanitized, false))
+}
+
 fn irreversible_shell(command: &str, depth: u8) -> bool {
     static SQL: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)\bdrop\s+table\b|\bdelete\s+from\b[^;]*").unwrap()
     });
     static WHERE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?i)\bwhere\b").unwrap());
-    let Some(segments) = super::turn_diff::split_shell_segments(command, true) else {
+    let Some((command, false)) = scan_shell_command(command, &mut 0, None, depth) else {
+        return true;
+    };
+    let Some(segments) = super::turn_diff::split_shell_segments(&command, true) else {
         // A malformed / opaque shell payload cannot be reviewed as safe.
         return true;
     };
@@ -615,7 +733,7 @@ fn irreversible_shell(command: &str, depth: u8) -> bool {
                             None => true,
                         }))
             }
-            "sh" | "bash" | "zsh" if depth < 4 => args.windows(2).any(|pair| {
+            "sh" | "bash" | "zsh" => args.windows(2).any(|pair| {
                 pair[0].starts_with('-')
                     && pair[0].contains('c')
                     && irreversible_shell(&pair[1], depth + 1)
@@ -631,22 +749,18 @@ fn is_http_write_method(method: &str) -> bool {
         .any(|verb| method.eq_ignore_ascii_case(verb))
 }
 
-fn tool_call_requires_approval(
-    settings: &Settings,
-    tool: &ChatToolDefinition,
-    arguments: &Value,
-) -> bool {
+fn tool_call_requires_approval(policy: &str, tool: &ChatToolDefinition, arguments: &Value) -> bool {
     if !tool.read_only_actions().is_empty() && tool.is_read_only_call(arguments) {
         // schedule list historically bypassed approval; automation reads still honor always_confirm.
-        return tool.name != "schedule" && settings.chat_tools.approval_policy == "always_confirm";
+        return tool.name != "schedule" && policy == "always_confirm";
     }
     if tool.source == "native"
         && tool.name == crate::scheduled_tasks::tools::TOOL_NAME
         && schedule_has_precheck_command(arguments)
     {
-        return settings.chat_tools.approval_policy != "auto";
+        return policy != "auto";
     }
-    tool_requires_approval(settings, tool)
+    tool_requires_approval_for_policy(policy, tool)
 }
 
 fn schema_rejection(
@@ -1027,14 +1141,12 @@ impl crate::chat::agent::execute::ToolExecutor for ApplicationToolExecutor {
             let mut ctx = self.snapshot.context(&invocation.context);
             let environment = ctx
                 .bot_tools
+                .filter(|scope| scope.direct)
                 .map(|scope| crate::bots::vault::environment(&scope.app, &scope.bot_id))
                 .transpose()?
                 .unwrap_or_default();
-            let redactions = crate::bots::vault::VaultRedactions::new(
-                environment
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.as_str())),
-            );
+            let redactions =
+                crate::bots::vault::all_redactions(ctx.bot_tools.map(|scope| &scope.app))?;
             let tool = self.definition(&invocation.tool);
             if tool.source == "native" && matches!(tool.name.as_str(), "bash" | "run_command") {
                 ctx.vault_environment = &environment;

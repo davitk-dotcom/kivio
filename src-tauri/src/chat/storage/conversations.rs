@@ -143,7 +143,7 @@ pub(crate) struct RestartScan {
     pub verified_rows: Vec<ConversationListItem>,
 }
 
-pub(crate) fn restart_goal_candidates(app: &AppHandle) -> Result<RestartScan, String> {
+pub(crate) fn restart_goal_candidates(app: &dyn ChatDataRoot) -> Result<RestartScan, String> {
     restart_goal_candidates_in_dir(&conversations_dir(app)?)
 }
 
@@ -222,7 +222,7 @@ fn scan_restart_file(
 }
 
 /// 加载对话详情
-pub fn load_conversation(app: &AppHandle, id: &str) -> Result<Conversation, String> {
+pub fn load_conversation(app: &dyn ChatDataRoot, id: &str) -> Result<Conversation, String> {
     let path = conversation_file_path(app, id)?;
     if !path.exists() {
         return Err(format!("对话不存在：{id}"));
@@ -234,7 +234,7 @@ pub fn load_conversation(app: &AppHandle, id: &str) -> Result<Conversation, Stri
     let mut conversation = read_conversation_file(&path, id)?;
     crate::chat::sub_agent::progress::apply(&mut conversation, &pending);
     conversation.runtime_locked =
-        crate::external_agents::session::runtime_locked(app, &conversation);
+        crate::external_agents::import::has_import_record(app, &conversation.id);
     Ok(conversation)
 }
 
@@ -264,7 +264,7 @@ pub(crate) fn write_conversation_file_at_path(
 /// Low-level conversation store primitive. Conversation business code must write via
 /// `ConversationRepository`; this function deliberately does not touch the index.
 pub(crate) fn write_conversation_file(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     mut conversation: Conversation,
 ) -> Result<Conversation, String> {
     let mut path = conversation_file_path(app, &conversation.id)?;
@@ -308,7 +308,7 @@ pub(crate) fn write_conversation_file(
     let pending = crate::chat::sub_agent::progress::pending(app, &conversation.id)?;
     let applied = crate::chat::sub_agent::progress::apply(&mut conversation, &pending);
     conversation.runtime_locked =
-        crate::external_agents::session::runtime_locked(app, &conversation);
+        crate::external_agents::import::has_import_record(app, &conversation.id);
     let persisted = write_conversation_file_at_path(&path, conversation)?;
     crate::chat::sub_agent::progress::clear_applied(&applied);
     Ok(persisted)
@@ -428,7 +428,7 @@ pub(super) fn remove_conversation_side_artifacts(
 
 /// 获取对话列表（分页）。**默认排除已归档**（侧栏工作台不应出现归档对话）。
 pub fn get_conversations(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     offset: usize,
     limit: usize,
     folder: Option<String>,

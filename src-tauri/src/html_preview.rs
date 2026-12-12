@@ -10,42 +10,7 @@ const MAX_PREVIEWS: usize = 32;
 const PREVIEW_TTL: Duration = Duration::from_secs(3600);
 pub(crate) const PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts";
 // Frame height follows the page, so the page never scrolls itself below the 20000px fit cap: a classic (WebView2) scrollbar would narrow the page and change its height mid-measure.
-const BOOTSTRAP: &str = r#"<style id="kivio-preview-theme" data-kivio-theme="">html{box-sizing:border-box;margin:0;padding:8px;background:transparent}body{margin:0;background:transparent;color:var(--foreground,#1d1d1f);font:14px/1.6 var(--font-sans,system-ui,sans-serif);overflow-wrap:anywhere}a{color:var(--accent,#2f6ff0)}</style><script>(function(){var s=document.getElementById('kivio-preview-theme'),v=s&&s.getAttribute('data-kivio-theme'),h=location.hash;if(h.indexOf('#kivio-theme=')===0){v=h.slice(13);try{history.replaceState(null,'',location.href.split('#')[0])}catch(_){try{location.hash=''}catch(_){}}}if(s){s.removeAttribute('data-kivio-theme');if(v)try{var b=atob(v.replace(/-/g,'+').replace(/_/g,'/'));s.textContent=new TextDecoder().decode(Uint8Array.from(b,function(c){return c.charCodeAt(0)}))}catch(_){}}var K='kivioHtmlPreview',last=-1,lastVh=-1,lastD=0,frozen=false;function send(t,v){parent.postMessage({[K]:t,value:v},'*')}
-function sendPrompt(text){if(typeof text!=='string')return;var trimmed=text.trim();if(!trimmed)return;send('prompt',trimmed)}
-window.kivio=Object.assign(window.kivio||{},{sendPrompt:sendPrompt});
-if(typeof window.sendPrompt!=='function')window.sendPrompt=sendPrompt;
-function syncAttrs(dst,src){var i,a;for(i=dst.attributes.length-1;i>=0;i--){a=dst.attributes[i];if(!src.hasAttribute(a.name))dst.removeAttribute(a.name)}for(i=0;i<src.attributes.length;i++){a=src.attributes[i];if(dst.getAttribute(a.name)!==a.value)dst.setAttribute(a.name,a.value)}}
-function morphNode(dst,src){if(dst.nodeType!==src.nodeType||dst.nodeName!==src.nodeName){dst.parentNode&&dst.parentNode.replaceChild(src.cloneNode(true),dst);return}if(dst.nodeType===3||dst.nodeType===8){if(dst.nodeValue!==src.nodeValue)dst.nodeValue=src.nodeValue;return}if(dst.nodeType!==1)return;if(dst.tagName==='SCRIPT')return;syncAttrs(dst,src);var dc=dst.childNodes,sc=src.childNodes,i=0;for(;i<sc.length;i++){if(i>=dc.length){dst.appendChild(sc[i].cloneNode(true))}else{morphNode(dc[i],sc[i])}}while(dst.childNodes.length>sc.length){dst.removeChild(dst.lastChild)}}
-function applyPatch(html){if(typeof html!=='string'||!document.body)return;try{var doc=new DOMParser().parseFromString(html,'text/html');if(!doc||!doc.body)return;var head=document.head||document.documentElement;var oldStyles=head.querySelectorAll('style[data-kivio-stream]');for(var i=0;i<oldStyles.length;i++)oldStyles[i].remove();var newStyles=doc.head?doc.head.querySelectorAll('style'):[];for(var j=0;j<newStyles.length;j++){var st=document.createElement('style');st.setAttribute('data-kivio-stream','1');st.textContent=newStyles[j].textContent||'';head.appendChild(st)}morphNode(document.body,doc.body);frozen=false;last=-1;post()}catch(_){}}
-function post() {
-    var root = document.documentElement;
-    if (!document.body || frozen) return;
-    if (parent !== window) root.style.overflowY = 'hidden';
-    // scrollHeight includes the viewport even when the page is shorter than the frame.
-    var height = root.getBoundingClientRect().height;
-    if (root.scrollHeight > root.clientHeight) height = Math.max(height, root.scrollHeight);
-    var h = Math.ceil(height), vh = innerHeight, d = h - vh;
-    if (d > 0 && d === lastD && vh !== lastVh && lastVh >= 0) {
-        frozen = true;
-        root.style.overflowY = 'auto';
-        send('height', 520);
-        return;
-    }
-    lastVh = vh;
-    lastD = d;
-    if (parent !== window) root.style.overflowY = h > 20000 ? 'auto' : 'hidden';
-    if (h !== last) {
-        last = h;
-        send('height', h);
-    }
-}
-addEventListener('DOMContentLoaded', function() {
-    var observer = new ResizeObserver(post);
-    observer.observe(document.documentElement);
-    observer.observe(document.body);
-    post();
-});
-addEventListener('load',post);addEventListener('message',function(e){var d=e.data;if(e.source!==parent||!d)return;if(d[K]==='theme'&&typeof d.value==='string'){var s=document.getElementById('kivio-preview-theme');if(s)s.textContent=d.value}else if(d[K]==='patch'&&typeof d.value==='string'){applyPatch(d.value)}});document.addEventListener('click',function(e){if(parent===window)return;var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||!/^https?:/i.test(a.href))return;e.preventDefault();send('open',a.href)},true)})()</script>"#;
+const BOOTSTRAP: &str = include_str!("html_preview_bootstrap.html");
 
 static FULL_DOCUMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)^(?:<!doctype\s+html[^>]*>\s*)?<html[\s>]")
@@ -233,7 +198,7 @@ fn render_ids(path: &str) -> Option<(&str, &str)> {
 }
 
 fn read_render(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
     attachment_id: &str,
 ) -> Result<String, String> {
@@ -245,7 +210,7 @@ fn read_render(
 }
 
 fn render_page(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
     attachment_id: &str,
 ) -> Option<String> {
@@ -254,9 +219,9 @@ fn render_page(
         .map(|html| inject_bootstrap(&html))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn open_html_render(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     conversation_id: String,
     attachment_id: String,
     theme_css: String,
@@ -266,7 +231,7 @@ pub(crate) fn open_html_render(
 }
 
 pub(crate) fn open_in_browser(
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     html: &str,
     theme_css: &str,
 ) -> Result<(), String> {
@@ -393,31 +358,31 @@ fn register_preview(html: String, csp: Option<String>) -> Result<String, String>
     );
     Ok(id)
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn create_html_preview(html: String) -> Result<String, String> {
     create_html_preview_with_csp(html, None)
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn release_html_preview(id: String) {
     if let Ok(mut previews) = previews().lock() {
         previews.remove(&id);
     }
 }
 pub(crate) fn serve(
-    app: &tauri::AppHandle,
-    request: tauri::http::Request<Vec<u8>>,
-) -> tauri::http::Response<Vec<u8>> {
+    app: &crate::host::AppHandle,
+    request: axum::http::Request<Vec<u8>>,
+) -> axum::http::Response<Vec<u8>> {
     serve_with(request, |conversation_id, attachment_id| {
         render_page(app, conversation_id, attachment_id)
     })
 }
 
 fn serve_with(
-    request: tauri::http::Request<Vec<u8>>,
+    request: axum::http::Request<Vec<u8>>,
     load_render: impl FnOnce(&str, &str) -> Option<String>,
-) -> tauri::http::Response<Vec<u8>> {
+) -> axum::http::Response<Vec<u8>> {
     let id = decode_path(request.uri().path().trim_start_matches('/'));
-    let entry = if request.method() != tauri::http::Method::GET {
+    let entry = if request.method() != axum::http::Method::GET {
         None
     } else {
         id.as_deref().and_then(|id| {
@@ -443,7 +408,7 @@ fn serve_with(
     let (body, csp) = match entry {
         Some((html, csp)) => (html, csp.unwrap_or_else(|| PREVIEW_CSP.to_string())),
         None => (
-            if request.method() == tauri::http::Method::GET {
+            if request.method() == axum::http::Method::GET {
                 "<!doctype html><script>parent.postMessage({kivioHtmlPreview:'error'},'*')</script>"
                     .to_owned()
             } else {
@@ -452,7 +417,7 @@ fn serve_with(
             PREVIEW_CSP.to_string(),
         ),
     };
-    tauri::http::Response::builder()
+    axum::http::Response::builder()
         .status(status)
         .header("Content-Type", "text/html; charset=utf-8")
         .header("Content-Security-Policy", csp)
@@ -463,7 +428,7 @@ fn serve_with(
 }
 #[cfg(test)]
 mod tests {
-    fn serve(request: tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
+    fn serve(request: axum::http::Request<Vec<u8>>) -> axum::http::Response<Vec<u8>> {
         super::serve_with(request, |_, _| None)
     }
 
@@ -475,7 +440,7 @@ mod tests {
             "x".repeat(super::MAX_HTML_BYTES)
         );
         let (id, url) = super::create_rendered_preview(body).unwrap();
-        let request = || tauri::http::Request::get(&url).body(Vec::new()).unwrap();
+        let request = || axum::http::Request::get(&url).body(Vec::new()).unwrap();
         let response = serve(request());
         assert_eq!(response.status(), 200);
         assert_eq!(
@@ -578,7 +543,7 @@ mod tests {
             "render/conv_ok/htmlrender-12345678------------------------------------".into(),
         ] {
             assert!(super::render_ids(&path).is_none(), "{path}");
-            let request = tauri::http::Request::builder()
+            let request = axum::http::Request::builder()
                 .uri(format!("kivio-preview://localhost/{path}"))
                 .body(Vec::new())
                 .unwrap();
@@ -588,7 +553,7 @@ mod tests {
             assert!(String::from_utf8_lossy(response.body()).contains("kivioHtmlPreview:'error'"));
         }
         for path in [good.clone(), good.replace('/', "%2F")] {
-            let request = tauri::http::Request::builder()
+            let request = axum::http::Request::builder()
                 .uri(format!("kivio-preview://localhost/{path}"))
                 .body(Vec::new())
                 .unwrap();
@@ -610,7 +575,7 @@ mod tests {
         let html = "<p>private preview</p>";
         let id = super::create_html_preview(html.into()).unwrap();
         let request = || {
-            tauri::http::Request::builder()
+            axum::http::Request::builder()
                 .uri(format!("kivio-preview://localhost/{id}"))
                 .body(Vec::new())
                 .unwrap()
@@ -637,7 +602,7 @@ mod tests {
         let html = "<script>document.body.textContent='interactive'</script>";
         let id = super::create_html_preview(html.into()).unwrap();
         let request = || {
-            tauri::http::Request::builder()
+            axum::http::Request::builder()
                 .uri(format!("kivio-preview://localhost/{id}"))
                 .body(Vec::new())
                 .unwrap()
@@ -691,7 +656,7 @@ mod tests {
 
         let id =
             super::create_html_preview_with_csp("<p>app</p>".into(), Some(csp.clone())).unwrap();
-        let req = tauri::http::Request::builder()
+        let req = axum::http::Request::builder()
             .uri(format!("kivio-preview://localhost/{id}"))
             .body(Vec::new())
             .unwrap();

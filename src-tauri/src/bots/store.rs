@@ -1537,6 +1537,12 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), String
 
 pub fn list_home_skill_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
     let skills_root = home_dir.join("skills");
+    if !skills_root
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(&skills_root) else {
         return Vec::new();
     };
@@ -1886,6 +1892,20 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_bot_peer_mail_request ON bot_peer_mail(request_id);
         CREATE INDEX IF NOT EXISTS idx_bot_peer_mail_pending
             ON bot_peer_mail(next_attempt_at) WHERE delivery IN ('pending','queued','running');
+
+        CREATE TABLE IF NOT EXISTS bot_remote_receipts (
+            operation TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            environment TEXT NOT NULL,
+            linked_at TEXT NOT NULL,
+            conversation TEXT NOT NULL,
+            bot TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            next_check INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_remote_pending
+            ON bot_remote_receipts(next_check) WHERE phase = 'pending';
 
         CREATE TABLE IF NOT EXISTS bot_memory_history (
             id               TEXT PRIMARY KEY,

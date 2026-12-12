@@ -11,6 +11,7 @@
 //! Tauri commands and chat tools all call into it.
 
 pub mod commands;
+mod execution;
 mod rule;
 mod store;
 pub mod tools;
@@ -20,9 +21,10 @@ mod watch;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use crate::host::{AppHandle, Emitter, Manager, Runtime};
 use uuid::Uuid;
 
 use store::Store;
@@ -66,8 +68,14 @@ struct ActiveRun {
     run: TaskRun,
     cancel: tokio::sync::watch::Sender<bool>,
     /// Admission after obtaining Chat's send reservation is the cancellation boundary.
-    sending: bool,
-    reply_active: bool,
+    phase: SendPhase,
+}
+
+enum SendPhase {
+    Waiting,
+    Reserved(String),
+    /// Chat has released its slot. Accounting may still be in progress.
+    Settling,
 }
 
 fn same_execution(a: &ScheduledTask, b: &ScheduledTask) -> bool {
@@ -78,8 +86,19 @@ fn same_execution(a: &ScheduledTask, b: &ScheduledTask) -> bool {
 }
 
 impl ScheduledTasks {
+    #[cfg(test)]
     pub fn load(dir: PathBuf) -> Result<Self, String> {
-        let store = Store::new(dir);
+        Self::recover(Store::new(dir))
+    }
+
+    pub(crate) fn load_owned(
+        dir: PathBuf,
+        permit: crate::kivio_link::ownership::HostWritePermit,
+    ) -> Result<Self, String> {
+        Self::recover(Store::owned(dir, permit))
+    }
+
+    fn recover(store: Store) -> Result<Self, String> {
         let tasks = store.load_tasks()?;
         // A run cannot survive a restart: close out whatever was in flight.
         let now = now_secs();
@@ -679,8 +698,7 @@ impl ScheduledTasks {
             ActiveRun {
                 run: persisted.clone(),
                 cancel,
-                sending: false,
-                reply_active: false,
+                phase: SendPhase::Waiting,
             },
         );
         Ok((persisted, Some(receiver)))
@@ -691,8 +709,12 @@ impl ScheduledTasks {
         &self,
         task: &ScheduledTask,
         run_id: &str,
-        target_bot: Option<(&crate::bots::Bots, &str)>,
+        reservation_id: &str,
+        paused: impl FnOnce() -> bool,
     ) -> bool {
+        if self.store.check_owner().is_err() {
+            return false;
+        }
         let tasks = self.lock_tasks();
         if !tasks
             .iter()
@@ -704,22 +726,25 @@ impl ScheduledTasks {
         let Some(entry) = active.get_mut(run_id) else {
             return false;
         };
-        if entry.run.trigger != RunTrigger::Manual && target_bot_paused(target_bot) {
+        if entry.run.task_id != task.id
+            || !matches!(entry.phase, SendPhase::Waiting)
+            || (entry.run.trigger != RunTrigger::Manual && paused())
+        {
             return false;
         }
-        entry.sending = true;
-        entry.reply_active = true;
+        entry.phase = SendPhase::Reserved(reservation_id.to_owned());
         true
     }
 
     fn end_send(&self, run_id: &str) {
         if let Some(entry) = self.lock_active().get_mut(run_id) {
-            entry.reply_active = false;
+            entry.phase = SendPhase::Settling;
         }
     }
 
     fn mark_running(&self, run_id: &str, now: i64) -> Option<TaskRun> {
         let tasks = self.lock_tasks();
+        self.store.check_owner().ok()?;
         let mut active = self.lock_active();
         let entry = active.get_mut(run_id)?;
         entry.run.status = RunStatus::Running;
@@ -747,6 +772,8 @@ impl ScheduledTasks {
         let mut active = self.lock_active();
         let mut run = active.remove(run_id)?.run;
         drop(active);
+        // Recovery and downstream notifications now belong to the replacement host.
+        self.store.check_owner().ok()?;
         run.status = status;
         run.skip_kind = details.skip_kind;
         run.precheck_result = details.precheck_result;
@@ -762,6 +789,7 @@ impl ScheduledTasks {
             Ok(saved) => saved,
             Err(err) => {
                 eprintln!("[scheduled-tasks] save outcome failed: {err}");
+                self.store.check_owner().ok()?;
                 run
             }
         };
@@ -793,35 +821,46 @@ impl ScheduledTasks {
         self.store.load_runs(task_id)
     }
 
-    /// Cancels a queued/prechecking run directly, or returns the active conversation id
-    /// so the caller can interrupt the live reply stream.
+    /// A late interrupt must never target a successor in the same conversation.
     fn prepare_cancel_run(
         &self,
         task_id: &str,
         run_id: &str,
         now: i64,
     ) -> Result<CancelRunAction, String> {
+        // Serialize the orphan fallback with finish_run removing the active entry
+        // and writing the terminal state. Release all locks before interrupting Chat.
+        let _tasks = self.lock_tasks();
+        self.store.check_owner()?;
         {
             let mut active = self.lock_active();
             if let Some(entry) = active.get(run_id) {
                 if entry.run.task_id != task_id {
                     return Err("运行记录不属于该任务".into());
                 }
-                if entry.sending {
-                    let conversation_id = entry
-                        .run
-                        .conversation_id
-                        .clone()
-                        .ok_or("运行记录缺少目标对话")?;
-                    return Ok(CancelRunAction::InterruptConversation(conversation_id));
+                match &entry.phase {
+                    SendPhase::Reserved(reservation_id) => {
+                        let conversation_id = entry
+                            .run
+                            .conversation_id
+                            .clone()
+                            .ok_or("运行记录缺少目标对话")?;
+                        return Ok(CancelRunAction::Interrupt {
+                            conversation_id,
+                            reservation_id: reservation_id.clone(),
+                        });
+                    }
+                    SendPhase::Settling => return Err("该次运行已结束".into()),
+                    SendPhase::Waiting => {}
                 }
-                let mut entry = active.remove(run_id).unwrap();
+                let mut run = entry.run.clone();
+                run.status = RunStatus::Skipped;
+                run.skip_kind = Some(TaskSkipKind::Cancelled);
+                run.error = Some(MANUAL_CANCELLED_REASON.into());
+                run.finished_at = Some(now);
+                let saved = self.persist_run(&run)?;
                 entry.cancel.send_replace(true);
-                entry.run.status = RunStatus::Skipped;
-                entry.run.skip_kind = Some(TaskSkipKind::Cancelled);
-                entry.run.error = Some(MANUAL_CANCELLED_REASON.into());
-                entry.run.finished_at = Some(now);
-                let saved = self.persist_run(&entry.run)?;
+                active.remove(run_id);
                 return Ok(CancelRunAction::Cancelled(saved));
             }
         }
@@ -845,7 +884,7 @@ impl ScheduledTasks {
     /// Caller holds the task-definition lock after a successful edit commit.
     fn cancel_waiters(&self, task_id: &str) {
         self.lock_active().retain(|_, entry| {
-            if entry.run.task_id != task_id || entry.sending {
+            if entry.run.task_id != task_id || !matches!(entry.phase, SendPhase::Waiting) {
                 return true;
             }
             entry.cancel.send_replace(true);
@@ -863,7 +902,8 @@ impl ScheduledTasks {
     /// Only actual scheduled sends/replies suppress recursive task mutations.
     pub fn is_scheduled_conversation_busy(&self, conversation_id: &str) -> bool {
         self.lock_active().values().any(|entry| {
-            entry.reply_active && entry.run.conversation_id.as_deref() == Some(conversation_id)
+            matches!(entry.phase, SendPhase::Reserved(_))
+                && entry.run.conversation_id.as_deref() == Some(conversation_id)
         })
     }
 
@@ -882,7 +922,7 @@ impl ScheduledTasks {
     }
 }
 
-pub fn service<R: Runtime>(app: &AppHandle<R>) -> tauri::State<'_, ScheduledTasks> {
+pub fn service<R: Runtime>(app: &AppHandle<R>) -> crate::host::State<'_, ScheduledTasks> {
     app.state::<ScheduledTasks>()
 }
 
@@ -931,7 +971,10 @@ struct RunFinishDetails {
 
 enum CancelRunAction {
     Cancelled(TaskRun),
-    InterruptConversation(String),
+    Interrupt {
+        conversation_id: String,
+        reservation_id: String,
+    },
 }
 
 fn summarize_runs_usage(runs: &[TaskRun]) -> TaskUsageSummary {
@@ -1210,41 +1253,8 @@ fn emit_changed<R: Runtime>(app: &AppHandle<R>, task_id: &str, run: Option<&Task
     );
 }
 
-/// Scheduler loop: sleeps until the earliest next run (at most a minute, so
-/// wall-clock jumps after sleep are noticed), woken early by task edits.
 pub fn spawn_scheduler(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        loop {
-            let svc = service(&app);
-            let notified = svc.wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            svc.file_watchers.reconcile(&app, &svc.list());
-            let now = now_secs();
-            let (fires, missed) = svc.claim_due(now);
-            for run in &missed {
-                emit_changed(&app, &run.task_id, Some(run));
-            }
-            for fire in fires {
-                if let Err(err) = start_run(
-                    &app,
-                    fire.task,
-                    RunTrigger::Schedule,
-                    Some(fire.scheduled_at),
-                ) {
-                    eprintln!("[scheduled-tasks] start run failed: {err}");
-                }
-            }
-            let wait = svc
-                .next_wake()
-                .map(|next| (next - now).clamp(1, MAX_SLEEP_SECS))
-                .unwrap_or(MAX_SLEEP_SECS);
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => {}
-                _ = notified => {}
-            }
-        }
-    });
+    crate::host::async_runtime::spawn(execution::scheduler(app));
 }
 
 /// Records the run and executes it in the background. Returns the initial record.
@@ -1275,92 +1285,7 @@ pub fn start_run_with_prompt(
     scheduled_at: Option<i64>,
     prompt_override: Option<String>,
 ) -> Result<TaskRun, String> {
-    let (run, receiver) = service(app).queue_run(&task, trigger, scheduled_at, now_secs())?;
-    emit_changed(app, &task.id, Some(&run));
-    let Some(receiver) = receiver else {
-        return Ok(run);
-    };
-    let initial = run.clone();
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let outcome = execute(&app, &task, trigger, &run.id, prompt_override, receiver).await;
-        let (status, error, disable, details) = match outcome {
-            ExecuteOutcome::Completed {
-                no_change,
-                user_message_id,
-                assistant_message_id,
-                output_snapshot,
-                output_truncated,
-                precheck_result,
-                usage,
-            } => (
-                if no_change {
-                    RunStatus::Skipped
-                } else {
-                    RunStatus::Succeeded
-                },
-                None,
-                false,
-                RunFinishDetails {
-                    skip_kind: no_change.then_some(TaskSkipKind::NoChange),
-                    precheck_result,
-                    user_message_id: Some(user_message_id),
-                    assistant_message_id,
-                    output_snapshot,
-                    output_truncated,
-                    usage,
-                },
-            ),
-            ExecuteOutcome::Interrupted { precheck_result } => (
-                RunStatus::Interrupted,
-                None,
-                false,
-                RunFinishDetails {
-                    precheck_result,
-                    ..Default::default()
-                },
-            ),
-            ExecuteOutcome::Cancelled => (
-                RunStatus::Skipped,
-                Some(CANCELLED_REASON.into()),
-                false,
-                RunFinishDetails {
-                    skip_kind: Some(TaskSkipKind::Cancelled),
-                    ..Default::default()
-                },
-            ),
-            ExecuteOutcome::SkippedPrecheck { result, reason } => (
-                RunStatus::Skipped,
-                Some(reason),
-                false,
-                RunFinishDetails {
-                    skip_kind: Some(TaskSkipKind::Precheck),
-                    precheck_result: Some(result),
-                    ..Default::default()
-                },
-            ),
-            ExecuteOutcome::Failed {
-                message,
-                disable,
-                precheck_result,
-            } => (
-                RunStatus::Failed,
-                Some(message),
-                disable,
-                RunFinishDetails {
-                    precheck_result,
-                    ..Default::default()
-                },
-            ),
-        };
-        if let Some(finished) =
-            service(&app).finish_run(&task, &run.id, status, error, disable, now_secs(), details)
-        {
-            emit_changed(&app, &task.id, Some(&finished));
-            crate::bots::items::on_schedule_settled(&app, &task, &finished);
-        }
-    });
-    Ok(initial)
+    execution::start(app, task, trigger, scheduled_at, prompt_override)
 }
 
 pub async fn cancel_run(
@@ -1368,41 +1293,7 @@ pub async fn cancel_run(
     task_id: &str,
     run_id: &str,
 ) -> Result<Option<TaskRun>, String> {
-    match service(app).prepare_cancel_run(task_id, run_id, now_secs())? {
-        CancelRunAction::Cancelled(run) => {
-            emit_changed(app, task_id, Some(&run));
-            Ok(Some(run))
-        }
-        CancelRunAction::InterruptConversation(conversation_id) => {
-            crate::chat::commands::interaction::cancel_stream(app, &conversation_id).await?;
-            Ok(None)
-        }
-    }
-}
-
-enum ExecuteOutcome {
-    Completed {
-        no_change: bool,
-        user_message_id: String,
-        assistant_message_id: Option<String>,
-        output_snapshot: Option<String>,
-        output_truncated: bool,
-        precheck_result: Option<PrecheckResult>,
-        usage: Option<TaskRunUsage>,
-    },
-    Interrupted {
-        precheck_result: Option<PrecheckResult>,
-    },
-    Cancelled,
-    SkippedPrecheck {
-        result: PrecheckResult,
-        reason: String,
-    },
-    Failed {
-        message: String,
-        disable: bool,
-        precheck_result: Option<PrecheckResult>,
-    },
+    execution::cancel(app, task_id, run_id).await
 }
 
 enum PrecheckStep {
@@ -1603,144 +1494,138 @@ fn target_bot_paused(target: Option<(&crate::bots::Bots, &str)>) -> bool {
         .is_some_and(|bot| bot.paused)
 }
 
-async fn execute(
-    app: &AppHandle,
-    task: &ScheduledTask,
-    trigger: RunTrigger,
-    run_id: &str,
-    prompt_override: Option<String>,
-    mut cancelled: tokio::sync::watch::Receiver<bool>,
-) -> ExecuteOutcome {
-    let bot_id = if trigger == RunTrigger::Manual {
-        None
-    } else {
-        crate::chat::storage::load_conversation(app, &task.conversation_id)
+impl execution::TaskHost for AppHandle {
+    fn tasks(&self) -> &ScheduledTasks {
+        service(self).inner()
+    }
+
+    fn spawn(&self, pending: execution::PendingRun) {
+        let app = self.clone();
+        crate::host::async_runtime::spawn(async move {
+            pending.execute(&app).await;
+        });
+    }
+
+    fn changed(&self, run: &TaskRun) {
+        emit_changed(self, &run.task_id, Some(run));
+    }
+
+    fn settled(&self, task: &ScheduledTask, run: &TaskRun) {
+        if let Some(text) = run.output_snapshot.as_deref().filter(|text| {
+            run.status == RunStatus::Succeeded
+                && !crate::bots::connector::should_suppress_outbound_reply(text)
+        }) {
+            if let Ok(conv) = crate::chat::storage::load_conversation(self, &task.conversation_id) {
+                if let Some(bot_id) = conv.bot_id.as_deref() {
+                    let preview: String = text.chars().take(1800).collect();
+                    crate::im::notify_proactive_for_bot(
+                        self,
+                        bot_id,
+                        &format!("定时任务完成 · {}", task.name),
+                        &preview,
+                    );
+                }
+            }
+        }
+        crate::bots::items::on_schedule_settled(self, task, run);
+    }
+
+    fn working_directory(&self, conversation: &str) -> PathBuf {
+        resolve_precheck_cwd(self, conversation)
+    }
+
+    fn pause_check(&self, conversation: &str) -> impl Fn() -> bool + Send + Sync + '_ {
+        let bot_id = crate::chat::storage::load_conversation(self, conversation)
             .ok()
-            .and_then(|conv| conv.bot_id)
-    };
-    let bots = crate::bots::try_service(app);
-    let target_bot = bots.as_deref().zip(bot_id.as_deref());
-    if target_bot_paused(target_bot) {
-        return ExecuteOutcome::Cancelled;
+            .and_then(|conv| conv.bot_id);
+        let bots = crate::bots::try_service(self);
+        move || target_bot_paused(bots.as_deref().zip(bot_id.as_deref()))
     }
-    let mut precheck_result = None;
-    if matches!(trigger, RunTrigger::Schedule | RunTrigger::FileWatch) {
-        if let Some(precheck) = task.precheck.as_ref() {
-            let cwd = resolve_precheck_cwd(app, &task.conversation_id);
-            match run_precheck(app, precheck, cwd, &mut cancelled).await {
-                PrecheckStep::Passed(result) => precheck_result = Some(result),
-                PrecheckStep::Skipped { result, reason } => {
-                    return ExecuteOutcome::SkippedPrecheck { result, reason };
-                }
-                PrecheckStep::Cancelled => return ExecuteOutcome::Cancelled,
-            }
-        }
+
+    async fn precheck(
+        &self,
+        check: &TaskPrecheck,
+        cwd: PathBuf,
+        cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> PrecheckStep {
+        run_precheck(self, check, cwd, cancelled).await
     }
-    let turn_started_at = now_secs();
-    // The binding and prompt are always from the same claimed definition.
-    let on_send_ready = || service(app).begin_send(task, run_id, target_bot);
-    let on_user_message_saved = || {
-        if let Some(running) = service(app).mark_running(run_id, now_secs()) {
-            emit_changed(app, &task.id, Some(&running));
-        }
-    };
-    let on_send_finished = || service(app).end_send(run_id);
-    use crate::chat::commands::send::{
-        send_user_message_when_idle, QueuedSendOutcome, ReplyOptions,
-    };
-    let mut prompt = prompt_override.unwrap_or_else(|| task.prompt.clone());
-    if task.silent_on_no_change {
-        prompt.push_str("\n\n[静默巡检模式：若经核查本次无实质新变化、无需打扰主人，请仅回复精确标记 NO_CHANGE，不要附带其他文字。]");
+
+    async fn interrupt(&self, conversation: &str, reservation: &str) -> Result<(), String> {
+        crate::chat::commands::interaction::cancel_reserved_stream(self, conversation, reservation)
+            .await
     }
-    let outcome = send_user_message_when_idle(
-        app,
-        &task.conversation_id,
-        prompt,
-        ReplyOptions {
-            provider_id: task.provider_id_override.as_deref(),
-            model: task.model_override.as_deref(),
-            thinking_level: task.thinking_level_override.as_deref(),
-            silent_on_no_change: task.silent_on_no_change,
-            ..Default::default()
-        },
-        cancelled,
-        &on_send_ready,
-        &on_user_message_saved,
-        &on_send_finished,
-    )
-    .await;
-    match outcome {
-        Ok(QueuedSendOutcome::Sent {
-            user_message_id,
-            assistant_message_id,
-            reply_text,
-            no_change,
-            usage,
-        }) => {
-            let trimmed = reply_text.trim();
-            if !no_change
-                && !trimmed.is_empty()
-                && !crate::bots::connector::should_suppress_outbound_reply(trimmed)
-            {
-                if let Ok(conv) =
-                    crate::chat::storage::load_conversation(app, &task.conversation_id)
-                {
-                    if let Some(bot_id) = conv.bot_id.as_deref() {
-                        let preview: String = trimmed.chars().take(1800).collect();
-                        crate::im::notify_proactive_for_bot(
-                            app,
-                            bot_id,
-                            &format!("定时任务完成 · {}", task.name),
-                            &preview,
-                        );
-                    }
-                }
-            }
-            let (output_snapshot, output_truncated) = if no_change {
-                (Some("NO_CHANGE".into()), false)
-            } else if trimmed.is_empty() {
-                (None, false)
-            } else {
-                let (text, truncated) = truncate_head_bytes(trimmed, MAX_OUTPUT_SNAPSHOT_BYTES);
-                (Some(text), truncated)
-            };
-            let usage = build_run_usage(
-                app,
-                &task.conversation_id,
-                assistant_message_id.as_deref(),
-                turn_started_at,
-                usage,
-            );
-            ExecuteOutcome::Completed {
-                no_change,
+
+    async fn deliver(&self, turn: execution::Turn<'_>) -> execution::Delivery {
+        use crate::chat::commands::send::{
+            send_user_message_when_idle, QueuedSendOutcome, ReplyOptions,
+        };
+        use execution::Delivery;
+        let task = turn.task;
+        let turn_started_at = now_secs();
+        let outcome = send_user_message_when_idle(
+            self,
+            &task.conversation_id,
+            turn.prompt,
+            ReplyOptions {
+                provider_id: task.provider_id_override.as_deref(),
+                model: task.model_override.as_deref(),
+                thinking_level: task.thinking_level_override.as_deref(),
+                silent_on_no_change: task.silent_on_no_change,
+                ..Default::default()
+            },
+            turn.cancelled,
+            turn.ready,
+            turn.saved,
+            turn.finished,
+        )
+        .await;
+        match outcome {
+            Ok(QueuedSendOutcome::Sent {
                 user_message_id,
                 assistant_message_id,
-                output_snapshot,
-                output_truncated,
-                precheck_result,
+                reply_text,
+                no_change,
                 usage,
+            }) => {
+                let usage = build_run_usage(
+                    self,
+                    &task.conversation_id,
+                    assistant_message_id.as_deref(),
+                    turn_started_at,
+                    usage,
+                );
+                Delivery::Sent {
+                    user_message_id,
+                    assistant_message_id,
+                    reply_text,
+                    no_change,
+                    usage,
+                }
             }
+            Ok(QueuedSendOutcome::Interrupted) => Delivery::Interrupted,
+            Ok(QueuedSendOutcome::Cancelled) => Delivery::Cancelled,
+            Err(message) => Delivery::Failed {
+                binding_missing: crate::chat::storage::conversation_file_path(
+                    self,
+                    &task.conversation_id,
+                )
+                .is_ok_and(|p| matches!(p.try_exists(), Ok(false))),
+                message,
+            },
         }
-        Ok(QueuedSendOutcome::Interrupted) => ExecuteOutcome::Interrupted { precheck_result },
-        Ok(QueuedSendOutcome::Cancelled) => ExecuteOutcome::Cancelled,
-        Err(message) => ExecuteOutcome::Failed {
-            // A binding deleted during the idle wait must also disable the task.
-            disable: crate::chat::storage::load_conversation(app, &task.conversation_id).is_err(),
-            message,
-            precheck_result,
-        },
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn service_in(dir: &std::path::Path) -> ScheduledTasks {
         ScheduledTasks::load(dir.to_path_buf()).unwrap()
     }
 
-    fn input(schedule: ScheduleRule) -> ScheduledTaskInput {
+    pub(super) fn input(schedule: ScheduleRule) -> ScheduledTaskInput {
         ScheduledTaskInput {
             id: None,
             name: "日报".into(),
@@ -1837,7 +1722,7 @@ mod tests {
             .unwrap();
         for (now, tokens) in [(1_100, 31), (1_300, 46)] {
             let (active, _cancel) = svc.queue_run(&task, RunTrigger::Manual, None, now).unwrap();
-            assert!(svc.begin_send(&task, &active.id, None));
+            assert!(svc.begin_send(&task, &active.id, "test-reservation", || false));
             svc.mark_running(&active.id, now).unwrap();
             let finished = svc
                 .finish_run(
@@ -1921,7 +1806,12 @@ mod tests {
                 chat.provider_id = "interactive".into();
                 chat.model = "gpt-5".into();
                 chat.thinking_level = Some("high".into());
+                chat.updated_at = 17;
                 let chat = repository(app).create(app, chat).await.unwrap();
+                crate::bots::service(app)
+                    .store
+                    .set_home_conversation_id(&bot.id, &chat.id)
+                    .unwrap();
 
                 let mut draft = input(ScheduleRule::Webhook { filters: vec![] });
                 draft.target = TaskTarget::Conversation {
@@ -1954,6 +1844,14 @@ mod tests {
 
                 let saved = repository(app).get(app, &chat.id).await.unwrap();
                 assert!(saved.messages.is_empty());
+                assert_eq!(saved.updated_at, chat.updated_at);
+                assert!(
+                    crate::bots::service(app)
+                        .store
+                        .get_bot(&bot.id)
+                        .unwrap()
+                        .first_run
+                );
                 assert_eq!(saved.provider_id, "interactive");
                 assert_eq!(saved.model, "gpt-5");
                 assert_eq!(saved.thinking_level.as_deref(), Some("high"));
@@ -2149,7 +2047,9 @@ mod tests {
             .unwrap();
         for (task, run) in runs {
             assert_eq!(
-                svc.begin_send(&task, &run.id, target),
+                svc.begin_send(&task, &run.id, "test-reservation", || target_bot_paused(
+                    target
+                )),
                 run.trigger == RunTrigger::Manual
             );
         }
@@ -2189,6 +2089,65 @@ mod tests {
             .is_err());
     }
 
+    pub(crate) fn start_running_job(svc: &ScheduledTasks) -> (ScheduledTask, TaskRun) {
+        let task = svc
+            .save(
+                input(ScheduleRule::Daily { hour: 9, minute: 0 }),
+                TaskSource::User,
+                1_000,
+            )
+            .unwrap();
+        let (run, _) = svc
+            .queue_run(&task, RunTrigger::Manual, None, 1_010)
+            .unwrap();
+        assert!(svc.begin_send(&task, &run.id, "test-reservation", || false));
+        svc.mark_running(&run.id, 1_011).unwrap();
+        (task, run)
+    }
+
+    #[test]
+    fn daemon_client_startup_preserves_running_jobs_and_lost_owner_cannot_write() {
+        use crate::kivio_link::ownership::ServerOwnershipGuard;
+        let root = tempfile::tempdir().unwrap();
+        let guard = ServerOwnershipGuard::acquire(root.path()).unwrap();
+        let owner = crate::host::AppHandle::new(root.path().to_owned());
+        crate::install_host_work(&owner, root.path(), Some(&guard)).unwrap();
+        let svc = owner.state::<ScheduledTasks>();
+        let (task, run) = start_running_job(&svc);
+        for _ in 0..2 {
+            let client = crate::host::AppHandle::new(root.path().to_owned());
+            crate::install_host_work(&client, root.path(), None).unwrap();
+            assert!(client.try_state::<ScheduledTasks>().is_none());
+            assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Running);
+        }
+        drop(guard);
+        let replacement = ServerOwnershipGuard::acquire(root.path()).unwrap();
+        assert!(svc
+            .queue_run(&task, RunTrigger::Manual, None, 1_020)
+            .is_err());
+        assert!(!svc.begin_send(&task, &run.id, "test-reservation", || false));
+        assert!(svc.prepare_cancel_run(&task.id, &run.id, 1_021).is_err());
+        assert!(svc
+            .finish_run(
+                &task,
+                &run.id,
+                RunStatus::Succeeded,
+                None,
+                false,
+                1_022,
+                RunFinishDetails::default(),
+            )
+            .is_none());
+        let recovered = ScheduledTasks::load_owned(
+            root.path().join("scheduled_tasks"),
+            replacement.write_permit(),
+        )
+        .unwrap();
+        let history = recovered.runs(&task.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, RunStatus::Interrupted);
+    }
+
     #[test]
     fn edit_keeps_counters_and_restart_interrupts_inflight_runs() {
         let dir = tempfile::tempdir().unwrap();
@@ -2203,7 +2162,7 @@ mod tests {
         let (run, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1_010)
             .unwrap();
-        assert!(svc.begin_send(&task, &run.id, None));
+        assert!(svc.begin_send(&task, &run.id, "test-reservation", || false));
         svc.mark_running(&run.id, 1_011).unwrap();
         let mut edit = input(ScheduleRule::Daily {
             hour: 10,
@@ -2339,7 +2298,7 @@ mod tests {
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
         assert!(!svc.is_scheduled_conversation_busy("conv_1"));
-        assert!(svc.begin_send(&task, &first.id, None));
+        assert!(svc.begin_send(&task, &first.id, "test-reservation", || false));
         svc.mark_running(&first.id, 1011).unwrap();
         let (second, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1012)
@@ -2362,7 +2321,7 @@ mod tests {
         assert!(receiver.is_none());
         assert_eq!(duplicate.status, RunStatus::Skipped);
         assert_eq!(svc.snapshot().live_runs[0].id, second.id);
-        assert!(svc.begin_send(&task, &second.id, None));
+        assert!(svc.begin_send(&task, &second.id, "test-reservation", || false));
         assert!(svc.is_scheduled_conversation_busy("conv_1"));
     }
 
@@ -2380,14 +2339,14 @@ mod tests {
         let (running, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
-        assert!(svc.begin_send(&task, &running.id, None));
+        assert!(svc.begin_send(&task, &running.id, "test-reservation", || false));
         svc.mark_running(&running.id, 1011).unwrap();
         let (waiting, receiver) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1012)
             .unwrap();
         svc.set_enabled(&task.id, false, 1013).unwrap();
         assert!(*receiver.unwrap().borrow());
-        assert!(!svc.begin_send(&task, &waiting.id, None));
+        assert!(!svc.begin_send(&task, &waiting.id, "test-reservation", || false));
         assert_eq!(svc.snapshot().live_runs[0].id, running.id);
         assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Skipped);
         svc.finish_run(
@@ -2426,7 +2385,7 @@ mod tests {
         };
         let updated = svc.save(edit, TaskSource::User, 1000).unwrap();
         assert!(*receiver.unwrap().borrow());
-        assert!(!svc.begin_send(&task, &waiting.id, None));
+        assert!(!svc.begin_send(&task, &waiting.id, "test-reservation", || false));
         assert!(svc
             .queue_run(&task, RunTrigger::Manual, None, 1000)
             .is_err());
@@ -2434,7 +2393,7 @@ mod tests {
             .queue_run(&updated, RunTrigger::Manual, None, 1000)
             .unwrap();
         assert_eq!(new_run.conversation_id.as_deref(), Some("conv_2"));
-        assert!(svc.begin_send(&updated, &new_run.id, None));
+        assert!(svc.begin_send(&updated, &new_run.id, "test-reservation", || false));
         assert!(svc.is_scheduled_conversation_busy("conv_2"));
         assert!(!svc.is_scheduled_conversation_busy("conv_1"));
     }
@@ -2453,14 +2412,14 @@ mod tests {
         let (running, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
-        assert!(svc.begin_send(&task, &running.id, None));
+        assert!(svc.begin_send(&task, &running.id, "test-reservation", || false));
         svc.mark_running(&running.id, 1011).unwrap();
         let (waiting, receiver) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1012)
             .unwrap();
         svc.delete(&task.id).unwrap();
         assert!(*receiver.unwrap().borrow());
-        assert!(!svc.begin_send(&task, &waiting.id, None));
+        assert!(!svc.begin_send(&task, &waiting.id, "test-reservation", || false));
         assert!(svc.is_scheduled_conversation_busy("conv_1"));
         assert!(svc
             .finish_run(
@@ -2504,7 +2463,7 @@ mod tests {
         assert!(svc.set_enabled(&task.id, false, 1011).is_err());
         assert!(svc.delete(&task.id).is_err());
         assert!(!*receiver.unwrap().borrow());
-        assert!(svc.begin_send(&task, &waiting.id, None));
+        assert!(svc.begin_send(&task, &waiting.id, "test-reservation", || false));
         assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Queued);
     }
 
@@ -2522,7 +2481,7 @@ mod tests {
         let (run, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
-        assert!(svc.begin_send(&task, &run.id, None));
+        assert!(svc.begin_send(&task, &run.id, "test-reservation", || false));
         svc.mark_running(&run.id, 1011).unwrap();
         svc.end_send(&run.id);
         // The next user turn can mutate schedules before outcome persistence completes.
@@ -2564,7 +2523,7 @@ mod tests {
         let (running, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1010)
             .unwrap();
-        assert!(svc.begin_send(&task, &running.id, None));
+        assert!(svc.begin_send(&task, &running.id, "test-reservation", || false));
         svc.mark_running(&running.id, 1011).unwrap();
         let (waiting, receiver) = svc
             .queue_run(&task, RunTrigger::Schedule, Some(1012), 1012)
@@ -2580,7 +2539,7 @@ mod tests {
         )
         .unwrap();
         assert!(*receiver.unwrap().borrow());
-        assert!(!svc.begin_send(&task, &waiting.id, None));
+        assert!(!svc.begin_send(&task, &waiting.id, "test-reservation", || false));
         assert!(!svc.get(&task.id).unwrap().enabled);
         assert!(svc.snapshot().live_runs.is_empty());
         assert_eq!(svc.runs(&task.id).unwrap()[0].status, RunStatus::Skipped);
@@ -2668,20 +2627,26 @@ mod tests {
                 assert_eq!(run.status, RunStatus::Skipped);
                 assert_eq!(run.skip_kind, Some(TaskSkipKind::Cancelled));
             }
-            CancelRunAction::InterruptConversation(_) => panic!("expected direct cancel"),
+            CancelRunAction::Interrupt { .. } => panic!("expected direct cancel"),
         }
         assert!(*rx.unwrap().borrow());
 
         let (running, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, 1_020)
             .unwrap();
-        assert!(svc.begin_send(&task, &running.id, None));
+        assert!(svc.begin_send(&task, &running.id, "test-reservation", || false));
         svc.mark_running(&running.id, 1_021).unwrap();
         match svc
             .prepare_cancel_run(&task.id, &running.id, 1_022)
             .unwrap()
         {
-            CancelRunAction::InterruptConversation(conv_id) => assert_eq!(conv_id, "conv_1"),
+            CancelRunAction::Interrupt {
+                conversation_id,
+                reservation_id,
+            } => {
+                assert_eq!(conversation_id, "conv_1");
+                assert_eq!(reservation_id, "test-reservation");
+            }
             CancelRunAction::Cancelled(_) => panic!("expected interrupt action"),
         }
     }
@@ -2701,7 +2666,7 @@ mod tests {
         let (run1, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, now - 1_000)
             .unwrap();
-        assert!(svc.begin_send(&task, &run1.id, None));
+        assert!(svc.begin_send(&task, &run1.id, "test-reservation", || false));
         svc.mark_running(&run1.id, now - 1_000).unwrap();
         svc.finish_run(
             &task,
@@ -2726,7 +2691,7 @@ mod tests {
         let (run2, _) = svc
             .queue_run(&task, RunTrigger::Manual, None, now - 500)
             .unwrap();
-        assert!(svc.begin_send(&task, &run2.id, None));
+        assert!(svc.begin_send(&task, &run2.id, "test-reservation", || false));
         svc.mark_running(&run2.id, now - 500).unwrap();
         svc.finish_run(
             &task,

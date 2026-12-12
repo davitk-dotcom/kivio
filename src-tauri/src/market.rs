@@ -14,6 +14,7 @@
 //! `chatTools.disabledSkillIds` 让这些 Skill 在对话中可见或隐藏。
 mod official;
 
+use crate::host::{AppHandle, Emitter, Manager, State};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,7 +24,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, State};
 
 /// 市场状态变化通知；前端据此刷新本地安装状态。
 const CHANGED_EVENT: &str = "kivio-market-changed";
@@ -1148,9 +1148,9 @@ fn find<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a BuiltIn, String> {
 }
 
 /// 读取清单与本地安装状态。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn market_snapshot(app: AppHandle) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let disabled = app
             .state::<AppState>()
             .settings_read()
@@ -1164,7 +1164,7 @@ pub async fn market_snapshot(app: AppHandle) -> Result<Value, String> {
 }
 
 /// 安装或修复插件；已就绪时直接返回。完成后返回最新快照。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn market_install(app: AppHandle, id: String) -> Result<Value, String> {
     let catalog = load_market_catalog(&app)?;
     let item = find(&catalog, &id)?;
@@ -1181,7 +1181,7 @@ pub async fn market_install(app: AppHandle, id: String) -> Result<Value, String>
     ))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn market_uninstall(app: AppHandle, id: String) -> Result<Value, String> {
     let catalog = load_market_catalog(&app)?;
     let item = find(&catalog, &id)?;
@@ -1198,7 +1198,7 @@ pub async fn market_uninstall(app: AppHandle, id: String) -> Result<Value, Strin
 }
 
 /// 切换“加载”：控制插件的 Skill 是否在对话中可用。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn market_set_enabled(
     app: AppHandle,
     state: State<'_, AppState>,

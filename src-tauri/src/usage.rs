@@ -4,9 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::host::{AppHandle, Manager};
 use chrono::{Duration as ChronoDuration, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 use crate::{
@@ -728,7 +728,7 @@ pub(crate) fn start_price_refresh(app: AppHandle) {
         return;
     }
     let dir = state.usage_dir.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_regular = std::time::Instant::now();
@@ -767,7 +767,7 @@ pub(crate) fn start_price_refresh(app: AppHandle) {
             }
             let providers = app.state::<AppState>().settings_read().providers.clone();
             let target = dir.clone();
-            match tauri::async_runtime::spawn_blocking(move || {
+            match crate::host::async_runtime::spawn_blocking(move || {
                 pricing::reprice(&mut store::open(&target)?, &providers, true)
             })
             .await
@@ -782,12 +782,12 @@ pub(crate) fn start_price_refresh(app: AppHandle) {
     });
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn usage_get_stats(
     app: AppHandle,
     query: Option<UsageStatsQuery>,
 ) -> Result<UsageStatsResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         state
             .usage_ledger
@@ -797,7 +797,7 @@ pub async fn usage_get_stats(
     .map_err(|error| format!("usage_get_stats failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn usage_sync_cli(
     app: AppHandle,
     force_prices: Option<bool>,
@@ -808,7 +808,7 @@ pub async fn usage_sync_cli(
         native::cursor::read_configured(),
         native::muse::discover_home()
     );
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let mut report = native::scan(&dir, muse_home)?;
         if let Some(account) = account {
             report
@@ -833,9 +833,9 @@ pub async fn usage_sync_cli(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn usage_clear(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         state.usage_ledger.clear(&state.usage_dir)
     })

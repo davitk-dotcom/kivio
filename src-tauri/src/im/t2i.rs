@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use tauri::AppHandle;
+use crate::host::AppHandle;
 
 use super::format::{
     closes_fence, escape_html, fence_line, has_rich_markdown_structure, list_item, quote_line,

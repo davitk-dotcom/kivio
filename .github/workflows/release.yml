@@ -194,7 +194,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
 
       - name: Setup Rust
@@ -240,6 +240,11 @@ jobs:
           trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir"' EXIT
           resources="$mount_dir/Kivio Desktop.app/Contents/Resources"
           node scripts/check-desktop-package.mjs --resources-dir "$resources" --macos-app "$mount_dir/Kivio Desktop.app"
+          macos="$mount_dir/Kivio Desktop.app/Contents/MacOS"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$macos/../Info.plist")
+          test ! -e "$macos/kivio-host"
+          test ! -e "$macos/export-chat-protocol"
+          node scripts/test-standalone-host.mjs "$macos/$executable" --require-ui
 
       - name: Publish verified macOS installer
         if: matrix.platform == 'macos-latest'
@@ -265,6 +270,10 @@ jobs:
           if (-not $skillsDir) { throw 'Installer resource directory missing' }
           & node scripts/check-desktop-package.mjs --resources-dir $skillsDir.Parent.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Installer resources do not match the source.' }
+          if (Test-Path (Join-Path $skillsDir.Parent.FullName 'kivio-host.exe')) { throw 'Duplicate host binary' }
+          if (Test-Path (Join-Path $skillsDir.Parent.FullName 'export-chat-protocol.exe')) { throw 'Development tool bundled' }
+          & node scripts/test-standalone-host.mjs (Join-Path $skillsDir.Parent.FullName 'kivio.exe') --require-ui
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop up verification failed.' }
           "path=$($installer.FullName)" >> $env:GITHUB_OUTPUT
 
       - name: Attest Windows installer provenance

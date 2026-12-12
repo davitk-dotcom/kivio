@@ -660,7 +660,7 @@ pub(super) fn spawn(
     });
     let runtime = Arc::clone(&client);
     let channel_id = ctx.config.id;
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         reconnect_websocket(&events, cancel, || {
             runtime.run(&channel_id, &events, &connected)
         })

@@ -62,6 +62,7 @@ mod native {
 
     struct Imessage {
         service: &'static str,
+        attachment_root: Option<PathBuf>,
     }
 
     pub fn spawn(
@@ -74,7 +75,8 @@ mod native {
         } else {
             "iMessage"
         };
-        tauri::async_runtime::spawn(async move {
+        let attachment_root = attachment_root(&ctx.config.platform_options);
+        crate::host::async_runtime::spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {}
                 _ = events.closed() => {}
@@ -86,7 +88,10 @@ mod native {
                 } => {}
             }
         });
-        Arc::new(Imessage { service })
+        Arc::new(Imessage {
+            service,
+            attachment_root,
+        })
     }
 
     pub async fn test_connection(options: &ImPlatformOptions) -> ImTestResult {
@@ -113,14 +118,27 @@ mod native {
         }
     }
 
-    fn database_path(options: &ImPlatformOptions) -> Result<PathBuf, String> {
-        let path = options
+    fn database_path(_options: &ImPlatformOptions) -> Result<PathBuf, String> {
+        #[cfg(test)]
+        let path = _options
             .imessage_db_path
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .unwrap_or("~/Library/Messages/chat.db");
+        #[cfg(not(test))]
+        let path = "~/Library/Messages/chat.db";
         expand_home(path).ok_or_else(|| "无法解析 Messages 数据库路径：缺少 HOME".into())
+    }
+
+    fn attachment_root(options: &ImPlatformOptions) -> Option<PathBuf> {
+        Some(database_path(options).ok()?.parent()?.join("Attachments"))
+    }
+
+    fn canonical_attachment(root: &Path, path: &Path) -> Option<PathBuf> {
+        let root = root.canonicalize().ok()?;
+        let path = path.canonicalize().ok()?;
+        (path != root && path.starts_with(root)).then_some(path)
     }
 
     fn database_error(error: rusqlite::Error) -> String {
@@ -174,6 +192,7 @@ mod native {
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
         let path = database_path(&ctx.config.platform_options)?;
+        let attachment_root = attachment_root(&ctx.config.platform_options);
         let saved = ctx
             .initial_cursor
             .as_deref()
@@ -195,8 +214,9 @@ mod native {
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
             let channel_id = Arc::clone(&channel_id);
+            let attachment_root = attachment_root.clone();
             let batch = read_database(path.clone(), move |db| {
-                read_batch(db, last_rowid, &channel_id)
+                read_batch(db, last_rowid, &channel_id, attachment_root.as_deref())
             })
             .await;
             match batch {
@@ -227,6 +247,7 @@ mod native {
         db: &Connection,
         mut last_rowid: i64,
         channel_id: &str,
+        attachment_root: Option<&Path>,
     ) -> rusqlite::Result<(i64, Vec<ImInboundMessage>)> {
         let mut statement = db.prepare(
             "SELECT m.ROWID, m.guid, m.text, m.attributedBody, c.guid, c.style, h.id
@@ -263,7 +284,7 @@ mod native {
                 .replace('\u{fffc}', "")
                 .trim()
                 .to_owned();
-            let pending_attachments = message_attachments(db, last_rowid)?;
+            let pending_attachments = message_attachments(db, last_rowid, attachment_root)?;
             if text.is_empty() && pending_attachments.is_empty() {
                 continue;
             }
@@ -294,6 +315,7 @@ mod native {
     fn message_attachments(
         db: &Connection,
         rowid: i64,
+        attachment_root: Option<&Path>,
     ) -> rusqlite::Result<Vec<ImPendingAttachment>> {
         let mut statement = db.prepare_cached(
             "SELECT a.ROWID, a.filename, a.mime_type, a.transfer_name
@@ -309,6 +331,7 @@ mod native {
                 .get::<_, Option<String>>(1)?
                 .as_deref()
                 .and_then(expand_home)
+                .and_then(|path| canonical_attachment(attachment_root?, &path))
             else {
                 continue;
             };
@@ -462,14 +485,18 @@ mod native {
             inbox_dir: &'a Path,
         ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
             Box::pin(async move {
-                let path = Path::new(&pending.url_or_key);
-                let metadata = tokio::fs::metadata(path)
+                let path = self
+                    .attachment_root
+                    .as_deref()
+                    .and_then(|root| canonical_attachment(root, Path::new(&pending.url_or_key)))
+                    .ok_or("Messages 附件不在附件目录内")?;
+                let metadata = tokio::fs::metadata(&path)
                     .await
                     .map_err(|err| format!("无法读取 Messages 附件: {err}"))?;
                 if !metadata.is_file() {
                     return Err("Messages 附件必须是普通文件".into());
                 }
-                let bytes = read_local_media(path, IM_MAX_ATTACHMENT_BYTES).await?;
+                let bytes = read_local_media(&path, IM_MAX_ATTACHMENT_BYTES).await?;
                 let local_path = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
                 Ok(Some(ImInboundAttachment {
                     file_name: pending.file_name.clone(),
@@ -571,9 +598,11 @@ mod native {
             let path = dir.path().join("chat.db");
             let inbox = dir.path().join("inbox");
             let db = fixture(&path);
-            let attachment = dir.path().join("native.png");
+            let attachments = dir.path().join("Attachments");
+            std::fs::create_dir(&attachments).unwrap();
+            let attachment = attachments.join("native.png");
             std::fs::write(&attachment, b"png data").unwrap();
-            let oversized = dir.path().join("large.png");
+            let oversized = attachments.join("large.png");
             File::create(&oversized)
                 .unwrap()
                 .set_len(IM_MAX_ATTACHMENT_BYTES as u64 + 1)
@@ -755,7 +784,7 @@ mod unsupported {
             bot_username: None,
             reconnect_attempt: 0,
         });
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {}
                 _ = events.closed() => {}

@@ -1,5 +1,6 @@
 //! Manifest-based, user-scoped plugins. Package files are copied into Kivio ownership;
 //! importing never executes an installer. Existing curated CLI plugins are independent.
+use crate::host::{AppHandle, State};
 use crate::{
     chat::workflow_hooks::{self, Hook},
     settings::ChatMcpServer,
@@ -12,7 +13,6 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
-use tauri::{AppHandle, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -831,14 +831,14 @@ pub(super) async fn clone_repository(
     git_command(Some(target), &["checkout", "--detach", head]).await?;
     git_command(Some(target), &["rev-parse", "HEAD"]).await
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_list() -> Result<Vec<Package>, String> {
-    tauri::async_runtime::spawn_blocking(move || list())
+    crate::host::async_runtime::spawn_blocking(move || list())
         .await
         .map_err(|error| format!("plugin_packages_list failed: {error}"))?
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_import(
     source: String,
     subdirectory: Option<String>,
@@ -978,7 +978,7 @@ where
     result
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_set_enabled(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1064,7 +1064,7 @@ async fn set_enabled(
         let _ = write_json(&package_dir(&id)?.join("record.json"), &old_package);
         return Err(error.into());
     }
-    state.chat_runtime().invalidate_resources();
+    state.chat_resources().invalidate();
     // IDs are deterministic; disconnect both enabled and disabled snapshots.
     for server in disconnect.into_inner() {
         state.mcp_disconnect_server(&server).await;
@@ -1072,7 +1072,7 @@ async fn set_enabled(
     Ok(resolved.package)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_remove(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1131,7 +1131,7 @@ fn hooks_path() -> Result<PathBuf, String> {
         .map(|p| p.join("workflow-hooks.json"))
         .ok_or("Application data unavailable".into())
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn workflow_hooks_get() -> Result<Value, String> {
     let path = hooks_path()?;
     if path.exists() {
@@ -1140,7 +1140,7 @@ pub fn workflow_hooks_get() -> Result<Value, String> {
         Ok(json!({"enabled": false, "hooks": {}}))
     }
 }
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn workflow_hooks_save(config: Value) -> Result<(), String> {
     let path = hooks_path()?;
     let root = path.parent().ok_or("No hooks root")?;

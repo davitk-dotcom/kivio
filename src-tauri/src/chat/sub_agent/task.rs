@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::host::Manager;
 use serde_json::{json, Value};
-use tauri::Manager;
 use tokio::sync::{oneshot, watch};
 
 use crate::agents::{find_definition, AgentDefinition};
@@ -40,7 +40,7 @@ struct AdmissionState {
     next_ticket: u64,
     retired: bool,
     lifecycle_shown: bool,
-    queue: VecDeque<(u64, oneshot::Sender<Permit>, Option<tauri::AppHandle>)>,
+    queue: VecDeque<(u64, oneshot::Sender<Permit>, Option<crate::host::AppHandle>)>,
 }
 
 impl Admission {
@@ -55,7 +55,7 @@ impl Admission {
 
     pub(crate) async fn acquire_wake(
         &self,
-        app: &tauri::AppHandle,
+        app: &crate::host::AppHandle,
         root: &str,
         owner: &str,
         cancel: &mut watch::Receiver<bool>,
@@ -112,7 +112,11 @@ impl RootAdmission {
 }
 
 impl SessionAdmission {
-    fn enqueue_with_app(self: &Arc<Self>, max: usize, app: Option<&tauri::AppHandle>) -> Ticket {
+    fn enqueue_with_app(
+        self: &Arc<Self>,
+        max: usize,
+        app: Option<&crate::host::AppHandle>,
+    ) -> Ticket {
         let (sender, receiver) = oneshot::channel();
         let (id, grants) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,7 +143,7 @@ impl SessionAdmission {
 
     fn send_grants(
         self: &Arc<Self>,
-        grants: Vec<(oneshot::Sender<Permit>, Option<tauri::AppHandle>)>,
+        grants: Vec<(oneshot::Sender<Permit>, Option<crate::host::AppHandle>)>,
     ) {
         // Send after unlocking: a closed receiver drops its permit immediately.
         for (sender, app) in grants {
@@ -169,7 +173,7 @@ impl SessionAdmission {
 }
 
 impl AdmissionState {
-    fn grants(&mut self) -> Vec<(oneshot::Sender<Permit>, Option<tauri::AppHandle>)> {
+    fn grants(&mut self) -> Vec<(oneshot::Sender<Permit>, Option<crate::host::AppHandle>)> {
         let mut grants = Vec::new();
         while self.max == 0 || self.active < self.max {
             let Some((_, sender, app)) = self.queue.pop_front() else {
@@ -222,7 +226,7 @@ impl Drop for Ticket {
 /// One running subagent. Dropping it transfers capacity to the oldest waiter.
 pub(crate) struct Permit {
     root: Arc<SessionAdmission>,
-    app: Option<tauri::AppHandle>,
+    app: Option<crate::host::AppHandle>,
 }
 
 impl Drop for Permit {
@@ -809,7 +813,7 @@ async fn prepare(
         })?;
     let catalog = ctx
         .state
-        .chat_runtime()
+        .chat_resources()
         .resource_catalog(
             ctx.app,
             root,
@@ -1040,12 +1044,12 @@ fn reserve(
 
 /// An unadopted run owns cancellation; dropping it never publishes its result.
 pub(crate) struct SpeculativeRun {
-    app: tauri::AppHandle,
+    app: crate::host::AppHandle,
     record: registry::AgentRecord,
     job_id: String,
     definition_key: String,
     async_enabled: bool,
-    handle: Option<tauri::async_runtime::JoinHandle<()>>,
+    handle: Option<crate::host::async_runtime::JoinHandle<()>>,
     adopted: bool,
 }
 
@@ -1083,7 +1087,7 @@ impl Drop for SpeculativeRun {
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                     runtime.spawn(retire);
                 } else {
-                    tauri::async_runtime::spawn(retire);
+                    crate::host::async_runtime::spawn(retire);
                 }
             }
         }
@@ -1107,11 +1111,31 @@ fn launch(
     if *allocation {
         return Err("The conversation was deleted.".into());
     }
-    let (job_id, mut cancel_rx) =
-        ctx.state
-            .sub_agents
-            .jobs
-            .register_inline(&record.root, owner, &record.id, &item.task);
+    let (job_id, mut cancel_rx) = ctx
+        .state
+        .sub_agents
+        .register_turn_job(
+            ctx.state.chat_runtime(),
+            super::jobs::JobOrigin {
+                root: &record.root,
+                owner,
+                generation: ctx.native_ctx.generation,
+            },
+            &record.id,
+            &item.task,
+            true,
+        )
+        .inspect_err(|_| {
+            ctx.state.sub_agents.registry.update_checked(
+                &record.root,
+                &record.id,
+                record.generation,
+                None,
+                |current| {
+                    current.status = registry::AgentStatus::Aborted;
+                },
+            );
+        })?;
     let ticket = admission.session(owner).enqueue_with_app(
         ctx.state.settings_read().chat_tools.task_max_concurrency,
         Some(ctx.app),
@@ -1142,7 +1166,7 @@ fn launch(
         &record,
         "pending",
     );
-    let handle = tauri::async_runtime::spawn(async move {
+    let handle = crate::host::async_runtime::spawn(async move {
         let Some(permit) = ticket.wait(&mut cancel_rx).await else {
             let state = app.state::<crate::state::AppState>();
             state.sub_agents.registry.update_checked(
@@ -1210,7 +1234,7 @@ fn launch(
 }
 
 pub(crate) async fn start_speculative(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     native_ctx: &crate::mcp::registry::NativeToolContext<'_>,
     prefix_args: &Value,
     index: usize,
@@ -1478,7 +1502,7 @@ fn progress_event(
 }
 
 fn emit_progress(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     run_id: &str,
     tool_call_id: &str,
     record: &registry::AgentRecord,
@@ -1493,7 +1517,7 @@ fn emit_progress(
 }
 
 async fn replay_progress(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     run_id: &str,
     tool_call_id: &str,
     run: &SpeculativeRun,

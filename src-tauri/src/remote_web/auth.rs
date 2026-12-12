@@ -104,7 +104,28 @@ pub struct AuthStore {
     next_activity_flush: Option<DateTime<Utc>>,
 }
 
+fn validate_master_token(stored: &StoredAuth) -> Result<(), AuthError> {
+    if !stored
+        .master_token
+        .strip_prefix(MASTER_TOKEN_PREFIX)
+        .and_then(|token| URL_SAFE_NO_PAD.decode(token).ok())
+        .is_some_and(|bytes| bytes.len() == MASTER_TOKEN_BYTES)
+    {
+        return Err(AuthError::Storage("Invalid Remote Web auth file".into()));
+    }
+
+    Ok(())
+}
+
 impl AuthStore {
+    /// A desktop attached to a daemon must never create or reset its credentials.
+    pub(super) fn read_master_token(root: &Path) -> Result<String, AuthError> {
+        let stored: StoredAuth = read_json(&root.join("auth.json"), true)?
+            .ok_or_else(|| AuthError::Storage("Missing Remote Web auth file".into()))?;
+        validate_master_token(&stored)?;
+        Ok(stored.master_token)
+    }
+
     pub fn load_or_init(root: &Path) -> Result<(Self, RemoteWebConfig), AuthError> {
         ensure_private_dir(root)?;
         let config =
@@ -121,14 +142,7 @@ impl AuthStore {
                 stored
             }
         };
-        if !stored
-            .master_token
-            .strip_prefix(MASTER_TOKEN_PREFIX)
-            .and_then(|token| URL_SAFE_NO_PAD.decode(token).ok())
-            .is_some_and(|bytes| bytes.len() == MASTER_TOKEN_BYTES)
-        {
-            return Err(AuthError::Storage("Invalid Remote Web auth file".into()));
-        }
+        validate_master_token(&stored)?;
 
         Ok((
             Self {
@@ -144,7 +158,7 @@ impl AuthStore {
         ))
     }
 
-    /// Call only from the desktop command that explicitly reveals the master token.
+    /// For the explicit desktop clipboard action only.
     pub fn reveal_master_token(&self) -> &str {
         &self.stored.master_token
     }
@@ -782,6 +796,19 @@ mod tests {
 
         let (reloaded, _) = AuthStore::load_or_init(&root).unwrap();
         assert_eq!(reloaded.reveal_master_token(), master);
+    }
+
+    #[test]
+    fn desktop_read_only_master_token_does_not_initialize_and_observes_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(AuthStore::read_master_token(dir.path()).is_err());
+        assert!(!dir.path().join("auth.json").exists());
+        let (mut owner, _) = AuthStore::load_or_init(dir.path()).unwrap();
+        let first = AuthStore::read_master_token(dir.path()).unwrap();
+        assert!(first == owner.reveal_master_token());
+        owner.reset_master_token().unwrap();
+        let next = AuthStore::read_master_token(dir.path()).unwrap();
+        assert!(next != first && next == owner.reveal_master_token());
     }
 
     #[test]

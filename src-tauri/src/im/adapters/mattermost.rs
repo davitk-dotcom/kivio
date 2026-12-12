@@ -111,7 +111,7 @@ pub fn spawn(
         identity: OnceCell::new(),
     });
     let inbound = Arc::clone(&client);
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         reconnect_websocket(&events, cancel, || inbound.connect(&ctx.config.id, &events)).await;
     });
     Ok(client)

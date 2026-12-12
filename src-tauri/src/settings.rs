@@ -1,6 +1,6 @@
+use crate::host::{AppHandle, Emitter};
 use chrono::{Datelike, Local};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
 
 // 设置存储文件名
 const SETTINGS_STORE: &str = "settings.json";
@@ -336,6 +336,25 @@ impl ProviderApiFormat {
 }
 
 pub(crate) const NO_ENABLED_API_KEYS: &str = "没有已启用的 API Key / No enabled API keys";
+
+/// Only fields consumed by register_hotkeys_for_settings require unregister_all.
+/// Unrelated saves must not temporarily remove every global shortcut.
+pub(crate) fn hotkey_bindings_changed(previous: &Settings, next: &Settings) -> bool {
+    previous.hotkey != next.hotkey
+        || previous.chat_hotkey != next.chat_hotkey
+        || previous.close_chat_hotkey != next.close_chat_hotkey
+        || previous.screenshot_translation.enabled != next.screenshot_translation.enabled
+        || previous.screenshot_translation.hotkey != next.screenshot_translation.hotkey
+        || previous.screenshot_translation.text_hotkey != next.screenshot_translation.text_hotkey
+        || previous.screenshot_translation.replace_enabled
+            != next.screenshot_translation.replace_enabled
+        || previous.screenshot_translation.replace_hotkey
+            != next.screenshot_translation.replace_hotkey
+        || previous.screenshot_annotate.enabled != next.screenshot_annotate.enabled
+        || previous.screenshot_annotate.hotkey != next.screenshot_annotate.hotkey
+        || previous.lens.enabled != next.lens.enabled
+        || previous.lens.hotkey != next.lens.hotkey
+}
 
 /// An empty configuration permits anonymous requests. An explicitly disabled pool does not.
 pub(crate) fn enabled_request_keys(
@@ -3721,7 +3740,7 @@ fn write_settings_document(
 
 pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let (canonical, to_persist) = settings_for_persistence(settings);
-    use tauri::Manager;
+    use crate::host::Manager;
     let path = app
         .path()
         .app_data_dir()
@@ -3806,19 +3825,11 @@ pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), Stri
  *
  * 幂等：新目录已存在 settings.json → 跳过；旧目录不存在 → 跳过（全新安装）。
  */
-fn migrate_legacy_app_data(app: &AppHandle) {
+pub(crate) fn migrate_legacy_app_data(new_dir: &std::path::Path) {
     // Development installations must never import existing production data.
     if crate::app_data::is_dev() {
         return;
     }
-    use tauri::Manager;
-    let new_dir = match app.path().app_data_dir() {
-        Ok(d) => d,
-        Err(err) => {
-            eprintln!("[migrate-app-data] app_data_dir unavailable: {err}");
-            return;
-        }
-    };
     if new_dir.join(SETTINGS_STORE).exists() {
         return;
     }
@@ -3832,12 +3843,12 @@ fn migrate_legacy_app_data(app: &AppHandle) {
         return;
     }
 
-    if let Err(err) = std::fs::create_dir_all(&new_dir) {
+    if let Err(err) = std::fs::create_dir_all(new_dir) {
         eprintln!("[migrate-app-data] mkdir new dir failed: {err}");
         return;
     }
 
-    match copy_dir_recursive(&legacy_dir, &new_dir) {
+    match copy_dir_recursive(&legacy_dir, new_dir) {
         Ok(()) => eprintln!(
             "[migrate-app-data] copied legacy app data: {} → {}",
             legacy_dir.display(),
@@ -3863,14 +3874,9 @@ fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> std::io::
     Ok(())
 }
 
-/**
- * 从存储文件加载设置
- * 执行清理迁移（legacy identifier 目录、sanitize）
- */
+/// 旧目录迁移只在持锁宿主启动时执行。桌面客户端和普通读取不得触发整目录复制。
 pub fn load_settings(app: &AppHandle) -> Settings {
-    // 入口先把旧 identifier 目录的数据搬到新目录（幂等）
-    migrate_legacy_app_data(app);
-    use tauri::Manager;
+    use crate::host::Manager;
     let settings = app
         .path()
         .app_data_dir()

@@ -151,10 +151,12 @@ async fn persistent_multi_route_peer_links_survive_restarts_renew_expiry_and_enf
     let redirect_task = tokio::spawn(async move {
         let _ = axum::serve(redirect_listener, redirect_app).await;
     });
-    let redirect_err =
-        probe_peer_descriptor(&format!("http://127.0.0.1:{redirect_port}"), Duration::from_secs(2))
-            .await
-            .unwrap_err();
+    let redirect_err = probe_peer_descriptor(
+        &format!("http://127.0.0.1:{redirect_port}"),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(redirect_err.reason, PeerLinkErrorReason::Unreachable);
     assert!(redirect_err.message.contains("redirect"));
     redirect_task.abort();
@@ -237,23 +239,26 @@ async fn persistent_multi_route_peer_links_survive_restarts_renew_expiry_and_enf
             .permissions()
             .mode()
             & 0o777;
-        let env_mode =
-            fs::metadata(node_a.service.store().kivio_link_dir().join("environment_id"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+        let env_mode = fs::metadata(
+            node_a
+                .service
+                .store()
+                .kivio_link_dir()
+                .join("environment_id"),
+        )
+        .unwrap()
+        .permissions()
+        .mode()
+            & 0o777;
         assert_eq!(dir_mode, 0o700, "kivio_link directory must be 0700");
         assert_eq!(peers_mode, 0o600, "peers.json must be 0600");
         assert_eq!(env_mode, 0o600, "environment_id must be 0600");
     }
 
     // 6. Persistence across full restart: reload `PeerLinkStore` from disk on BOTH A and B.
-    let reloaded_a = PeerLinkStore::load_or_init(
-        node_a.service.store().kivio_link_dir(),
-        "MacBook-A".into(),
-    )
-    .expect("reload store A");
+    let reloaded_a =
+        PeerLinkStore::load_or_init(node_a.service.store().kivio_link_dir(), "MacBook-A".into())
+            .expect("reload store A");
     assert_eq!(
         reloaded_a.environment_id(),
         node_a.service.store().environment_id()
@@ -786,10 +791,9 @@ async fn peer_thread_relay_streams_live_sse_heartbeats_silent_timeout_revocation
         .route(
             "/peer/v1/thread-stream",
             get(|| async {
-                let (tx, rx) =
-                    tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(
-                        4,
-                    );
+                let (tx, rx) = tokio::sync::mpsc::channel::<
+                    Result<axum::body::Bytes, std::convert::Infallible>,
+                >(4);
                 tokio::spawn(async move {
                     let snap = PeerThreadStreamItem::Snapshot {
                         snapshot: PeerThreadSnapshot {
@@ -863,7 +867,10 @@ async fn peer_thread_relay_streams_live_sse_heartbeats_silent_timeout_revocation
         .expect("initial snapshot arrives")
         .expect("item present")
         .expect("snapshot ok");
-    assert!(matches!(first_stalled, PeerThreadStreamItem::Snapshot { .. }));
+    assert!(matches!(
+        first_stalled,
+        PeerThreadStreamItem::Snapshot { .. }
+    ));
     let timeout_err = tokio::time::timeout(Duration::from_secs(2), stalled_rx.recv())
         .await
         .expect("silent timeout must fire")
@@ -879,8 +886,8 @@ async fn peer_thread_relay_streams_live_sse_heartbeats_silent_timeout_revocation
 }
 
 #[tokio::test]
-async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_dirty_worktree_untracked_subagents_and_rollback_cleanly()
-{
+async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_dirty_worktree_untracked_subagents_and_rollback_cleanly(
+) {
     let git_dir = tempfile::tempdir().unwrap();
     let bare_remote = git_dir.path().join("origin.git");
     fs::create_dir_all(&bare_remote).unwrap();
@@ -946,7 +953,10 @@ async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_d
     git_cmd(&repo_a, &["checkout", "-b", "feat/handoff-live"]);
     fs::write(repo_a.join("unpushed_commit.txt"), "committed on laptop\n").unwrap();
     git_cmd(&repo_a, &["add", "unpushed_commit.txt"]);
-    git_cmd(&repo_a, &["commit", "-m", "feat: unpushed commit on laptop"]);
+    git_cmd(
+        &repo_a,
+        &["commit", "-m", "feat: unpushed commit on laptop"],
+    );
     let expected_tip = git_cmd(&repo_a, &["rev-parse", "HEAD"]);
 
     // Staged index edit:
@@ -1040,7 +1050,9 @@ async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_d
             ImportedMessagePayload {
                 id: "msg_a1".into(),
                 role: "assistant".into(),
-                content: "I staged the index changes and have local edits ready to test on Desktop-B.".into(),
+                content:
+                    "I staged the index changes and have local edits ready to test on Desktop-B."
+                        .into(),
                 reasoning: Some("Checking staged vs unstaged split".into()),
                 timestamp: 1_700_000_002,
                 attachments: vec![ImportedAttachmentPayload {
@@ -1155,7 +1167,10 @@ async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_d
     let sibling_wt_container = git_dir.path().join("machine_b_repo-worktrees");
     assert!(
         !sibling_wt_container.exists()
-            || fs::read_dir(&sibling_wt_container).unwrap().next().is_none(),
+            || fs::read_dir(&sibling_wt_container)
+                .unwrap()
+                .next()
+                .is_none(),
         "rollback must remove empty sibling worktree directory"
     );
     // Source thread on Machine A must NOT be marked departed when handoff failed!
@@ -1191,7 +1206,10 @@ async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_d
     assert!(dest_wt.is_dir(), "destination isolated worktree exists");
 
     // Verify `repo_b`'s main checkout stayed untouched on `main`, while `dest_wt` has `feat/handoff-live`!
-    assert_eq!(git_cmd(&repo_b, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert_eq!(
+        git_cmd(&repo_b, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
     assert_eq!(
         git_cmd(&dest_wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
         "feat/handoff-live"
@@ -1234,8 +1252,7 @@ async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_d
     );
 
     // Verify carried subagent branch `kivio/moved/<shortHandoffId>/1-subagent-audit` exists with uncommitted snapshot!
-    let expected_sub_branch =
-        moved_subagent_branch(&status.handoff_id, 0, Some("subagent/audit"));
+    let expected_sub_branch = moved_subagent_branch(&status.handoff_id, 0, Some("subagent/audit"));
     let sub_file_in_branch = git_cmd(
         &repo_b,
         &["show", &format!("{expected_sub_branch}:subagent_notes.md")],
@@ -1270,10 +1287,9 @@ async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_d
         arrived_thread.carried_subagent_branches,
         vec![expected_sub_branch.clone()]
     );
-    assert!(arrived_thread
-        .messages
-        .iter()
-        .any(|m| m.content.contains("Security Auditor") && m.content.contains(&expected_sub_branch)));
+    assert!(arrived_thread.messages.iter().any(
+        |m| m.content.contains("Security Auditor") && m.content.contains(&expected_sub_branch)
+    ));
     assert!(arrived_thread
         .messages
         .last()
@@ -1413,7 +1429,11 @@ async fn handoff_git_rejects_diverged_branch_unsafe_submodules_detects_lfs_and_s
     git_cmd(&repo_a, &["add", "weights.bin"]);
     git_cmd(&repo_a, &["commit", "-m", "track weights via git lfs"]);
     git_cmd(&repo_a, &["push", "-u", "origin", "feat/conflict"]);
-    fs::write(repo_a.join("unpushed_feature.rs"), "pub const READY: bool = true;\n").unwrap();
+    fs::write(
+        repo_a.join("unpushed_feature.rs"),
+        "pub const READY: bool = true;\n",
+    )
+    .unwrap();
     git_cmd(&repo_a, &["add", "unpushed_feature.rs"]);
     git_cmd(&repo_a, &["commit", "-m", "unpushed commit after lfs"]);
     fs::write(repo_a.join("dirty_after_lfs.txt"), "uncommitted change\n").unwrap();
@@ -1530,4 +1550,324 @@ async fn handoff_git_rejects_diverged_branch_unsafe_submodules_detects_lfs_and_s
             .contains("Git LFS files in this checkout arrived as pointers"),
         "LFS guidance notice should be included on arrival"
     );
+}
+
+fn linked_import(store: &PeerLinkStore) -> (axum::http::HeaderMap, RemoteImportRequest, Uuid) {
+    let source = Uuid::new_v4();
+    let invite = store
+        .create_invite(PeerAccessLevel::FullAccess, None, "A".into(), None, vec![])
+        .unwrap();
+    let (link, token, _, _) = store
+        .redeem_invite_on_host(&invite.code, Some(source), None, None)
+        .unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    let request = serde_json::from_value(json!({
+        "handoffId": Uuid::new_v4().simple().to_string(),
+        "sourceEnvironmentId": source,
+        "sourceLabel": "source",
+        "sourceThreadId": "conv_src",
+        "title": "move",
+        "providerId": "provider",
+        "model": "model",
+        "agentRuntime": {},
+        "messages": [{"id": "msg_one", "role": "user", "content": "private message", "timestamp": 1}],
+        "continuationPrompt": "private continuation",
+        "resumeOnArrival": true,
+    })).unwrap();
+    (headers, request, link.link_id)
+}
+
+async fn import_body(response: Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_import_replays_once_after_concurrency_and_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = HeadlessHandoffBackend::new(tmp.path().join("projects"));
+    let open = || PeerLinkStore::load_or_init(tmp.path().join("link"), "B".into()).unwrap();
+    let store = open();
+    let (headers, request, _) = linked_import(&store);
+    let path = store.peers_file_path();
+    let manager = ThreadHandoffManager::new(store, HandoffGit::new(), Arc::new(backend.clone()));
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let submit = || {
+        let manager = manager.clone();
+        let barrier = barrier.clone();
+        let headers = headers.clone();
+        let request = request.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            manager.handle_import_http(headers, request).await
+        })
+    };
+    let (left, right) = tokio::join!(submit(), submit());
+    let mut done = None;
+    for response in [left.unwrap(), right.unwrap()] {
+        let status = response.status();
+        let body = import_body(response).await;
+        if status == StatusCode::CONFLICT {
+            assert_eq!(body["error"], "handoff_unconfirmed");
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            if let Some(previous) = &done {
+                assert_eq!(previous, &body);
+            }
+            done = Some(body);
+        }
+    }
+    let done = done.expect("one import must complete");
+    let disk = fs::read_to_string(path).unwrap();
+    assert!(!disk.contains("private message") && !disk.contains("private continuation"));
+    drop(manager);
+
+    let reopened = ThreadHandoffManager::new(open(), HandoffGit::new(), Arc::new(backend.clone()));
+    let replay = reopened
+        .handle_import_http(headers.clone(), request.clone())
+        .await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(import_body(replay).await, done);
+    let mut changed = request.clone();
+    changed.messages[0].content.push('!');
+    let conflict = reopened.handle_import_http(headers.clone(), changed).await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(import_body(conflict).await["error"], "handoff_conflict");
+    let mut restricted = headers.clone();
+    restricted.insert(
+        MODE_LIMIT_HEADER,
+        HeaderValue::from_static("workspace_write"),
+    );
+    assert_eq!(
+        reopened
+            .handle_import_http(restricted, request.clone())
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let mut foreign = request;
+    foreign.source_environment_id = Uuid::new_v4().to_string();
+    assert_eq!(
+        reopened.handle_import_http(headers, foreign).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(backend.threads.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn handoff_import_never_repeats_an_unconfirmed_or_legacy_arrival() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = HeadlessHandoffBackend::new(tmp.path().join("projects"));
+    let open = || PeerLinkStore::load_or_init(tmp.path().join("link"), "B".into()).unwrap();
+    let store = open();
+    let (headers, request, link_id) = linked_import(&store);
+    let mut old = request.clone();
+    old.handoff_id = "before-update".into();
+    store
+        .update_thread_metadata("conv_arrived", |meta| {
+            meta.link_origin = Some(ConversationLinkOrigin {
+                link_id: link_id.to_string(),
+                environment_id: Some(old.source_environment_id.clone()),
+                label: "A".into(),
+                access: PeerAccessLevel::FullAccess,
+                fenced: false,
+            });
+            meta.moved_from = Some(ConversationMovedSource {
+                handoff_id: old.handoff_id.clone(),
+                source_environment_id: old.source_environment_id.clone(),
+                source_thread_id: old.source_thread_id.clone(),
+                source_label: "A".into(),
+                moved_at: 1,
+            });
+        })
+        .unwrap();
+
+    let manager = ThreadHandoffManager::new(store, HandoffGit::new(), Arc::new(backend.clone()));
+    backend.set_fail_import(Some("interrupted".into()));
+    let failed = manager
+        .handle_import_http(headers.clone(), request.clone())
+        .await;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    drop(manager);
+    backend.set_fail_import(None);
+    let reopened = ThreadHandoffManager::new(open(), HandoffGit::new(), Arc::new(backend.clone()));
+    for item in [old, request] {
+        let response = reopened.handle_import_http(headers.clone(), item).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(import_body(response).await["error"], "handoff_unconfirmed");
+    }
+    assert!(backend.threads.lock().is_empty());
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn linked_bots_return_to_the_sending_topic_without_a_ui() {
+    use crate::{
+        bots::{
+            tools::{execute_bot_tool, BOT_SEND_TOOL},
+            types::BotCreateInput,
+            Bots,
+        },
+        chat::{
+            agent::loop_::tests::{test_provider, MockModelServer, MockResponse},
+            orchestration_queue::OrchestrationQueue,
+            repository::{repository, ConversationRepository},
+            storage::load_conversation,
+        },
+        host::{AppHandle, Manager},
+        state::{test_app_state, AppState},
+    };
+    async fn setup(node: &TestPeerNode, reply: &str) -> (AppHandle, String, MockModelServer) {
+        let model = MockModelServer::start(vec![MockResponse::Sse(vec![
+            json!({"choices":[{"delta":{"content":reply},"finish_reason":"stop"}]}).to_string(),
+            "[DONE]".into(),
+        ])]);
+        let provider = test_provider(&model.base_url);
+        let root = node._temp.path();
+        let app = AppHandle::new(root.join("app"));
+        app.manage(Arc::clone(&node.service));
+        app.manage(test_app_state());
+        app.manage(ConversationRepository::default());
+        app.manage(OrchestrationQueue::load(&root.join("queue")).unwrap());
+        app.manage(crate::scheduled_tasks::ScheduledTasks::load(root.join("schedules")).unwrap());
+        app.manage(Bots::load(root.join("bots")).unwrap());
+        app.manage(crate::app_mcp::KivioServer::default());
+        let bot = crate::bots::service(&app)
+            .store
+            .create_bot(BotCreateInput {
+                name: "Reviewer".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0;
+        let chat=serde_json::from_value(json!({
+            "id":"conv_bot","title":bot.name,"bot_id":bot.id,"provider_id":provider.id,"model":"test-model",
+            "messages":[],"created_at":1,"updated_at":1
+        })).unwrap();
+        repository(&app).create(&app, chat).await.unwrap();
+        crate::bots::service(&app)
+            .store
+            .set_home_conversation_id(&bot.id, "conv_bot")
+            .unwrap();
+        app.state::<AppState>().update_settings_for_test(|s| {
+            s.providers = vec![provider];
+            s.chat_completion_notifications = false;
+        });
+        let host = app.clone();
+        node.service
+            .set_action_dispatcher(Arc::new(move |link, payload| {
+                let app = host.clone();
+                Box::pin(async move {
+                    app.state::<crate::app_mcp::KivioServer>()
+                        .dispatch_incoming_peer_action(&app, link, payload)
+                        .await
+                })
+            }));
+        crate::bots::peer::spawn_delivery_worker(app.clone());
+        (app, bot.id, model)
+    }
+    let a = spawn_peer_node("sender", RelayTimingConfig::default()).await;
+    let b = spawn_peer_node("receiver", RelayTimingConfig::default()).await;
+    let (source, _, sender_model) = setup(&a, "Received the result").await;
+    let (_destination, bot, receiver_model) = setup(&b, "Verified on B").await;
+    let env = b.service.store().environment_id();
+    let invite = b
+        .service
+        .store()
+        .create_invite(
+            PeerAccessLevel::FullAccess,
+            None,
+            "receiver".into(),
+            None,
+            vec![b.base_url.clone()],
+        )
+        .unwrap();
+    a.service
+        .store()
+        .link_peer(
+            PeerLinkCreateInput {
+                url: b.base_url.clone(),
+                alternate_urls: vec![],
+                pairing_code: invite.code,
+                access: PeerAccessLevel::FullAccess,
+                expected_environment_id: Some(env),
+                expected_label: None,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let list = execute_bot_tool(
+        &source,
+        "conv_bot",
+        BOT_SEND_TOOL,
+        &json!({"action":"list"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list["linkedEnvironments"][0]["environment_id"], json!(env));
+    let directory = execute_bot_tool(
+        &source,
+        "conv_bot",
+        BOT_SEND_TOOL,
+        &json!({"action":"list","environment_id":env}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(directory["bots"][0]["id"], bot);
+    // The receiver enforces the caller ceiling even with a full-access paired host.
+    let sender = LinkedSenderThread {
+        environment_id: a.service.store().environment_id().to_string(),
+        thread_id: "conv_bot".into(),
+        title: "Reviewer".into(),
+    };
+    let denied = crate::app_mcp::peers::post_persistent_peer_action(
+        a.service.store(), env,
+        &crate::app_mcp::peers::Action::Bot { request: crate::bots::remote::Request::Directory },
+        Some(PeerAccessLevel::ReadOnly), Some(&sender),
+    ).await;
+    assert!(denied.is_err());
+
+    let mut input = json!({
+        "action":"send", "environment_id":env, "to":bot, "purpose":"handoff",
+        "subject":"check", "body":"Check the build", "operation_key":"one"
+    });
+    for _ in 0..2 {
+        let result = execute_bot_tool(&source, "conv_bot", BOT_SEND_TOOL, &input)
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "pending");
+    }
+    input["body"] = json!("Different task");
+    assert!(execute_bot_tool(&source, "conv_bot", BOT_SEND_TOOL, &input)
+        .await
+        .is_err());
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let thread = load_conversation(&source, "conv_bot").unwrap();
+            if thread
+                .messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.contains("Received the result"))
+            {
+                assert!(thread
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "user" && m.content.contains("Verified on B")));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(sender_model.captured_bodies().len(), 1);
+    assert_eq!(receiver_model.captured_bodies().len(), 1);
+    input["operation_key"] = json!("bounce");
+    let bounce = execute_bot_tool(&source, "conv_bot", BOT_SEND_TOOL, &input).await.unwrap_err();
+    assert!(bounce.contains("循环转交"));
 }

@@ -11,6 +11,7 @@ pub(crate) mod direct;
 pub mod items;
 pub mod memory;
 pub mod peer;
+pub(crate) mod remote;
 pub(crate) mod routing;
 pub mod runtime;
 pub mod store;
@@ -24,8 +25,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::host::{AppHandle, Emitter, Manager, Runtime};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager, Runtime};
 use uuid::Uuid;
 
 use crate::chat::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
@@ -314,12 +315,17 @@ pub fn prepare_bot_turn_prompts(
 
     let eff_kb_ids = effective_knowledge_base_ids(app, conversation);
     let mounted_kbs = resolve_mounted_knowledge_bases(app, &eff_kb_ids);
+    let vault_handles = if conversation.agent_runtime.is_external() {
+        Vec::new()
+    } else {
+        vault::prompt_handles(app, &bot.id)
+    };
     let standing_instructions = runtime::build_bot_standing_instructions(
         &bots.store,
         &bot,
         global_l1_block,
         &mounted_kbs,
-        &vault::prompt_handles(app, &bot.id),
+        &vault_handles,
     );
     let onboarding = runtime::bot_first_run_onboarding_prompt(&bot, &conversation.id);
 
@@ -448,11 +454,11 @@ pub fn ordinary_turn_mentioned_bots_context(
     runtime::build_mentioned_bots_context(&bots.store, None, latest_user_text)
 }
 
-pub fn service<R: Runtime>(app: &AppHandle<R>) -> tauri::State<'_, Bots> {
+pub fn service<R: Runtime>(app: &AppHandle<R>) -> crate::host::State<'_, Bots> {
     app.state::<Bots>()
 }
 
-pub fn try_service<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::State<'_, Bots>> {
+pub fn try_service<R: Runtime>(app: &AppHandle<R>) -> Option<crate::host::State<'_, Bots>> {
     app.try_state::<Bots>()
 }
 
@@ -777,7 +783,7 @@ pub async fn create_bot_and_home_chat_with_kickoff(
         let app_for_kickoff = app.clone();
         let bot_id_for_kickoff = refreshed_bot.id.clone();
         let home_id_for_kickoff = home_conv.id.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             if let Err(err) = crate::chat::orchestration::enqueue_bot_event(
                 &app_for_kickoff,
                 &bot_id_for_kickoff,
@@ -1091,25 +1097,17 @@ mod deletion_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
 fn bot_runtime_switch_reaches_next_reserved_turn() {
     use crate::chat::commands::ChatSendReservation;
     use crate::chat::repository::{repository, ConversationRepository};
-    use tauri::utils::config::AppDirectoriesOverride;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.config_mut().app.app_directories_override =
-        Some(AppDirectoriesOverride::Root(dir.path().join("app")));
-    let application = tauri::Builder::<tauri::Wry>::default()
-        .any_thread()
-        .manage(crate::state::test_app_state())
-        .manage(ConversationRepository::default())
-        .manage(Bots::load(dir.path().join("bots")).unwrap())
-        .build(context)
-        .unwrap();
-    let app = application.handle();
+    let app = &crate::host::AppHandle::new(dir.path().join("app"));
+    app.manage(crate::state::test_app_state());
+    app.manage(ConversationRepository::default());
+    app.manage(Bots::load(dir.path().join("bots")).unwrap());
     let bots = service(app);
     let (bot, _) = bots
         .store
@@ -1118,7 +1116,7 @@ fn bot_runtime_switch_reaches_next_reserved_turn() {
             ..Default::default()
         })
         .unwrap();
-    tauri::async_runtime::block_on(async {
+    crate::host::async_runtime::block_on(async {
         for id in ["conv_home", "conv_active", "conv_override"] {
             let chat = serde_json::from_value(serde_json::json!({
                 "id": id, "bot_id": bot.id, "title": id, "provider_id": "test", "model": "before",

@@ -6,16 +6,16 @@ pub mod types;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::host::{AppHandle, Emitter, Manager};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use crate::chat::protocol::{ChatConversationEvent, ChatProtocolEvent, ChatRunEvent};
 use crate::kivio_link::environment::{save_uptime_slot, SLOT_MILLIS};
-use crate::kivio_link::ownership::{PrimaryLocalBootstrap, ServerOwnershipGuard};
-use crate::kivio_link::shell::ShellAggregateKind;
+use crate::kivio_link::ownership::{HostWritePermit, PrimaryLocalBootstrap, ServerOwnershipGuard};
+use crate::kivio_link::shell::{ShellAggregateKind, ShellStateStore};
 use crate::kivio_link::KivioLinkEngine;
 
 use self::auth::{AuthError, AuthStore};
@@ -51,9 +51,7 @@ pub struct RemoteWebGateway {
     runtime: Mutex<GatewayRuntime>,
     events: broadcast::Sender<Arc<ChatProtocolEvent>>,
     kivio_link: Arc<KivioLinkEngine>,
-    ownership: Mutex<Option<ServerOwnershipGuard>>,
-    reused_daemon: Mutex<Option<PrimaryLocalBootstrap>>,
-    server_mode: Mutex<&'static str>,
+    ownership: Mutex<Option<(ServerOwnershipGuard, &'static str)>>,
     peer_router: Mutex<Option<axum::Router>>,
     hooks_router: Mutex<Option<axum::Router>>,
     extension_rpc: Mutex<Option<ExtensionRpcHandler>>,
@@ -109,8 +107,25 @@ fn derive_app_data_dir(root: &Path) -> PathBuf {
 }
 
 impl RemoteWebGateway {
-    /// In production, pass the `remote_web` directory under the application's data dir.
-    pub fn load(root: PathBuf) -> Result<Self, AuthError> {
+    pub(crate) fn load_owned(
+        owner: ServerOwnershipGuard,
+        mode: &'static str,
+    ) -> Result<Self, AuthError> {
+        let shell = ShellStateStore::open(&owner).map_err(AuthError::Storage)?;
+        let gateway = Self::load_with_shell(owner.state_dir().join("remote_web"), shell)?;
+        owner.write_permit().check().map_err(AuthError::Storage)?;
+        gateway.attach_ownership_guard(owner, mode);
+        Ok(gateway)
+    }
+
+    #[cfg(test)]
+    fn load(root: PathBuf) -> Result<Self, AuthError> {
+        let shell = ShellStateStore::open_isolated(&derive_app_data_dir(&root))
+            .map_err(AuthError::Storage)?;
+        Self::load_with_shell(root, shell)
+    }
+
+    fn load_with_shell(root: PathBuf, shell: ShellStateStore) -> Result<Self, AuthError> {
         let app_data_dir = derive_app_data_dir(&root);
         let (auth, config) = AuthStore::load_or_init(&root)?;
         let default_label = {
@@ -122,7 +137,7 @@ impl RemoteWebGateway {
                 trimmed.to_owned()
             }
         };
-        let kivio_link = KivioLinkEngine::load(app_data_dir.clone(), default_label)
+        let kivio_link = KivioLinkEngine::load(app_data_dir.clone(), default_label, shell)
             .map_err(AuthError::Storage)?;
         Ok(Self {
             root,
@@ -135,8 +150,6 @@ impl RemoteWebGateway {
             events: broadcast::channel(256).0,
             kivio_link,
             ownership: Mutex::new(None),
-            reused_daemon: Mutex::new(None),
-            server_mode: Mutex::new("desktop"),
             peer_router: Mutex::new(None),
             hooks_router: Mutex::new(None),
             extension_rpc: Mutex::new(None),
@@ -151,17 +164,38 @@ impl RemoteWebGateway {
         &self.kivio_link
     }
 
-    pub fn attach_ownership_guard(&self, guard: ServerOwnershipGuard, mode: &'static str) {
-        *self.server_mode.lock() = mode;
-        *self.ownership.lock() = Some(guard);
+    fn attach_ownership_guard(&self, guard: ServerOwnershipGuard, mode: &'static str) {
+        self.kivio_link.auth().bind_owner(guard.owner_id());
+        *self.ownership.lock() = Some((guard, mode));
     }
 
-    pub fn set_reused_daemon(&self, bootstrap: PrimaryLocalBootstrap) {
-        *self.reused_daemon.lock() = Some(bootstrap);
+    fn check_ownership(&self) -> Result<(), String> {
+        let owner = self.ownership.lock();
+        match owner.as_ref() {
+            Some((guard, _)) => guard.write_permit().check(),
+            // Test gateways use an isolated in-memory backend without a Tauri host.
+            #[cfg(test)]
+            None => Ok(()),
+            #[cfg(not(test))]
+            None => Err("The host has released its data directory".into()),
+        }
     }
 
-    pub fn is_reusing_daemon(&self) -> bool {
-        self.reused_daemon.lock().is_some()
+    /// Local RPC clients discover this listener through the durable descriptor.
+    /// Bind alone cannot make the daemon ready.
+    fn publish_bound_runtime(&self, addr: SocketAddr) -> Result<HostWritePermit, String> {
+        let owner = self.ownership.lock();
+        let (guard, mode) = owner
+            .as_ref()
+            .ok_or("The host has released its data directory")?;
+        guard.publish_runtime(
+            &addr.ip().to_string(),
+            addr.port(),
+            self.kivio_link.descriptor_service().environment_id(),
+            mode,
+            env!("CARGO_PKG_VERSION"),
+        )?;
+        Ok(guard.write_permit())
     }
 
     pub fn bound_addr(&self) -> Option<SocketAddr> {
@@ -272,9 +306,6 @@ impl RemoteWebGateway {
     }
 
     pub async fn primary_local_info(&self) -> PrimaryLocalBootstrap {
-        if let Some(reused) = self.reused_daemon.lock().clone() {
-            return reused;
-        }
         let bound = self.runtime.lock().bound_addr;
         let descriptor = self.kivio_link.descriptor_service().descriptor(bound).await;
         let port = bound.map_or(self.config.lock().port, |addr| addr.port());
@@ -283,7 +314,6 @@ impl RemoteWebGateway {
             label: descriptor.label.clone(),
             http_base_url: format!("http://127.0.0.1:{port}"),
             ws_base_url: format!("ws://127.0.0.1:{port}"),
-            bearer_token: Some(self.kivio_link.auth().local_admin_token().to_owned()),
             reused_daemon: false,
             descriptor: Some(descriptor),
         }
@@ -292,9 +322,6 @@ impl RemoteWebGateway {
     /// Starts an internal loopback HTTP/WS listener on demand (e.g. when Desktop enables
     /// `Kivio Link` or requests `PrimaryLocal` info) without changing LAN exposure.
     pub async fn ensure_loopback_started(self: &Arc<Self>, app: &AppHandle) {
-        if self.is_reusing_daemon() {
-            return;
-        }
         let _guard = self.lifecycle.lock().await;
         if self.runtime.lock().bound_addr.is_some() {
             return;
@@ -334,9 +361,6 @@ impl RemoteWebGateway {
     }
 
     async fn start(self: &Arc<Self>, app: &AppHandle) {
-        if self.is_reusing_daemon() {
-            return;
-        }
         let _guard = self.lifecycle.lock().await;
         let mut config = self.config.lock().clone();
         if (config.enabled && config.auto_start) || self.kivio_link.connector().snapshot().enabled {
@@ -355,11 +379,6 @@ impl RemoteWebGateway {
         app: &AppHandle,
         config: RemoteWebConfig,
     ) -> Result<RemoteWebSnapshot, AuthError> {
-        if self.is_reusing_daemon() {
-            return Err(AuthError::Storage(
-                "A local `kivio up` daemon currently owns this data directory".into(),
-            ));
-        }
         let _guard = self.lifecycle.lock().await;
         let root = self.root.clone();
         let config = tokio::task::spawn_blocking(move || auth::save_config(&root, config))
@@ -384,6 +403,9 @@ impl RemoteWebGateway {
         let result = async {
             let listener = TcpListener::bind(addr).await?;
             let bound_addr = listener.local_addr()?;
+            let permit = self
+                .publish_bound_runtime(bound_addr)
+                .map_err(std::io::Error::other)?;
             let shutdown = CancellationToken::new();
 
             // Periodically record 5-minute uptime slots while the server is active.
@@ -396,33 +418,21 @@ impl RemoteWebGateway {
                         _ = uptime_cancel.cancelled() => break,
                         _ = ticker.tick() => {
                             let dir = uptime_dir.clone();
+                            let permit = permit.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                let _ = save_uptime_slot(&dir, Utc::now().timestamp_millis());
+                                if permit.check().is_ok() {
+                                    let _ = save_uptime_slot(&dir, Utc::now().timestamp_millis());
+                                }
                             }).await;
                         }
                     }
                 }
             });
 
-            if let Some(guard) = self.ownership.lock().as_ref() {
-                let host_str = if bound_addr.ip().is_unspecified() {
-                    Ipv4Addr::UNSPECIFIED.to_string()
-                } else {
-                    Ipv4Addr::LOCALHOST.to_string()
-                };
-                let mode = *self.server_mode.lock();
-                let _ = guard.publish_runtime(
-                    &host_str,
-                    bound_addr.port(),
-                    self.kivio_link.descriptor_service().environment_id(),
-                    mode,
-                );
-            }
-
             let task = tokio::spawn(server::serve(
                 listener,
                 Arc::clone(self),
-                backend::TauriRemoteBackend(app.clone()),
+                backend::HostBackend(app.clone()),
                 server::debug_dist(),
                 Some(app.clone()),
                 shutdown.clone(),
@@ -438,12 +448,13 @@ impl RemoteWebGateway {
         }
     }
 
-    async fn stop(&self, app: &AppHandle) {
+    async fn stop(&self, app: &AppHandle) -> Option<ServerOwnershipGuard> {
         let _guard = self.lifecycle.lock().await;
         self.kivio_link.shutdown().await;
         self.stop_listener().await;
-        let _ = self.ownership.lock().take();
+        let owner = self.ownership.lock().take().map(|(guard, _)| guard);
         self.notify_changed(Some(app));
+        owner
     }
 
     async fn stop_listener(&self) {
@@ -489,18 +500,19 @@ impl RemoteWebGateway {
                             "updatedAt": now_secs,
                         }),
                     ),
-                    ChatRunEvent::RunCompleted { .. } => (
-                        "conversation.run_completed",
-                        false,
-                        json!({
+                    ChatRunEvent::RunCompleted { withdrawn, .. } => {
+                        let mut payload = json!({
                             "id": env.conversation_id,
                             "conversationId": env.conversation_id,
                             "runId": env.run_id,
                             "isRunning": false,
                             "status": "idle",
-                            "updatedAt": now_secs,
-                        }),
-                    ),
+                        });
+                        if *withdrawn != Some(true) {
+                            payload["updatedAt"] = json!(now_secs);
+                        }
+                        ("conversation.run_completed", false, payload)
+                    }
                     ChatRunEvent::RunFailed { .. } => (
                         "conversation.run_failed",
                         false,
@@ -851,18 +863,23 @@ pub(crate) fn install(app: &AppHandle) {
             crate::kivio_link::commands::emit_kivio_link_snapshot(&app_for_kivio_link, &snap);
         }));
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         gateway.start(&app).await;
     });
 }
 
-pub(crate) fn shutdown(app: &AppHandle) {
-    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
-        tauri::async_runtime::block_on(gateway.stop(app));
+pub(crate) fn shutdown(app: &AppHandle) -> Option<ServerOwnershipGuard> {
+    if let Some(client) = app.try_state::<crate::kivio_link::ClientTunnels>() {
+        crate::host::async_runtime::block_on(client.shutdown());
     }
+    let gateway = app.try_state::<Arc<RemoteWebGateway>>()?;
+    crate::host::async_runtime::block_on(gateway.stop(app))
 }
 
-pub(crate) fn observe_protocol<R: tauri::Runtime>(app: &AppHandle<R>, event: &ChatProtocolEvent) {
+pub(crate) fn observe_protocol<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    event: &ChatProtocolEvent,
+) {
     if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
         gateway.observe_protocol(event);
     }
@@ -873,9 +890,8 @@ fn build_shell_row_for_item(
     item: &crate::chat::types::ConversationListItem,
     pinned_group_ids: &std::collections::HashSet<String>,
 ) -> crate::kivio_link::shell::ShellConversationRow {
-    let parent_conversation_id = app
-        .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
-        .and_then(|q| q.delegation_owners().get(&item.id).cloned());
+    let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
+    let parent_conversation_id = queue.as_ref().and_then(|q| q.delegation_owner(&item.id));
     let is_subagent = parent_conversation_id.is_some();
     let is_running = app
         .try_state::<crate::state::AppState>()
@@ -892,7 +908,7 @@ fn build_shell_row_for_item(
         is_subagent,
         is_running,
         is_pinned,
-        unread: false,
+        unread: queue.is_some_and(|q| q.is_marked_unread(&item.id)),
         updated_at: item.updated_at,
         created_at: item.created_at,
         model: (!item.model.is_empty()).then(|| item.model.clone()),
@@ -1103,7 +1119,7 @@ pub(crate) fn record_shell_set_deleted(app: &AppHandle, set_id: &str) {
     }
 }
 
-pub(crate) fn record_shell_bots_snapshot<R: tauri::Runtime>(
+pub(crate) fn record_shell_bots_snapshot<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     snapshot: &crate::bots::types::BotsSnapshot,
 ) {
@@ -1145,6 +1161,30 @@ mod multi_device_tests;
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn listener_requires_a_published_descriptor_and_a_live_owner() {
+        use crate::kivio_link::ownership::{
+            read_persisted_server_runtime, SERVER_RUNTIME_JSON_FILE,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
+        let gateway = RemoteWebGateway::load_owned(owner, "headless").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 3773));
+        let path = dir.path().join(SERVER_RUNTIME_JSON_FILE);
+        std::fs::create_dir(&path).unwrap();
+        assert!(gateway.publish_bound_runtime(addr).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        let permit = gateway.publish_bound_runtime(addr).unwrap();
+        let runtime = read_persisted_server_runtime(dir.path()).unwrap().unwrap();
+        assert_eq!(runtime.port, addr.port());
+        assert_eq!(runtime.mode, "headless");
+        drop(gateway.ownership.lock().take());
+        assert!(permit.check().is_err());
+        assert!(gateway.publish_bound_runtime(addr).is_err());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn snapshot_serializes_session_metadata_without_any_credentials() {

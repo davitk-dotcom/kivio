@@ -609,7 +609,7 @@ pub fn spawn(
     let channel_id = ctx.config.id.clone();
     let runner_out = Arc::clone(&outbound);
 
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let mut attempt = 0u32;
         let mut offset = initial_offset(ctx.initial_cursor.as_deref());
         let mut bot_username: Option<String> = None;
@@ -721,7 +721,7 @@ pub fn spawn(
                                     let client = Arc::clone(&runner_out);
                                     let cancel = cancel.clone();
                                     let body = json!({ "callback_query_id": callback_id, "text": "已收到操作" });
-                                    tauri::async_runtime::spawn(async move {
+                                    crate::host::async_runtime::spawn(async move {
                                         let _ = cancel
                                             .run_until_cancelled(
                                                 client.call_json("answerCallbackQuery", &body),

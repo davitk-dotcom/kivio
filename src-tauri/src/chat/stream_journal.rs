@@ -8,8 +8,8 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use crate::host::{AppHandle, Manager};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
 
 use super::protocol::{self, ChatRunEvent, ChatRunRecoveryMetadata, ChatRunSnapshot};
 use super::{
@@ -66,7 +66,7 @@ pub(super) struct StreamJournal {
 }
 
 impl StreamJournal {
-    pub(super) fn new<R: tauri::Runtime>(
+    pub(super) fn new<R: crate::host::Runtime>(
         app: &AppHandle<R>,
         conversation: &Conversation,
         snapshot: ChatRunSnapshot,
@@ -176,7 +176,7 @@ impl StreamJournal {
     }
 }
 
-fn directory<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+fn directory<R: crate::host::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map(|path| path.join("conversations").join(".stream-drafts"))
@@ -258,7 +258,7 @@ pub(super) fn clear_conversation(app: &AppHandle, conversation_id: &str) {
     }
 }
 
-fn journal_path<R: tauri::Runtime>(
+fn journal_path<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     conversation_id: &str,
     message_id: &str,
@@ -293,7 +293,7 @@ pub(super) fn remove_path(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn clear<R: tauri::Runtime>(
+pub(crate) fn clear<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     conversation_id: &str,
     message_id: &str,
@@ -507,27 +507,20 @@ impl RecoveredStream {
             ..
         }) = snapshot.compaction.filter(|_| selected && !has_checkpoint)
         {
-            let state = &mut conversation.context_state;
-            if !state
-                .compaction_boundaries
-                .iter()
-                .any(|item| item.id == boundary.id)
-            {
-                state.compression_count = state.compression_count.saturating_add(1);
-                state.last_compressed_at = state.last_compressed_at.max(Some(boundary.created_at));
-                state
-                    .compaction_boundaries
-                    .push(super::CompactionBoundaryRecord {
-                        id: boundary.id,
-                        source_until_message_id: boundary.source_until_message_id,
-                        display_after_message_id: boundary.display_after_message_id,
-                        token_estimate_before: boundary.token_estimate_before as usize,
-                        token_estimate_after: boundary.token_estimate_after as usize,
-                        summary_content: boundary.summary_content,
-                        trigger: boundary.trigger,
-                        created_at: boundary.created_at,
-                    });
-            }
+            super::commands::context::apply_run_compaction(
+                conversation,
+                vec![super::CompactionBoundaryRecord {
+                    id: boundary.id,
+                    source_until_message_id: boundary.source_until_message_id,
+                    display_after_message_id: boundary.display_after_message_id,
+                    token_estimate_before: boundary.token_estimate_before as usize,
+                    token_estimate_after: boundary.token_estimate_after as usize,
+                    summary_content: boundary.summary_content,
+                    trigger: boundary.trigger,
+                    created_at: boundary.created_at,
+                }],
+                None,
+            );
         }
 
         if snapshot.run_id.is_empty()
@@ -555,7 +548,7 @@ impl RecoveredStream {
                 }
             }
         }
-        crate::external_agents::run::merge_cli_messages(&mut tools, host_messages);
+        super::commands::external_reply::merge_cli_messages(&mut tools, host_messages);
         let mut segments: Vec<_> = snapshot
             .segments
             .into_iter()
@@ -634,9 +627,6 @@ impl RecoveredStream {
             }
             None => "interrupted",
         };
-        for tool in &mut tools {
-            cancel_pending_question(tool);
-        }
         let after = anchor + 1;
         let insert_at = conversation.messages[after..]
             .iter()
@@ -973,20 +963,6 @@ fn interrupted_request(
     })
 }
 
-fn cancel_pending_question(tool: &mut ToolCallRecord) {
-    if tool.status == ToolCallStatus::Cancelled {
-        if let Some(phase) = tool
-            .structured_content
-            .as_mut()
-            .and_then(|v| v.pointer_mut("/askUser/phase"))
-        {
-            if phase.as_str() == Some(super::ask_user::ASK_USER_PHASE_AWAITING) {
-                *phase = super::ask_user::ASK_USER_PHASE_CANCELLED.into();
-            }
-        }
-    }
-}
-
 fn recovered_tool(tool: protocol::ChatToolPayload) -> ToolCallRecord {
     ToolCallRecord {
         id: tool.id,
@@ -1280,6 +1256,7 @@ mod tests {
             .append(RecordRef::Event(&ChatRunEvent::RunCompleted {
                 full: "second".into(),
                 conversation_revision: 2,
+                withdrawn: None,
             }))
             .unwrap();
         drop(store);
@@ -1372,6 +1349,7 @@ mod tests {
             .append(RecordRef::Event(&ChatRunEvent::RunCompleted {
                 full: String::new(),
                 conversation_revision: 5,
+                withdrawn: None,
             }))
             .unwrap();
         drop(store);

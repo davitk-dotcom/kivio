@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::host::{AppHandle, Emitter, Manager};
 use parking_lot::Mutex;
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -370,7 +370,7 @@ impl ImGateway {
                         outbound,
                     },
                 );
-                tauri::async_runtime::spawn(Self::pump_adapter_events(
+                crate::host::async_runtime::spawn(Self::pump_adapter_events(
                     app.clone(),
                     channel_id.to_owned(),
                     generation,
@@ -838,7 +838,7 @@ pub fn shutdown(app: &AppHandle) {
     }
 }
 
-pub fn observe_protocol<R: tauri::Runtime>(app: &AppHandle<R>, event: &ChatProtocolEvent) {
+pub fn observe_protocol<R: crate::host::Runtime>(app: &AppHandle<R>, event: &ChatProtocolEvent) {
     if let Some(gw) = app.try_state::<ImGateway>() {
         gw.active_turns.observe_protocol(event);
     }

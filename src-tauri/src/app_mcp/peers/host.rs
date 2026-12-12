@@ -80,9 +80,7 @@ impl Anchor {
                 tool.call_approved_peer_task(app, thread, grant, args, review)
                     .await
             }
-            Self::HostLevel { app, .. } => {
-                tool.call(app, orchestration::Caller::Voice, args).await
-            }
+            Self::HostLevel { app, .. } => tool.call(app, orchestration::Caller::Voice, args).await,
             #[cfg(test)]
             Self::Fixture => Ok(match tool {
                 Tool::Delegate => {
@@ -534,7 +532,10 @@ impl Host {
                 credential.expires_at_ms = Utc::now().timestamp_millis() + PEER_LINK_TTL_MS;
                 credential.paired = true;
                 credential.peer_environment_id = *client_environment_id;
-                if let Some(lbl) = client_label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                if let Some(lbl) = client_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
                     credential.peer_label = lbl.chars().take(120).collect();
                 }
@@ -593,6 +594,9 @@ impl Host {
         admitted: AuthenticatedIncomingLink,
         action: Action,
     ) -> Result<Value, String> {
+        if let Action::Bot { request } = action {
+            return crate::bots::remote::receive(app, &admitted, request).await;
+        }
         let anchor = resolve_persistent_anchor(app, &admitted)?;
         let bucket = {
             let mut guard = self.persistent_jobs.lock();
@@ -675,7 +679,7 @@ where
     F: Fn() -> Result<(), String>,
 {
     match action {
-        Action::Pair { .. } | Action::Ping | Action::Unlink => {
+        Action::Pair { .. } | Action::Ping | Action::Unlink | Action::Bot { .. } => {
             Err("Unsupported action in task dispatcher".into())
         }
         Action::Catalog { name, arguments } => match anchor {
@@ -714,12 +718,8 @@ where
                 let value = if name == "orchestrator_capabilities" {
                     let definition = Tool::Capabilities.definition();
                     validate_arguments(&definition["inputSchema"], &arguments)?;
-                    Box::pin(Tool::Capabilities.call(
-                        app,
-                        orchestration::Caller::Voice,
-                        arguments,
-                    ))
-                    .await?
+                    Box::pin(Tool::Capabilities.call(app, orchestration::Caller::Voice, arguments))
+                        .await?
                 } else if name == "kivio_project_list" {
                     let offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
                     let limit = arguments["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
@@ -853,7 +853,7 @@ where
                     return Err(error);
                 }
             } else if let Some(app) = anchor.app() {
-                let _ = app.emit_to("chat", "kivio-peer-review", "task");
+                notify_review(app, "task");
             }
             Ok(json!({"id":id,"status":job.phase.label()}))
         }
@@ -937,9 +937,7 @@ where
             }
             if cancel && matches!(job.phase, Phase::Review) {
                 job.phase = Phase::Cancelled;
-                job_index
-                    .lock()
-                    .insert(id, (None, "cancelled".to_owned()));
+                job_index.lock().insert(id, (None, "cancelled".to_owned()));
                 publish_job_status(anchor, event_hub, &id.to_string(), Vec::new(), "cancelled");
             }
             Ok(json!({"id":id,"status":job.phase.label()}))

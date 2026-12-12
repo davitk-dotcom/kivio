@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::host::{AppHandle, Manager, Runtime};
 use base64::Engine;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{mpsc, OwnedMutexGuard};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
@@ -214,6 +214,7 @@ impl ImActiveTurns {
         &self,
         scope: &ApprovalScope,
         explicit_id: Option<&str>,
+        accept_legacy_card_thread: bool,
     ) -> Option<String> {
         if scope.requester_sender_id.trim().is_empty() {
             return None;
@@ -229,7 +230,8 @@ impl ImActiveTurns {
                     && origin.channel_id == scope.channel_id
                     && origin.generation == scope.generation
                     && origin.chat_id == scope.chat_id
-                    && origin.thread_key == scope.thread_key
+                    && (origin.thread_key == scope.thread_key
+                        || (explicit_id.is_some() && accept_legacy_card_thread))
                     && !origin.requester_sender_id.trim().is_empty()
                     && origin.requester_sender_id == scope.requester_sender_id
             })
@@ -985,7 +987,7 @@ pub(super) fn handle_inbound(
         return;
     };
 
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let gateway = app.state::<ImGateway>();
         let Some(mut turn) = gateway.debouncer.receive(inbound).await else {
             return;
@@ -1036,7 +1038,7 @@ fn send_admission_reply(
     target: ImOutboundTarget,
     reply: String,
 ) {
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let _ = cancel
             .run_until_cancelled(outbound.send_text(&target, &reply))
             .await;
@@ -1060,7 +1062,7 @@ fn send_pre_ack(
     if emoji.is_empty() {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let _ = cancel
             .run_until_cancelled(tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1230,7 +1232,7 @@ async fn dispatch_inbound(
                         inbox_dir: inbox_dir.as_ref().ok().cloned(),
                         attachments_dir,
                     };
-                    pump_task = Some(tauri::async_runtime::spawn(pump.run(signals)));
+                    pump_task = Some(crate::host::async_runtime::spawn(pump.run(signals)));
                     turn_registration = Some(registration);
                     Some(subscription)
                 })
@@ -1868,7 +1870,7 @@ async fn send_t2i_card(
     let ok = outbound.send_media_file(target, &png, None).await.is_ok();
     if ok && outbound.platform() == ImPlatform::Imessage {
         // Messages.app reads the attachment alias asynchronously after osascript returns.
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
             drop(png);
         });
@@ -2037,7 +2039,11 @@ fn authorize_im_tool_approval(
     if is_open_or_wildcard_channel(channel) {
         return Err("⚠️ 当前渠道处于开放访问模式（未开启配对保护或白名单含 `*`），暂不支持在 IM 中审批工具调用。请前往 Kivio 桌面端审批，或在渠道设置中开启配对保护并配置明确的白名单成员。");
     }
-    Ok(active_turns.take_pending_approval(scope, explicit_id))
+    Ok(active_turns.take_pending_approval(
+        scope,
+        explicit_id,
+        channel.platform == ImPlatform::Feishu,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2236,7 +2242,7 @@ pub fn notify_proactive_for_bot(app: &AppHandle, bot_id: &str, title: &str, body
     let message = format!("📌 **{title}**\n\n{}", body.trim());
     let app = app.clone();
     let bot_id = bot_id.to_owned();
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         let Some(gateway) = app.try_state::<ImGateway>() else {
             return;
         };
@@ -3188,7 +3194,7 @@ mod tests {
                 attempts: AtomicU64::new(0),
             });
             let pump = TurnPump {
-                app: app.handle().clone(),
+                app: app.handle().clone().into(),
                 outbound: outbound.clone(),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -3249,7 +3255,7 @@ mod tests {
         for replace in [false, true] {
             let outbound = Arc::new(RecordingOutbound::default());
             let pump = TurnPump {
-                app: app.handle().clone(),
+                app: app.handle().clone().into(),
                 outbound: outbound.clone(),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -3319,7 +3325,7 @@ mod tests {
         let target = reply_target(&wechat_message("message", "hello"));
         let outbound = Arc::new(RecordingOutbound::default());
         let pump = TurnPump {
-            app: app.handle().clone(),
+            app: app.handle().clone().into(),
             outbound: outbound.clone(),
             target,
             conversation_id: "conversation".into(),
@@ -3468,10 +3474,10 @@ mod tests {
             matches!(second_rx.try_recv(), Ok(ImProtocolSignal::ToolApprovalRequested { interaction_id, .. }) if interaction_id == "new")
         );
         assert!(turns
-            .take_pending_approval(&first_scope, Some("new"))
+            .take_pending_approval(&first_scope, Some("new"), false)
             .is_none());
         assert!(turns
-            .take_pending_approval(&second_scope, Some("stale"))
+            .take_pending_approval(&second_scope, Some("stale"), false)
             .is_none());
 
         emit(
@@ -3481,25 +3487,31 @@ mod tests {
                 interaction_id: "new".into(),
             },
         );
-        assert!(turns.take_pending_approval(&second_scope, None).is_none());
+        assert!(turns
+            .take_pending_approval(&second_scope, None, false)
+            .is_none());
         request_approval(&turns, "new-run", "button");
         let callback_scope = ApprovalScope {
             thread_key: "missing-topic".into(),
             ..second_scope.clone()
         };
-        assert!(turns.take_pending_approval(&callback_scope, None).is_none());
         assert!(turns
-            .take_pending_approval(&callback_scope, Some("button"))
+            .take_pending_approval(&callback_scope, None, false)
+            .is_none());
+        assert!(turns
+            .take_pending_approval(&callback_scope, Some("button"), false)
             .is_none());
         assert_eq!(
             turns
-                .take_pending_approval(&second_scope, Some("button"))
+                .take_pending_approval(&second_scope, Some("button"), false)
                 .as_deref(),
             Some("button")
         );
         request_approval(&turns, "new-run", "pending-on-finish");
         drop(second);
-        assert!(turns.take_pending_approval(&second_scope, None).is_none());
+        assert!(turns
+            .take_pending_approval(&second_scope, None, false)
+            .is_none());
     }
 
     #[test]
@@ -3578,6 +3590,14 @@ mod tests {
             )
             .unwrap(),
             None
+        );
+
+        let mut feishu_channel = allowlisted_channel.clone();
+        feishu_channel.platform = ImPlatform::Feishu;
+        assert!(
+            authorize_im_tool_approval(&feishu_channel, &turns, &other_thread_scope, None,)
+                .unwrap()
+                .is_none()
         );
 
         // User A on the same thread can still approve their own pending tool call.

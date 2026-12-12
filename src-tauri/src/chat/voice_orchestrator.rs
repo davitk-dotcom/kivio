@@ -1,7 +1,7 @@
 use std::future::Future;
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 
 use super::orchestration::LaunchRoute;
 use crate::chat::commands::send::{send_user_message_when_idle, QueuedSendOutcome};
@@ -247,7 +247,7 @@ async fn send_and_answer(app: &AppHandle, id: &str, request: String) -> Result<S
         request,
         Default::default(),
         receiver,
-        &|| true,
+        &|_| true,
         &|| {},
         &|| {},
     )

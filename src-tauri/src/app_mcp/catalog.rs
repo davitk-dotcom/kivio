@@ -662,10 +662,13 @@ mod tests {
 
     #[test]
     fn purpose_synonyms_and_word_parts_rank_target_tools_ahead_of_substring_noise() {
+        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let mut searchable: Vec<Value> = Tool::definitions(true)
             .chain(super::super::workspace::definitions(true))
             .chain(super::super::developer::definitions(true, true))
-            .chain(super::super::client::ClientTool::definitions(false, true))
+            .chain(super::super::client::ClientTool::definitions(
+                &app, false, true,
+            ))
             .collect();
         searchable.push(super::super::html_render::live::definition());
         let catalog = ToolCatalog::new(ToolScope::Chat, searchable);

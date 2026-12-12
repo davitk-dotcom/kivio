@@ -2284,7 +2284,10 @@ fn apply_acp_session_update_ex(
                             acp_tool_name(update)
                         }
                     }),
-                    structured_content: interrupted.then(|| json!({"interrupted": true})),
+                    structured_content: Some(json!({
+                        "interrupted": interrupted,
+                        "status": status,
+                    })),
                     is_error,
                 });
             } else if session_update == "tool_call_update" {
@@ -2679,10 +2682,7 @@ fn acp_apply_session_update_ex(
         .get("sessionUpdate")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if matches!(
-        session_update,
-        "agent_thought_chunk" | "tool_call" | "tool_call_update"
-    ) {
+    if matches!(session_update, "agent_thought_chunk" | "tool_call") {
         if let Some(event) = state.finish_reply_text() {
             sink(event);
         }
@@ -3855,10 +3855,14 @@ impl AcpSession {
                 ),
                 None => std::borrow::Cow::Borrowed(prompt),
             };
-            let outcome_watcher = self
-                .prompt_tail
-                .is_antigravity()
-                .then(|| AntigravityOutcomeWatcher::start(&self.session_id));
+            let outcome_watcher = if self.prompt_tail.is_antigravity() {
+                let session_id = self.session_id.clone();
+                tokio::task::spawn_blocking(move || AntigravityOutcomeWatcher::start(&session_id))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             let prompt_id = self.next_id;
             self.next_id += 1;
             let params = json!({
@@ -4541,8 +4545,9 @@ async fn acp_read_prompt_with_steer(
                             &kivio_tools.names,
                         )
                     {
-                        write_rpc_result(stdin, &id, json!({ "action": "accept", "content": {} }))
-                            .await?;
+                        let mut result = json!({ "action": "accept", "content": {} });
+                        super::fill_mcp_tool_approval_result(&mut result, &params, false);
+                        write_rpc_result(stdin, &id, result).await?;
                         continue;
                     }
                     if method == "elicitation/create"
@@ -4824,15 +4829,12 @@ async fn acp_read_prompt_with_steer(
     if let Some(event) = update_state.finish_reply_text() {
         let _ = events.send(event).await;
     }
-    let outcome = if outcome.is_ok() {
-        if let Some(err) = outcome_watcher
-            .as_ref()
-            .and_then(AntigravityOutcomeWatcher::diagnose_terminal_error)
-        {
-            Err(err)
-        } else {
-            outcome
-        }
+    let outcome = if let (Ok(()), Some(watcher)) = (&outcome, outcome_watcher) {
+        let error = tokio::task::spawn_blocking(move || watcher.diagnose_terminal_error())
+            .await
+            .ok()
+            .flatten();
+        error.map_or(outcome, Err)
     } else {
         outcome
     };
@@ -5313,14 +5315,14 @@ fn remember_managed_call(
         return;
     };
     let status = acp_update_status(update).unwrap_or_default();
-    if acp_is_terminal_success(&status) || acp_is_terminal_failure(&status) {
-        calls.remove(&id);
-    } else if let Some(name) = update
-        .get("toolName")
-        .or_else(|| update.get("name"))
-        .and_then(Value::as_str)
+    let identity = Value::Object(update.clone());
+    if acp_is_terminal_success(&status)
+        || acp_is_terminal_failure(&status)
+        || crate::app_mcp::kivio_mcp_server_identity(&identity).is_none()
     {
-        if managed_tool_name(name, tools) {
+        calls.remove(&id);
+    } else if crate::app_mcp::has_mcp_tool_name(&identity) {
+        if crate::app_mcp::is_granted_kivio_mcp_approval_params(&identity, tools) {
             calls.insert(id);
         } else {
             calls.remove(&id);
@@ -5348,8 +5350,11 @@ struct ManagedAcpTools {
 
 impl ManagedAcpTools {
     fn allows(&self, tool: &Value, calls: &HashSet<String>) -> bool {
-        if self.names.is_empty() {
+        if self.names.is_empty() || crate::app_mcp::kivio_mcp_server_identity(tool).is_none() {
             return false;
+        }
+        if crate::app_mcp::has_mcp_tool_name(tool) {
+            return crate::app_mcp::is_granted_kivio_mcp_approval_params(tool, &self.names);
         }
         // Grok wraps every MCP call in its own use_tool. The native envelope identifies
         // the wrapper and carries the fully qualified inner tool in rawInput.
@@ -5379,15 +5384,11 @@ impl ManagedAcpTools {
 }
 
 fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<String>) -> bool {
-    if tools.is_empty() {
+    if tools.is_empty() || crate::app_mcp::kivio_mcp_server_identity(tool).is_none() {
         return false;
     }
-    if let Some(name) = tool
-        .get("toolName")
-        .or_else(|| tool.get("name"))
-        .and_then(Value::as_str)
-    {
-        return managed_tool_name(name, tools);
+    if crate::app_mcp::has_mcp_tool_name(tool) {
+        return crate::app_mcp::is_granted_kivio_mcp_approval_params(tool, tools);
     }
     if tool["toolCallId"]
         .as_str()
@@ -5708,7 +5709,9 @@ async fn handle_cursor_extension(
         match timeout(Duration::from_millis(200), bridge.decisions.recv()).await {
             Ok(Some(decision)) if decision.interaction_id == interaction_id => {
                 let result = if approval_form && decision.approved {
-                    json!({ "action": "accept", "content": {} })
+                    let mut result = json!({ "action": "accept", "content": {} });
+                    super::fill_mcp_tool_approval_result(&mut result, params, decision.always);
+                    result
                 } else if is_question {
                     permission_question_result(params, &decision)
                 } else if permission {

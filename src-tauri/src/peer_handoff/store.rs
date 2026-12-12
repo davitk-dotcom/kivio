@@ -52,7 +52,9 @@ pub const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Downward-ordered access levels for linked environments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerAccessLevel {
     #[serde(alias = "read-only", alias = "readonly")]
@@ -88,12 +90,8 @@ impl PeerAccessLevel {
             "approval_required" | "approval-required" | "prompted" | "ask" | "default" => {
                 Some(Self::ApprovalRequired)
             }
-            "workspace_write"
-            | "workspace-write"
-            | "auto_accept_edits"
-            | "auto-accept-edits"
-            | "auto"
-            | "sandbox" => Some(Self::WorkspaceWrite),
+            "workspace_write" | "workspace-write" | "auto_accept_edits" | "auto-accept-edits"
+            | "auto" | "sandbox" => Some(Self::WorkspaceWrite),
             "full_access" | "full-access" | "unrestricted" | "danger-full-access"
             | "bypassPermissions" | "always-proceed" => Some(Self::FullAccess),
             _ => None,
@@ -370,6 +368,32 @@ impl StoredOutgoingLink {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteImportResponse {
+    pub thread_id: String,
+    pub environment_id: Uuid,
+    pub label: String,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub fenced: bool,
+}
+
+/// A pending receipt deliberately survives interruption. The thread and its
+/// continuation may already exist even if the final response never committed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImportReceipt {
+    fingerprint: String,
+    response: Option<RemoteImportResponse>,
+}
+
+pub(super) enum ImportAdmission {
+    Reserved,
+    Replay(RemoteImportResponse),
+    Unconfirmed,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StoredIncomingLink {
     pub link_id: Uuid,
     #[serde(default)]
@@ -385,6 +409,9 @@ pub struct StoredIncomingLink {
     pub created_at_ms: i64,
     pub last_seen_at_ms: i64,
     pub expires_at_ms: i64,
+    // Receipts expire with the link. Never evict just because the cache filled up.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    imports: HashMap<String, ImportReceipt>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -666,8 +693,7 @@ fn write_private_json(path: &Path, value: &impl Serialize, label: &str) -> Resul
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
-    let bytes =
-        serde_json::to_vec_pretty(value).map_err(|e| format!("Serialize {label}: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| format!("Serialize {label}: {e}"))?;
     atomic_write_bytes(path, &bytes, label)
 }
 
@@ -788,14 +814,13 @@ pub fn probe_timeout_for_url(base_url: &str) -> Duration {
 /// Builds an HTTP client for peer calls with `redirect: Policy::none()` so bearer tokens
 /// and pairing codes are never redirected to untrusted or unencrypted origins.
 pub fn peer_http_client(base_url: &str) -> reqwest::Client {
-    static LOOPBACK_CLIENT: std::sync::LazyLock<reqwest::Client> =
-        std::sync::LazyLock::new(|| {
-            reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("loopback peer HTTP client")
-        });
+    static LOOPBACK_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("loopback peer HTTP client")
+    });
     static REMOTE_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -849,15 +874,12 @@ pub async fn probe_peer_descriptor(
             ),
         ));
     }
-    response
-        .json::<PeerDescriptor>()
-        .await
-        .map_err(|_| {
-            PeerLinkError::new(
-                PeerLinkErrorReason::NotAKivioEnvironment,
-                format!("{normalized} answered, but not as a compatible Kivio environment."),
-            )
-        })
+    response.json::<PeerDescriptor>().await.map_err(|_| {
+        PeerLinkError::new(
+            PeerLinkErrorReason::NotAKivioEnvironment,
+            format!("{normalized} answered, but not as a compatible Kivio environment."),
+        )
+    })
 }
 
 /// Races multiple candidate URLs concurrently and returns the first URL whose
@@ -929,8 +951,6 @@ struct StoreInner {
     pending_invites: HashMap<Uuid, PendingPeerInvite>,
     /// Per-incoming-link revocation channels so open SSE streams terminate immediately on revoke.
     revocation_senders: HashMap<Uuid, watch::Sender<bool>>,
-    /// Per-incoming-link idempotency cache `(link_id, request_key) -> cached JSON response`.
-    idempotency_receipts: HashMap<(Uuid, String), Value>,
 }
 
 /// Thread-safe persistent owner of `<appDataDir>/kivio_link/peers.json`.
@@ -943,8 +963,7 @@ impl PeerLinkStore {
     pub fn load_or_init(kivio_link_dir: PathBuf, label: String) -> Result<Self, String> {
         let environment_id = read_or_init_environment_id(&kivio_link_dir)?;
         let peers_path = kivio_link_dir.join("peers.json");
-        let mut persisted: PersistedPeersFile =
-            read_private_json(&peers_path)?.unwrap_or_default();
+        let mut persisted: PersistedPeersFile = read_private_json(&peers_path)?.unwrap_or_default();
         let now_ms = Utc::now().timestamp_millis();
         // Retain outgoing links even if expired so UI can show `"expired"` status until unlinked;
         // prune expired incoming sessions on startup.
@@ -971,7 +990,6 @@ impl PeerLinkStore {
                 persisted,
                 pending_invites: HashMap::new(),
                 revocation_senders,
-                idempotency_receipts: HashMap::new(),
             })),
         })
     }
@@ -1136,14 +1154,14 @@ impl PeerLinkStore {
             created_at_ms: now_ms,
             last_seen_at_ms: now_ms,
             expires_at_ms,
+            imports: HashMap::new(),
         };
 
         let mut next = guard.persisted.clone();
         next.incoming.retain(|inc| {
             inc.expires_at_ms > now_ms
                 && inc.link_id != incoming.link_id
-                && (peer_environment_id.is_none()
-                    || inc.peer_environment_id != peer_environment_id)
+                && (peer_environment_id.is_none() || inc.peer_environment_id != peer_environment_id)
         });
         next.incoming.push(incoming.clone());
         write_private_json(&guard.peers_path, &next, "kivio_link/peers.json").map_err(|e| {
@@ -1185,14 +1203,14 @@ impl PeerLinkStore {
             })?;
 
         let requested_limit = match mode_limit_header {
-            Some(raw) if !raw.trim().is_empty() => Some(
-                PeerAccessLevel::parse_header(raw).ok_or_else(|| {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(PeerAccessLevel::parse_header(raw).ok_or_else(|| {
                     PeerLinkError::new(
                         PeerLinkErrorReason::PermissionDenied,
                         "Unrecognized X-Kivio-Mode-Limit header value.",
                     )
-                })?,
-            ),
+                })?)
+            }
             _ => None,
         };
 
@@ -1224,7 +1242,9 @@ impl PeerLinkStore {
         guard.persisted.incoming[idx].last_seen_at_ms = now_ms;
 
         if let Some(encoded_label) = link_label_header {
-            if let Ok(decoded) = percent_encoding::percent_decode_str(encoded_label.trim()).decode_utf8() {
+            if let Ok(decoded) =
+                percent_encoding::percent_decode_str(encoded_label.trim()).decode_utf8()
+            {
                 let clean: String = decoded.trim().chars().take(200).collect();
                 if !clean.is_empty() && clean != guard.persisted.incoming[idx].peer_label {
                     guard.persisted.incoming[idx].peer_label = clean;
@@ -1234,31 +1254,29 @@ impl PeerLinkStore {
         }
 
         if should_persist {
-            let _ = write_private_json(
-                &guard.peers_path,
-                &guard.persisted,
-                "kivio_link/peers.json",
-            );
+            let _ =
+                write_private_json(&guard.peers_path, &guard.persisted, "kivio_link/peers.json");
         }
 
-        let inc = guard.persisted.incoming[idx].clone();
+        let link_id = guard.persisted.incoming[idx].link_id;
         let revocation_rx = guard
             .revocation_senders
-            .entry(inc.link_id)
+            .entry(link_id)
             .or_insert_with(|| watch::channel(false).0)
             .subscribe();
 
+        let inc = &guard.persisted.incoming[idx];
         let effective_access = inc.access.narrow(requested_limit);
         let sender_thread = sender_thread_header.and_then(LinkedSenderThread::decode_header);
 
         Ok(AuthenticatedIncomingLink {
             link_id: inc.link_id,
             peer_environment_id: inc.peer_environment_id,
-            peer_label: inc.peer_label,
+            peer_label: inc.peer_label.clone(),
             link_access: inc.access,
             effective_access,
-            anchor_thread_id: inc.anchor_thread_id,
-            repeatable_task: inc.repeatable_task,
+            anchor_thread_id: inc.anchor_thread_id.clone(),
+            repeatable_task: inc.repeatable_task.clone(),
             expires_at_ms: inc.expires_at_ms,
             expires_at_rfc3339: format_rfc3339_ms(inc.expires_at_ms),
             sender_thread,
@@ -1293,9 +1311,6 @@ impl PeerLinkStore {
         if let Some(tx) = guard.revocation_senders.remove(&id) {
             let _ = tx.send(true);
         }
-        guard
-            .idempotency_receipts
-            .retain(|(link_id, _), _| *link_id != id);
         true
     }
 
@@ -1341,29 +1356,91 @@ impl PeerLinkStore {
         views
     }
 
-    pub fn get_idempotency_receipt(&self, link_id: Uuid, request_key: &str) -> Option<Value> {
-        self.inner
-            .lock()
-            .idempotency_receipts
-            .get(&(link_id, request_key.to_owned()))
-            .cloned()
+    /// Elect the only importer before cloning, consuming an upload, or creating
+    /// a thread. The fingerprint covers the source thread and the entire request.
+    pub(super) fn reserve_import(
+        &self,
+        link_id: Uuid,
+        handoff_id: &str,
+        fingerprint: &str,
+    ) -> Result<ImportAdmission, String> {
+        let mut guard = self.inner.lock();
+        let idx = guard
+            .persisted
+            .incoming
+            .iter()
+            .position(|link| {
+                link.link_id == link_id && link.expires_at_ms > Utc::now().timestamp_millis()
+            })
+            .ok_or("Inactive handoff link")?;
+        if let Some(prior) = guard.persisted.incoming[idx].imports.get(handoff_id) {
+            return Ok(if prior.fingerprint != fingerprint {
+                ImportAdmission::Conflict
+            } else if let Some(response) = &prior.response {
+                ImportAdmission::Replay(response.clone())
+            } else {
+                ImportAdmission::Unconfirmed
+            });
+        }
+        // Older versions persisted the arrival but no request digest. Do not
+        // manufacture success or reimport an already moved conversation.
+        let origin = link_id.to_string();
+        if guard.persisted.threads.values().any(|metadata| {
+            metadata
+                .moved_from
+                .as_ref()
+                .is_some_and(|m| m.handoff_id == handoff_id)
+                && metadata
+                    .link_origin
+                    .as_ref()
+                    .is_some_and(|o| o.link_id == origin)
+        }) {
+            return Ok(ImportAdmission::Unconfirmed);
+        }
+        let mut next = guard.persisted.clone();
+        next.incoming[idx].imports.insert(
+            handoff_id.to_owned(),
+            ImportReceipt {
+                fingerprint: fingerprint.to_owned(),
+                response: None,
+            },
+        );
+        write_private_json(&guard.peers_path, &next, "kivio_link/peers.json")?;
+        guard.persisted = next;
+        Ok(ImportAdmission::Reserved)
     }
 
-    pub fn put_idempotency_receipt(&self, link_id: Uuid, request_key: String, value: Value) {
+    pub(super) fn complete_import(
+        &self,
+        link_id: Uuid,
+        handoff_id: &str,
+        fingerprint: &str,
+        response: RemoteImportResponse,
+    ) -> Result<(), String> {
         let mut guard = self.inner.lock();
-        if guard.idempotency_receipts.len() >= 1024 {
-            guard.idempotency_receipts.clear();
-        }
-        guard
-            .idempotency_receipts
-            .insert((link_id, request_key), value);
+        let mut next = guard.persisted.clone();
+        let receipt = next
+            .incoming
+            .iter_mut()
+            .find(|link| link.link_id == link_id)
+            .and_then(|link| link.imports.get_mut(handoff_id))
+            .filter(|r| r.fingerprint == fingerprint && r.response.is_none())
+            .ok_or("No matching handoff reservation")?;
+        receipt.response = Some(response);
+        write_private_json(&guard.peers_path, &next, "kivio_link/peers.json")?;
+        guard.persisted = next;
+        Ok(())
     }
 
     pub fn get_thread_metadata(&self, thread_id: &str) -> Option<StoredPeerThreadMetadata> {
         self.inner.lock().persisted.threads.get(thread_id).cloned()
     }
 
-    pub fn update_thread_metadata<F>(&self, thread_id: &str, mutate: F) -> Result<StoredPeerThreadMetadata, String>
+    pub fn update_thread_metadata<F>(
+        &self,
+        thread_id: &str,
+        mutate: F,
+    ) -> Result<StoredPeerThreadMetadata, String>
     where
         F: FnOnce(&mut StoredPeerThreadMetadata),
     {
@@ -1400,11 +1477,12 @@ impl PeerLinkStore {
         }
 
         let (primary_url, peer_descriptor) = match input.expected_environment_id {
-            Some(expected_id) => race_matching_peer_urls(&candidate_urls, expected_id, None).await?,
+            Some(expected_id) => {
+                race_matching_peer_urls(&candidate_urls, expected_id, None).await?
+            }
             None => {
                 let first = &candidate_urls[0];
-                let desc =
-                    probe_peer_descriptor(first, probe_timeout_for_url(first)).await?;
+                let desc = probe_peer_descriptor(first, probe_timeout_for_url(first)).await?;
                 (first.clone(), desc)
             }
         };
@@ -1429,17 +1507,13 @@ impl PeerLinkStore {
                 ));
             }
             let now_ms = Utc::now().timestamp_millis();
-            if let Some(existing) = guard
-                .persisted
-                .outgoing
-                .iter()
-                .find(|l| l.environment_id == peer_descriptor.environment_id && l.expires_at_ms > now_ms)
-            {
+            if let Some(existing) = guard.persisted.outgoing.iter().find(|l| {
+                l.environment_id == peer_descriptor.environment_id && l.expires_at_ms > now_ms
+            }) {
                 if keep_if_linked {
                     return Ok((existing.to_record(), true));
                 }
-                if input.expected_environment_id.is_none()
-                    && !existing.urls.contains(&primary_url)
+                if input.expected_environment_id.is_none() && !existing.urls.contains(&primary_url)
                 {
                     return Err(PeerLinkError::new(
                         PeerLinkErrorReason::PairingRejected,
@@ -1499,7 +1573,12 @@ impl PeerLinkStore {
                 .json::<Value>()
                 .await
                 .ok()
-                .and_then(|v| v["error"].as_str().or_else(|| v["message"].as_str()).map(str::to_owned))
+                .and_then(|v| {
+                    v["error"]
+                        .as_str()
+                        .or_else(|| v["message"].as_str())
+                        .map(str::to_owned)
+                })
                 .unwrap_or_else(|| format!("HTTP {status}"));
             return Err(PeerLinkError::new(
                 PeerLinkErrorReason::PairingRejected,
@@ -1633,8 +1712,7 @@ impl PeerLinkStore {
             ));
         }
 
-        let (url, descriptor) =
-            race_matching_peer_urls(&stored.urls, environment_id, None).await?;
+        let (url, descriptor) = race_matching_peer_urls(&stored.urls, environment_id, None).await?;
         if !descriptor.capabilities.mcp_mode_limit_header || !descriptor.capabilities.link_fence {
             return Err(PeerLinkError::new(
                 PeerLinkErrorReason::Incompatible,
@@ -1768,11 +1846,8 @@ impl PeerLinkStore {
         }
         if link.last_error != error || error.is_none() {
             link.last_error = error;
-            let _ = write_private_json(
-                &guard.peers_path,
-                &guard.persisted,
-                "kivio_link/peers.json",
-            );
+            let _ =
+                write_private_json(&guard.peers_path, &guard.persisted, "kivio_link/peers.json");
         }
     }
 
@@ -1791,11 +1866,8 @@ impl PeerLinkStore {
         };
         if new_expires_ms > link.expires_at_ms {
             link.expires_at_ms = new_expires_ms;
-            let _ = write_private_json(
-                &guard.peers_path,
-                &guard.persisted,
-                "kivio_link/peers.json",
-            );
+            let _ =
+                write_private_json(&guard.peers_path, &guard.persisted, "kivio_link/peers.json");
         }
     }
 
@@ -1829,7 +1901,8 @@ impl PeerLinkStore {
             .find(|l| l.link_id == link_id)
         {
             inc.expires_at_ms = expires_at_ms;
-            let _ = write_private_json(&guard.peers_path, &guard.persisted, "kivio_link/peers.json");
+            let _ =
+                write_private_json(&guard.peers_path, &guard.persisted, "kivio_link/peers.json");
         }
     }
 
@@ -1843,7 +1916,8 @@ impl PeerLinkStore {
             .find(|l| l.environment_id == env_id)
         {
             out.expires_at_ms = expires_at_ms;
-            let _ = write_private_json(&guard.peers_path, &guard.persisted, "kivio_link/peers.json");
+            let _ =
+                write_private_json(&guard.peers_path, &guard.persisted, "kivio_link/peers.json");
         }
     }
 }
@@ -1886,10 +1960,10 @@ pub fn assert_not_fenced(
 /// Resolves the effective fencing `ConversationLinkOrigin` of `conversation_id` or any of its
 /// delegating ancestors in `OrchestrationQueue`.
 pub fn resolve_fencing_origin_in_app(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
 ) -> Result<Option<ConversationLinkOrigin>, String> {
-    use tauri::Manager as _;
+    use crate::host::Manager as _;
     let Some(svc) = app
         .try_state::<Arc<super::PeerHandoffService>>()
         .map(|s| Arc::clone(&s))
@@ -1905,7 +1979,8 @@ pub fn resolve_fencing_origin_in_app(
     {
         return Ok(Some(origin));
     }
-    let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() else {
+    let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+    else {
         return Ok(None);
     };
     let mut visited = HashSet::from([conversation_id.to_owned()]);
@@ -1929,10 +2004,10 @@ pub fn resolve_fencing_origin_in_app(
 /// Resolves the `ConversationLinkOrigin` (fenced or unfenced) of `conversation_id` or any
 /// delegating ancestor in `OrchestrationQueue`.
 pub fn resolve_effective_link_origin_in_app(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
 ) -> Option<ConversationLinkOrigin> {
-    use tauri::Manager as _;
+    use crate::host::Manager as _;
     let svc = app
         .try_state::<Arc<super::PeerHandoffService>>()
         .map(|s| Arc::clone(&s))
@@ -1963,10 +2038,10 @@ pub fn resolve_effective_link_origin_in_app(
 }
 
 pub fn thread_moved_to_in_app(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
 ) -> Option<ConversationMovedTarget> {
-    use tauri::Manager as _;
+    use crate::host::Manager as _;
     let svc = app
         .try_state::<Arc<super::PeerHandoffService>>()
         .map(|s| Arc::clone(&s))
@@ -1977,11 +2052,11 @@ pub fn thread_moved_to_in_app(
 }
 
 pub fn attach_thread_peer_metadata(
-    app: &tauri::AppHandle,
+    app: &crate::host::AppHandle,
     conversation_id: &str,
     json_obj: &mut Value,
 ) {
-    use tauri::Manager as _;
+    use crate::host::Manager as _;
     let Some(svc) = app
         .try_state::<Arc<super::PeerHandoffService>>()
         .map(|s| Arc::clone(&s))

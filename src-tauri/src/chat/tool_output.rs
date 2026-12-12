@@ -1,5 +1,5 @@
+use crate::host::AppHandle;
 use serde_json::Value;
-use tauri::AppHandle;
 
 use super::{
     agent::execute::AgentToolOutput,
@@ -31,13 +31,13 @@ pub(crate) fn redact_mcp_output(
     if let Some(redactions) = redactions.filter(|redactions| redactions.max_len() != 0) {
         use super::tool_runtime::redact_vault_secrets;
         output.content = redact_vault_secrets(&output.content, redactions);
-        redact_value(&mut output.raw, redactions);
+        redactions.redact_json(&mut output.raw);
         if let Some(structured) = &mut output.structured_content {
-            redact_value(structured, redactions);
+            redactions.redact_json(structured);
         }
         for follow_up in &mut output.follow_up_user_messages {
             let (ToolFollowUp::User(value) | ToolFollowUp::ValidatedImages(value)) = follow_up;
-            redact_value(value, redactions);
+            redactions.redact_json(value);
         }
         for artifact in &mut output.artifacts {
             if let Some(id) = &mut artifact.id {
@@ -50,37 +50,6 @@ pub(crate) fn redact_mcp_output(
                 *path = redact_vault_secrets(path, redactions);
             }
         }
-    }
-}
-
-fn redact_value(value: &mut Value, redactions: &crate::bots::vault::VaultRedactions) {
-    match value {
-        Value::String(text) => *text = super::tool_runtime::redact_vault_secrets(text, redactions),
-        Value::Number(number) => {
-            let text = number.to_string();
-            let redacted = super::tool_runtime::redact_vault_secrets(&text, redactions);
-            if redacted != text {
-                *value = Value::String(redacted);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_value(item, redactions);
-            }
-        }
-        Value::Object(fields) => {
-            *fields = std::mem::take(fields)
-                .into_iter()
-                .map(|(key, mut item)| {
-                    redact_value(&mut item, redactions);
-                    (
-                        super::tool_runtime::redact_vault_secrets(&key, redactions),
-                        item,
-                    )
-                })
-                .collect();
-        }
-        _ => {}
     }
 }
 

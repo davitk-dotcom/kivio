@@ -5,6 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import {
   checkAppStateEncapsulation,
+  checkChatExecutionOwnership,
   checkCssInvariants,
   checkMarkdownLinks,
   checkNoNewKeyringUsage,
@@ -107,4 +108,16 @@ test('validates commit subject format and external-project mimicry ban', () => {
   assert.equal(validateCommitMessage('updated chat stuff').length, 1)
   assert.equal(validateCommitMessage('feat(chat): modeled on T3 Code sidebar layout').length, 1)
   assert.equal(validateCommitMessage('refactor(agent): 对齐 OMP 的子代理生命周期').length, 1)
+})
+
+test('CLI adapters may stream progress but Chat owns lifecycle and message commits', () => {
+  const root = makeTempWorkspace({
+    'src-tauri/src/external_agents/run.rs': 'emit_run_event(); // finish_run is owned by Chat\n',
+    'src-tauri/src/external_agents/session/example.rs': 'use crate::chat::protocol::finish_run;\npush_assistant_message();',
+    'src-tauri/src/external_agents/run_regression_tests.rs': 'register_run();',
+    'src-tauri/src/chat/commands/reply.rs': 'ChatReplyGuard::admit();',
+  })
+  const issues = checkChatExecutionOwnership(root)
+  assert.deepEqual(issues.map(({ line }) => line), [1, 2])
+  assert.ok(issues.every(({ kind, file }) => kind === 'chat_turn_ownership' && file.endsWith('session/example.rs')))
 })

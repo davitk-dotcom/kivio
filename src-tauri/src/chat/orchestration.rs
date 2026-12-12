@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
+use crate::host::{AppHandle, Emitter, Manager};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager};
 
 use crate::external_agents::{
     delegation::{Authority, DelegatedAgent},
@@ -443,7 +443,8 @@ pub(crate) async fn resolve_bot_runtime_for_conversation(
     let provider_id = trim_nonempty(provider_id);
     let model = trim_nonempty(model);
     let reasoning = trim_nonempty(reasoning);
-    let policy = builtin_approval_policy(app);
+    let queue = app.try_state::<OrchestrationQueue>();
+    let policy = builtin_approval_policy_for(app, queue.as_deref(), caller)?;
 
     if (agent.is_none() || agent == Some("default"))
         && provider_id.is_none()
@@ -474,8 +475,8 @@ pub(crate) async fn resolve_bot_runtime_for_conversation(
             default_rt = AgentRuntimeConfig::default();
         }
         let route = delegated_route(caller, &default_agent_id, &[], &policy)?;
-        let source_authority = runtime_authority(&caller.agent_runtime, &policy)?;
-        let default_authority = runtime_authority(&default_rt, &policy)?;
+        let source_authority = runtime_authority(&caller.agent_runtime, &policy, None)?;
+        let default_authority = runtime_authority(&default_rt, &policy, None)?;
         if route.requires_confirmation() || !source_authority.permits(default_authority) {
             let mut details = approval_arguments.clone();
             details["agent"] = json!(route.name());
@@ -747,7 +748,11 @@ impl Caller<'_> {
                 let is_direct_child = queue.owner(id).as_deref() == Some(*source);
                 if is_direct_child {
                     let is_followup = delegation_options.is_none()
-                        && queue.should_create_followup_delegation(source, id);
+                        && queue.should_create_followup_delegation(
+                            source,
+                            id,
+                            mode == threads::SendMode::Restart,
+                        );
                     let target_active = app.state::<AppState>().chat_runtime().has_active_reply(id);
                     let immediate_delegation = delegation_options.is_some()
                         || (is_followup
@@ -1194,7 +1199,7 @@ impl Tool {
                         .and_then(Value::as_str)
                         .or_else(|| runtime_agent_id(&thread.agent_runtime))
                     {
-                        let policy = builtin_approval_policy(app);
+                        let policy = builtin_approval_policy_for(app, Some(&queue), &thread)?;
                         let ancestors = granting_callers(app, &queue, &thread)?;
                         let route = delegated_route(&thread, agent, &ancestors, &policy)?;
                         if !route.available(app, &thread, true).await {
@@ -2003,7 +2008,7 @@ pub(crate) struct DelegatedTaskView {
     error: Option<String>,
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_get_delegated_task(
     app: AppHandle,
     conversation_id: String,
@@ -2068,14 +2073,14 @@ fn runtime_agent_id(runtime: &AgentRuntimeConfig) -> Option<&str> {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_get_pending_delegation_parents(
-    queue: tauri::State<'_, OrchestrationQueue>,
+    queue: crate::host::State<'_, OrchestrationQueue>,
 ) -> std::collections::BTreeSet<String> {
     queue.pending_delegation_parents()
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_get_delegation_projection(
     app: AppHandle,
     conversation_id: String,
@@ -2158,7 +2163,7 @@ pub(crate) fn chat_get_delegation_projection(
     Ok(DelegationProjection { children, parent })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_cancel_delegated_task(
     app: AppHandle,
     conversation_id: String,
@@ -2476,8 +2481,18 @@ fn scope_key(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
         "runtime":thread.agent_runtime.kind,"agent":thread.agent_runtime.external_agent_id,
         "sandbox":thread.agent_runtime.external_sandbox,"preset":thread.agent_runtime.external_agent_preset,
     });
-    if !thread.agent_runtime.is_external() {
-        scope["approval_policy"] = json!(builtin_approval_policy(app));
+    let queue = app.try_state::<OrchestrationQueue>();
+    let global = builtin_approval_policy(app);
+    if let Some(mut policy) = bot_policy_for(app, queue.as_deref(), thread)? {
+        policy.allowed_tools.sort_unstable();
+        policy.allowed_tools.dedup();
+        scope["bot_policy"] = json!({
+            "approval_policy": policy.effective_approval(&global),
+            "gate_irreversible_actions": policy.gate_irreversible_actions,
+            "allowed_tools": policy.allowed_tools,
+        });
+    } else if !thread.agent_runtime.is_external() {
+        scope["approval_policy"] = json!(global);
     }
     Ok(format!("{:x}", Sha256::digest(scope.to_string())))
 }
@@ -2603,7 +2618,7 @@ fn check_scope(
     Ok(())
 }
 
-fn effective_bot_scope(
+pub(crate) fn effective_bot_scope(
     app: &AppHandle,
     queue: &OrchestrationQueue,
     thread: &Conversation,
@@ -2611,36 +2626,89 @@ fn effective_bot_scope(
     if let Some(bot_id) = &thread.bot_id {
         return Ok(Some(bot_id.clone()));
     }
-    for (owner, _, _) in queue.ancestor_grants(&thread.id)? {
-        if let Ok(ancestor) = load_conversation(app, &owner) {
-            if let Some(bot_id) = ancestor.bot_id {
-                return Ok(Some(bot_id));
-            }
+    let preparing = queue.preparing_child_owner(&thread.id);
+    let from = preparing.as_deref().unwrap_or(&thread.id);
+    if let Some(owner) = preparing.as_deref() {
+        if let Some(bot_id) = load_conversation(app, owner)?.bot_id {
+            return Ok(Some(bot_id));
+        }
+    }
+    for (owner, _, _) in queue.ancestor_grants(from)? {
+        if let Some(bot_id) = load_conversation(app, &owner)?.bot_id {
+            return Ok(Some(bot_id));
         }
     }
     Ok(None)
 }
 
-fn same_runtime_authority(actor: &AgentRuntimeConfig, target: &AgentRuntimeConfig) -> bool {
-    if !actor.is_external() && !target.is_external() {
-        return true;
+#[derive(Clone, Copy)]
+struct RuntimeScope<'a> {
+    runtime: &'a AgentRuntimeConfig,
+    approval_policy: &'a str,
+    bot_policy: Option<&'a crate::bots::types::BotToolPolicy>,
+}
+
+impl<'a> RuntimeScope<'a> {
+    fn gate_irreversible(self) -> bool {
+        self.bot_policy
+            .is_some_and(|policy| policy.gate_irreversible_actions)
     }
-    actor.is_external()
-        && target.is_external()
-        && actor.external_agent_id == target.external_agent_id
-        && actor.external_sandbox == target.external_sandbox
-        && actor.external_agent_preset == target.external_agent_preset
+
+    fn allowed_tools(self) -> &'a [String] {
+        self.bot_policy
+            .map_or(&[], |policy| policy.allowed_tools.as_slice())
+    }
+}
+
+fn same_runtime_authority(actor: RuntimeScope<'_>, target: RuntimeScope<'_>) -> bool {
+    if actor.gate_irreversible() != target.gate_irreversible()
+        || actor.allowed_tools() != target.allowed_tools()
+    {
+        return false;
+    }
+    let actor_rt = actor.runtime;
+    let target_rt = target.runtime;
+    if !actor_rt.is_external() && !target_rt.is_external() {
+        return actor.approval_policy == target.approval_policy;
+    }
+    actor_rt.is_external()
+        && target_rt.is_external()
+        && actor_rt.external_agent_id == target_rt.external_agent_id
+        && actor_rt.external_sandbox == target_rt.external_sandbox
+        && actor_rt.external_agent_preset == target_rt.external_agent_preset
 }
 
 fn runtime_permits_target(
-    actor: &AgentRuntimeConfig,
-    target: &AgentRuntimeConfig,
-    policy: &str,
+    actor: RuntimeScope<'_>,
+    target: RuntimeScope<'_>,
 ) -> Result<bool, String> {
     if same_runtime_authority(actor, target) {
         return Ok(true);
     }
-    Ok(runtime_authority(actor, policy)?.permits(runtime_authority(target, policy)?))
+    if (actor.gate_irreversible() && !target.gate_irreversible())
+        || target
+            .allowed_tools()
+            .iter()
+            .any(|tool| !actor.allowed_tools().contains(tool))
+    {
+        return Ok(false);
+    }
+    let rank = |policy: &str| match policy {
+        "auto" => 2,
+        "always_confirm" => 0,
+        _ => 1,
+    };
+    if !actor.runtime.is_external()
+        && !target.runtime.is_external()
+        && rank(target.approval_policy) > rank(actor.approval_policy)
+    {
+        return Ok(false);
+    }
+    Ok(
+        runtime_authority(actor.runtime, actor.approval_policy, actor.bot_policy)?.permits(
+            runtime_authority(target.runtime, target.approval_policy, target.bot_policy)?,
+        ),
+    )
 }
 
 fn assert_target_within_limits(
@@ -2667,70 +2735,100 @@ fn assert_target_within_limits(
     if require_writable_target && is_read_only(target) {
         return Err("The destination thread is read-only".into());
     }
-    let policy = builtin_approval_policy(app);
-    if !runtime_permits_target(&caller.agent_runtime, &target.agent_runtime, &policy)? {
-        return Err("Target thread exceeds the caller's runtime permission mode".into());
-    }
-    let ancestors = granting_callers(app, queue, caller)?;
-    for ancestor_rt in &ancestors {
-        if !runtime_permits_target(ancestor_rt, &target.agent_runtime, &policy)? {
-            return Err("Target thread exceeds an ancestor's runtime permission mode".into());
+    let target_policy = bot_policy_for(app, Some(queue), target)?;
+    let global = builtin_approval_policy(app);
+    let target_thread = target;
+    let target = RuntimeScope {
+        runtime: &target_thread.agent_runtime,
+        approval_policy: target_policy
+            .as_ref()
+            .map_or(global.as_str(), |policy| policy.effective_approval(&global)),
+        bot_policy: target_policy.as_ref(),
+    };
+    let target_owners = queue.ancestor_grants(&target_thread.id)?;
+    let ancestors = ancestor_conversations(app, queue, &caller.id)?;
+    for granting in std::iter::once(caller).chain(&ancestors) {
+        let policy = bot_policy_for(app, Some(queue), granting)?;
+        let actor = RuntimeScope {
+            runtime: &granting.agent_runtime,
+            approval_policy: policy
+                .as_ref()
+                .map_or(global.as_str(), |policy| policy.effective_approval(&global)),
+            bot_policy: policy.as_ref(),
+        };
+        if !runtime_permits_target(actor, target)? {
+            return Err("Target thread exceeds a granting thread's runtime permission mode".into());
         }
-    }
-    let unrestricted = runtime_authority(&caller.agent_runtime, &policy)?
-        == Authority::Unrestricted
-        && ancestors.iter().all(|rt| {
-            runtime_authority(rt, &policy)
-                .map(|auth| auth == Authority::Unrestricted)
-                .unwrap_or(false)
-        });
-    if !unrestricted {
-        let caller_project = resolve_conversation_project(app, caller)?.map(|p| p.id);
-        let target_project = resolve_conversation_project(app, target)?.map(|p| p.id);
-        if caller_project != target_project {
-            return Err(
-                "Target thread is in a different project outside the caller's workspace permission"
-                    .into(),
-            );
-        }
-        if caller_project.is_none() {
-            if caller.set_id != target.set_id {
-                return Err("Target thread is outside the caller's conversation set".into());
-            }
-            if caller.agent_runtime.is_external()
-                || target.agent_runtime.is_external()
-                || caller.external_cwd.is_some()
-                || target.external_cwd.is_some()
-            {
-                let caller_cwd =
-                    crate::external_agents::workspace::resolve_loaded_cwd(app, caller)?;
-                let target_cwd =
-                    crate::external_agents::workspace::resolve_loaded_cwd(app, target)?;
-                if !crate::external_agents::import::paths_match(
-                    &caller_cwd.to_string_lossy(),
-                    &target_cwd.to_string_lossy(),
-                ) {
-                    return Err(
-                        "Target thread is in a different working directory outside the caller's sandbox"
-                            .into(),
-                    );
-                }
-            } else if caller.folder != target.folder {
-                return Err("Target thread is in a different folder".into());
-            }
-        }
-        for dir in &target.additional_directories {
-            if !caller.additional_directories.iter().any(|allowed| {
-                crate::external_agents::import::paths_match(&allowed.path, &dir.path)
-            }) {
-                return Err(
-                    "Target thread grants additional directories outside the caller's sandbox"
-                        .into(),
-                );
-            }
+        let unrestricted =
+            runtime_authority(actor.runtime, actor.approval_policy, actor.bot_policy)?
+                == Authority::Unrestricted;
+        let owns_target = granting.id != caller.id
+            && target_owners
+                .iter()
+                .any(|(owner, _, _)| owner == &granting.id);
+        if !unrestricted && !owns_target {
+            assert_workspace_within_limits(app, granting, target_thread)?;
         }
     }
     Ok(())
+}
+
+fn assert_workspace_within_limits(
+    app: &AppHandle,
+    caller: &Conversation,
+    target: &Conversation,
+) -> Result<(), String> {
+    let caller_project = resolve_conversation_project(app, caller)?.map(|p| p.id);
+    let target_project = resolve_conversation_project(app, target)?.map(|p| p.id);
+    if caller_project != target_project {
+        return Err("Target thread is outside the caller's project".into());
+    }
+    if caller.set_id != target.set_id {
+        return Err("Target thread is outside the caller's conversation set".into());
+    }
+    if caller_project.is_none() && caller.folder != target.folder {
+        return Err("Target thread is in a different folder".into());
+    }
+    if caller_project.is_some()
+        || caller.worktree.is_some()
+        || target.worktree.is_some()
+        || caller.agent_runtime.is_external()
+        || target.agent_runtime.is_external()
+        || caller.external_cwd.is_some()
+        || target.external_cwd.is_some()
+    {
+        let caller_cwd = crate::external_agents::workspace::resolve_loaded_cwd(app, caller)?;
+        let target_cwd = crate::external_agents::workspace::resolve_loaded_cwd(app, target)?;
+        if !workspace_path_contains(&caller_cwd, &target_cwd) {
+            return Err(
+                "Target thread is in a different working directory outside the caller's sandbox"
+                    .into(),
+            );
+        }
+    }
+    for dir in &target.additional_directories {
+        if !caller.additional_directories.iter().any(|allowed| {
+            workspace_path_contains(
+                std::path::Path::new(&allowed.path),
+                std::path::Path::new(&dir.path),
+            )
+        }) {
+            return Err(
+                "Target thread grants additional directories outside the caller's sandbox".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn workspace_path_contains(allowed: &std::path::Path, target: &std::path::Path) -> bool {
+    match (allowed.canonicalize(), target.canonicalize()) {
+        (Ok(allowed), Ok(target)) => target.starts_with(allowed),
+        _ => crate::external_agents::import::paths_match(
+            &allowed.to_string_lossy(),
+            &target.to_string_lossy(),
+        ),
+    }
 }
 
 pub(crate) fn discoverable_thread_ids(
@@ -2945,7 +3043,8 @@ fn verify_workspace(
         return Err("The child thread's workspace or runtime has changed".into());
     }
     if let Some(expected) = runtime_grant {
-        let policy = builtin_approval_policy(app);
+        let queue = app.try_state::<OrchestrationQueue>();
+        let policy = builtin_approval_policy_for(app, queue.as_deref(), caller)?;
         let agent = runtime_agent_id(&target.agent_runtime).unwrap_or_default();
         let sandbox = target.agent_runtime.external_sandbox.as_deref();
         let route = delegated_route(caller, agent, &[], &policy)?.with_registered_sandbox(sandbox);
@@ -3129,20 +3228,57 @@ fn granting_callers(
     queue: &OrchestrationQueue,
     parent: &Conversation,
 ) -> Result<Vec<AgentRuntimeConfig>, String> {
+    ancestor_conversations(app, queue, &parent.id).map(|ancestors| {
+        ancestors
+            .into_iter()
+            .map(|ancestor| ancestor.agent_runtime)
+            .collect()
+    })
+}
+
+fn ancestor_conversations(
+    app: &AppHandle,
+    queue: &OrchestrationQueue,
+    thread_id: &str,
+) -> Result<Vec<Conversation>, String> {
     queue
-        .ancestor_grants(&parent.id)?
+        .ancestor_grants(thread_id)?
         .into_iter()
-        .filter(|(_, _, stamp)| {
-            stamp.as_deref().is_some_and(|stamp| {
-                stamp.starts_with("confirmed:")
-                    || stamp
-                        .strip_prefix("workspace:")
-                        .and_then(|s| s.split_once(':'))
-                        .is_some_and(|(_, runtime)| runtime.starts_with("confirmed:"))
-            })
-        })
-        .map(|(owner, _, _)| load_conversation(app, &owner).map(|ancestor| ancestor.agent_runtime))
+        .map(|(owner, _, _)| load_conversation(app, &owner))
         .collect()
+}
+
+fn bot_policy_for(
+    app: &AppHandle,
+    queue: Option<&OrchestrationQueue>,
+    thread: &Conversation,
+) -> Result<Option<crate::bots::types::BotToolPolicy>, String> {
+    let bot_id = match queue {
+        Some(queue) => effective_bot_scope(app, queue, thread)?,
+        None => thread.bot_id.clone(),
+    };
+    bot_id
+        .map(|id| {
+            crate::bots::try_service(app)
+                .ok_or("Bots service unavailable".to_owned())?
+                .store
+                .get_bot(&id)
+                .map(|bot| bot.tool_policy)
+        })
+        .transpose()
+}
+
+pub(crate) fn builtin_approval_policy_for(
+    app: &AppHandle,
+    queue: Option<&OrchestrationQueue>,
+    thread: &Conversation,
+) -> Result<String, String> {
+    let global = builtin_approval_policy(app);
+    Ok(
+        bot_policy_for(app, queue, thread)?.map_or(global.clone(), |policy| {
+            policy.effective_approval(&global).to_owned()
+        }),
+    )
 }
 
 fn builtin_approval_policy(app: &AppHandle) -> String {
@@ -3167,19 +3303,31 @@ fn builtin_agent_available_for(app: &AppHandle, existing: Option<&Conversation>)
         })
 }
 
-fn runtime_authority(runtime: &AgentRuntimeConfig, policy: &str) -> Result<Authority, String> {
-    if runtime.is_external() {
+fn runtime_authority(
+    runtime: &AgentRuntimeConfig,
+    approval_policy: &str,
+    bot_policy: Option<&crate::bots::types::BotToolPolicy>,
+) -> Result<Authority, String> {
+    let authority = if runtime.is_external() {
         let def = runtime
             .external_agent_id
             .as_deref()
             .and_then(registry::get_agent_def)
             .ok_or("Missing CLI agent")?;
-        Ok(def
-            .delegation
-            .authority(runtime.external_sandbox.as_deref()))
+        def.delegation
+            .authority(runtime.external_sandbox.as_deref())
     } else {
-        Ok(Authority::builtin(policy))
-    }
+        Authority::builtin(approval_policy)
+    };
+    Ok(
+        if authority == Authority::Unrestricted
+            && bot_policy.is_some_and(|policy| policy.gate_irreversible_actions)
+        {
+            Authority::Prompted
+        } else {
+            authority
+        },
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3299,7 +3447,7 @@ fn delegated_route<'a>(
     let trimmed = agent.trim();
     let mut route = if trimmed == "kivio" {
         let inherit = !parent.agent_runtime.is_external();
-        let source_authority = runtime_authority(&parent.agent_runtime, policy)?;
+        let source_authority = runtime_authority(&parent.agent_runtime, policy, None)?;
         let target_authority = Authority::builtin(policy);
         DelegatedRoute::Builtin {
             inherit,
@@ -3323,7 +3471,7 @@ fn delegated_route<'a>(
     let target_authority = route.target_authority(policy);
     // Consent is for one child. A later child must also fit the callers whose limits were widened.
     for caller in granting_callers {
-        let caller_authority = runtime_authority(caller, policy)?;
+        let caller_authority = runtime_authority(caller, policy, None)?;
         let same_authority = match (route, caller.is_external()) {
             (DelegatedRoute::Builtin { .. }, false) => true,
             (DelegatedRoute::External(delegated), true) => {
@@ -3351,7 +3499,14 @@ async fn available_agents(
     granting_callers: &[AgentRuntimeConfig],
 ) -> Vec<Value> {
     let mut agents = Vec::new();
-    let policy = builtin_approval_policy(app);
+    let queue = app.try_state::<OrchestrationQueue>();
+    let policy = match parent {
+        Some(parent) => match builtin_approval_policy_for(app, queue.as_deref(), parent) {
+            Ok(policy) => policy,
+            Err(_) => return Vec::new(),
+        },
+        None => builtin_approval_policy(app),
+    };
     match parent {
         None => agents.push(json!({"id":"kivio","name":"Kivio Agent"})),
         Some(parent)
@@ -3417,8 +3572,8 @@ pub(crate) async fn peer_approval(
     };
     let mut runtime = None;
     if let Some(agent) = agent.or_else(|| runtime_agent_id(&thread.agent_runtime)) {
-        let policy = builtin_approval_policy(app);
         let queue = app.state::<OrchestrationQueue>();
+        let policy = builtin_approval_policy_for(app, Some(&queue), &thread)?;
         let route = delegated_route(
             &thread,
             agent,
@@ -3579,7 +3734,7 @@ async fn launch(
         return Err("The approved child workspace changed".into());
     }
     let scope = registration_scope(app, &parent)?;
-    let policy = builtin_approval_policy(app);
+    let policy = builtin_approval_policy_for(app, Some(queue), &parent)?;
     let selected = route
         .agent
         .as_deref()
@@ -4188,42 +4343,54 @@ mod kivio_agent_delegation_tests {
             },
         );
 
+        fn scope(runtime: &AgentRuntimeConfig) -> RuntimeScope<'_> {
+            RuntimeScope {
+                runtime,
+                approval_policy: "auto",
+                bot_policy: None,
+            }
+        }
         // Unrestricted <-> Unrestricted and Unrestricted -> Restricted are permitted.
         assert!(runtime_permits_target(
-            &codex_full.agent_runtime,
-            &kivio_auto.agent_runtime,
-            "auto"
+            scope(&codex_full.agent_runtime),
+            scope(&kivio_auto.agent_runtime)
         )
         .unwrap());
         assert!(runtime_permits_target(
-            &kivio_auto.agent_runtime,
-            &codex_full.agent_runtime,
-            "auto"
+            scope(&kivio_auto.agent_runtime),
+            scope(&codex_full.agent_runtime)
         )
         .unwrap());
         assert!(runtime_permits_target(
-            &codex_full.agent_runtime,
-            &codex_workspace.agent_runtime,
-            "auto"
+            scope(&codex_full.agent_runtime),
+            scope(&codex_workspace.agent_runtime)
         )
         .unwrap());
 
         // Workspace-sandboxed child cannot escalate writes/interrupts onto Unrestricted parent!
         assert!(!runtime_permits_target(
-            &codex_workspace.agent_runtime,
-            &codex_full.agent_runtime,
-            "auto"
+            scope(&codex_workspace.agent_runtime),
+            scope(&codex_full.agent_runtime)
         )
         .unwrap());
 
         // Same Native CLI runtime is reflexive (Kimi <-> Kimi), while cross-Native without Unrestricted is rejected.
         assert!(
-            runtime_permits_target(&kimi_a.agent_runtime, &kimi_b.agent_runtime, "auto").unwrap()
-        );
-        assert!(
-            !runtime_permits_target(&kimi_a.agent_runtime, &pi_native.agent_runtime, "auto")
+            runtime_permits_target(scope(&kimi_a.agent_runtime), scope(&kimi_b.agent_runtime))
                 .unwrap()
         );
+        assert!(!runtime_permits_target(
+            scope(&kimi_a.agent_runtime),
+            scope(&pi_native.agent_runtime)
+        )
+        .unwrap());
+
+        let strict = crate::bots::types::BotToolPolicy::default();
+        let actor = RuntimeScope {
+            bot_policy: Some(&strict),
+            ..scope(&kivio_auto.agent_runtime)
+        };
+        assert!(!runtime_permits_target(actor, scope(&kivio_auto.agent_runtime)).unwrap());
 
         // Cross-thread attribution header exempts slash tokens in the sender's title while still
         // blocking unquoted slash command injection in the body.
@@ -4280,7 +4447,6 @@ mod kivio_agent_delegation_tests {
     async fn kivio_agent_and_external_cli_delegate_bidirectionally() {
         use crate::mcp::registry::NativeToolContext;
         use crate::settings::{ExternalCliAgentConfig, ModelProvider, Settings};
-        use tauri::utils::config::AppDirectoriesOverride;
 
         struct EnvRestore(std::collections::HashMap<String, ExternalCliAgentConfig>);
         impl Drop for EnvRestore {
@@ -4354,18 +4520,11 @@ mod kivio_agent_delegation_tests {
         }
         overrides::sync_from_settings(&settings);
 
-        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-        context.config_mut().app.app_directories_override =
-            Some(AppDirectoriesOverride::Root(temp.path().join("app")));
-        let application = tauri::Builder::<tauri::Wry>::default()
-            .any_thread()
-            .manage(AppState::new_headless(settings, temp.path().join("usage")))
-            .manage(OrchestrationQueue::load(&temp.path().join("queue")).unwrap())
-            .manage(crate::chat::repository::ConversationRepository::default())
-            .manage(crate::app_mcp::KivioServer::default())
-            .build(context)
-            .unwrap();
-        let app = application.handle();
+        let app = &crate::host::AppHandle::new(temp.path().join("app"));
+        app.manage(AppState::new_headless(settings, temp.path().join("usage")));
+        app.manage(OrchestrationQueue::load(&temp.path().join("queue")).unwrap());
+        app.manage(crate::chat::repository::ConversationRepository::default());
+        app.manage(crate::app_mcp::KivioServer::default());
 
         // 1. Kivio Agent parent discovers and launches both local CLI and Kivio children in-process.
         let kivio_parent = create_chat_conversation_configured(

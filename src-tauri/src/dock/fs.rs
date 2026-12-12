@@ -279,14 +279,14 @@ fn fs_list_impl(
     Ok(FsListResponse { entries, has_more })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_list(
     workdir: String,
     path: Option<String>,
     max_results: Option<usize>,
     show_hidden: Option<bool>,
 ) -> Result<FsListResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_list_impl(&wd, path, max_results, show_hidden)
     })
@@ -420,14 +420,14 @@ fn fs_search_impl(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_search(
     workdir: String,
     query: String,
     max_results: Option<usize>,
     show_hidden: Option<bool>,
 ) -> Result<FsSearchResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_search_impl(&wd, query, max_results, show_hidden)
     })
@@ -463,9 +463,9 @@ fn fs_read_impl(workdir: &Path, path: String) -> Result<FsReadResponse, String> 
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_read(workdir: String, path: String) -> Result<FsReadResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_read_impl(&wd, path)
     })
@@ -525,9 +525,9 @@ fn project_icon(workdir: &Path) -> Option<String> {
     None
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_project_icon(workdir: String) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let root = canonicalize_workdir(&workdir)?;
         Ok(project_icon(&root))
     })
@@ -550,13 +550,13 @@ fn fs_write_impl(workdir: &Path, path: String, content: String) -> Result<FsWrit
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_write(
     workdir: String,
     path: String,
     content: String,
 ) -> Result<FsWriteResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_write_impl(&wd, path, content)
     })
@@ -589,13 +589,13 @@ fn fs_create_impl(workdir: &Path, path: String, kind: String) -> Result<FsWriteR
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_create(
     workdir: String,
     path: String,
     kind: String,
 ) -> Result<FsWriteResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_create_impl(&wd, path, kind)
     })
@@ -645,13 +645,13 @@ fn fs_rename_impl(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_rename(
     workdir: String,
     from_path: String,
     to_path: String,
 ) -> Result<FsWriteResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_rename_impl(&wd, from_path, to_path)
     })
@@ -714,13 +714,13 @@ fn fs_move_impl(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_move(
     workdir: String,
     from_path: String,
     to_dir: String,
 ) -> Result<FsWriteResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_move_impl(&wd, from_path, to_dir)
     })
@@ -769,9 +769,9 @@ fn remove_symlink(target: &Path) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_delete(workdir: String, path: String) -> Result<FsWriteResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_delete_impl(&wd, path)
     })
@@ -905,13 +905,13 @@ fn fs_open_path_impl(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_fs_open_path(
     workdir: String,
     path: String,
     mode: Option<String>,
 ) -> Result<FsWriteResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let wd = canonicalize_workdir(&workdir)?;
         fs_open_path_impl(&wd, path, mode)
     })
@@ -1015,9 +1015,9 @@ fn editor_launcher(command: &str) -> Option<PathBuf> {
 }
 
 /// 在 PATH 或常规安装目录中找到启动器的编辑器 id；与打开命令共用查找规则。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_available_editors() -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    crate::host::async_runtime::spawn_blocking(|| {
         EDITORS
             .iter()
             .filter(|(_, command)| editor_launcher(command).is_some())
@@ -1030,9 +1030,9 @@ pub async fn dock_available_editors() -> Result<Vec<String>, String> {
 
 /// 用指定编辑器打开工作目录。直接运行解析出的启动器：.cmd 由标准库负责参数转义，
 /// 路径中的 `&` 等字符不会被 cmd 当作命令分隔符。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn dock_open_in_editor(workdir: String, editor: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::host::async_runtime::spawn_blocking(move || {
         let Some((_, program)) = EDITORS.iter().find(|(id, _)| *id == editor) else {
             return Err(format!("不支持的编辑器：{editor}"));
         };

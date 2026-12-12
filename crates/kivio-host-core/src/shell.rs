@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use ts_rs::TS;
 
+use super::ownership::{HostWritePermit, ServerOwnershipGuard};
 use super::storage::{ensure_private_dir, kivio_link_dir};
 
 pub const SHELL_DB_FILE: &str = "shell_state.sqlite";
@@ -333,10 +334,10 @@ impl CommandReceiptStatus {
     }
 
     fn from_str(raw: &str) -> Self {
-        if raw == "rejected" {
-            Self::Rejected
-        } else {
+        if raw == "accepted" {
             Self::Accepted
+        } else {
+            Self::Rejected
         }
     }
 }
@@ -358,6 +359,22 @@ pub struct CommandReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<String>,
+}
+
+/// A durable admission survives a lost response, a process restart and eviction of
+/// the (larger) receipt. Only digests and identifiers are stored, never RPC args.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandTarget {
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandAdmission {
+    New,
+    Existing(CommandTarget),
+    Conflict,
+    Unknown,
 }
 
 fn group_key_for(row: &ShellConversationRow) -> String {
@@ -558,9 +575,32 @@ struct ShellDbInner {
     latest_sequence: u64,
 }
 
+impl ShellDbInner {
+    fn record_committed(&mut self, stored: &ShellStoredEvent) {
+        let seq = stored.sequence;
+        self.latest_sequence = seq;
+        self.change_log.record(stored);
+
+        if seq > MAX_STORED_EVENTS && seq % 256 == 0 {
+            let prune_to = seq - MAX_STORED_EVENTS;
+            let _ = self.conn.execute(
+                "DELETE FROM shell_events WHERE sequence <= ?1",
+                params![prune_to as i64],
+            );
+            let _ = self.conn.execute(
+                "INSERT INTO shell_meta(key, int_value) VALUES('pruned_through_sequence', ?1)
+                     ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value",
+                params![prune_to as i64],
+            );
+            self.pruned_through_sequence = self.pruned_through_sequence.max(prune_to);
+        }
+    }
+}
+
 /// Durable SQLite WAL + in-memory `ShellChangeLog` + live broadcast hub for `ShellStream`
 /// and `CommandReceipt` idempotency.
 pub struct ShellStateStore {
+    permit: Option<HostWritePermit>,
     #[allow(dead_code)]
     db_path: PathBuf,
     inner: Mutex<ShellDbInner>,
@@ -568,7 +608,28 @@ pub struct ShellStateStore {
 }
 
 impl ShellStateStore {
-    pub fn open(app_data_dir: &Path) -> Result<Self, String> {
+    pub fn open(owner: &ServerOwnershipGuard) -> Result<Self, String> {
+        let permit = owner.write_permit();
+        permit.check()?;
+        Self::open_inner(owner.state_dir(), Some(permit))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_isolated(app_data_dir: &Path) -> Result<Self, String> {
+        Self::open_inner(app_data_dir, None)
+    }
+
+    fn check_writable(&self) -> Result<(), String> {
+        match &self.permit {
+            Some(permit) => permit.check(),
+            #[cfg(any(test, feature = "test-support"))]
+            None => Ok(()),
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => Err("Missing shell write permit".into()),
+        }
+    }
+
+    fn open_inner(app_data_dir: &Path, permit: Option<HostWritePermit>) -> Result<Self, String> {
         let dir = kivio_link_dir(app_data_dir);
         ensure_private_dir(&dir)?;
         let db_path = dir.join(SHELL_DB_FILE);
@@ -581,7 +642,7 @@ impl ShellStateStore {
         }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA busy_timeout = 2000;
              CREATE TABLE IF NOT EXISTS shell_meta (
                  key TEXT PRIMARY KEY,
@@ -599,6 +660,12 @@ impl ShellStateStore {
                  acknowledges_command INTEGER NOT NULL DEFAULT 0,
                  created_at_ms INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS command_admissions (
+                 scoped_id TEXT PRIMARY KEY,
+                 fingerprint TEXT NOT NULL,
+                 conversation_id TEXT,
+                 message_id TEXT
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS command_receipts (
                  command_id TEXT PRIMARY KEY,
                  aggregate_kind TEXT NOT NULL,
@@ -659,6 +726,7 @@ impl ShellStateStore {
         let (live_tx, _) = broadcast::channel(512);
         Ok(Self {
             db_path,
+            permit,
             inner: Mutex::new(ShellDbInner {
                 conn,
                 change_log,
@@ -696,6 +764,7 @@ impl ShellStateStore {
 
         let event = {
             let mut guard = self.inner.lock();
+            self.check_writable()?;
             guard
                 .conn
                 .execute(
@@ -717,7 +786,6 @@ impl ShellStateStore {
                 )
                 .map_err(|e| format!("insert shell_event: {e}"))?;
             let seq = guard.conn.last_insert_rowid().max(1) as u64;
-            guard.latest_sequence = seq;
 
             let stored = ShellStoredEvent {
                 sequence: seq,
@@ -730,21 +798,7 @@ impl ShellStateStore {
                 acknowledges_command,
                 created_at: now_ms,
             };
-            guard.change_log.record(&stored);
-
-            if seq > MAX_STORED_EVENTS && seq % 256 == 0 {
-                let prune_to = seq - MAX_STORED_EVENTS;
-                let _ = guard.conn.execute(
-                    "DELETE FROM shell_events WHERE sequence <= ?1",
-                    params![prune_to as i64],
-                );
-                let _ = guard.conn.execute(
-                    "INSERT INTO shell_meta(key, int_value) VALUES('pruned_through_sequence', ?1)
-                     ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value",
-                    params![prune_to as i64],
-                );
-                guard.pruned_through_sequence = guard.pruned_through_sequence.max(prune_to);
-            }
+            guard.record_committed(&stored);
             stored
         };
 
@@ -827,6 +881,48 @@ impl ShellStateStore {
         Ok(PlannedShellResume::Snapshot { sequence: head })
     }
 
+    /// The insert, not a preceding SELECT or an in-memory mutex, elects the only
+    /// executor. A lookup (target = None) can never start or reserve a command.
+    pub fn admit_command(
+        &self,
+        scoped_id: &str,
+        legacy_id: &str,
+        fingerprint: &str,
+        target: Option<&CommandTarget>,
+    ) -> Result<CommandAdmission, String> {
+        let guard = self.inner.lock();
+        let db = &guard.conn;
+        if let Some(target) = target {
+            self.check_writable()?;
+            let inserted = db.execute(
+                "INSERT INTO command_admissions(scoped_id, fingerprint, conversation_id, message_id)
+                 SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
+                   SELECT 1 FROM command_receipts WHERE command_id IN (?1, ?5)
+                 ) ON CONFLICT(scoped_id) DO NOTHING",
+                params![scoped_id, fingerprint, target.conversation_id, target.message_id, legacy_id],
+            ).map_err(|e| format!("reserve remote command: {e}"))?;
+            if inserted == 1 {
+                return Ok(CommandAdmission::New);
+            }
+        }
+        db.query_row(
+            "SELECT fingerprint, conversation_id, message_id FROM command_admissions WHERE scoped_id = ?1",
+            [scoped_id],
+            |row| {
+                if row.get::<_, String>(0)? != fingerprint {
+                    return Ok(CommandAdmission::Conflict);
+                }
+                Ok(CommandAdmission::Existing(CommandTarget {
+                    conversation_id: row.get(1)?,
+                    message_id: row.get(2)?,
+                }))
+            },
+        )
+        .optional()
+        .map(|found| found.unwrap_or(CommandAdmission::Unknown))
+        .map_err(|e| format!("read command admission: {e}"))
+    }
+
     pub fn get_command_receipt(&self, command_id: &str) -> Result<Option<CommandReceipt>, String> {
         let trimmed = command_id.trim();
         if trimmed.is_empty() {
@@ -873,6 +969,7 @@ impl ShellStateStore {
     ) -> Result<CommandReceipt, String> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut guard = self.inner.lock();
+        self.check_writable()?;
         let tx = guard
             .conn
             .unchecked_transaction()
@@ -933,12 +1030,7 @@ impl ShellStateStore {
             "INSERT INTO command_receipts (
                 command_id, aggregate_kind, aggregate_id, command_type, accepted_at_ms,
                 result_sequence, status, response_json, error
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(command_id) DO UPDATE SET
-                result_sequence = excluded.result_sequence,
-                status = excluded.status,
-                response_json = excluded.response_json,
-                error = excluded.error",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 command_id.trim(),
                 aggregate_kind.as_str(),
@@ -951,7 +1043,7 @@ impl ShellStateStore {
                 error,
             ],
         )
-        .map_err(|e| format!("upsert command_receipt: {e}"))?;
+        .map_err(|e| format!("insert command_receipt: {e}"))?;
 
         let count: i64 = tx
             .query_row("SELECT COUNT(*) FROM command_receipts", [], |r| r.get(0))
@@ -966,12 +1058,12 @@ impl ShellStateStore {
             );
         }
 
+        self.check_writable()?;
         tx.commit()
             .map_err(|e| format!("commit command_receipt tx: {e}"))?;
 
         if let Some(ev) = emitted_event {
-            guard.latest_sequence = ev.sequence;
-            guard.change_log.record(&ev);
+            guard.record_committed(&ev);
             drop(guard);
             if self.live_tx.receiver_count() > 0 {
                 let _ = self.live_tx.send(Arc::new(ev));
@@ -1018,7 +1110,7 @@ mod tests {
     #[test]
     fn three_tier_plan_shell_resume_transitions_from_events_to_changes_to_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ShellStateStore::open(dir.path()).unwrap();
+        let store = ShellStateStore::open_isolated(dir.path()).unwrap();
 
         // Tier 1: small gap (<=1000 & <=8MiB) -> Events
         for i in 1..=10 {
@@ -1237,10 +1329,107 @@ mod tests {
     }
 
     #[test]
+    fn command_admission_survives_crash_and_receipt_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = CommandTarget {
+            conversation_id: Some("conv_a".into()),
+            message_id: Some("msg_b".into()),
+        };
+        {
+            let store = ShellStateStore::open_isolated(dir.path()).unwrap();
+            assert_eq!(
+                store.admit_command("scope", "old", "args", None).unwrap(),
+                CommandAdmission::Unknown
+            );
+            assert_eq!(
+                store
+                    .admit_command("scope", "old", "args", Some(&target))
+                    .unwrap(),
+                CommandAdmission::New
+            );
+            // No outcome persisted. The operation may already have changed its
+            // own storage when the connection or process exited.
+        }
+        let store = ShellStateStore::open_isolated(dir.path()).unwrap();
+        let different = CommandTarget::default();
+        assert_eq!(
+            store
+                .admit_command("scope", "old", "args", Some(&different))
+                .unwrap(),
+            CommandAdmission::Existing(target.clone())
+        );
+        assert_eq!(
+            store
+                .admit_command("scope", "old", "changed", Some(&different))
+                .unwrap(),
+            CommandAdmission::Conflict
+        );
+        let commit = || {
+            store.record_command_outcome(
+                "scope",
+                ShellAggregateKind::Conversation,
+                "conv_a",
+                "chat_send_message",
+                CommandReceiptStatus::Accepted,
+                None,
+                None,
+                true,
+            )
+        };
+        commit().unwrap();
+        let first = store.latest_sequence();
+        assert!(commit().is_err());
+        assert_eq!(store.latest_sequence(), first);
+        assert_eq!(
+            store
+                .admit_command("new", "scope", "args", Some(&target))
+                .unwrap(),
+            CommandAdmission::Unknown,
+            "legacy unscoped receipts must not be replayed or redispatched"
+        );
+        store
+            .inner
+            .lock()
+            .conn
+            .execute("DELETE FROM command_receipts", [])
+            .unwrap();
+        assert_eq!(
+            store
+                .admit_command("scope", "old", "args", Some(&different))
+                .unwrap(),
+            CommandAdmission::Existing(target)
+        );
+    }
+
+    #[test]
+    fn one_durable_claim_across_independent_sqlite_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = [
+            ShellStateStore::open_isolated(dir.path()).unwrap(),
+            ShellStateStore::open_isolated(dir.path()).unwrap(),
+        ];
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let handles = stores.map(|store| {
+                let barrier = &barrier;
+                s.spawn(move || {
+                    barrier.wait();
+                    store
+                        .admit_command("key", "command", "digest", Some(&CommandTarget::default()))
+                        .unwrap()
+                })
+            });
+            let results = handles.map(|handle| handle.join().unwrap());
+            assert!(results.contains(&CommandAdmission::New));
+            assert!(results.contains(&CommandAdmission::Existing(CommandTarget::default())));
+        });
+    }
+
+    #[test]
     fn command_receipts_persist_across_reopen_and_deduplicate_idempotently() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let store = ShellStateStore::open(dir.path()).unwrap();
+            let store = ShellStateStore::open_isolated(dir.path()).unwrap();
             assert!(store.get_command_receipt("cmd-uuid-1").unwrap().is_none());
             let receipt = store
                 .record_command_outcome(
@@ -1257,7 +1446,7 @@ mod tests {
             assert!(receipt.result_sequence >= 1);
         }
         // Reopen fresh SQLite handle -> receipt and sequence survive!
-        let reopened = ShellStateStore::open(dir.path()).unwrap();
+        let reopened = ShellStateStore::open_isolated(dir.path()).unwrap();
         let loaded = reopened
             .get_command_receipt("cmd-uuid-1")
             .unwrap()

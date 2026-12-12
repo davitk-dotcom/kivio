@@ -4,7 +4,7 @@
 #[cfg(target_os = "windows")]
 use std::process::Command;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 #[path = "notify_macos.rs"]
 mod macos;
 
@@ -26,7 +26,14 @@ fn start_notification_worker<T: Send + 'static>(
     Ok(tx)
 }
 
-pub(crate) fn show(app: &tauri::AppHandle, title: &str, body: &str) {
+// Standalone has no local notification surface. Clients receive the
+// underlying automation and Chat events through the authenticated gateway.
+#[cfg(not(feature = "desktop"))]
+pub(crate) fn show(_app: &crate::host::AppHandle, _title: &str, _body: &str) {}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn show(app: &crate::host::AppHandle, title: &str, body: &str) {
+    let Ok(app) = app.desktop() else { return };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = app;
     let title = sanitize_toast_text(title, 80);
@@ -36,7 +43,7 @@ pub(crate) fn show(app: &tauri::AppHandle, title: &str, body: &str) {
     #[cfg(target_os = "windows")]
     {
         let (app_id, display_name) = windows_sender_identity(&app.config().identifier);
-        tauri::async_runtime::spawn_blocking(move || {
+        crate::host::async_runtime::spawn_blocking(move || {
             windows_notify(&app_id, display_name, &title, &body);
         });
     }

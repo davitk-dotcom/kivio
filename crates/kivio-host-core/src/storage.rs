@@ -82,8 +82,7 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8], label: &str) -> Result<(),
         file.sync_all()
             .map_err(|e| format!("fsync temp file for {label}: {e}"))?;
         drop(file);
-        fs::rename(&temp_path, path)
-            .map_err(|e| format!("atomic rename for {label}: {e}"))?;
+        fs::rename(&temp_path, path).map_err(|e| format!("atomic rename for {label}: {e}"))?;
         sync_dir_best_effort(parent);
         Ok(())
     })();
@@ -119,7 +118,10 @@ pub fn read_private_bytes(path: &Path, label: &str) -> Result<Option<Vec<u8>>, S
     Ok(Some(buf))
 }
 
-pub fn read_private_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<Option<T>, String> {
+pub fn read_private_json<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> Result<Option<T>, String> {
     let Some(bytes) = read_private_bytes(path, label)? else {
         return Ok(None);
     };
@@ -175,7 +177,12 @@ fn create_temp_id_file(dir: &Path, value: &str) -> Result<PathBuf, String> {
     Ok(temp_path)
 }
 
-fn publish_via_hard_link(dir: &Path, dest: &Path, value: &str, recover: bool) -> Result<(), String> {
+fn publish_via_hard_link(
+    dir: &Path,
+    dest: &Path,
+    value: &str,
+    recover: bool,
+) -> Result<(), String> {
     let temp_path = create_temp_id_file(dir, value)?;
     let link_result = fs::hard_link(&temp_path, dest);
     match link_result {
@@ -183,7 +190,10 @@ fn publish_via_hard_link(dir: &Path, dest: &Path, value: &str, recover: bool) ->
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => {
             let _ = fs::remove_file(&temp_path);
-            return Err(format!("hard_link environment_id to {}: {e}", dest.display()));
+            return Err(format!(
+                "hard_link environment_id to {}: {e}",
+                dest.display()
+            ));
         }
     }
     let _ = fs::remove_file(&temp_path);
@@ -199,6 +209,11 @@ fn publish_via_hard_link(dir: &Path, dest: &Path, value: &str, recover: bool) ->
     }
     sync_dir_best_effort(dir);
     Ok(())
+}
+
+/// A client attaching to an active host must not initialize its identity.
+pub fn read_environment_id(app_data_dir: &Path) -> Result<Option<String>, String> {
+    read_trimmed_non_empty(&kivio_link_dir(app_data_dir).join(ENVIRONMENT_ID_FILE))
 }
 
 /// Lock-free atomic initialization of persistent UUIDv4 `environmentId`

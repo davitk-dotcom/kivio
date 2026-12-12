@@ -305,20 +305,22 @@ fn has_api_key_error(hay: &str) -> bool {
     has_any(hay, &["no api key", "invalid_api_key", "invalid api key"])
 }
 
+pub(super) fn validation_url_in_text(raw: &str) -> Option<&str> {
+    static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:validation_url["'\\]*\s*[:=]\s*["'\\]*|validation_required\s*[:=]?\s+)(https://[^\s"'\\<>()\[\]{},]+)"#)
+            .expect("valid verification link pattern")
+    });
+    let url = LINK.captures(raw)?.get(1)?.as_str().trim_end_matches('.');
+    let parsed = url::Url::parse(url).ok()?;
+    (parsed.scheme() == "https" && parsed.username().is_empty() && parsed.password().is_none())
+        .then_some(url)
+}
+
 fn extract_validation_url(raw: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
-    let marker = lower.find("validation_required")?;
-    let start = lower
-        .find("validation_url")
-        .and_then(|pos| lower[pos..].find("https://").map(|offset| pos + offset))
-        .or_else(|| lower[marker..].find("https://").map(|pos| marker + pos))
-        .or_else(|| lower.find("https://"))?;
-    let tail = &raw[start..];
-    let end = tail
-        .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '}' | ','))
-        .unwrap_or(tail.len());
-    let url = tail[..end].trim_end_matches('.');
-    (url.len() > "https://".len()).then(|| url.to_string())
+    raw.to_ascii_lowercase()
+        .contains("validation_required")
+        .then(|| validation_url_in_text(raw).map(str::to_owned))
+        .flatten()
 }
 
 fn extract_quota_reset_hint(raw: &str) -> Option<String> {
@@ -450,9 +452,9 @@ pub fn classify_with_delivery(
         extract_validation_url(&raw).or_else(|| extract_validation_url(&stderr_tail));
     let redact = |text: &str| {
         if let Some(url) = validation_url.as_deref() {
-            super::spawn::redact_stderr_secrets(&text.replace(url, "[redacted]"))
+            super::spawn::redact_stderr_diagnostic(&text.replace(url, "[redacted]"))
         } else {
-            super::spawn::redact_stderr_secrets(text)
+            super::spawn::redact_stderr_diagnostic(text)
         }
     };
     let raw = redact(&raw);
@@ -1057,10 +1059,21 @@ mod tests {
             (diagnostic.as_str(), ""),
             ("request failed", diagnostic.as_str()),
         ] {
-            let error = classify(raw, None, stderr, "antigravity");
+            let raw = super::super::spawn::redact_stderr_secrets(raw);
+            let stderr = super::super::spawn::redact_stderr_secrets(stderr);
+            let error = classify(&raw, None, &stderr, "antigravity");
             assert_eq!(error.kind, ExternalAgentErrorKind::Auth);
             assert!(error.user_message.contains(url));
             assert!(!error.detail.contains(url));
+        }
+        let incidental = "https://accounts.google.com/oauth/verify?code=unrelated";
+        for raw in [
+            format!("{incidental} later VALIDATION_REQUIRED"),
+            format!("VALIDATION_REQUIRED other URL: {incidental}"),
+        ] {
+            let error = classify(&raw, None, "", "antigravity");
+            assert!(!error.user_message.contains(incidental));
+            assert!(!error.detail.contains(incidental));
         }
     }
 

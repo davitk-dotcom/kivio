@@ -2702,6 +2702,7 @@ mod tests {
         connector.observe_protocol_for_awareness(&mk_run_ev(ChatRunEvent::RunCompleted {
             full: String::new(),
             conversation_revision: 2,
+            withdrawn: None,
         }));
         connector.observe_protocol_for_awareness(&mk_run_ev(ChatRunEvent::RunFailed {
             error: "sensitive /Users/private/secret_key stacktrace".into(),

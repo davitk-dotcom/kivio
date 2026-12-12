@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
+use crate::host::{AppHandle, Manager, State};
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State};
 use tokio::time::timeout;
 
 use crate::chat::agent::execute::truncate_chars;
@@ -14,7 +14,7 @@ use crate::utils::strip_control_chars;
 use super::catalog::strip_transcripts_for_frontend;
 
 /// 认领外部入口排队给 Chat 前端发送的消息；成功处理后必须逐条 ack。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_take_external_sends(
     state: State<'_, AppState>,
     owner_id: String,
@@ -28,7 +28,7 @@ pub(crate) fn chat_take_external_sends(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_ack_external_send(
     state: State<'_, AppState>,
     owner_id: String,
@@ -39,7 +39,7 @@ pub(crate) fn chat_ack_external_send(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_renew_external_sends(
     state: State<'_, AppState>,
     owner_id: String,
@@ -50,7 +50,7 @@ pub(crate) fn chat_renew_external_sends(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_release_external_sends(
     state: State<'_, AppState>,
     owner_id: String,
@@ -59,7 +59,7 @@ pub(crate) fn chat_release_external_sends(
     Ok(serde_json::json!({ "success": true }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_set_agent_plan_mode(
     app: AppHandle,
     conversation_id: String,
@@ -102,7 +102,7 @@ pub(crate) async fn chat_set_agent_plan_mode(
     }))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_execute_agent_plan(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -139,13 +139,18 @@ pub(crate) struct StopOutcome {
 }
 
 /// 取消指定对话的生成，或停止等待仍在后台运行的任务。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_cancel_stream(
     app: AppHandle,
     conversation_id: String,
     scope: Option<UserStopScope>,
 ) -> Result<StopOutcome, String> {
-    stop_generation(&app, &conversation_id, Some(scope.unwrap_or_default())).await
+    stop_generation(
+        &app,
+        &conversation_id,
+        StopTarget::User(scope.unwrap_or_default()),
+    )
+    .await
 }
 
 pub(super) fn cancel_user_generation<R>(
@@ -169,13 +174,33 @@ pub(crate) async fn cancel_stream(
     app: &AppHandle,
     conversation_id: &str,
 ) -> Result<StopOutcome, String> {
-    stop_generation(app, conversation_id, None).await
+    stop_generation(app, conversation_id, StopTarget::Conversation).await
+}
+
+enum StopTarget {
+    User(UserStopScope),
+    Conversation,
+    Reservation(String),
+}
+
+pub(crate) async fn cancel_reserved_stream(
+    app: &AppHandle,
+    conversation_id: &str,
+    reservation_id: &str,
+) -> Result<(), String> {
+    stop_generation(
+        app,
+        conversation_id,
+        StopTarget::Reservation(reservation_id.to_owned()),
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn stop_generation(
     app: &AppHandle,
     conversation_id: &str,
-    scope: Option<UserStopScope>,
+    target: StopTarget,
 ) -> Result<StopOutcome, String> {
     let app_for_stop = app.clone();
     let stopped_id = conversation_id.to_owned();
@@ -193,7 +218,7 @@ async fn stop_generation(
                     .and_then(|path| crate::chat::storage::conversation_stop_goal(path))
                     .map(|goal| goal.filter(|goal| crate::chat::goal::is_running(goal.status)));
                 let state = app_for_stop.state::<AppState>();
-                let persist_fence = scope.is_some();
+                let persist_fence = matches!(target, StopTarget::User(_));
                 let capture = || {
                     let fence = if persist_fence {
                         path.and_then(|path| write_stop_fence(&app_for_stop, &stopped_id, &path))
@@ -202,11 +227,32 @@ async fn stop_generation(
                     };
                     (goal, fence)
                 };
-                Ok(if let Some(scope) = scope {
-                    cancel_user_generation(state.inner(), &stopped_id, scope, capture)
-                } else {
-                    state.cancel_chat_generation(&stopped_id);
-                    capture()
+                Ok(match target {
+                    StopTarget::User(scope) => {
+                        cancel_user_generation(state.inner(), &stopped_id, scope, capture)
+                    }
+                    StopTarget::Conversation => {
+                        state.cancel_chat_generation(&stopped_id);
+                        capture()
+                    }
+                    StopTarget::Reservation(id) => {
+                        // Keep send admission closed until child jobs of this reservation stop.
+                        let stopped = state.sub_agents.with_interruption_epoch(&stopped_id, |_| {
+                            if !state
+                                .chat_runtime()
+                                .cancel_reserved_turn(&stopped_id, Some(&id))
+                            {
+                                return false;
+                            }
+                            state.sub_agents.stop_reserved_turn(&stopped_id, &id);
+                            true
+                        });
+                        if stopped {
+                            capture()
+                        } else {
+                            (Ok(None), Ok(()))
+                        }
+                    }
                 })
             },
             "stop conversation",
@@ -384,8 +430,8 @@ fn delayed_stop_only_pauses_the_goal_version_it_captured() {
 
 /// 响应敏感工具调用确认。`always=true` 时额外把「本对话内该工具不再询问」落进
 /// `chat_tool_always_allow`——决策通道本身仍是 bool，三态只存在于这一层。
-#[tauri::command]
-pub(crate) fn chat_confirm_tool_call<R: tauri::Runtime>(
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub(crate) fn chat_confirm_tool_call<R: crate::host::Runtime>(
     app: AppHandle<R>,
     state: State<AppState>,
     interaction_id: String,
@@ -413,7 +459,7 @@ pub(crate) fn chat_confirm_tool_call<R: tauri::Runtime>(
 }
 
 /// 返回开发者「请求调试」缓冲快照（最新在前）。仅内存，未开启开关时通常为空。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn get_request_debug_records(
     state: State<AppState>,
 ) -> Vec<crate::chat::request_debug::RequestDebugRecord> {
@@ -421,7 +467,7 @@ pub(crate) fn get_request_debug_records(
 }
 
 /// 清空开发者「请求调试」缓冲。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn clear_request_debug_records(state: State<AppState>) {
     crate::chat::request_debug::clear(&state);
 }
@@ -438,7 +484,7 @@ pub(crate) fn clear_request_debug_records(state: State<AppState>) {
 /// 外部任务的对账：常驻 CLI 会话没了（回收 / 重连 / 崩溃）⇒ 它的后台任务随进程一起
 /// 消失，但 `task_notification` 永远不会来。列表是唯一的读取口，就在这里把这类
 /// 孤儿 running 条目翻成 stopped（单点收口，不用追每个会话关闭路径）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_list_background_tasks(
     state: State<AppState>,
     conversation_id: Option<String>,
@@ -515,7 +561,7 @@ fn epoch_ms(t: std::time::SystemTime) -> u64 {
 /// 面板的「清空 Finished」：两个注册表里**本对话**的终态条目一并移除（`None` = 不过滤）。
 /// 运行中的不动。注意被清的内置作业其 `bash_output` 会开始报「no such job」——用户显式
 /// 清理，可接受；日志文件仍在磁盘（启动 GC 兜底）。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_clear_finished_background_tasks(
     state: State<AppState>,
     conversation_id: Option<String>,
@@ -528,7 +574,7 @@ pub(crate) fn chat_clear_finished_background_tasks(
 /// 面板停止一条外部 CLI 后台任务：往常驻会话 actor 送 `StopTask`（claude 写
 /// `stop_task` 控制请求；dsh 写 `session/stop-job`）。乐观置 stopped —— 确认帧
 /// 要到下一次读 stdout 才到，等它面板会像没反应；真没停掉的话下一轮的帧会把状态改回来。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_stop_external_background_task(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -574,7 +620,7 @@ pub(crate) async fn request_external_background_stop(
 
 /// 从 UI 终止一个后台命令。复用 agent 的 `kill_background`（整组杀 + 标记 Killed）。
 /// 用户从 UI 面板显式操作（面板已按对话过滤过），不再二次传会话过滤。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_kill_background_command(
     state: State<AppState>,
     job_id: String,
@@ -584,7 +630,7 @@ pub(crate) fn chat_kill_background_command(
 }
 
 /// 响应会话级文件/命令工具授权请求(按 conversation_id)。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_respond_session_consent(
     app: AppHandle,
     state: State<AppState>,
@@ -601,7 +647,7 @@ pub(crate) fn chat_respond_session_consent(
 }
 
 /// 回答 ask_user 澄清卡片。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn chat_submit_user_choice(
     app: AppHandle,
     state: State<AppState>,
@@ -636,7 +682,7 @@ pub(crate) fn chat_submit_user_choice(
 /// 返回 `false` = 没进去（此刻没有在跑的轮次 / 该协议不支持 / 对端拒绝），前端据此把这条留在
 /// 队列里，按普通消息在轮末发出去。注意「进去了」不等于「已生效」：真正生效的信号是那张
 /// `user_steer` 卡的事件，前端收到才把队列里那条出队。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_steer_message(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -807,7 +853,7 @@ mod command_injection_tests {
 /// 空闲（没有在飞轮次）时回 false，前端再按普通新轮发出。
 ///
 /// 返回 false 时前端保留本地队列，轮末按普通消息发送；只有对端明确响应 success 才返回 true。
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn chat_follow_up_message(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -1029,7 +1075,7 @@ pub(crate) async fn request_tool_approval(
 }
 
 /// 同 `request_tool_approval`，但把用户选的那一档也带回来（计划批准的三选一）。
-pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
+pub(crate) async fn request_tool_approval_outcome<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     conversation_id: &str,
@@ -1051,7 +1097,7 @@ pub(crate) async fn request_tool_approval_outcome<R: tauri::Runtime>(
     .await
 }
 
-pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
+pub(crate) async fn request_scoped_tool_approval<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     conversation_id: &str,
@@ -1075,7 +1121,7 @@ pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
     .await
 }
 
-pub(crate) async fn request_bot_tool_approval<R: tauri::Runtime>(
+pub(crate) async fn request_bot_tool_approval<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     conversation_id: &str,
@@ -1128,7 +1174,7 @@ pub(crate) async fn request_bot_tool_approval<R: tauri::Runtime>(
     outcome.approved
 }
 
-async fn request_tool_approval_card<R: tauri::Runtime>(
+async fn request_tool_approval_card<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     conversation_id: &str,
@@ -1197,7 +1243,10 @@ async fn request_tool_approval_card<R: tauri::Runtime>(
 }
 
 /// 通知前端撤掉某条审批卡（已超时 / 已取消 / 询问方已经不在了，答复不再有意义）。
-pub(crate) fn withdraw_tool_confirm<R: tauri::Runtime>(app: &AppHandle<R>, interaction_id: &str) {
+pub(crate) fn withdraw_tool_confirm<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    interaction_id: &str,
+) {
     crate::chat::protocol::withdraw_tool_approval(app, interaction_id);
 }
 
@@ -1211,9 +1260,14 @@ pub(crate) async fn request_user_response(
     interaction_id: &str,
     prompt: crate::chat::ask_user::AskUserPromptPayload,
 ) -> crate::chat::ask_user::AskUserResponseResult {
-    let rx = state
-        .chat_interactions()
-        .begin_user_prompt(interaction_id, run_id, prompt.clone());
+    let user_only =
+        record.source == "external_cli" && record.name.eq_ignore_ascii_case("exit_plan_mode");
+    let rx = state.chat_interactions().begin_user_prompt(
+        interaction_id,
+        run_id,
+        prompt.clone(),
+        user_only,
+    );
 
     let empty_answers = HashMap::new();
     let structured_content = crate::chat::ask_user::structured_content(
@@ -1251,7 +1305,9 @@ pub(crate) async fn request_user_response(
             }
         }
     }
-    let is_public_question = !prompt.questions.iter().any(|q| q.is_secret);
+    let is_public_question = state
+        .chat_interactions()
+        .is_public_question_pending(interaction_id);
     if is_public_question {
         if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
         {

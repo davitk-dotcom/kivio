@@ -6,9 +6,11 @@ use std::{
     },
 };
 
-use super::agent::SteeringMessage;
-use super::context_measure::LiveContextMeasurement;
-use super::types::ContextUsageSegment;
+use crate::context::ContextUsageSegment;
+use crate::context::LiveContextMeasurement;
+use kivio_agent_sdk::agent::SteeringMessage;
+
+pub const CHAT_REPLY_BUSY_ERROR: &str = "该对话正在生成中，请稍后再试";
 
 /// Process-local ownership for Chat run coordination.
 ///
@@ -16,8 +18,7 @@ use super::types::ContextUsageSegment;
 /// particular, a conversation can own several generations/reply slots at once;
 /// ending one run must never retire its siblings.
 #[derive(Default)]
-pub(crate) struct ChatRuntimeState {
-    resources: super::resources::ResourceSessions,
+pub struct ChatRuntimeState {
     next_generation: AtomicU64,
     runs: Mutex<ChatRunIndexes>,
     generation_effects: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -27,7 +28,6 @@ pub(crate) struct ChatRuntimeState {
     /// Generation ownership still rejects late writes; this only wakes I/O waits.
     generation_retired: tokio::sync::Notify,
     steering_arrived: tokio::sync::Notify,
-    popout_create_lock: tokio::sync::Mutex<()>,
     conversation_create_lock: tokio::sync::Mutex<()>,
 }
 
@@ -44,7 +44,7 @@ struct ChatRunIndexes {
 }
 
 impl ChatRuntimeState {
-    pub(crate) fn has_running_chats(&self) -> bool {
+    pub fn has_running_chats(&self) -> bool {
         let indexes = self.indexes();
         indexes
             .active_generations
@@ -52,45 +52,7 @@ impl ChatRuntimeState {
             .any(|runs| !runs.is_empty())
             || indexes.active_replies.values().any(|runs| !runs.is_empty())
     }
-    pub(crate) async fn skill_registry(
-        &self,
-        app: &tauri::AppHandle,
-        conversation_id: &str,
-        scan_paths: &[String],
-        cwd: Option<&std::path::Path>,
-        reload: bool,
-    ) -> Result<std::sync::Arc<crate::skills::SkillRegistry>, String> {
-        Ok(self
-            .resource_catalog(app, conversation_id, scan_paths, cwd, reload)
-            .await?
-            .skills
-            .clone())
-    }
-
-    pub(crate) async fn resource_catalog(
-        &self,
-        app: &tauri::AppHandle,
-        conversation_id: &str,
-        scan_paths: &[String],
-        cwd: Option<&std::path::Path>,
-        reload: bool,
-    ) -> Result<std::sync::Arc<super::resources::Catalog>, String> {
-        let app = app.clone();
-        let paths = scan_paths.to_vec();
-        let cwd = cwd.map(std::path::Path::to_path_buf);
-        let id = conversation_id.to_owned();
-        self.resources
-            .load(conversation_id, reload, move || {
-                super::resources::Catalog::discover(&app, &id, &paths, cwd.as_deref())
-            })
-            .await
-    }
-
-    pub(crate) fn invalidate_resources(&self) {
-        self.resources.invalidate();
-    }
-
-    pub(crate) fn begin_generation(&self, conversation_id: &str) -> u64 {
+    pub fn begin_generation(&self, conversation_id: &str) -> u64 {
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.indexes()
             .active_generations
@@ -100,34 +62,51 @@ impl ChatRuntimeState {
         generation
     }
 
-    /// Admit a reply only while its send reservation has not been cancelled.
-    pub(crate) fn begin_reply_generation(&self, conversation_id: &str) -> Option<u64> {
+    /// Publish the generation and its run together. Stop must see both or
+    /// neither, and a duplicate run must never leave an orphan generation.
+    pub fn admit_reply(
+        &self,
+        conversation_id: &str,
+        make_run_id: impl FnOnce(u64) -> String,
+    ) -> Result<(u64, String), &'static str> {
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let run_id = make_run_id(generation);
         let mut indexes = self.indexes();
         if indexes
             .send_reservations
             .get(conversation_id)
             .is_some_and(|(_, cancelled)| *cancelled)
         {
-            return None;
+            return Err("cancelled");
         }
-        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let runs = indexes
+            .active_replies
+            .entry(conversation_id.to_owned())
+            .or_default();
+        if runs.contains_key(&run_id) {
+            return Err(CHAT_REPLY_BUSY_ERROR);
+        }
+        runs.insert(run_id.clone(), Some(generation));
         indexes
             .active_generations
-            .entry(conversation_id.to_string())
+            .entry(conversation_id.to_owned())
             .or_default()
             .insert(generation, tokio_util::sync::CancellationToken::new());
-        Some(generation)
+        Ok((generation, run_id))
     }
 
-    pub(crate) fn cancel_conversation(&self, conversation_id: &str) {
+    pub fn cancel_conversation(&self, conversation_id: &str) {
         self.cancel_reserved_turn(conversation_id, None);
     }
 
-    pub(crate) fn cancel_reserved_turn(
-        &self,
-        conversation_id: &str,
-        reservation: Option<&str>,
-    ) -> bool {
+    pub fn active_send_reservation(&self, conversation_id: &str) -> Option<String> {
+        self.indexes()
+            .send_reservations
+            .get(conversation_id)
+            .and_then(|(id, cancelled)| (!*cancelled).then(|| id.clone()))
+    }
+
+    pub fn cancel_reserved_turn(&self, conversation_id: &str, reservation: Option<&str>) -> bool {
         let gate = self.generation_effect_gate(conversation_id);
         let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         let mut indexes = self.indexes();
@@ -149,7 +128,7 @@ impl ChatRuntimeState {
         true
     }
 
-    pub(crate) fn while_generation_active<T>(
+    pub fn while_generation_active<T>(
         &self,
         conversation_id: &str,
         generation: u64,
@@ -163,7 +142,7 @@ impl ChatRuntimeState {
         Some(operation())
     }
 
-    pub(crate) fn generation_cancellation(
+    pub fn generation_cancellation(
         &self,
         conversation_id: &str,
         generation: u64,
@@ -175,7 +154,7 @@ impl ChatRuntimeState {
             .cloned()
     }
 
-    pub(crate) fn end_generation(&self, conversation_id: &str, generation: u64) {
+    pub fn end_generation(&self, conversation_id: &str, generation: u64) {
         let gate = self.generation_effect_gate(conversation_id);
         let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         let mut indexes = self.indexes();
@@ -184,7 +163,7 @@ impl ChatRuntimeState {
     }
 
     /// A run-bound stop keeps sibling arms and outer reply/send guards intact.
-    pub(crate) fn cancel_generation(&self, conversation_id: &str, generation: u64) -> bool {
+    pub fn cancel_generation(&self, conversation_id: &str, generation: u64) -> bool {
         let gate = self.generation_effect_gate(conversation_id);
         let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         let mut indexes = self.indexes();
@@ -199,12 +178,7 @@ impl ChatRuntimeState {
     /// Reply slot and generation are retired as one operation. Releasing the
     /// reply slot first would let a new send begin between two independent
     /// locks, leaving old pending input attached to the new run.
-    pub(crate) fn finish_reply_generation(
-        &self,
-        conversation_id: &str,
-        run_id: &str,
-        generation: u64,
-    ) {
+    pub fn finish_reply_generation(&self, conversation_id: &str, run_id: &str, generation: u64) {
         let gate = self.generation_effect_gate(conversation_id);
         let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         {
@@ -216,11 +190,11 @@ impl ChatRuntimeState {
         self.reply_idle.notify_waiters();
     }
 
-    pub(crate) fn is_generation_active(&self, conversation_id: &str, generation: u64) -> bool {
+    pub fn is_generation_active(&self, conversation_id: &str, generation: u64) -> bool {
         is_generation_active(&self.indexes(), conversation_id, generation)
     }
 
-    pub(crate) fn has_active_generation(&self, conversation_id: &str) -> bool {
+    pub fn has_active_generation(&self, conversation_id: &str) -> bool {
         self.indexes()
             .active_generations
             .get(conversation_id)
@@ -228,7 +202,7 @@ impl ChatRuntimeState {
     }
 
     /// 此刻仍在进行的各次生成。用来只等「现在这几轮」结束，不被之后新开的轮次拖住。
-    pub(crate) fn active_generation_ids(&self, conversation_id: &str) -> Vec<u64> {
+    pub fn active_generation_ids(&self, conversation_id: &str) -> Vec<u64> {
         self.indexes()
             .active_generations
             .get(conversation_id)
@@ -238,11 +212,7 @@ impl ChatRuntimeState {
 
     /// Subscribe before checking ownership so retirement cannot fall between
     /// the check and the wait. Other generations waking us remain active.
-    pub(crate) async fn wait_for_generation_inactive(
-        &self,
-        conversation_id: &str,
-        generation: u64,
-    ) {
+    pub async fn wait_for_generation_inactive(&self, conversation_id: &str, generation: u64) {
         loop {
             let notified = self.generation_retired.notified();
             tokio::pin!(notified);
@@ -254,7 +224,7 @@ impl ChatRuntimeState {
         }
     }
 
-    pub(crate) fn push_steering(&self, conversation_id: &str, message: SteeringMessage) -> bool {
+    pub fn push_steering(&self, conversation_id: &str, message: SteeringMessage) -> bool {
         let mut indexes = self.indexes();
         if !has_active_generation(&indexes, conversation_id) {
             return false;
@@ -269,7 +239,7 @@ impl ChatRuntimeState {
         true
     }
 
-    pub(crate) async fn wait_for_steering(&self, conversation_id: &str) {
+    pub async fn wait_for_steering(&self, conversation_id: &str) {
         loop {
             let notified = self.steering_arrived.notified();
             tokio::pin!(notified);
@@ -286,7 +256,7 @@ impl ChatRuntimeState {
         }
     }
 
-    pub(crate) fn push_steering_for_generation(
+    pub fn push_steering_for_generation(
         &self,
         conversation_id: &str,
         generation: u64,
@@ -306,7 +276,7 @@ impl ChatRuntimeState {
         true
     }
 
-    pub(crate) fn take_steering_for_generation(
+    pub fn take_steering_for_generation(
         &self,
         conversation_id: &str,
         generation: u64,
@@ -321,7 +291,7 @@ impl ChatRuntimeState {
             .unwrap_or_default()
     }
 
-    pub(crate) fn push_follow_up(&self, conversation_id: &str, message: SteeringMessage) -> bool {
+    pub fn push_follow_up(&self, conversation_id: &str, message: SteeringMessage) -> bool {
         let mut indexes = self.indexes();
         if !has_active_generation(&indexes, conversation_id) {
             return false;
@@ -334,7 +304,7 @@ impl ChatRuntimeState {
         true
     }
 
-    pub(crate) fn push_follow_up_for_generation(
+    pub fn push_follow_up_for_generation(
         &self,
         conversation_id: &str,
         generation: u64,
@@ -352,7 +322,7 @@ impl ChatRuntimeState {
         true
     }
 
-    pub(crate) fn take_follow_up_for_generation(
+    pub fn take_follow_up_for_generation(
         &self,
         conversation_id: &str,
         generation: u64,
@@ -367,7 +337,7 @@ impl ChatRuntimeState {
             .unwrap_or_default()
     }
 
-    pub(crate) fn has_pending_input(&self, conversation_id: &str) -> bool {
+    pub fn has_pending_input(&self, conversation_id: &str) -> bool {
         let indexes = self.indexes();
         indexes
             .pending_steering
@@ -379,7 +349,7 @@ impl ChatRuntimeState {
                 .is_some_and(|messages| !messages.is_empty())
     }
 
-    pub(crate) fn set_goal_user_queue_pending(&self, conversation_id: &str, pending: bool) {
+    pub fn set_goal_user_queue_pending(&self, conversation_id: &str, pending: bool) {
         let mut indexes = self.indexes();
         if pending {
             indexes
@@ -390,14 +360,13 @@ impl ChatRuntimeState {
         }
     }
 
-    pub(crate) fn has_goal_user_queue_pending(&self, conversation_id: &str) -> bool {
+    pub fn has_goal_user_queue_pending(&self, conversation_id: &str) -> bool {
         self.indexes()
             .pending_goal_user_queue
             .contains(conversation_id)
     }
 
-    pub(crate) fn forget_conversation(&self, conversation_id: &str) {
-        self.resources.forget(conversation_id);
+    pub fn forget_conversation(&self, conversation_id: &str) {
         let gate = self.generation_effect_gate(conversation_id);
         let _effect = gate.lock().unwrap_or_else(|error| error.into_inner());
         {
@@ -415,10 +384,7 @@ impl ChatRuntimeState {
         self.reply_idle.notify_waiters();
     }
 
-    pub(crate) fn context_measurement(
-        &self,
-        conversation_id: &str,
-    ) -> Option<LiveContextMeasurement> {
+    pub fn context_measurement(&self, conversation_id: &str) -> Option<LiveContextMeasurement> {
         self.indexes()
             .context_measurements
             .get(conversation_id)
@@ -427,12 +393,12 @@ impl ChatRuntimeState {
 
     /// Raise the stored floor to the persisted snapshot. Never lowers a newer in-memory report.
     /// An empty slot copies the disk measurement so a refresh cannot hide a valid report.
-    pub(crate) fn seed_context_measurement(
+    pub fn seed_context_measurement(
         &self,
         conversation_id: &str,
         lifecycle_id: u64,
         seq: u64,
-        stored: Option<&crate::chat::types::ContextRequestMeasurement>,
+        stored: Option<&crate::context::ContextRequestMeasurement>,
     ) {
         let mut indexes = self.indexes();
         let slot = indexes
@@ -458,7 +424,7 @@ impl ChatRuntimeState {
         }
     }
 
-    pub(crate) fn bind_prepared_context(
+    pub fn bind_prepared_context(
         &self,
         conversation_id: &str,
         request_id: &str,
@@ -495,7 +461,7 @@ impl ChatRuntimeState {
     /// Apply a provider report only to the request currently bound. A late report
     /// after invalidation or a newer bind is ignored. Categories ride the first
     /// report of the request; later deltas only move the token count.
-    pub(crate) fn report_context_tokens(
+    pub fn report_context_tokens(
         &self,
         conversation_id: &str,
         run_id: &str,
@@ -517,7 +483,7 @@ impl ChatRuntimeState {
 
     /// Publish unknown only if this lifecycle has never received a valid report.
     /// A request without usage otherwise leaves the last coherent report visible.
-    pub(crate) fn finish_unreported_context(
+    pub fn finish_unreported_context(
         &self,
         conversation_id: &str,
         run_id: &str,
@@ -536,7 +502,7 @@ impl ChatRuntimeState {
         Some(slot.clone())
     }
 
-    pub(crate) fn note_context_run_cache(
+    pub fn note_context_run_cache(
         &self,
         conversation_id: &str,
         run_id: &str,
@@ -550,10 +516,7 @@ impl ChatRuntimeState {
         }
     }
 
-    pub(crate) fn invalidate_context_display(
-        &self,
-        conversation_id: &str,
-    ) -> LiveContextMeasurement {
+    pub fn invalidate_context_display(&self, conversation_id: &str) -> LiveContextMeasurement {
         let mut indexes = self.indexes();
         let slot = indexes
             .context_measurements
@@ -572,7 +535,7 @@ impl ChatRuntimeState {
 
     /// Consecutive automatic compaction failures, kept for the life of the process like
     /// ZCode's per-session circuit breaker.
-    pub(crate) fn auto_compact_failures(&self, conversation_id: &str) -> u32 {
+    pub fn auto_compact_failures(&self, conversation_id: &str) -> u32 {
         self.indexes()
             .auto_compact_failures
             .get(conversation_id)
@@ -580,7 +543,7 @@ impl ChatRuntimeState {
             .unwrap_or(0)
     }
 
-    pub(crate) fn set_auto_compact_failures(&self, conversation_id: &str, failures: u32) {
+    pub fn set_auto_compact_failures(&self, conversation_id: &str, failures: u32) {
         let mut indexes = self.indexes();
         if failures == 0 {
             indexes.auto_compact_failures.remove(conversation_id);
@@ -591,12 +554,13 @@ impl ChatRuntimeState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_begin_reply(&self, conversation_id: &str, run_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn try_begin_reply(&self, conversation_id: &str, run_id: &str) -> bool {
         self.try_register_reply(conversation_id, run_id, None)
     }
 
-    pub(crate) fn try_register_reply(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn try_register_reply(
         &self,
         conversation_id: &str,
         run_id: &str,
@@ -620,12 +584,12 @@ impl ChatRuntimeState {
         false
     }
 
-    pub(crate) fn cancel_run(&self, conversation_id: &str, run_id: &str) -> bool {
+    pub fn cancel_run(&self, conversation_id: &str, run_id: &str) -> bool {
         self.reply_generation(conversation_id, run_id)
             .is_some_and(|generation| self.cancel_generation(conversation_id, generation))
     }
 
-    pub(crate) fn reply_generation(&self, conversation_id: &str, run_id: &str) -> Option<u64> {
+    pub fn reply_generation(&self, conversation_id: &str, run_id: &str) -> Option<u64> {
         self.indexes()
             .active_replies
             .get(conversation_id)
@@ -634,7 +598,7 @@ impl ChatRuntimeState {
             .flatten()
     }
 
-    pub(crate) fn try_reserve_send(&self, conversation_id: &str, run_id: &str) -> bool {
+    pub fn try_reserve_send(&self, conversation_id: &str, run_id: &str) -> bool {
         let mut indexes = self.indexes();
         let runs = indexes
             .active_replies
@@ -650,14 +614,14 @@ impl ChatRuntimeState {
         true
     }
 
-    pub(crate) fn has_active_reply(&self, conversation_id: &str) -> bool {
+    pub fn has_active_reply(&self, conversation_id: &str) -> bool {
         self.indexes()
             .active_replies
             .get(conversation_id)
             .is_some_and(|runs| !runs.is_empty())
     }
 
-    pub(crate) fn active_reply_ids(&self, conversation_id: &str) -> Vec<String> {
+    pub fn active_reply_ids(&self, conversation_id: &str) -> Vec<String> {
         self.indexes()
             .active_replies
             .get(conversation_id)
@@ -665,7 +629,7 @@ impl ChatRuntimeState {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn wait_for_replies(&self, conversation_id: &str, ids: &[String]) {
+    pub async fn wait_for_replies(&self, conversation_id: &str, ids: &[String]) {
         loop {
             let changed = self.reply_idle.notified();
             tokio::pin!(changed);
@@ -682,7 +646,7 @@ impl ChatRuntimeState {
         }
     }
 
-    pub(crate) fn end_reply(&self, conversation_id: &str, run_id: &str) {
+    pub fn end_reply(&self, conversation_id: &str, run_id: &str) {
         {
             let mut indexes = self.indexes();
             retire_reply(&mut indexes, conversation_id, run_id);
@@ -694,10 +658,7 @@ impl ChatRuntimeState {
     /// atomic send reservation as `try_reserve_send`. Waiters re-check after
     /// every idle signal, so a user send that wins the race simply queues this
     /// one behind it again.
-    pub(crate) async fn reserve_send_when_idle<T>(
-        &self,
-        mut try_reserve: impl FnMut() -> Option<T>,
-    ) -> T {
+    pub async fn reserve_send_when_idle<T>(&self, mut try_reserve: impl FnMut() -> Option<T>) -> T {
         loop {
             let notified = self.reply_idle.notified();
             tokio::pin!(notified);
@@ -709,11 +670,7 @@ impl ChatRuntimeState {
         }
     }
 
-    pub(crate) async fn lock_popout_creation(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.popout_create_lock.lock().await
-    }
-
-    pub(crate) async fn lock_conversation_creation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    pub async fn lock_conversation_creation(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.conversation_create_lock.lock().await
     }
 
@@ -752,15 +709,15 @@ fn is_generation_active(indexes: &ChatRunIndexes, conversation_id: &str, generat
         .is_some_and(|active| active.contains_key(&generation))
 }
 
-/// Desktop conversation inputs remain shared across deliberate sibling answer arms.
-pub(crate) struct ChatRunControl {
+/// Conversation inputs remain shared across deliberate sibling answer arms.
+pub struct ChatRunControl {
     runtime: std::sync::Arc<ChatRuntimeState>,
     conversation_id: String,
     generation: u64,
 }
 
 impl ChatRunControl {
-    pub(crate) fn new(
+    pub fn new(
         runtime: &std::sync::Arc<ChatRuntimeState>,
         conversation_id: &str,
         generation: u64,
@@ -773,14 +730,14 @@ impl ChatRunControl {
     }
 }
 
-impl super::agent::control::AgentRunControl for ChatRunControl {
+impl kivio_agent_sdk::agent::control::AgentRunControl for ChatRunControl {
     fn active(&self) -> bool {
         self.runtime
             .is_generation_active(&self.conversation_id, self.generation)
     }
 
-    fn stop(&self) -> super::agent::control::StopAdmission {
-        use super::agent::control::StopAdmission;
+    fn stop(&self) -> kivio_agent_sdk::agent::control::StopAdmission {
+        use kivio_agent_sdk::agent::control::StopAdmission;
         if self
             .runtime
             .cancel_generation(&self.conversation_id, self.generation)
@@ -793,10 +750,10 @@ impl super::agent::control::AgentRunControl for ChatRunControl {
 
     fn submit(
         &self,
-        kind: super::agent::events::InputKind,
+        kind: kivio_agent_sdk::agent::events::InputKind,
         message: SteeringMessage,
-    ) -> super::agent::control::InputAdmission {
-        use super::agent::{control::InputAdmission, events::InputKind};
+    ) -> kivio_agent_sdk::agent::control::InputAdmission {
+        use kivio_agent_sdk::agent::{control::InputAdmission, events::InputKind};
         let accepted = match kind {
             InputKind::Steer => self.runtime.push_steering_for_generation(
                 &self.conversation_id,
@@ -816,18 +773,18 @@ impl super::agent::control::AgentRunControl for ChatRunControl {
         }
     }
 
-    fn take(&self, kind: super::agent::events::InputKind) -> Vec<SteeringMessage> {
+    fn take(&self, kind: kivio_agent_sdk::agent::events::InputKind) -> Vec<SteeringMessage> {
         match kind {
-            super::agent::events::InputKind::Steer => self
+            kivio_agent_sdk::agent::events::InputKind::Steer => self
                 .runtime
                 .take_steering_for_generation(&self.conversation_id, self.generation),
-            super::agent::events::InputKind::FollowUp => self
+            kivio_agent_sdk::agent::events::InputKind::FollowUp => self
                 .runtime
                 .take_follow_up_for_generation(&self.conversation_id, self.generation),
         }
     }
 
-    fn wait_inactive(&self) -> super::agent::AgentHostFuture<'_, ()> {
+    fn wait_inactive(&self) -> kivio_agent_sdk::agent::AgentHostFuture<'_, ()> {
         Box::pin(
             self.runtime
                 .wait_for_generation_inactive(&self.conversation_id, self.generation),
@@ -901,22 +858,27 @@ mod tests {
         assert!(runtime.try_reserve_send("thread", "old"));
         runtime.end_reply("thread", "old");
         assert!(runtime.try_reserve_send("thread", "new"));
-        let generation = runtime.begin_reply_generation("thread").unwrap();
+        let (generation, _) = runtime.admit_reply("thread", |_| "run".into()).unwrap();
         assert!(!runtime.cancel_reserved_turn("thread", Some("old")));
         assert!(runtime.is_generation_active("thread", generation));
         assert!(runtime.cancel_reserved_turn("thread", Some("new")));
         assert!(!runtime.is_generation_active("thread", generation));
-        assert!(runtime.begin_reply_generation("thread").is_none());
+        assert_eq!(
+            runtime.admit_reply("thread", |_| "late".into()),
+            Err("cancelled")
+        );
     }
 
     #[tokio::test]
     async fn bound_stop_preserves_sibling_mailbox_and_send_admission_until_guards_release() {
         let runtime = ChatRuntimeState::default();
         assert!(runtime.try_reserve_send("conversation", "send"));
-        let first = runtime.begin_reply_generation("conversation").unwrap();
-        let sibling = runtime.begin_reply_generation("conversation").unwrap();
-        assert!(runtime.try_begin_reply("conversation", "first"));
-        assert!(runtime.try_begin_reply("conversation", "sibling"));
+        let (first, _) = runtime
+            .admit_reply("conversation", |_| "first".into())
+            .unwrap();
+        let (sibling, _) = runtime
+            .admit_reply("conversation", |_| "sibling".into())
+            .unwrap();
         let message = SteeringMessage::new("shared".into(), "shared input").unwrap();
         assert!(runtime.push_steering_for_generation("conversation", first, message.clone()));
         assert!(runtime.push_follow_up_for_generation("conversation", first, message.clone()));
@@ -987,8 +949,8 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_sdk_handle_cannot_reach_replacement_input() {
-        use crate::chat::agent::control::{AgentRunHandle, InputAdmission, StopAdmission};
-        use crate::chat::agent::events::AgentRunIdentity;
+        use kivio_agent_sdk::agent::control::{AgentRunHandle, InputAdmission, StopAdmission};
+        use kivio_agent_sdk::agent::events::AgentRunIdentity;
         let runtime = std::sync::Arc::new(ChatRuntimeState::default());
         let old_generation = runtime.begin_generation("conversation");
         let old_cancellation = runtime
