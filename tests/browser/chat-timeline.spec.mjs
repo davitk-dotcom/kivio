@@ -1024,7 +1024,10 @@ test('keeps a batch delegation expanded after its message is recycled', async ({
       ...history,
     ] })
   })
-  await page.locator(viewport).evaluate(node => { node.scrollTop = 0 })
+  // Wait for the new timeline to follow the last row before scrolling up.
+  await expect(page.locator('[data-message-id="history-47"]')).toBeInViewport()
+  await page.mouse.move(12, 400)
+  await page.mouse.wheel(0, -100000)
   const origin = page.locator('[data-message-id="dispatch"]')
   const group = origin.getByRole('button', { name: /2 subagents|2 个子代理/ })
   await expect(group).toHaveAttribute('aria-expanded', 'false')
