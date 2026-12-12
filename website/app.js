@@ -1,291 +1,386 @@
 /* ==========================================================================
-   Kivio Official Website — Interactive Stage & Editorial Controls
+   Kivio Flagship Website — Kinetic Signal Field Canvas & Interactive Stages
    ========================================================================== */
 (function () {
   'use strict';
 
   var root = document.documentElement;
+  var reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   function getLang() {
     return root.dataset.lang === 'en' ? 'en' : 'zh';
   }
 
-  function getTheme() {
-    return root.dataset.theme === 'dark' ? 'dark' : 'light';
-  }
+  /* ---------- 1. Hero 60fps Interactive Kinetic Streamline Canvas ---------- */
+  function initHeroCanvas() {
+    var canvas = document.getElementById('heroCanvas');
+    if (!canvas) return;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-  /* ---------- 1. Live Desk Scene Data ---------- */
-  var DESK_SCENES = {
-    code: {
-      title: 'kivio · worktree/dpop-ticket',
-      host: { zh: 'MacStudio · 本机宿主', en: 'MacStudio · Local Host' },
-      footLeft: { zh: 'Kivio Rust 内核 · 3.25 ms 调度就绪', en: 'Kivio Rust Core · 3.25 ms dispatch' },
-      footRight: { zh: '● 审阅通过，可合入主干 (⌘⏎)', en: '● Ready to merge (⌘⏎)' }
-    },
-    bot: {
-      title: 'kivio · bots/release-warden',
-      host: { zh: '纯出站网关 · 13 渠道在线', en: 'Outbound Bridge · 13 Channels' },
-      footLeft: { zh: '家目录隔离 · SOUL.md + MEMORY.md', en: 'Home isolated · SOUL.md + MEMORY.md' },
-      footRight: { zh: '● 飞书审批已回执 · 事项已结单', en: '● Approved via IM · Item closed' }
-    },
-    link: {
-      title: 'kivio · peer-handoff/dpop-ticket',
-      host: { zh: 'Kivio Link · ES256 DPoP 已绑定', en: 'Kivio Link · ES256 DPoP Bound' },
-      footLeft: { zh: 'ShellStream 断线追平 · 0 事件丢失', en: 'ShellStream catch-up · 0 missed events' },
-      footRight: { zh: '● 脏工作区已迁移至新设备', en: '● Dirty worktree migrated cleanly' }
+    var w = 0;
+    var h = 0;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var mouse = { x: 0.72, y: 0.48, tx: 0.72, ty: 0.48, active: false };
+    var ribbonCount = 44;
+
+    function resize() {
+      var rect = canvas.parentElement.getBoundingClientRect();
+      w = Math.max(320, Math.floor(rect.width));
+      h = Math.max(480, Math.floor(rect.height));
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
-  };
 
-  var activeScene = 'code';
+    resize();
+    window.addEventListener('resize', resize, { passive: true });
 
-  function renderDeskMeta() {
+    window.addEventListener('pointermove', function (ev) {
+      var rect = canvas.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      mouse.tx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      mouse.ty = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      mouse.active = true;
+    }, { passive: true });
+
+    // Pre-seeded kinetic spark packets gliding along signature vermilion ribbons
+    var sparks = [];
+    for (var s = 0; s < 14; s++) {
+      sparks.push({
+        ribbon: (s * 3 + 5) % ribbonCount,
+        t: (s * 0.17) % 1,
+        speed: 0.0016 + (s % 4) * 0.00055,
+        hot: s % 2 === 0
+      });
+    }
+
+    function ribbonPoint(i, u, time) {
+      // Normalized ribbon index -1..1
+      var norm = (i / (ribbonCount - 1)) * 2 - 1;
+      var x = (u * 1.16 - 0.08) * w;
+
+      // Dual-wave Kivio harmonic convergence anchored on the right side (x ~ 0.72)
+      var pinchCenter = mouse.x;
+      var dx = u - pinchCenter;
+      var pinchEnvelope = Math.exp(-dx * dx * 6.4);
+      var spread = h * (0.48 - 0.34 * pinchEnvelope);
+
+      var waveA = Math.sin(u * 5.2 - time * 0.85 + norm * 1.8) * (34 + 28 * (1 - pinchEnvelope));
+      var waveB = Math.cos(u * 3.1 + time * 0.55 - norm * 2.4) * 18;
+      var yBase = h * (0.50 + (mouse.y - 0.5) * 0.24 * pinchEnvelope);
+      var y = yBase + norm * spread + waveA * (0.45 + 0.55 * Math.abs(norm)) + waveB;
+      return { x: x, y: y, pinch: pinchEnvelope };
+    }
+
+    var startTime = performance.now();
+
+    function drawFrame(now) {
+      var time = reducedMotion ? 1.8 : (now - startTime) * 0.001;
+      mouse.x += (mouse.tx - mouse.x) * 0.045;
+      mouse.y += (mouse.ty - mouse.y) * 0.045;
+
+      ctx.clearRect(0, 0, w, h);
+
+      // Subtle architectural vertical coordinate lines on right stage
+      ctx.strokeStyle = 'rgba(246, 245, 240, 0.035)';
+      ctx.lineWidth = 1;
+      for (var gx = Math.floor(w * 0.45); gx < w; gx += 120) {
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, h);
+        ctx.stroke();
+      }
+
+      // Draw kinetic ribbon field
+      var steps = 42;
+      for (var i = 0; i < ribbonCount; i++) {
+        var norm = (i / (ribbonCount - 1)) * 2 - 1;
+        var isCore = Math.abs(norm) < 0.22;
+        var isSignal = i === 18 || i === 22 || i === 26;
+
+        ctx.beginPath();
+        for (var k = 0; k <= steps; k++) {
+          var u = k / steps;
+          var pt = ribbonPoint(i, u, time);
+          if (k === 0) ctx.moveTo(pt.x, pt.y);
+          else ctx.lineTo(pt.x, pt.y);
+        }
+
+        if (isSignal) {
+          ctx.strokeStyle = 'rgba(255, 77, 28, 0.72)';
+          ctx.lineWidth = 1.65;
+        } else if (isCore) {
+          ctx.strokeStyle = 'rgba(246, 245, 240, 0.22)';
+          ctx.lineWidth = 1.1;
+        } else {
+          ctx.strokeStyle = 'rgba(246, 245, 240, 0.075)';
+          ctx.lineWidth = 0.85;
+        }
+        ctx.stroke();
+      }
+
+      // Sculptural convergence reticle at focal hub
+      var hubX = mouse.x * w;
+      var hubY = h * (0.50 + (mouse.y - 0.5) * 0.24);
+      var grad = ctx.createRadialGradient(hubX, hubY, 4, hubX, hubY, 175);
+      grad.addColorStop(0, 'rgba(255, 77, 28, 0.30)');
+      grad.addColorStop(0.45, 'rgba(255, 77, 28, 0.07)');
+      grad.addColorStop(1, 'rgba(255, 77, 28, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(hubX, hubY, 175, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Draw crisp glowing sparks traveling along ribbons
+      for (var j = 0; j < sparks.length; j++) {
+        var sp = sparks[j];
+        if (!reducedMotion) {
+          sp.t = (sp.t + sp.speed) % 1;
+        }
+        var p = ribbonPoint(sp.ribbon, sp.t, time);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, sp.hot ? 2.6 : 1.9, 0, Math.PI * 2);
+        ctx.fillStyle = sp.hot ? '#FF6A3D' : '#F6F5F0';
+        ctx.fill();
+      }
+
+      if (!reducedMotion) {
+        requestAnimationFrame(drawFrame);
+      }
+    }
+
+    drawFrame(startTime);
+  }
+
+  /* ---------- 2. Sculpture 01: Interactive Multi-Agent Dispatch Graph ---------- */
+  var AGENTS = [
+    {
+      name: 'Codex CLI',
+      audit: 'Antigravity RO',
+      path: 'M 142 66 C 245 66, 265 180, 360 180',
+      zh: '<strong>Codex CLI</strong> → 隔离 Worktree 改码 → <strong>Antigravity</strong> 只读并发复核',
+      en: '<strong>Codex CLI</strong> → isolated worktree → <strong>Antigravity</strong> read-only audit'
+    },
+    {
+      name: 'Claude Code',
+      audit: 'Codex Audit',
+      path: 'M 142 142 C 245 142, 265 180, 360 180',
+      zh: '<strong>Claude Code</strong> → 隔离 Worktree 重构 → <strong>Codex CLI</strong> 独立安全审计',
+      en: '<strong>Claude Code</strong> → isolated worktree → <strong>Codex CLI</strong> security audit'
+    },
+    {
+      name: 'Antigravity',
+      audit: 'Claude Review',
+      path: 'M 142 218 C 245 218, 265 180, 360 180',
+      zh: '<strong>Antigravity</strong> → 并行方案推演 → <strong>Claude Code</strong> 架构一致性核验',
+      en: '<strong>Antigravity</strong> → parallel design pass → <strong>Claude Code</strong> architecture review'
+    },
+    {
+      name: 'Kivio Rust',
+      audit: '32 Sub-Agents',
+      path: 'M 142 294 C 245 294, 265 180, 360 180',
+      zh: '<strong>Kivio Rust 内核</strong> → 进程内 32 路子智能体扇出 → 3.25 ms 极速收敛',
+      en: '<strong>Kivio Rust Core</strong> → 32 in-process sub-agents → 3.25 ms convergence'
+    }
+  ];
+
+  var activeAgent = 0;
+
+  function renderAgentDispatch(idx) {
+    activeAgent = idx;
+    var cfg = AGENTS[idx] || AGENTS[0];
     var lang = getLang();
-    var meta = DESK_SCENES[activeScene] || DESK_SCENES.code;
-    var winTitle = document.getElementById('deskWindowTitle');
-    var hostBadge = document.getElementById('deskHostBadge');
-    var footLeft = document.getElementById('deskFootLeft');
-    var footRight = document.getElementById('deskFootRight');
-    if (winTitle) winTitle.textContent = meta.title;
-    if (hostBadge) hostBadge.textContent = meta.host[lang];
-    if (footLeft) footLeft.textContent = meta.footLeft[lang];
-    if (footRight) footRight.textContent = meta.footRight[lang];
+
+    document.querySelectorAll('.agent-chip').forEach(function (btn) {
+      btn.setAttribute('aria-selected', Number(btn.getAttribute('data-agent')) === idx ? 'true' : 'false');
+    });
+
+    for (var i = 0; i < 4; i++) {
+      var node = document.getElementById('node-' + i);
+      if (!node) continue;
+      var rect = node.querySelector('rect');
+      var dot = node.querySelector('circle');
+      var txt = node.querySelector('text');
+      var on = i === idx;
+      if (rect) {
+        rect.setAttribute('fill', on ? '#1A1A21' : '#131318');
+        rect.setAttribute('stroke', on ? '#FF4D1C' : 'rgba(246,245,240,0.18)');
+        rect.setAttribute('stroke-width', on ? '1.6' : '1');
+      }
+      if (dot) dot.setAttribute('fill', on ? '#FF4D1C' : 'rgba(246,245,240,0.4)');
+      if (txt) {
+        txt.setAttribute('fill', on ? '#F6F5F0' : 'rgba(246,245,240,0.70)');
+        txt.setAttribute('font-weight', on ? '600' : '400');
+      }
+    }
+
+    var activePath = document.getElementById('activeInTrack');
+    if (activePath) activePath.setAttribute('d', cfg.path);
+
+    var motion = document.getElementById('inMotion');
+    if (motion) motion.setAttribute('path', cfg.path);
+
+    var auditLbl = document.getElementById('auditNodeLabel');
+    if (auditLbl) auditLbl.textContent = cfg.audit;
+
+    var statusEl = document.getElementById('dispatchStatus');
+    if (statusEl) statusEl.innerHTML = cfg[lang];
   }
 
-  function setDeskScene(sceneKey) {
-    if (!DESK_SCENES[sceneKey]) return;
-    activeScene = sceneKey;
-
-    document.querySelectorAll('[data-scene-target]').forEach(function (btn) {
-      var selected = btn.getAttribute('data-scene-target') === sceneKey;
-      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+  document.querySelectorAll('[data-agent]').forEach(function (el) {
+    el.addEventListener('click', function () {
+      renderAgentDispatch(Number(el.getAttribute('data-agent')));
     });
+  });
 
-    document.querySelectorAll('[data-scene]').forEach(function (panel) {
-      panel.classList.toggle('is-active', panel.getAttribute('data-scene') === sceneKey);
-    });
-
-    document.querySelectorAll('[data-rail-for]').forEach(function (item) {
-      item.classList.toggle('is-active', item.getAttribute('data-rail-for') === sceneKey);
-    });
-
-    renderDeskMeta();
-  }
-
-  /* ---------- 2. Act IV Topology Route Data ---------- */
-  var TOPO_ROUTES = {
+  /* ---------- 3. Act III: Multi-Device Spatial Continuity Morph ---------- */
+  var CONTINUITY_MODES = {
     relay: {
-      leftKicker: { zh: 'CLIENT · 随身设备', en: 'CLIENT · SECOND DEVICE' },
-      leftTitle: { zh: '另一台电脑 / 随身设备', en: 'Second Machine or Mobile' },
-      leftSub: {
-        zh: '在客户端内登录同一账号 · 本机生成不可导出 ES256 设备密钥',
-        en: 'Sign in inside Kivio · device-bound non-extractable ES256 key'
-      },
-      wire1: 'RFC 9449 DPoP',
-      midKicker: { zh: 'OFFICIAL RELAY · KIVIO LINK', en: 'OFFICIAL RELAY · KIVIO LINK' },
-      midTitle: { zh: 'Kivio Link 官方加密中继', en: 'Kivio Link Official Relay' },
-      midSub: {
-        zh: '仅核验 Ed25519 宿主身份并透传多路复用字节流 · 零会话明文',
-        en: 'Verifies Ed25519 host identity & multiplexes bytes · zero chat storage'
-      },
-      wire2: 'Outbound WSS',
-      rightKicker: { zh: 'HOST · 你的主力机', en: 'HOST · WORKSTATION' },
-      rightTitle: { zh: '主力机 Kivio / kivio up', en: 'Workstation Kivio / kivio up' },
-      rightSub: {
-        zh: '无需公网 IP · 独立持有任务时钟 + 三层 ShellStream 断线追平',
-        en: 'Zero public IP · host-owned run clock + 3-tier ShellStream catch-up'
-      },
-      explain: {
-        zh: '无需打开任何网页后台、也无需配置端口映射或 VPN：在两台设备的 Kivio 内登录同一 Google / GitHub 账号，即可自动完成零信任配对直连。',
-        en: 'No web console, port forwarding, or VPN: sign in with Google or GitHub inside Kivio on both devices and they pair automatically.'
+      metric: { zh: 'RFC 9449 ES256 DPoP · 零云端明文', en: 'RFC 9449 ES256 DPoP · 0 PLAINTEXT' },
+      midOpacity: '1',
+      archedOpacity: '1',
+      directOpacity: '0',
+      motionPath: 'M 272 110 C 350 110, 366 66, 444 66 L 676 66 C 754 66, 770 110, 848 110',
+      leftSub: 'kivio up · ShellStream',
+      midKicker: 'OFFICIAL RELAY',
+      midTitle: 'Kivio Link',
+      rightTitle: 'Laptop / Mobile',
+      rightSub: 'Hardware ES256 DPoP',
+      cards: {
+        zh: [
+          ['01 / HOST LIFECYCLE', '宿主机独立推进任务', '合上异地设备或锁屏离开，原机器上的构建与推理一秒不停，重连后增量追平所有输出。'],
+          ['02 / ZERO-TRUST RELAY', '官方加密引路，零明文落盘', '中继仅核验 Ed25519 宿主身份并透传字节流，不存储你的对话正文，也不持有你的设备私钥。'],
+          ['03 / INSTANT TAKEOVER', '两端登录，即刻接管现场', '在两台设备的客户端登录同一账号自动配对，无需任何网页后台或路由器端口映射。']
+        ],
+        en: [
+          ['01 / HOST LIFECYCLE', 'Runs live on the host', 'Lock your phone or close a remote laptop—your workstation keeps building and catches up every missed event.'],
+          ['02 / ZERO-TRUST RELAY', 'Encrypted broker, zero plaintext', 'The official relay verifies Ed25519 host identity and forwards multiplexed frames without storing chats or keys.'],
+          ['03 / INSTANT TAKEOVER', 'Sign in on both devices', 'Log in with Google or GitHub inside Kivio on both machines—zero web dashboard or VPN required.']
+        ]
       }
     },
     lan: {
-      leftKicker: { zh: 'CLIENT · 同一局域网设备', en: 'CLIENT · SAME WI-FI' },
-      leftTitle: { zh: '笔记本 / iPad / 手机端', en: 'Laptop, Tablet, or Phone' },
-      leftSub: {
-        zh: '后台静默探测 candidate_urls · 达标后无缝切流不断连',
-        en: 'Probes LAN candidate_urls in background · zero-drop switchover'
-      },
-      wire1: '~2 ms Direct LAN',
-      midKicker: { zh: 'BYPASSED · 绕过云中继', en: 'BYPASSED · ZERO CLOUD HOP' },
-      midTitle: { zh: '内网直连通道已接管', en: 'Direct Local Socket Active' },
-      midSub: {
-        zh: '大体积 Git Diff 与终端流直接在本地路由器内跑满带宽',
-        en: 'Large diffs and PTY streams run at full local Wi-Fi bandwidth'
-      },
-      wire2: 'DPoP Session',
-      rightKicker: { zh: 'HOST · 同一网络主力机', en: 'HOST · LOCAL MACHINE' },
-      rightTitle: { zh: 'kivio up --lan --link', en: 'kivio up --lan --link' },
-      rightSub: {
-        zh: '保持同一会话序列号与鉴权上下文，网络波动自动回退中继',
-        en: 'Preserves exact sequence cursor; falls back to relay if Wi-Fi drops'
-      },
-      explain: {
-        zh: '回到办公室或家中 Wi-Fi 后，客户端自动探测内网可达地址并静默升级为 ~2 ms 局域网直连，正在流式输出的回复一字不丢。',
-        en: 'Step onto the same Wi-Fi and Kivio silently promotes the session to a ~2 ms direct LAN socket without dropping active streams.'
+      metric: { zh: '~2 ms 局域网直连 · 绕过云端', en: '~2 ms DIRECT LAN · ZERO CLOUD HOP' },
+      midOpacity: '0.22',
+      archedOpacity: '0.16',
+      directOpacity: '1',
+      motionPath: 'M 272 134 L 848 134',
+      leftSub: 'kivio up --lan · Direct',
+      midKicker: 'BYPASSED',
+      midTitle: 'No Cloud Hop',
+      rightTitle: 'Same Wi-Fi Client',
+      rightSub: 'Auto-upgraded ~2ms',
+      cards: {
+        zh: [
+          ['01 / SILENT PROBE', '后台静默探测内网直达', '回到同一 Wi-Fi 后客户端自动探测宿主局域网地址，全程无需手动切换连接。'],
+          ['02 / ZERO-DROP SWITCH', '不断流无感热切', '正在流式输出的回复与终端会话一字不丢，大体积 Git Diff 直接跑满本地千兆带宽。'],
+          ['03 / AUTO FALLBACK', '走出局域网自动回退', '合上电脑出门切回蜂窝网络时，瞬间无感切回加密隧道继续续接。']
+        ],
+        en: [
+          ['01 / SILENT PROBE', 'Background LAN discovery', 'Step onto the same Wi-Fi and Kivio quietly probes your host over local addresses.'],
+          ['02 / ZERO-DROP SWITCH', 'Seamless live promotion', 'Active token streams and PTY sessions switch to ~2 ms direct LAN without dropping a single character.'],
+          ['03 / AUTO FALLBACK', 'Resilient failover', 'Leave the office and Kivio seamlessly falls back to the encrypted relay with zero interruption.']
+        ]
       }
     },
     handoff: {
-      leftKicker: { zh: 'SOURCE HOST · 办公室电脑', en: 'SOURCE HOST · OFFICE MAC' },
-      leftTitle: { zh: '源工作区（自动只读归档）', en: 'Source Worktree (Read-Only Lock)' },
-      leftSub: {
-        zh: '打包 HEAD bundle + 暂存区 diff + 未追踪脏文件快照',
-        en: 'Packs Git bundle + staged index + untracked dirty files'
-      },
-      wire1: 'HandoffGit Bundle',
-      midKicker: { zh: 'PEER LINK · 30 天持久互信', en: 'PEER LINK · 30-DAY TRUST' },
-      midTitle: { zh: '跨机线程聚合与迁移通道', en: 'PeerThreadRelay + Path Safety' },
-      midSub: {
-        zh: '严格拦截 ../ 越界、符号链接逃逸与超大二进制意外打包',
-        en: ' Rejects ../ traversal, symlink escapes, and oversized binary blobs'
-      },
-      wire2: 'Atomic Restore',
-      rightKicker: { zh: 'TARGET HOST · 家里主力机', en: 'TARGET HOST · HOME DESK' },
-      rightTitle: { zh: '新隔离 Git Worktree 落盘', en: 'Fresh Isolated Git Worktree' },
-      rightSub: {
-        zh: '完整继承对话上下文与脏代码现场，本地编译器立即接手',
-        en: 'Restores full conversation + dirty code ready for local compilation'
-      },
-      explain: {
-        zh: '不只是远程看屏幕：当你换到另一台有算力的电脑前，连同没写完、没提交的脏代码与上下文一键搬过去继续本地编译。',
-        en: 'More than remote viewing: move an in-flight thread—including uncommitted dirty edits—onto another machine to compile locally.'
+      metric: { zh: 'HandoffGit · 携带脏代码热迁移', en: 'HandoffGit · LIVE DIRTY-WORKTREE MOVE' },
+      midOpacity: '1',
+      archedOpacity: '0.35',
+      directOpacity: '1',
+      motionPath: 'M 272 134 L 848 134',
+      leftSub: 'Read-only locked source',
+      midKicker: 'PEER LINK · 30D',
+      midTitle: 'HandoffGit Bundle',
+      rightTitle: 'Home Workstation',
+      rightSub: 'Fresh isolated worktree',
+      cards: {
+        zh: [
+          ['01 / FULL WORKTREE', '连同未提交脏代码一起搬走', '打包未推送提交、暂存区与未追踪修改，连同完整对话上下文一键迁移至目标电脑。'],
+          ['02 / PATH SAFETY', '严格拦截越界与逃逸', '迁移解包自动阻断 ../ 路径穿越、符号链接逃逸与超大二进制意外同步。'],
+          ['03 / LOCAL COMPILE', '换机立即本地全速编译', '目标电脑落入全新隔离 Git Worktree 立刻接手，源端自动只读归档避免双写冲突。']
+        ],
+        en: [
+          ['01 / FULL WORKTREE', 'Move uncommitted dirty edits', 'Packs unpushed commits, staged index, and dirty files alongside the full conversation thread.'],
+          ['02 / PATH SAFETY', 'Hardened bundle restore', 'Blocks ../ path traversal, symlink escapes, and accidental oversized binary transfers.'],
+          ['03 / LOCAL COMPILE', 'Compile locally on arrival', 'Lands inside a fresh isolated Git worktree on your destination machine while locking the source read-only.']
+        ]
       }
     }
   };
 
-  var activeRoute = 'relay';
+  var activeMode = 'relay';
 
-  function renderTopo() {
+  function renderContinuity(mode) {
+    if (!CONTINUITY_MODES[mode]) return;
+    activeMode = mode;
+    var cfg = CONTINUITY_MODES[mode];
     var lang = getLang();
-    var data = TOPO_ROUTES[activeRoute] || TOPO_ROUTES.relay;
-    var map = {
-      topoLeftKicker: data.leftKicker[lang],
-      topoLeftTitle: data.leftTitle[lang],
-      topoLeftSub: data.leftSub[lang],
-      topoWire1: data.wire1,
-      topoMidKicker: data.midKicker[lang],
-      topoMidTitle: data.midTitle[lang],
-      topoMidSub: data.midSub[lang],
-      topoWire2: data.wire2,
-      topoRightKicker: data.rightKicker[lang],
-      topoRightTitle: data.rightTitle[lang],
-      topoRightSub: data.rightSub[lang],
-      topoExplain: data.explain[lang]
-    };
-    Object.keys(map).forEach(function (id) {
+
+    document.querySelectorAll('[data-mode]').forEach(function (btn) {
+      btn.setAttribute('aria-selected', btn.getAttribute('data-mode') === mode ? 'true' : 'false');
+    });
+
+    var metricEl = document.getElementById('continuityMetric');
+    if (metricEl) metricEl.textContent = cfg.metric[lang];
+
+    var center = document.getElementById('svgCenterNode');
+    var arched = document.getElementById('pathArched');
+    var direct = document.getElementById('pathDirect');
+    var motion = document.getElementById('spatialMotion');
+    if (center) center.style.opacity = cfg.midOpacity;
+    if (arched) arched.setAttribute('opacity', cfg.archedOpacity);
+    if (direct) direct.setAttribute('opacity', cfg.directOpacity);
+    if (motion) motion.setAttribute('path', cfg.motionPath);
+
+    var setText = function (id, val) {
       var el = document.getElementById(id);
-      if (el) el.textContent = map[id];
+      if (el) el.textContent = val;
+    };
+    setText('svgLeftSub', cfg.leftSub);
+    setText('svgMidKicker', cfg.midKicker);
+    setText('svgMidTitle', cfg.midTitle);
+    setText('svgRightTitle', cfg.rightTitle);
+    setText('svgRightSub', cfg.rightSub);
+
+    var list = cfg.cards[lang];
+    for (var i = 0; i < 3; i++) {
+      setText('spK' + (i + 1), list[i][0]);
+      setText('spT' + (i + 1), list[i][1]);
+      setText('spD' + (i + 1), list[i][2]);
+    }
+  }
+
+  document.querySelectorAll('[data-mode]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      renderContinuity(btn.getAttribute('data-mode'));
     });
-  }
+  });
 
-  function setRouteMode(mode) {
-    if (!TOPO_ROUTES[mode]) return;
-    activeRoute = mode;
-    document.querySelectorAll('[data-route-mode]').forEach(function (btn) {
-      btn.setAttribute('aria-selected', btn.getAttribute('data-route-mode') === mode ? 'true' : 'false');
-    });
-    renderTopo();
-  }
-
-  /* ---------- 3. Theme & Language Controls ---------- */
-  function updateThemeLabels() {
-    var dark = getTheme() === 'dark';
-    var zhEl = document.getElementById('themeLabelZh');
-    var enEl = document.getElementById('themeLabelEn');
-    if (zhEl) zhEl.textContent = dark ? '纸白' : '夜读';
-    if (enEl) enEl.textContent = dark ? 'Light' : 'Dark';
-  }
-
-  function updateDownloadPrimaryLabel() {
+  /* ---------- 4. Language Toggle & OS Download Label ---------- */
+  function updatePrimaryDownloadLabel() {
     var btn = document.getElementById('primaryDownloadBtn');
     if (!btn) return;
     var os = root.dataset.os || 'mac';
-    var zhSpan = document.getElementById('primaryDownloadLabel');
-    var enSpan = document.getElementById('primaryDownloadLabelEn');
-    var zhText = btn.getAttribute('data-zh-' + os) || btn.getAttribute('data-zh-mac');
-    var enText = btn.getAttribute('data-en-' + os) || btn.getAttribute('data-en-mac');
-    if (zhSpan && zhText) zhSpan.textContent = zhText;
-    if (enSpan && enText) enSpan.textContent = enText;
+    var zhEl = document.getElementById('primaryDownloadLabel');
+    var enEl = document.getElementById('primaryDownloadLabelEn');
+    if (zhEl) zhEl.textContent = btn.getAttribute('data-zh-' + os) || btn.getAttribute('data-zh-mac');
+    if (enEl) enEl.textContent = btn.getAttribute('data-en-' + os) || btn.getAttribute('data-en-mac');
   }
 
   function applyLang(lang) {
-    var normalized = lang === 'en' ? 'en' : 'zh';
-    root.dataset.lang = normalized;
-    root.lang = normalized === 'zh' ? 'zh-CN' : 'en';
-    try {
-      localStorage.setItem('kivio-lang', normalized);
-    } catch (_) {}
-
-    document.title = normalized === 'zh'
-      ? 'Kivio — 安静的编程智能体与跨设备协同工作台'
-      : 'Kivio — A Quiet Native Desk for Coding Agents & Resident Bots';
-
-    renderDeskMeta();
-    renderTopo();
-    updateDownloadPrimaryLabel();
+    var next = lang === 'en' ? 'en' : 'zh';
+    root.dataset.lang = next;
+    root.lang = next === 'zh' ? 'zh-CN' : 'en';
+    try { localStorage.setItem('kivio-lang', next); } catch (_) {}
+    document.title = next === 'zh'
+      ? 'Kivio — 所有智能体，同台共振'
+      : 'Kivio — Every agent, one native pulse';
+    updatePrimaryDownloadLabel();
+    renderAgentDispatch(activeAgent);
+    renderContinuity(activeMode);
   }
-
-  function toggleTheme() {
-    var next = getTheme() === 'dark' ? 'light' : 'dark';
-    root.dataset.theme = next;
-    try {
-      localStorage.setItem('kivio-site-theme', next);
-    } catch (_) {}
-    updateThemeLabels();
-  }
-
-  /* ---------- 4. Wire Tab Groups & Keyboard Navigation ---------- */
-  function wireTabGroup(btnSelector, attrName, onSelect) {
-    var buttons = Array.prototype.slice.call(document.querySelectorAll(btnSelector));
-    buttons.forEach(function (btn, idx) {
-      btn.addEventListener('click', function () {
-        onSelect(btn.getAttribute(attrName));
-      });
-      btn.addEventListener('keydown', function (ev) {
-        if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft' && ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') {
-          return;
-        }
-        ev.preventDefault();
-        var step = (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') ? 1 : -1;
-        var nextBtn = buttons[(idx + step + buttons.length) % buttons.length];
-        if (nextBtn) {
-          nextBtn.focus();
-          onSelect(nextBtn.getAttribute(attrName));
-        }
-      });
-    });
-  }
-
-  wireTabGroup('[data-scene-target]', 'data-scene-target', setDeskScene);
-
-  document.querySelectorAll('[data-rail-for]').forEach(function (item) {
-    item.addEventListener('click', function () {
-      setDeskScene(item.getAttribute('data-rail-for'));
-    });
-  });
-
-  wireTabGroup('[data-orch-target]', 'data-orch-target', function (key) {
-    document.querySelectorAll('[data-orch-target]').forEach(function (b) {
-      b.setAttribute('aria-selected', b.getAttribute('data-orch-target') === key ? 'true' : 'false');
-    });
-    document.querySelectorAll('[data-orch-panel]').forEach(function (p) {
-      p.classList.toggle('is-active', p.getAttribute('data-orch-panel') === key);
-    });
-  });
-
-  wireTabGroup('[data-bot-file]', 'data-bot-file', function (key) {
-    document.querySelectorAll('[data-bot-file]').forEach(function (b) {
-      b.setAttribute('aria-selected', b.getAttribute('data-bot-file') === key ? 'true' : 'false');
-    });
-    document.querySelectorAll('[data-bot-panel]').forEach(function (p) {
-      p.classList.toggle('is-active', p.getAttribute('data-bot-panel') === key);
-    });
-  });
-
-  wireTabGroup('[data-route-mode]', 'data-route-mode', setRouteMode);
-
-  var themeBtn = document.getElementById('themeToggle');
-  if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
 
   var langBtn = document.getElementById('langToggle');
   if (langBtn) {
@@ -294,89 +389,103 @@
     });
   }
 
-  /* ---------- 5. Copy-to-Clipboard Chips ---------- */
-  document.querySelectorAll('[data-copy]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var text = btn.getAttribute('data-copy');
+  /* ---------- 5. Scroll Reveal & Topbar Depth ---------- */
+  var topbar = document.getElementById('topbar');
+  window.addEventListener('scroll', function () {
+    if (topbar) topbar.classList.toggle('is-scrolled', window.scrollY > 24);
+  }, { passive: true });
+
+  var revealEls = document.querySelectorAll('.reveal');
+  if (!reducedMotion && 'IntersectionObserver' in window) {
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('is-in');
+          io.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px' });
+    revealEls.forEach(function (el) { io.observe(el); });
+  } else {
+    revealEls.forEach(function (el) { el.classList.add('is-in'); });
+  }
+
+  /* ---------- 6. Clipboard Copy & QQ Modal ---------- */
+  document.querySelectorAll('[data-copy]').forEach(function (el) {
+    el.addEventListener('click', function () {
+      var text = el.getAttribute('data-copy');
       if (!text || !navigator.clipboard) return;
       navigator.clipboard.writeText(text).then(function () {
-        var zh = btn.querySelector('[data-zh]');
-        var en = btn.querySelector('[data-en]');
-        var prevZh = zh ? zh.textContent : '';
-        var prevEn = en ? en.textContent : '';
-        if (zh) zh.textContent = '已复制';
-        if (en) en.textContent = 'Copied';
-        setTimeout(function () {
-          if (zh) zh.textContent = prevZh;
-          if (en) en.textContent = prevEn;
-        }, 1600);
+        if (el.id === 'cliCopyBtn') {
+          var prev = el.textContent;
+          el.textContent = getLang() === 'zh' ? '✓ 已复制命令' : '✓ Copied command';
+          setTimeout(function () { el.textContent = prev; }, 1500);
+        } else {
+          var zh = el.querySelector('[data-zh]');
+          var en = el.querySelector('[data-en]');
+          var pZh = zh ? zh.textContent : '';
+          var pEn = en ? en.textContent : '';
+          if (zh) zh.textContent = '已复制';
+          if (en) en.textContent = 'Copied';
+          setTimeout(function () {
+            if (zh) zh.textContent = pZh;
+            if (en) en.textContent = pEn;
+          }, 1500);
+        }
       }).catch(function () {});
     });
   });
 
-  /* ---------- 6. OS-Aware Download Links via GitHub Releases ---------- */
-  function resolveLatestReleaseAssets() {
-    fetch('https://api.github.com/repos/kivio-app/kivio/releases/latest', {
-      headers: { Accept: 'application/vnd.github+json' }
-    })
-      .then(function (res) { return res.ok ? res.json() : null; })
-      .then(function (release) {
-        if (!release || !Array.isArray(release.assets)) return;
-        var dmgUrl = null;
-        var exeUrl = null;
-        release.assets.forEach(function (asset) {
-          var name = (asset.name || '').toLowerCase();
-          var url = asset.browser_download_url;
-          if (!url) return;
-          if (!dmgUrl && name.slice(-4) === '.dmg') dmgUrl = url;
-          if (!exeUrl && (name.slice(-4) === '.exe' || name.slice(-4) === '.msi')) exeUrl = url;
-        });
-
-        var macCard = document.getElementById('cardMacDownload');
-        var winCard = document.getElementById('cardWinDownload');
-        var primary = document.getElementById('primaryDownloadBtn');
-        if (macCard && dmgUrl) macCard.href = dmgUrl;
-        if (winCard && exeUrl) winCard.href = exeUrl;
-        if (primary) {
-          var os = root.dataset.os || 'mac';
-          if (os === 'mac' && dmgUrl) primary.href = dmgUrl;
-          else if (os === 'win' && exeUrl) primary.href = exeUrl;
-          else if (release.html_url) primary.href = release.html_url;
-        }
-      })
-      .catch(function () {});
-  }
-
-  /* ---------- 7. QQ Community Modal ---------- */
   var qqModal = document.getElementById('qqModal');
-  var openQqBtn = document.getElementById('openQqModal');
-  var closeQqBtn = document.getElementById('closeQqModal');
-
-  function setModalOpen(open) {
-    if (!qqModal) return;
-    qqModal.classList.toggle('is-open', open);
-  }
-
-  if (openQqBtn) openQqBtn.addEventListener('click', function () { setModalOpen(true); });
-  if (closeQqBtn) closeQqBtn.addEventListener('click', function () { setModalOpen(false); });
+  var openQq = document.getElementById('openQqModal');
+  var closeQq = document.getElementById('closeQqModal');
+  if (openQq && qqModal) openQq.addEventListener('click', function () { qqModal.classList.add('is-open'); });
+  if (closeQq && qqModal) closeQq.addEventListener('click', function () { qqModal.classList.remove('is-open'); });
   if (qqModal) {
     qqModal.addEventListener('click', function (ev) {
-      if (ev.target === qqModal) setModalOpen(false);
+      if (ev.target === qqModal) qqModal.classList.remove('is-open');
     });
   }
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Escape' && qqModal && qqModal.classList.contains('is-open')) {
-      setModalOpen(false);
+      qqModal.classList.remove('is-open');
     }
   });
 
-  /* ---------- Initial Paint Sync ---------- */
-  updateThemeLabels();
-  updateDownloadPrimaryLabel();
-  renderDeskMeta();
-  renderTopo();
+  /* ---------- 7. Resolve Latest GitHub Release Assets ---------- */
+  fetch('https://api.github.com/repos/kivio-app/kivio/releases/latest', {
+    headers: { Accept: 'application/vnd.github+json' }
+  })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (rel) {
+      if (!rel || !Array.isArray(rel.assets)) return;
+      var dmg = null;
+      var exe = null;
+      rel.assets.forEach(function (a) {
+        var n = (a.name || '').toLowerCase();
+        if (!dmg && n.slice(-4) === '.dmg') dmg = a.browser_download_url;
+        if (!exe && (n.slice(-4) === '.exe' || n.slice(-4) === '.msi')) exe = a.browser_download_url;
+      });
+      var macBtn = document.getElementById('cardMacDownload');
+      var winBtn = document.getElementById('cardWinDownload');
+      var primary = document.getElementById('primaryDownloadBtn');
+      if (macBtn && dmg) macBtn.href = dmg;
+      if (winBtn && exe) winBtn.href = exe;
+      if (primary) {
+        var os = root.dataset.os || 'mac';
+        if (os === 'mac' && dmg) primary.href = dmg;
+        else if (os === 'win' && exe) primary.href = exe;
+        else if (rel.html_url) primary.href = rel.html_url;
+      }
+    })
+    .catch(function () {});
+
+  /* ---------- Boot ---------- */
+  initHeroCanvas();
+  updatePrimaryDownloadLabel();
+  renderAgentDispatch(0);
+  renderContinuity('relay');
   if (getLang() === 'en') {
-    document.title = 'Kivio — A Quiet Native Desk for Coding Agents & Resident Bots';
+    document.title = 'Kivio — Every agent, one native pulse';
   }
-  resolveLatestReleaseAssets();
 })();
