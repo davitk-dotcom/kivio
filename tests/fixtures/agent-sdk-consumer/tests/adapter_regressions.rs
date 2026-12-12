@@ -65,7 +65,7 @@ async fn chat_failed_and_missing_finish_reasons_never_complete_partial_answers()
 }
 
 #[tokio::test]
-async fn chat_commits_the_finished_choice_while_the_usage_connection_stays_open() {
+async fn chat_collects_buffered_choice_deltas_while_the_usage_connection_stays_open() {
     let wire = event(json!({"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}))
         + &event(json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}))
         + &event(json!({"choices":[{"delta":{"content":"after finish"}}]}));
@@ -78,8 +78,21 @@ async fn chat_commits_the_finished_choice_while_the_usage_connection_stays_open(
     .await
     .expect("a finished choice must not wait for the proxy to close")
     .unwrap();
-    assert_eq!(output.text, "answer");
+    assert_eq!(output.text, "answerafter finish");
     assert_eq!(output.usage.unwrap().output_tokens, Some(4));
+}
+
+#[tokio::test]
+async fn chat_reports_provider_errors_while_draining_usage_after_finish() {
+    let wire = event(json!({"choices":[{"delta":{"content":"partial"},"finish_reason":"stop"}]}))
+        + &event(
+            json!({"choices":[],"error":{"code":"rate_limit_exceeded","message":"try later"}}),
+        );
+    let server = Server::start(vec![Response::Sse(wire)]).await;
+    let result = server.provider().stream(request(), &mut |_| Ok(())).await;
+    let error = result.expect_err("provider error was skipped after finish");
+    assert_eq!(error.partial_text.as_deref(), Some("partial"));
+    assert_eq!(error.provider_code.as_deref(), Some("rate_limit_exceeded"));
 }
 
 #[tokio::test]

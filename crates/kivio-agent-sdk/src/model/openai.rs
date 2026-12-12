@@ -678,12 +678,6 @@ pub async fn decode_chat_stream(
             if let Some(native) = openai_native_finish_reason(&value) {
                 native_finish_reason = Some(native.to_string());
             }
-            if finish_reason.is_some()
-                && (!full.is_empty() || !tool_partials.is_empty() || !images.is_empty())
-                && openai_stream_finish_reason(&value).is_none()
-            {
-                continue;
-            }
             if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
                 let message = format!("{label} stream error: {error}");
                 let code = provider_error_code(error);
@@ -692,6 +686,13 @@ pub async fn decode_chat_stream(
                 return Err(error);
             }
             thinking.push(&value);
+            if value
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                continue;
+            }
             for fragment in collect_chat_reasoning_fragments(&value) {
                 if let Some(delta) = append_chat_stream_reasoning(
                     &mut reasoning_full,
@@ -833,6 +834,9 @@ pub fn output_from_chat_completion(
         None
     };
     let tool_call_extras = extract_buffered_tool_call_extras(message, &output.tool_calls);
+    for call in &mut output.tool_calls {
+        call.signature = None;
+    }
     preserve_chat_replay_data(
         &mut output,
         ChatReasoning {
@@ -2130,6 +2134,26 @@ mod tests {
             "Parsing table and defining drawing constraints\n\n\
              Analyzing shape-based drawing strategy for guarantee"
         );
+    }
+
+    #[test]
+    fn buffered_tool_signature_stays_in_chat_replay_data() {
+        let response = serde_json::json!({"choices":[{
+            "finish_reason":"tool_calls",
+            "message":{"tool_calls":[{
+                "id":"call-1","type":"function","thought_signature":"test-signature",
+                "function":{"name":"lookup","arguments":"{}"}
+            }]}
+        }]});
+        let output =
+            output_from_chat_completion(&response, &response.to_string(), "fixture").unwrap();
+        assert!(output.tool_calls[0].signature.is_none());
+        let message = output.canonical_message.unwrap();
+        assert!(message.content.iter().any(|part| matches!(
+            part,
+            super::super::MessagePart::ChatReasoning { tool_call_extras, .. }
+                if tool_call_extras["call-1"]["thought_signature"] == "test-signature"
+        )));
     }
 
     #[test]
