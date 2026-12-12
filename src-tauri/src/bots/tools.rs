@@ -1086,11 +1086,16 @@ pub async fn execute_bot_tool(
         }
         BOT_SEND_TOOL => {
             let args = BotSendCallArgs::parse(arguments)?;
-            if arguments.get("environment_id").is_some() || arguments.get("environmentId").is_some() {
-                let thread = loaded_conv.as_ref().filter(|_| !is_headless_automation)
+            if arguments.get("environment_id").is_some() || arguments.get("environmentId").is_some()
+            {
+                let thread = loaded_conv
+                    .as_ref()
+                    .filter(|_| !is_headless_automation)
                     .ok_or("跨设备协作需要已授权的 Bot 会话")?;
-                let environment = arguments["environment_id"].as_str()
-                    .and_then(|v| v.parse().ok()).ok_or("需要有效的 environment_id")?;
+                let environment = arguments["environment_id"]
+                    .as_str()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("需要有效的 environment_id")?;
                 return super::remote::call(app, thread, environment, &args).await;
             }
             if matches!(args.action.as_str(), "send" | "reply") {

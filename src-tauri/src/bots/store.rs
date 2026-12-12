@@ -2658,7 +2658,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn bot_tool_policy_updates_and_approved_signatures_survive_reopen() {
         let root = tempfile::tempdir().unwrap();
@@ -2712,6 +2711,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn bot_home_files_and_exclusive_skills_reject_symlinks() {
         use std::os::unix::fs::symlink;

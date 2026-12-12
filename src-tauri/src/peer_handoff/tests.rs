@@ -1826,10 +1826,15 @@ async fn linked_bots_return_to_the_sending_topic_without_a_ui() {
         title: "Reviewer".into(),
     };
     let denied = crate::app_mcp::peers::post_persistent_peer_action(
-        a.service.store(), env,
-        &crate::app_mcp::peers::Action::Bot { request: crate::bots::remote::Request::Directory },
-        Some(PeerAccessLevel::ReadOnly), Some(&sender),
-    ).await;
+        a.service.store(),
+        env,
+        &crate::app_mcp::peers::Action::Bot {
+            request: crate::bots::remote::Request::Directory,
+        },
+        Some(PeerAccessLevel::ReadOnly),
+        Some(&sender),
+    )
+    .await;
     assert!(denied.is_err());
 
     let mut input = json!({
@@ -1868,6 +1873,8 @@ async fn linked_bots_return_to_the_sending_topic_without_a_ui() {
     assert_eq!(sender_model.captured_bodies().len(), 1);
     assert_eq!(receiver_model.captured_bodies().len(), 1);
     input["operation_key"] = json!("bounce");
-    let bounce = execute_bot_tool(&source, "conv_bot", BOT_SEND_TOOL, &input).await.unwrap_err();
+    let bounce = execute_bot_tool(&source, "conv_bot", BOT_SEND_TOOL, &input)
+        .await
+        .unwrap_err();
     assert!(bounce.contains("循环转交"));
 }

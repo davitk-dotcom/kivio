@@ -185,7 +185,9 @@ pub(crate) enum Action {
         requested_access: Option<PeerAccessLevel>,
     },
     Ping,
-    Bot { request: crate::bots::remote::Request },
+    Bot {
+        request: crate::bots::remote::Request,
+    },
     Catalog {
         name: String,
         arguments: Value,
@@ -866,7 +868,10 @@ async fn dispatch_with_app(
     dispatch(outgoing, name, args).await
 }
 
-pub(crate) fn infer_caller_mode_limit(app: &AppHandle, thread: &crate::chat::Conversation) -> PeerAccessLevel {
+pub(crate) fn infer_caller_mode_limit(
+    app: &AppHandle,
+    thread: &crate::chat::Conversation,
+) -> PeerAccessLevel {
     if orchestration::is_read_only(thread)
         || peer_handoff::thread_moved_to_in_app(app, &thread.id).is_some()
     {

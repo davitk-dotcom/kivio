@@ -826,7 +826,10 @@ fn finish_request_turn(store: &BotStore, mail: &PendingMail, text: &str) -> Resu
             "SELECT (purpose = 'question' OR ?2) AND awaiting = 1 AND NOT EXISTS (
                  SELECT 1 FROM bot_peer_mail WHERE request_id = ?1 AND kind <> 'request'
              ) FROM bot_requests WHERE message_id = ?1",
-            params![mail.request_id, super::remote::is_remote_message(&mail.request_id)],
+            params![
+                mail.request_id,
+                super::remote::is_remote_message(&mail.request_id)
+            ],
             |row| row.get::<_, bool>(0),
         )
         .map_err(|error| error.to_string())

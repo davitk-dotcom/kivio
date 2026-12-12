@@ -455,7 +455,7 @@ pub fn collect_system_interfaces() -> HashMap<String, Vec<NetworkInterfaceEntry>
 #[cfg(not(unix))]
 pub fn collect_system_interfaces() -> HashMap<String, Vec<NetworkInterfaceEntry>> {
     use std::net::UdpSocket;
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, Vec<NetworkInterfaceEntry>> = HashMap::new();
     for (idx, dest) in [
         Ipv4Addr::new(192, 0, 2, 1),
         Ipv4Addr::new(100, 100, 100, 100),

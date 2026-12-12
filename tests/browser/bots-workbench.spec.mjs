@@ -161,8 +161,8 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
         if (command === 'plugin:event|unlisten') return null
 
         switch (command) {
-          case 'get_settings':
-            return {
+          case 'get_settings': {
+            const settings = {
               settingsLanguage: 'zh',
               onboardingStatus: 'completed',
               autoCheckUpdate: false,
@@ -173,9 +173,11 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
                   id: 'openai',
                   name: 'OpenAI',
                   enabled: true,
-                  apiFormat: 'openai',
+                  apiFormat: 'openai_chat',
+                  apiKeys: [],
                   baseUrl: 'https://api.openai.com/v1',
-                  models: ['gpt-5.4'],
+                  availableModels: ['gpt-5.4'],
+                  enabledModels: ['gpt-5.4'],
                 },
               ],
               defaultModels: { chat: { providerId: 'openai', model: 'gpt-5.4' } },
@@ -187,6 +189,8 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
                 disabledSkills: [],
               },
             }
+            return { settings, version: { epoch: 'bot-test', revision: 1 } }
+          }
           case 'chat_get_conversations':
             return {
               success: true,
@@ -324,6 +328,8 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
           // ===== Bots IPC =====
           case 'bots_get_snapshot':
             return buildSnapshot()
+          case 'bots_vault_list':
+            return []
           case 'bots_list_templates':
             return templates
           case 'bots_create': {
@@ -621,6 +627,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await expect(dock.getByText('继承全局个人偏好')).toBeVisible()
   await expect(dock.getByText('夜间自动整理记忆')).toBeVisible()
   await expect(dock.getByText('外部消息渠道')).toBeVisible()
+  await expect(dock.getByText(/暂无本地凭据/)).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('06-bot-settings.png') })
 
   const runtimeTrigger = dock.getByRole('button', { name: '代理', exact: true })
