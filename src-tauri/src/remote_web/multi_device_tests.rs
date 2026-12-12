@@ -1756,26 +1756,43 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["environmentId"], env_id);
 
+    let before_transfer = proof("/api/v1/rpc");
+    #[cfg(unix)]
     let before_loss = proof("/api/v1/rpc");
     crate::kivio_link::ownership::clear_persisted_server_runtime(h.dir.path()).unwrap();
     assert!(reused
         .primary_local_proof(h.dir.path(), "POST", &rpc_url)
         .is_err());
-    std::fs::remove_file(
-        h.dir
-            .path()
-            .join(crate::kivio_link::ownership::SERVER_OWNER_SQLITE_FILE),
-    )
-    .unwrap();
-    let rejected = h
-        .client
-        .post(rpc_url)
-        .header(header::AUTHORIZATION, before_loss)
-        .json(&json!({ "cmd": "chat_get_conversations" }))
-        .send()
-        .await
+    let replay = |proof: String| {
+        h.client
+            .post(&rpc_url)
+            .header(header::AUTHORIZATION, proof)
+            .json(&json!({ "cmd": "chat_get_conversations" }))
+            .send()
+    };
+    // Unix permits unlinking a live SQLite lock. A still-authenticated request must be fenced.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(
+            h.dir
+                .path()
+                .join(crate::kivio_link::ownership::SERVER_OWNER_SQLITE_FILE),
+        )
         .unwrap();
-    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            replay(before_loss).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    // A replacement owner must reject the previous owner's proof on every platform.
+    drop(h.gateway.ownership.lock().take());
+    let next = ServerOwnershipGuard::acquire(h.dir.path()).unwrap();
+    assert_ne!(next.owner_id(), owner);
+    h.gateway.attach_ownership_guard(next, "headless");
+    assert_eq!(
+        replay(before_transfer).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]

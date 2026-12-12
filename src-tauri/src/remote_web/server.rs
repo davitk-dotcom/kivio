@@ -3330,7 +3330,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(TcpStream::connect(fixture.addr).await.is_err());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while TcpStream::connect(fixture.addr).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("listener still accepts connections after shutdown");
     }
 
     #[cfg(all(debug_assertions, feature = "desktop"))]

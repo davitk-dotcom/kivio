@@ -905,9 +905,14 @@ async fn handoff_git_and_thread_handoff_preserve_unpushed_commits_staged_index_d
     );
     git_cmd(&repo_a, &["checkout", "-b", "main"]);
     fs::write(repo_a.join(".gitignore"), "*.log\n").unwrap();
+    // Preserve fixture bytes when the receiving Git installation enables core.autocrlf.
+    fs::write(repo_a.join(".gitattributes"), "* -text\n").unwrap();
     fs::write(repo_a.join("tracked.txt"), "base line\n").unwrap();
     fs::write(repo_a.join("force_tracked.log"), "initial forced log\n").unwrap();
-    git_cmd(&repo_a, &["add", ".gitignore", "tracked.txt"]);
+    git_cmd(
+        &repo_a,
+        &["add", ".gitattributes", ".gitignore", "tracked.txt"],
+    );
     git_cmd(&repo_a, &["add", "-f", "force_tracked.log"]);
     git_cmd(&repo_a, &["commit", "-m", "initial commit"]);
     git_cmd(&repo_a, &["push", "-u", "origin", "main"]);
@@ -1323,7 +1328,8 @@ async fn handoff_git_rejects_diverged_branch_unsafe_submodules_detects_lfs_and_s
     );
     git_cmd(&repo_a, &["checkout", "-b", "main"]);
     fs::write(repo_a.join("README.md"), "hello\n").unwrap();
-    git_cmd(&repo_a, &["add", "README.md"]);
+    fs::write(repo_a.join(".gitattributes"), "* -text\n").unwrap();
+    git_cmd(&repo_a, &["add", ".gitattributes", "README.md"]);
     git_cmd(&repo_a, &["commit", "-m", "init"]);
     git_cmd(&repo_a, &["push", "-u", "origin", "main"]);
 
