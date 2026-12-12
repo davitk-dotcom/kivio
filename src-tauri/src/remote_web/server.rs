@@ -3216,12 +3216,26 @@ mod tests {
             })
         );
 
-        let oversized = json!({"type":"ping","ts":"x".repeat(128 * 1024)}).to_string();
+        let mut ping = json!({"type":"ping","ts":44}).to_string();
+        ping.push_str(&" ".repeat(MAX_WS_BYTES - ping.len()));
         socket
-            .send(WsMessage::Text(oversized.into()))
+            .send(WsMessage::Text(ping.clone().into()))
             .await
             .unwrap();
-        expect_close(&mut socket).await;
+        assert_eq!(frame(&mut socket).await, json!({"type":"pong","ts":44}));
+
+        ping.push(' ');
+        socket.send(WsMessage::Text(ping.into())).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+        {
+            Some(Ok(WsMessage::Close(_))) => {}
+            // Rejecting the frame header leaves unread payload bytes on Windows.
+            #[cfg(windows)]
+            Some(Err(WsError::Io(err))) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected oversized frame rejection, got {other:?}"),
+        }
     }
 
     #[tokio::test]

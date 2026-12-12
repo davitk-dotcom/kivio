@@ -227,7 +227,7 @@ fn with_acp_peer_at(mode: &str, directory: &Path, test: impl FnOnce(&AppHandle, 
                 ..Default::default()
             },
         );
-        if mode == "cross-agent" {
+        if matches!(mode, "cross-agent" | "fail-first-init") {
             settings.chat.external_cli_agents.insert(
                 "antigravity".into(),
                 crate::settings::ExternalCliAgentConfig {
@@ -757,9 +757,9 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
                         "ci_logs",
                         "ci_rerun",
                     ] {
-                        let found =
-                            mcp_successful(&client, &lease, "tool_search", json!({"query": name}))
-                                .await;
+                        let reply = mcp_rpc(&client, &lease, json!({"jsonrpc":"2.0","id":23,
+                            "method":"tools/call","params":{"name":"tool_search","arguments":{"query":name}}})).await;
+                        let found = &reply["result"]["structuredContent"];
                         assert_eq!(found["tools"][0]["name"], name);
                         assert!(found["tools"][0]["inputSchema"].is_object());
                     }
@@ -1746,10 +1746,10 @@ fn kivio_server_voice_and_chat_share_orchestration_and_durable_fifo() {
         run_peer(async {
             const OWNER: &str = "conv_shared_tools_owner";
             const PROJECT: &str = "proj_voice_fixture";
-            repository(app)
-                .create(app, conversation(OWNER))
-                .await
-                .unwrap();
+            // Exercise project boundaries with a constrained caller. Grok defaults to full access.
+            let mut owner = conversation(OWNER);
+            owner.agent_runtime.external_sandbox = Some("ask".into());
+            repository(app).create(app, owner).await.unwrap();
             let brain = crate::chat::voice_orchestrator::ensure_brain_conversation(app, None, None)
                 .await
                 .unwrap();
@@ -1838,9 +1838,14 @@ fn kivio_server_voice_and_chat_share_orchestration_and_durable_fifo() {
             assert_eq!(projects["projects"][0]["id"], PROJECT);
             let route =
                 json!({"title":"Voice-selected runtime","project_id":PROJECT,"agent":"grok"});
+            let launched =
+                mcp_successful(&client, &chat, "kivio_thread_launch", route.clone()).await;
+            let chat_id = launched["thread_id"].as_str().unwrap();
+            let chat_thread = repository(app).get(app, chat_id).await.unwrap();
+            assert_eq!(chat_thread.project_id.as_deref(), Some(PROJECT));
             assert_eq!(
-                mcp_call(&client, &chat, "kivio_thread_launch", route.clone()).await["isError"],
-                true
+                app.state::<OrchestrationQueue>().owner(chat_id).as_deref(),
+                Some(OWNER)
             );
             let routed = mcp_successful(&client, &voice, "kivio_thread_launch", route).await;
             let routed_id = routed["thread_id"].as_str().unwrap();

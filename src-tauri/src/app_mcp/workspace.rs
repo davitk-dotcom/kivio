@@ -652,9 +652,14 @@ fn match_background_tasks<'a, 'b>(
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn loopback_projects_and_worktrees_respect_the_chat_credential() {
+    #[test]
+    fn loopback_projects_and_worktrees_respect_the_chat_credential() {
+        // Run both sides of the loopback on host workers, including their normal stack size.
+        use crate::host::async_runtime;
+        async_runtime::block_on(async_runtime::spawn(project_worktree_round_trip())).unwrap();
+    }
+
+    async fn project_worktree_round_trip() {
         use crate::app_mcp::{issue_chat_credential, ChatMcpClient, KivioServer};
         use crate::chat::{orchestration_queue::OrchestrationQueue, storage};
         use crate::settings::Settings;
@@ -793,15 +798,14 @@ mod tests {
         )
         .await;
         assert_eq!(selected["structuredContent"]["project"]["id"], "proj_other");
-        assert_eq!(
-            call(
-                &credential,
-                "kivio_project_update",
-                json!({"project_id":"proj_other","description":"Needs a one-time approval"}),
-            )
-            .await["isError"],
-            true
-        );
+        let other = call(
+            &credential,
+            "kivio_project_update",
+            json!({"project_id":"proj_other","description":"Explicitly selected project"}),
+        )
+        .await;
+        assert_eq!(other["isError"], false, "{other}");
+        assert_eq!(other["structuredContent"]["project"]["id"], "proj_other");
         let updated = call(
             &credential,
             "kivio_project_update",
@@ -822,8 +826,9 @@ mod tests {
         assert_eq!(
             storage::find_project_by_id(app, "proj_other")
                 .unwrap()
-                .description,
-            None
+                .description
+                .as_deref(),
+            Some("Explicitly selected project")
         );
 
         let refs = call(
