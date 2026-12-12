@@ -72,6 +72,9 @@ for line in sys.stdin:
         if mode in ('peer-output', 'user-message'): mcp = next(iter(request['params']['mcpServers']), None)
         result = dict(sessionId=native, configOptions=[dict(id='effort', category='reasoning')],
             models=dict(currentModelId='fixture-model', availableModels=[dict(modelId='fixture-model', name='Fixture')]))
+        if mode == 'history':
+            result['configOptions'][0].update(type='select', currentValue='low',
+                options=[dict(value='low', name='Low'), dict(value='high', name='High')])
         if mode == 'opencode-slash':
             result['availableCommands'] = [dict(name='listed')]
             result['modes'] = dict(currentModeId='build', availableModes=[dict(id='build'), dict(id='plan')])
@@ -3197,26 +3200,27 @@ fn kivio_server_nested_orchestration_keeps_direct_ownership_and_ancestor_grants(
                 .await["isError"],
                 true
             );
-            assert_eq!(
-                mcp_call(
-                    &client,
-                    &parent,
-                    "kivio_thread_read",
-                    json!({"thread_id":nested_id})
-                )
-                .await["isError"],
-                true
-            );
-            assert_eq!(
-                mcp_call(
-                    &client,
+            // Reading across levels does not transfer ownership of the launched threads.
+            for (reader, target, owner) in [
+                (&parent, nested_id, branch["thread_id"].as_str().unwrap()),
+                (
                     &child,
+                    sibling["thread_id"].as_str().unwrap(),
+                    root.id.as_str(),
+                ),
+            ] {
+                mcp_successful(
+                    &client,
+                    reader,
                     "kivio_thread_read",
-                    json!({"thread_id":sibling["thread_id"]})
+                    json!({"thread_id":target}),
                 )
-                .await["isError"],
-                true
-            );
+                .await;
+                assert_eq!(
+                    app.state::<OrchestrationQueue>().owner(target).as_deref(),
+                    Some(owner)
+                );
+            }
             let busy =
                 crate::chat::commands::ChatSendReservation::try_acquire(&state, nested_id).unwrap();
             let pending = mcp_successful(

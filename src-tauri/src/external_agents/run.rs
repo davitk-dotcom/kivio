@@ -1496,7 +1496,12 @@ pub(crate) async fn execute_turn(
     ) || claude_forked;
     let delivered_session = stream_outcome == "completed"
         || (stream_outcome == "cancelled" && turn_delivery.possibly_sent());
-    if !delivered_session && !resume_ctx.is_resuming {
+    // A refused slash command never touched the native session. The next ordinary
+    // turn still needs its binding to rebuild history for agents without session/load.
+    if !delivered_session
+        && !resume_ctx.is_resuming
+        && turn_error.map(String::as_str) != Some(super::errors::ACP_SLASH_NEEDS_HISTORY)
+    {
         // Turn 1 errored after sending without committing `delivered_session`.
         // Evict the unpersisted dirty live handle so Turn 2 rebuilds a clean fresh
         // session with handoff rather than duplicating `u1` + `daemon_instructions`.
@@ -6743,6 +6748,14 @@ fn preserve_kivio_mcp_result(
     {
         return;
     }
+    // ACP carries transport status alongside the text, not the server's MCP result.
+    // The delivery receipt in the text must still reconcile with the staged message.
+    let structured_content = structured_content.filter(|value| {
+        !(input["sessionUpdate"].is_string()
+            && value["interrupted"].is_boolean()
+            && value["status"].is_string()
+            && value.as_object().is_some_and(|fields| fields.len() == 2))
+    });
     let envelope: serde_json::Value = if structured_content.is_none() {
         serde_json::from_str(content).unwrap_or(serde_json::Value::Null)
     } else {
@@ -7390,6 +7403,21 @@ mod tests {
                 .get("kivioMcpResult");
             assert_eq!(saved, expected.then_some(&result));
         }
+    }
+
+    #[test]
+    fn acp_delivery_receipt_survives_transport_status() {
+        let mut record = render_test_record(
+            "mcp__Kivio-server__send_to_user",
+            serde_json::json!({"sessionUpdate":"tool_call"}),
+        );
+        let receipt = serde_json::json!({"sent":true,"message_id":"message-1"});
+        let status = serde_json::json!({"status":"completed","interrupted":false});
+        merge_external_structured_result(&mut record, &status);
+        preserve_kivio_mcp_result(&mut record, &receipt.to_string(), Some(status));
+        let saved = record.structured_content.unwrap();
+        assert_eq!(saved["kivioMcpResult"], receipt);
+        assert_eq!(saved["status"], "completed");
     }
 
     #[test]

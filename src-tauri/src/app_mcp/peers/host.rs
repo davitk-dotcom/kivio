@@ -109,6 +109,8 @@ struct Credential {
     peer_label: String,
 }
 
+type JobIndex = Arc<Mutex<HashMap<Uuid, (Option<String>, String)>>>;
+
 struct Link {
     id: Uuid,
     anchor: Anchor,
@@ -118,7 +120,7 @@ struct Link {
     revoked: AtomicBool,
     revocation_tx: watch::Sender<bool>,
     tasks: tokio::sync::Mutex<HashMap<Uuid, Job>>,
-    job_index: Mutex<HashMap<Uuid, (Option<String>, String)>>,
+    job_index: JobIndex,
 }
 
 impl Link {
@@ -185,7 +187,7 @@ struct PersistentJobBucket {
     anchor: Anchor,
     repeatable_task: Option<String>,
     tasks: tokio::sync::Mutex<HashMap<Uuid, Job>>,
-    job_index: Mutex<HashMap<Uuid, (Option<String>, String)>>,
+    job_index: JobIndex,
 }
 
 struct Job {
@@ -668,7 +670,7 @@ async fn execute_peer_action<F>(
     anchor: &Anchor,
     repeatable_task: Option<&str>,
     tasks_lock: &tokio::sync::Mutex<HashMap<Uuid, Job>>,
-    job_index: &Mutex<HashMap<Uuid, (Option<String>, String)>>,
+    job_index: &JobIndex,
     event_hub: &PeerThreadEventHub,
     admitted: &AuthenticatedIncomingLink,
     action: Action,
@@ -902,10 +904,16 @@ where
                 let result = anchor.call(tool, args, &Default::default()).await?;
                 require_active()?;
                 if let Some(status_str) = result["status"].as_str() {
-                    job_index
-                        .lock()
-                        .insert(id, (Some(child_thread.clone()), status_str.to_owned()));
-                    if cancel {
+                    // A status RPC can finish after the queue has already published completion.
+                    let mut index = job_index.lock();
+                    let terminal = index
+                        .get(&id)
+                        .is_some_and(|(_, status)| peer_handoff::relay::is_terminal_status(status));
+                    if !terminal {
+                        index.insert(id, (Some(child_thread.clone()), status_str.to_owned()));
+                    }
+                    drop(index);
+                    if cancel && !terminal {
                         publish_job_status(
                             anchor,
                             event_hub,
@@ -949,7 +957,7 @@ async fn submit(
     anchor: &Anchor,
     id: Uuid,
     job: &mut Job,
-    job_index: &Mutex<HashMap<Uuid, (Option<String>, String)>>,
+    job_index: &JobIndex,
     event_hub: &PeerThreadEventHub,
 ) -> Result<(), String> {
     let mut args =
@@ -983,7 +991,7 @@ async fn submit(
     }
 
     job.phase = Phase::Submitted {
-        task,
+        task: task.clone(),
         thread: thread.clone(),
     };
     #[cfg(test)]
@@ -1005,6 +1013,36 @@ async fn submit(
         vec![id.to_string()],
         initial_status,
     );
+    // The queue owns completion. A connected SSE client may never issue a status RPC.
+    if let Some(app) = anchor.app() {
+        let app = app.clone();
+        let owner = match anchor {
+            Anchor::Conversation { thread, .. } => thread.clone(),
+            _ => orchestration::VOICE_OWNER.to_owned(),
+        };
+        let anchor = anchor.clone();
+        let hub = event_hub.clone();
+        let index = Arc::downgrade(job_index);
+        crate::host::async_runtime::spawn(async move {
+            let queue = app.state::<OrchestrationQueue>();
+            while index.strong_count() > 0 {
+                let Ok(message) = queue.wait(&owner, &task, Duration::from_secs(60)).await else {
+                    break;
+                };
+                if message.status.is_pending() {
+                    continue;
+                }
+                let Some(index) = index.upgrade() else { break };
+                let status = json!(message.status);
+                let Some(status) = status.as_str() else { break };
+                index
+                    .lock()
+                    .insert(id, (Some(thread.clone()), status.to_owned()));
+                publish_job_status(&anchor, &hub, &thread, vec![id.to_string()], status);
+                break;
+            }
+        });
+    }
     Ok(())
 }
 

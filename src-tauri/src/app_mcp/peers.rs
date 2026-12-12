@@ -400,13 +400,14 @@ impl Outgoing {
                 }
 
                 if reached_terminal {
-                    let pending = outgoing
-                        .0
-                        .lock()
-                        .links
-                        .get(&environment)
-                        .is_some_and(|l| l.expires > Instant::now())
-                        && outgoing.0.lock().waiting.contains_key(&(environment, job));
+                    let pending = {
+                        let state = outgoing.0.lock();
+                        state.waiting.contains_key(&(environment, job))
+                            && state
+                                .links
+                                .get(&environment)
+                                .is_some_and(|l| l.expires > Instant::now())
+                    };
                     if pending {
                         let handle = format!("peer:{environment}:{job}");
                         let notice = format!(
