@@ -1,10 +1,12 @@
 # Kivio architecture
 
+The [Kivio platform proposal](./design/kivio-platform/README.md) covers the independent coding agent, CLI orchestration, Bots and multi-device execution. See the [source comparison](./research/kivio-platform-2026-12-12.md) for the original baseline and [stage 2](./design/kivio-platform/stage-2.md) for the implemented changes and outstanding device checks.
+
 This document describes the implemented ownership structure and its intended rules. Code-level convergence and platform acceptance are tracked separately in the [architecture convergence spec](./prd/architecture-convergence-spec.md); this document alone is not a platform completion declaration. Product terminology and invariants remain defined by [`CONTEXT.md`](../CONTEXT.md) and the ADRs in [`docs/adr`](./adr).
 
 ## Composition and dependency direction
 
-The React and Tauri entry points are composition roots. Feature code depends on another feature only through that feature's `public/*` interface; implementation files are not cross-feature APIs.
+The [native entry point](../src-tauri/src/main.rs) routes CLI commands before initializing the desktop shell. The desktop binary shares one copy of the host and embedded React app between both modes. The [standalone host](./design/kivio-platform/standalone-host.md) builds separately without desktop dependencies. Feature code depends on another feature only through that feature's `public/*` interface; implementation files are not cross-feature APIs.
 
 ```text
 React entry / Tauri commands
@@ -16,7 +18,8 @@ React entry / Tauri commands
   └─ shared UI + platform adapters
 
 AppState (composition root)
-  ├─ ChatRuntimeState + ChatProtocolState + ChatInteractionState + SideAskState
+  ├─ ChatRuntimeState (kivio-host-core) + ResourceSessions
+  ├─ ChatProtocolState + ChatInteractionState + SideAskState
   ├─ ExternalDiscoveryState + LiveSessionRegistry
   ├─ ProviderRuntimeState + background registries
   ├─ LensRuntimeState
@@ -25,6 +28,8 @@ AppState (composition root)
   └─ Settings persistence gate + platform focus owner
 
 Managed beside AppState:
+  ├─ ConversationRepository
+  ├─ PopoutCreation (desktop windows only)
   ├─ ScheduledTasks (`scheduled_tasks`)
   ├─ Bots (`bots`)
   ├─ ImGateway (`im`)
@@ -33,7 +38,23 @@ Managed beside AppState:
 
 `architecture-boundaries.json` declares logical Modules and their roles. `npm run architecture:check` resolves static, type-only, re-exported and literal dynamic TypeScript imports. It checks both the file graph and the graph aggregated by declared Module, reports an exact edge witness for every Module cycle, and rejects adapter-to-feature and other disallowed reverse edges. Cross-feature edges must target a `public/*` module, except at the explicit composition roots (`App.tsx`, `main.tsx`, `RemoteWebGate.tsx`, `browserDefaults.ts`, and `chat/Chat.tsx`). Unmapped source paths fail closed. The temporary violation baseline is empty; a green graph proves dependency direction, not platform behavior.
 
+## Execution ownership
+
+- An interactive action belongs to the environment and view generation captured before its first asynchronous step. Desktop and Web discard stale completions, including after a round trip to another environment. A route upgrade within the same environment preserves the view.
+- Only the holder of the data directory lock loads scheduled work and the orchestration queue for recovery. A desktop attached to an existing daemon uses request-specific local proofs. The native host retains the long-lived credential.
+- HTTP and WebSocket RPC share command admission in `remote_web/server/receipts.rs`. A scoped SQLite reservation precedes dispatch. A missing reply triggers status lookup where supported. The conversation repository supplies evidence of saved input independently of model completion.
+- The optional `kivio-agent-sdk/coding` feature owns file operations and foreground execution. Hosts supply authorized path resolution, process policy and persistence. The desktop and standalone consumer run the same coding replay.
+- [Host core](../crates/kivio-host-core/src/lib.rs) owns directory leases, private file primitives, the shell event log, command receipts and the SDK-backed turn controls. The desktop and daemon use the same crate. CI builds it separately on Linux and checks its dependency tree for desktop libraries.
+- `ChatRuntimeState::admit_reply` registers a generation and run under one lock. `ChatReplyGuard` releases both. [External replies](../src-tauri/src/chat/commands/external_reply.rs) and [background replies](../src-tauri/src/chat/commands/background_reply.rs) belong to Chat. Adapters report native delivery and stream events. Chat saves the result before publishing completion. Cancellation before delivery releases the session. Cancellation during delivery drains partial output for persistence.
+- [Startup](../src-tauri/src/host_startup.rs) checks directory ownership before recovery. The shell store derives its path from the owner and checks a revocable write permit when accepting commands, appending events and committing receipts. The [shared lifecycle](../src-tauri/src/host/lifecycle.rs) requests exit on ownership loss. The desktop UI handles it through Tauri. Both builds of `kivio up` handle it through Tokio.
+- [Scheduled work](../src-tauri/src/scheduled_tasks/execution.rs) uses a host interface for prechecks, dispatch and notification. Interrupts address the originating send reservation. Promoted jobs keep this identity and children inherit it from their parent. A late cancel cannot stop a replacement send. Explicit conversation-wide stops retain their wider scope.
+- Peer imports reserve a persistent receipt on the incoming link before cloning or creating a conversation. A missing final response keeps the import unconfirmed across restarts. A scheduled run receipt references one task and run, so a lookup cannot accidentally return a later run.
+- HTTP and WebSocket use the same shell bootstrap. Incremental conversation reads use the published index's ID positions. A missing update cannot by itself authorize deleting the client's row.
+
 ## Frontend owners
+
+- In `src/environment-runtime/`, the registry owns account and route membership. A supervisor owns the connection for one environment. The driver cancels losing attempts. Signed assets are scoped to the verified session. The private store serializes updates within one client and checks the credential being renewed before replacing it.
+- `shellState.ts` validates the host and applies snapshots and ordered deltas before advancing the acknowledged sequence. `session.ts` batches those acknowledgements for transport. A gap requires a new snapshot. Desktop and Web refresh conversation and Bot lists after synchronization, including recovery without another live event. See the [failure scenarios and tests](design/kivio-platform/stage-2.md#多设备开发前的稳定性检查).
 
 - `src/chat/routeContract.json` is the shared Chat route vocabulary and conformance corpus. `routeCodec.ts` consumes it at runtime; Rust embeds the same declaration for persisted-window restoration. `browserRoute.ts` reads the DOM, `persistence.ts` owns ordered/retryable storage migration, and `conversationTransitionStore.ts` owns the navigation generation that gates asynchronous UI commits without cancelling background execution.
 - `src/chat/hooks/useComposerDraft.ts` owns the complete draft used before a conversation exists. The Chat navigation controller controls route-load and popout commit rights. Conversation preparation owns ordered draft patches and returns a recoverable partial conversation on failure. The execution owner holds send claims, in-flight identity, optimistic messages and run generations. Send, run-command, stream-lifecycle, queue, interaction-inbox and popout owners coordinate outcomes and cleanup; run-display modules project stream and tool events. `Chat.tsx` composes these interfaces and renders the page rather than maintaining a second run-terminal authority.
@@ -55,7 +76,7 @@ Settings UI state separates the backend canonical snapshot, the acknowledged edi
 
 ## Backend state owners
 
-`AppState` remains the Tauri composition root, with no public mutable lock or atomic fields. The [state ownership inventory](./architecture-state-ownership.md) records each migrated field, its callers, lifecycle and lock order. Its private owners include:
+The desktop and server install the same `AppState` through the [host interface](../src-tauri/src/host.rs). It exposes no public mutable lock or atomic fields. The [state ownership inventory](./architecture-state-ownership.md) records each migrated field, its callers, lifecycle and lock order. Its private owners include:
 
 - Chat runtime owns parallel generations, reply reservations, steering/follow-up input and creation coordination. Run completion retires only its own generation; the last run or explicit conversation cancellation clears pending input. Chat protocol owns replay and live subscribers. The agent loop receives a narrow model-execution port rather than the whole `AppState`.
 - Chat interactions own pending approvals, session consent, user prompts and answered structured content. Validation and one-shot removal happen atomically.
@@ -68,7 +89,7 @@ Settings UI state separates the backend canonical snapshot, the acknowledged edi
   - `scheduled_tasks_snapshot` reads definitions and all active runs under the owner's locks. Frontend subscription starts listening before loading that snapshot, reconciles concurrent events, and restores active labels after a window reopens. Calendar rules extend their search past a DST gap instead of completing the recurring task. Storage treats only missing files as empty: other read errors abort loading; corrupt JSON/UTF-8 must be backed up successfully before replacement, including run history.
 - MCP owns the session pool and persisted tool snapshots. `McpManager` receives a narrow immutable configuration and persistence interface rather than `AppState`; the outer pool lock is never held across transport handshake work.
 - IM Gateway (`im::ImGateway`, managed beside `AppState`; see [IM channels](./im-channels.md)) owns the global channel registry (`im/im.sqlite`), local private credential store (`im/credentials/*.json`), active adapter transports (13 zero-public-IP platforms: Feishu, WeCom, WeChat iLink, QQ Bot v2, Telegram, DingTalk Stream, Discord Gateway v10, Slack Socket Mode, OneBot v11, KOOK Gateway v3, Mattermost WS v4, Matrix v3 `/sync`, and macOS iMessage), inbound debouncer, group context ring buffer, per-chat rate limiter, local T2I Markdown card renderer (reusing `html_render`), optional voice STT, QR onboarding sessions, pairing approvals, and real-time `ChatProtocolEvent` streaming/approval bridging. Each channel belongs to one Bot while a Bot may mount multiple channels.
-- Remote Web Gateway (`remote_web::RemoteWebGateway`, managed beside `AppState`; see [remote-web-phase1](./design/remote-web-phase1.md)) owns the optional host HTTP/WebSocket control plane, private auth credentials (`remote_web/auth.json`), pairing codes, device sessions, RPC allowlist/boundary guards, static/media asset allowlist, and live `ChatProtocolEvent` / Tauri event fan-out to remote browsers and mobile PWAs.
+- Remote Web Gateway (`remote_web::RemoteWebGateway`, managed beside `AppState`; see [remote-web-phase1](./design/remote-web-phase1.md)) owns the optional host HTTP/WebSocket control plane, private auth credentials (`remote_web/auth.json`), pairing codes, device sessions, RPC allowlist/boundary guards, static/media asset allowlist, and live `ChatProtocolEvent` and host event fan-out to remote browsers and mobile PWAs.
 - Side Ask (`chat::commands::side_ask::SideAskState`, inside `AppState`) owns active cancellation handles for ephemeral right-dock side-question streams without writing back into the main conversation's message persistence.
 - Settings persistence owns the full-save permit; platform focus owns the two macOS foreground-return slots. Immutable resources and encapsulated domain handles remain in the composition root.
 
@@ -81,6 +102,8 @@ Callers use narrow operations instead of locking domain maps directly. A state o
 MCP form elicitation supports the explicitly validated schema subset documented in `external_agents/ask_user.rs`. Required/optional status and value constraints travel through parser, generated protocol, UI and encoder. Omitted values, explicit empty strings, `0` and `false` remain distinct.
 
 ## Storage
+
+[ConversationHost](../src-tauri/src/chat/repository/host.rs) supplies data location, native session retirement and change publication. The repository owns revision checks, the write and index update. A verified body followed by a failed cleanup is a committed mutation. Recover its revision before deciding whether further work is needed.
 
 Conversation files remain the source of truth. The existing repository contract continues to own keyed locks, revision/CAS, migration barriers and index locks. Conversation, index, project, set, assistant, migration and search implementations are private `chat::storage` modules behind the existing facade. Search tolerates a corrupt conversation as a skipped result rather than blocking valid conversations.
 

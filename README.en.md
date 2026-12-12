@@ -163,6 +163,10 @@ All shortcuts are remappable with conflict detection under **Settings → Hotkey
 
 ---
 
+## Standalone server
+
+Build the server with Rust alone, or run `npm ci` and `npm run build:host` to include the web app and bundled resources. Start it with `./src-tauri/target/host/kivio up`. It listens on loopback by default and requires no Tauri runtime or display. See the [host guide](docs/design/kivio-platform/standalone-host.md).
+
 ## Development
 
 Requires Node.js `20.19+`, npm, Rust, and Tauri 2 prerequisites (plus Swift on macOS for the OCR helper):

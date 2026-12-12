@@ -163,6 +163,10 @@
 
 ---
 
+## 独立运行 Kivio
+
+服务器可通过 Rust 构建 `kivio up`，无需安装 Tauri 或启动图形界面。要带上网页和内置资源，在仓库根目录运行 `npm ci` 和 `npm run build:host`，再运行 `./src-tauri/target/host/kivio up`。默认只监听本机。参见[部署、数据目录与验收](docs/design/kivio-platform/standalone-host.md)。
+
 ## 本地开发
 
 需要 Node.js `20.19+`、npm、Rust 工具链及 Tauri 2 平台依赖（macOS 另需 Swift 编译 OCR 助手）：

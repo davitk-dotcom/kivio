@@ -71,7 +71,10 @@ _Avoid_: 子对话、分叉对话、主对话追问
 ### 远程网页访问
 
 **远程网页控制面（Remote Web）**：
-由宿主机内置 `remote_web::RemoteWebGateway` 可选开启的本机 HTTP/WebSocket 网关（默认回环 `127.0.0.1:3773`，支持局域网 / Tailscale / SSH 隧道访问与移动端 PWA 界面）。远程浏览器经主口令或 5 分钟一次性配对码登录，签发 `HttpOnly; SameSite=Strict` 会话 Cookie；认证凭据仅存放在应用数据目录 `remote_web/auth.json`（`0700`/`0600` 原子写入，不入库、不纳入备份、严禁系统钥匙串）。远端复用桌面 React 前端与 Tauri 协议桥，但受宿主机安全边界约束：静态资产仅按白名单开放媒体/附件子目录（显式排除 `external-cli-providers/` 与凭据/配置/SQLite），禁止远端修改项目根目录、调用 MCP 探针、改动 hooks/stdio MCP/工作目录设置、编写或测试宿主命令/文件/剪贴板自动化节点以及修改定时任务 Shell 预检；宿主机托盘最小化或开机自启时自动准备隐藏待命 WebView 承接远端 RPC。
+由宿主机内置 `remote_web::RemoteWebGateway` 可选开启的本机 HTTP/WebSocket 网关（默认回环 `127.0.0.1:3773`，支持局域网 / Tailscale / SSH 隧道访问与移动端 PWA 界面）。HTTPS 和浏览器认可的本机安全上下文使用设备密钥和 DPoP 进行直连授权。局域网 HTTP 网页只向同源宿主提交 5 分钟一次性配对码，通过 `HttpOnly; SameSite=Strict` 会话 Cookie 维持登录。宿主的 Remote Web 认证文件保存在应用数据目录 `remote_web/auth.json`（`0700`/`0600` 原子写入，不入库、不纳入备份、严禁系统钥匙串）。远端复用桌面 React 前端与 Tauri 协议桥，但受宿主机安全边界约束：静态资产仅按白名单开放媒体/附件子目录（显式排除 `external-cli-providers/` 与凭据/配置/SQLite），禁止远端修改项目根目录、调用 MCP 探针、改动 hooks/stdio MCP/工作目录设置、编写或测试宿主命令/文件/剪贴板自动化节点以及修改定时任务 Shell 预检。独立宿主 `kivio up` 可直接处理远程 RPC，无需启动桌面窗口。
+
+**多设备工作台**
+用户通过[多设备工作台](docs/design/kivio-platform/multi-device-workbench.md)查看已授权设备的项目、Bot、最近对话、待处理事项和定时任务。每个实体的地址包含所属环境、类型和本地 ID。切换视图或更换连接线路不改变执行归属。已建立完全访问的持久宿主连接后，符合权限的 Bot 可通过 `bot_send` 自行发现、询问和委派对端 Bot，答复自动唤醒发起话题。工作台保留手动转交，默认自动回传，也可按次选择先确认。
 _Avoid_: 云端 Web 版、远程 SSH 终端
 
 ### 侧栏分组
