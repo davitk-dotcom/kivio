@@ -743,9 +743,11 @@ async fn run_shell_command_background(
     let job_id = uuid::Uuid::new_v4().to_string();
     let log_path = std::env::temp_dir().join(format!("{BG_CMD_LOG_PREFIX}{job_id}.log"));
 
-    // Vault-enabled processes stream through the redactor before the shared log.
+    // Windows shells need a writable stdout handle, not an append-only one.
+    // Only the two redaction pumps need append mode for their concurrent writes.
+    let redact_output = redactions.max_len() != 0;
     let mut options = std::fs::OpenOptions::new();
-    options.append(true).create_new(true);
+    options.write(true).append(redact_output).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -763,7 +765,7 @@ async fn run_shell_command_background(
         .stdin(std::process::Stdio::null());
     apply_shell_tool_env(&mut cmd, state);
     cmd.envs(environment.iter().map(|(name, value)| (name, value)));
-    let logs = if redactions.max_len() != 0 {
+    let logs = if redact_output {
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         Some((stdout_file, stderr_file))
@@ -1662,7 +1664,8 @@ mod tests {
         assert!(out.contains("status: exited"), "expected exit: {out}");
         assert!(out.contains("exit_code: 0"), "expected exit_code 0: {out}");
         assert!(
-            out.contains(token),
+            out.split_once("\noutput:\n")
+                .is_some_and(|(_, output)| output.trim() == token),
             "captured output should contain token: {out}"
         );
     }
