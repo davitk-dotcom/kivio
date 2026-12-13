@@ -67,7 +67,9 @@ pub(crate) fn install_runtime(
     app.manage(std::sync::Arc::new(
         dock::watch::WorkspaceWatchService::new(app.clone()),
     ));
-    app.manage(std::sync::Arc::new(dock::terminal::TerminalService::default()));
+    app.manage(std::sync::Arc::new(
+        dock::terminal::TerminalService::default(),
+    ));
 
     // Reap idle CLI processes only after the session registry exists.
     let sweeper = app.clone();

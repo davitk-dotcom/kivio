@@ -109,7 +109,10 @@ impl ScheduledTasks {
             let mut runs = store.load_runs(&task.id)?;
             let mut changed = false;
             for run in runs.iter_mut().filter(|run| !run.status.is_terminal()) {
-                let target = run.conversation_id.as_ref().unwrap_or(&task.conversation_id);
+                let target = run
+                    .conversation_id
+                    .as_ref()
+                    .unwrap_or(&task.conversation_id);
                 startup_interruptions.push((run.id.clone(), target.clone()));
                 run.status = RunStatus::Interrupted;
                 run.error = Some("应用退出时该次运行尚未完成".into());
