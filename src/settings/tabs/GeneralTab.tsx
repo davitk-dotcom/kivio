@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { Toggle, Select, Input, SettingRow, SettingsGroup, PermissionItem } from '../components'
 import { Button } from '../../components/Button'
@@ -6,6 +6,8 @@ import { notifyError } from '../../components/appNoticeStore'
 import { UI_FONT_PX_MIN, UI_FONT_PX_MAX } from '../uiFont'
 import type { I18n, Lang } from '../../components/i18n'
 import { api } from '../../api/tauri'
+import { needsHomeScreen, pushPermissionChanged, supportsBrowserPush } from '../../api/browserPush'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import type { Settings as SettingsData, PermissionStatus, NetworkProxySettings } from '../../api/tauri'
 
 /**
@@ -144,6 +146,14 @@ export function AppearanceGroup({
   )
 }
 
+function browserPermission() {
+  if (!isRemoteWebSession()) return null
+  if (needsHomeScreen()) return 'addToHome'
+  if (window.isSecureContext === false || typeof Notification === 'undefined'
+    || typeof Notification.requestPermission !== 'function') return 'unavailable'
+  return Notification.permission
+}
+
 /** 启动与窗口设置、对话完成通知。 */
 export function BehaviorGroup({
   settings,
@@ -158,6 +168,46 @@ export function BehaviorGroup({
   onUpdateSettings: (updates: Partial<SettingsData>) => void
   hideStartupWindow?: boolean
 }) {
+  const zh = lang === 'zh'
+  const [permission, setPermission] = useState<ReturnType<typeof browserPermission> | 'failed'>(browserPermission)
+  const [requesting, setRequesting] = useState(false)
+  useEffect(() => {
+    if (!isRemoteWebSession()) return
+    const refresh = () => setPermission(browserPermission())
+    window.addEventListener('focus', refresh)
+    return () => window.removeEventListener('focus', refresh)
+  }, [])
+
+  // Browser permission is local. A denial must not disable the host's alerts on other clients.
+  async function allowBrowser() {
+    if (requesting || browserPermission() !== 'default') return
+    setRequesting(true)
+    try {
+      setPermission(await Notification.requestPermission())
+      window.dispatchEvent(new Event(pushPermissionChanged))
+    } catch {
+      setPermission('failed')
+    } finally {
+      setRequesting(false)
+    }
+  }
+
+  const hint = permission === 'addToHome'
+    ? (zh ? '请先从 Safari 分享菜单将 Kivio 添加到主屏幕，再从主屏幕打开并允许通知。' : 'In Safari, choose Share → Add to Home Screen. Open Kivio from the Home Screen to allow notifications.')
+    : permission === 'denied'
+    ? (zh ? '浏览器已阻止通知。可在网站设置中允许。' : 'Notifications are blocked. Allow them in your browser’s site settings.')
+    : permission === 'unavailable'
+      ? (zh ? '此页面无法发送系统通知，请使用支持通知的浏览器和 HTTPS。' : 'Use HTTPS and a browser that supports notifications.')
+      : permission === 'failed'
+        ? (zh ? '未能请求浏览器权限，请重试。' : 'Could not request browser permission. Try again.')
+        : permission === 'granted'
+          ? supportsBrowserPush()
+            ? (zh ? '已允许浏览器通知。' : 'Browser notifications are allowed.')
+            : (zh ? '此浏览器只支持页面打开时提醒。' : 'Keep this page open to receive notifications in this browser.')
+          : (zh ? '需要允许浏览器通知。' : 'Allow notifications in this browser to receive alerts.')
+  const description = permission === null ? t.chatCompletionNotificationsDesc
+    : hint + (zh ? '站内未读提醒不受影响。' : ' Unread items still appear in your inbox.')
+
   return (
     <>
     {!hideStartupWindow && (
@@ -187,10 +237,17 @@ export function BehaviorGroup({
     )}
 
     <SettingsGroup title={lang === 'zh' ? '对话' : 'Conversations'}>
-      <SettingRow label={t.chatCompletionNotifications} description={t.chatCompletionNotificationsDesc}>
+      <SettingRow label={t.chatCompletionNotifications} description={description}>
+        {settings.chatCompletionNotifications && (permission === 'default' || permission === 'failed') &&
+          <Button size="sm" variant="ghost" disabled={requesting} onClick={() => void allowBrowser()}>
+            {zh ? '允许通知' : 'Allow notifications'}
+          </Button>}
         <Toggle
           checked={settings.chatCompletionNotifications}
-          onChange={(v) => onUpdateSettings({ chatCompletionNotifications: v })}
+          onChange={(v) => {
+            if (v) void allowBrowser()
+            onUpdateSettings({ chatCompletionNotifications: v })
+          }}
           ariaLabel={t.chatCompletionNotifications}
         />
       </SettingRow>

@@ -45,6 +45,7 @@ import { conversationMarkdownFilename } from './conversationExport'
 import { displayConversationTitle, isPlaceholderTitle, isProvisionalTitle } from './conversationTitle'
 import { ProjectIcon } from './ProjectIcon'
 import { ProjectEnvironmentBadge } from './MultiMachineEnvironmentBadge'
+import { useDeviceNotices } from './deviceNotifications'
 import { otherDeviceThreads, useSidebarDevices, useSidebarDisclosure } from './useSidebarDevices'
 import { DeviceGroups, type NavigateDevice } from './SidebarDevices'
 import { scopedEntityKey, setListScrolling } from '../environment-runtime/public/index'
@@ -215,7 +216,7 @@ export interface SidebarProps {
     conversation?: ConversationSearchHit | ConversationListItem,
     scope?: ConversationSelectionScope,
   ) => void
-  onOpenDevices?: (initialBot?: BotEndpoint) => void
+  onOpenDevices?: (initialBot?: BotEndpoint, inbox?: boolean) => void
   onNavigateDevice?: NavigateDevice
   onNewConversation: () => void
   onOpenInPopout?: (conversationId: string) => void | Promise<void>
@@ -1259,6 +1260,7 @@ export const Sidebar = memo(function Sidebar({
     return map
   }, [conversationPins, isBotConversation, projects, visibleConversations])
 
+  const { unread: unreadNotices } = useDeviceNotices()
   const directory = useSidebarDevices(!!onNavigateDevice)
   const otherThreads = useMemo(() => otherDeviceThreads(directory.devices), [directory.devices])
   // Keep each host's position stable as its summaries become editable rows.
@@ -1574,8 +1576,18 @@ export const Sidebar = memo(function Sidebar({
           active={extensionsActive === 'tasks'}
         />
         {onOpenDevices && (
-          <NavRow icon={<DeviceGlyph size={18} />} label={lang === 'zh' ? '多设备工作台' : 'Device workbench'}
-            onClick={() => onOpenDevices()} />
+          <div className="flex items-center gap-1 pr-1">
+            <NavRow icon={<DeviceGlyph size={18} />} label={lang === 'zh' ? '多设备工作台' : 'Device workbench'}
+              onClick={() => onOpenDevices()} />
+            {unreadNotices > 0 && (
+              <IconButton size="md" variant="ghost" label={(lang === 'zh' ? '未读通知' : 'Unread notifications') + ' · ' + unreadNotices}
+                onClick={() => onOpenDevices(undefined, true)}>
+                <span className="rounded-md bg-[var(--accent)] px-1.5 text-[11px] leading-[18px] tabular-nums text-[var(--text-onaccent)]">
+                  {unreadNotices > 99 ? '99+' : unreadNotices}
+                </span>
+              </IconButton>
+            )}
+          </div>
         )}
         <ExtensionsNav
           entries={extensionEntries}

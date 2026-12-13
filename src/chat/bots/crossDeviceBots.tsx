@@ -5,7 +5,8 @@ import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { Select, TextArea, Toggle } from '../../settings/public/controls'
 import {
-  RETURN_EVENT, botKey, botLabel, deliveryHistory, forgetDelivery, forwardToBot, inspectDelivery, recentBotText, returnToBot,
+  RETURN_EVENT, botKey, botLabel, transferMode, deliveryHistory, hostDeliveryHistory, hostState,
+  forgetDelivery, forwardToBot, inspectDelivery, readHostStatus, recentBotText, returnToBot,
   type BotEndpoint, type Delivery, type DeliveryState, type DeviceBot, type ForwardedText,
 } from './crossDeviceDelivery'
 
@@ -29,7 +30,31 @@ export function CrossDeviceBots({ zh, bots, onOpen, initialBot }: Props) {
   const [text, setText] = useState('')
   const [messages, setMessages] = useState<ForwardedText[]>([])
   const [messageId, setMessageId] = useState('')
-  const [history, setHistory] = useState<Delivery[]>([])
+  const [localHistory, setHistory] = useState<Delivery[]>([])
+  const [hostHistory, setHostHistory] = useState<Record<string, Delivery[]>>({})
+  const sources = JSON.stringify([...new Set(bots.map(bot => bot.environmentId))].sort())
+  useEffect(() => {
+    const ids: string[] = JSON.parse(sources)
+    let live = true
+    let generation = 0
+    setHostHistory({})
+    const refresh = () => {
+      const current = ++generation
+      for (const id of ids) {
+        void hostDeliveryHistory(id).then(items => {
+          if (live && generation === current) setHostHistory(old => ({ ...old, [id]: items }))
+        }).catch(() => { /* Do not erase receipts on transient failures or older hosts. */ })
+      }
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 8000)
+    window.addEventListener(RETURN_EVENT, refresh)
+    return () => {
+      live = false
+      window.clearInterval(timer)
+      window.removeEventListener(RETURN_EVENT, refresh)
+    }
+  }, [sources])
   const [selected, select] = useState<{ item: Delivery; state: DeliveryState }>()
   const [progress, setProgress] = useState('')
   const busy = Boolean(progress)
@@ -42,6 +67,17 @@ export function CrossDeviceBots({ zh, bots, onOpen, initialBot }: Props) {
   const from = available.find(bot => botKey(bot) === fromId)
   const targets = available.filter(bot => from && bot.environmentId !== from.environmentId)
   const to = targets.find(bot => botKey(bot) === toId)
+  const [mode, setMode] = useState<Awaited<ReturnType<typeof transferMode>>>()
+  useEffect(() => {
+    setMode(undefined)
+    if (!autoReturn || !fromId || !toId) return
+    let active = true
+    // Keys bind the probe to both exact homes. Refreshes of the Bot directory
+    // must not issue new probes for an unchanged draft.
+    void transferMode(JSON.parse(fromId), JSON.parse(toId), kind)
+      .then(result => { if (active) setMode(result) }).catch(() => {})
+    return () => { active = false }
+  }, [autoReturn, fromId, toId, kind])
   const onlyTarget = targets.length === 1 ? botKey(targets[0]) : ''
   // A disappearing Bot must never move an already addressed draft to a different machine.
   useEffect(() => {
@@ -53,8 +89,8 @@ export function CrossDeviceBots({ zh, bots, onOpen, initialBot }: Props) {
     ? { interrupted: '接收方执行中断', cancelled: '接收方已取消', error: '接收方执行失败' }
     : { interrupted: 'Destination run interrupted', cancelled: 'Destination run cancelled', error: 'Destination run failed' }
   const labels = zh
-    ? { question: '提问', handoff: '委派任务', unconfirmed: '尚未确认送达，请核对目标话题', received: '目标已收到，尚未确认回复', incomplete: '本轮没有可转交的完整答复', answered: '已收到答复', returned: '来源话题已收到答复' }
-    : { question: 'Question', handoff: 'Delegate task', unconfirmed: 'Delivery unconfirmed. Check the destination topic.', received: 'Received, awaiting a reply', incomplete: 'No complete reply for this turn', answered: 'Reply received', returned: 'Reply delivered to the source topic' }
+    ? { queued: '答复正在送回来源话题', detached: 'Bot 话题已变更，转交已停止', revoked: '设备连接授权已失效', failed: '协作未完成，请查看话题', question: '提问', handoff: '委派任务', unconfirmed: '尚未确认送达，请核对目标话题', received: '目标已收到，尚未确认回复', incomplete: '本轮没有可转交的完整答复', answered: '已收到答复', returned: '来源话题已收到答复' }
+    : { queued: 'Reply queued for the source topic', detached: 'Bot topic changed', revoked: 'Device link revoked', failed: 'Transfer failed. Check the topic.', question: 'Question', handoff: 'Delegate task', unconfirmed: 'Delivery unconfirmed. Check the destination topic.', received: 'Received, awaiting a reply', incomplete: 'No complete reply for this turn', answered: 'Reply received', returned: 'Reply delivered to the source topic' }
 
   useEffect(() => {
     const refresh = () => {
@@ -81,8 +117,24 @@ export function CrossDeviceBots({ zh, bots, onOpen, initialBot }: Props) {
     }
   }
 
-  const reviewing = selected && history.some(item => item.request === selected.item.request)
-  const inspect = async (item: Delivery) => select({ item, state: await inspectDelivery(item) })
+  const receiptKey = (item: Delivery) => JSON.stringify([item.from.environmentId, item.request])
+  const receipts = new Map(localHistory.map(item => [receiptKey(item), item]))
+  for (const item of Object.values(hostHistory).flat()) receipts.set(receiptKey(item), item)
+  const history = [...receipts.values()].sort((a, b) => b.created - a.created)
+  const reviewing = selected && receipts.has(receiptKey(selected.item))
+  const inspect = async (item: Delivery) => {
+    if (!item.hostStatus) {
+      select({ item, state: await inspectDelivery(item) })
+      return
+    }
+    const hostStatus = await readHostStatus(item)
+    const updated = { ...item, hostStatus }
+    const source = item.from.environmentId
+    setHostHistory(old => ({
+      ...old, [source]: [updated, ...(old[source] ?? []).filter(row => row.request !== item.request)],
+    }))
+    select({ item: updated, state: hostState(hostStatus) })
+  }
   const deliveryError = zh
     ? '未能确认投递。若已有转交记录，请先核对回执，避免重复发送。'
     : 'Could not confirm delivery. Check the receipt before sending again.'
@@ -152,9 +204,15 @@ export function CrossDeviceBots({ zh, bots, onOpen, initialBot }: Props) {
           <div className={rowStyle}>
             <Toggle checked={autoReturn} disabled={busy} onChange={setAutoReturn}
               ariaLabel={zh ? '自动回传答复' : 'Automatically return replies'} />
-            <span className={noteStyle}>{autoReturn
-              ? (zh ? '答复自动回到来源话题' : 'Return replies automatically')
-              : (zh ? '回传前由我确认' : 'Review before returning')}</span>
+            <span className={noteStyle}>{!autoReturn
+              ? (zh ? '回传前由我确认' : 'Review before returning')
+              : mode === 'linked'
+                ? (zh ? '宿主自动回传，可关闭客户端' : 'Hosts return the reply even if you close this client')
+                : mode === 'paired'
+                  ? (zh ? '仅本次任务，24 小时内可后台回传' : 'Background return for this task only, up to 24 hours')
+                  : mode === 'client'
+                    ? (zh ? '本机在线时自动回传' : 'Auto-return while this client is online')
+                    : (zh ? '答复自动回到来源话题' : 'Return replies automatically')}</span>
           </div>
           <Button variant="primary" disabled={!canSend} onClick={() => from && to && canSend && void run(async () => {
             const receipt = await forwardToBot({ from, to, kind, note: text, message, zh, autoReturn }, item => {
@@ -169,7 +227,7 @@ export function CrossDeviceBots({ zh, bots, onOpen, initialBot }: Props) {
       </>)}
     {busy && <p role="status" className={noteStyle}>{progress}</p>}
     {history.length > 0 && <div className="dw-history-bar">
-      <h3 className="dw-history"><History size={15} />{zh ? '本机转交记录' : 'Transfers on this device'}</h3>
+      <h3 className="dw-history"><History size={15} />{zh ? '转交记录' : 'Transfer history'}</h3>
       {reviewing && <Button size="sm" disabled={busy} onClick={() => select(undefined)}>
         <Plus size={14} />{zh ? '新建转交' : 'New transfer'}
       </Button>}
@@ -177,27 +235,31 @@ export function CrossDeviceBots({ zh, bots, onOpen, initialBot }: Props) {
     {history.map(item => {
       const source = bots.find(b => botKey(b) === botKey(item.from))
       const target = bots.find(b => botKey(b) === botKey(item.to))
-      const state = selected?.item.request === item.request && source && target
+      const reviewingItem = selected && receiptKey(selected.item) === receiptKey(item)
+      const state = item.hostStatus
+        ? hostState(item.hostStatus)
+        : reviewingItem && source && target
         ? item.returned ? { phase: 'returned' as const } : selected.state
         : undefined
-      return <article key={item.request} ref={selected?.item.request === item.request ? activeReceipt : null} className="dw-receipt">
+      return <article key={receiptKey(item)} ref={reviewingItem ? activeReceipt : null} className="dw-receipt">
         <div className="flex min-w-0 items-center gap-2 text-sm">
           {source && <DeviceBotAvatar bot={source} size={20} />}
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{source ? botLabel(source) : (zh ? '来源不可用' : 'Source unavailable')}</span>
           <ArrowRight size={13} />
           {target && <DeviceBotAvatar bot={target} size={20} />}
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{target ? botLabel(target) : (zh ? '接收方不可用' : 'Destination unavailable')}</span>
-          <IconButton label={zh ? '核对回执' : 'Check receipt'} disabled={busy || !source || !target}
+          <IconButton label={zh ? '核对回执' : 'Check receipt'} disabled={busy || !source || (!target && !item.hostStatus)}
             onClick={() => void run(() => inspect(item), readError)}><RefreshCw size={14} /></IconButton>
         </div>
         <p className={noteStyle}>
+          {item.hostStatus && (zh ? '宿主后台 · ' : 'Host delivery · ')}
           {labels[item.kind]} · {new Date(item.created).toLocaleString(zh ? 'zh-CN' : 'en', { dateStyle: 'medium', timeStyle: 'short' })}
           <span className="ml-2 font-mono" title={item.request}>#{item.request.slice(0, 8)}</span>
         </p>
         {item.stopped && <p role="status" className={noteStyle}>{stopped[item.stopped]}</p>}
         {!state && item.returned && <p className={noteStyle}>{labels.returned}</p>}
         {!state && item.pendingReturn && <p className={noteStyle}>
-          {zh ? '等待自动回传' : 'Waiting for automatic return'}
+          {zh ? '本次转交需要保持客户端在线才能自动回传' : 'Keep this client online to return the reply.'}
         </p>}
         {state && !item.stopped && !busy && <p role="status" className="text-xs font-medium text-[var(--accent)]">
           {state.phase === 'stopped' ? stopped[state.reason] : labels[state.phase]}
@@ -224,13 +286,13 @@ export function CrossDeviceBots({ zh, bots, onOpen, initialBot }: Props) {
             {zh ? '接收话题' : 'Destination topic'}</Button>}
           {source && <Button size="sm" onClick={() => onOpen(source.environmentId, source.homeConversationId)}>
             {zh ? '来源话题' : 'Source topic'}</Button>}
-          <div className="ml-auto">
+          {!item.hostStatus && <div className="ml-auto">
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(async () => {
               forgetDelivery(item)
               setHistory(old => old.filter(entry => entry.request !== item.request))
             }, zh ? '无法移除本机记录。' : 'Could not remove the local receipt.')}>
               {zh ? '移除本机记录' : 'Forget receipt'}</Button>
-          </div>
+          </div>}
         </div>
       </article>
     })}

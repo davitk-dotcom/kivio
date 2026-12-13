@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CrossDeviceBots } from './crossDeviceBots'
 import {
-  deliveryHistory, forwardToBot, inspectDelivery, recentBotText, resumeReturn, returnToBot,
+  deliveryHistory, forwardToBot, hostDeliveryHistory, inspectDelivery, recentBotText, resumeReturn, returnToBot,
   type Delivery, type DeviceBot,
 } from './crossDeviceDelivery'
 import type { ChatMessage } from '../types'
@@ -10,6 +10,7 @@ import type { ChatMessage } from '../types'
 const invoke = vi.hoisted(() => vi.fn())
 vi.mock('../../environment-runtime/public/index', async () => ({
   invokeOnEnvironment: invoke,
+  transferBaseUrl: () => 'http://192.168.1.2:4000',
   sha256Base64Url: (await import('../../environment-runtime/dpop')).sha256Base64Url,
 }))
 
@@ -38,6 +39,11 @@ beforeEach(() => {
   logs.set('Windows', [])
   invoke.mockImplementation(async (envId, cmd, args) => {
     const messages = logs.get(envId)!
+    if (cmd === 'bots_transfer_host') {
+      if (args.input.action === 'list') return { items: [] }
+      if (args.input.action === 'check') return { status: 'unavailable' }
+      throw new Error('No persistent link')
+    }
     if (cmd === 'bots_transfer_return') {
       if (args.action === 'prepare') plans.set(args.requestId, args.fingerprint)
       if (args.action === 'finish') return plans.delete(args.requestId)
@@ -66,6 +72,131 @@ afterEach(() => {
 })
 
 describe('user-directed Bot transfers', () => {
+  it('submits once on the source, then recovers from a different client after a lost reply', async () => {
+    const rpc = invoke.getMockImplementation()!
+    let record: Record<string, unknown> | undefined
+    const submissions: unknown[] = []
+    invoke.mockImplementation(async (envId, cmd, args, commandId) => {
+      if (cmd !== 'bots_transfer_host') return rpc(envId, cmd, args, commandId)
+      expect(envId).toBe('Mac')
+      const { action, body, ...route } = args.input
+      switch (action) {
+        case 'check': return { status: 'available' }
+        case 'send':
+          submissions.push(commandId)
+          expect(body).toContain(quote.content)
+          expect(route).toMatchObject({ requestId: commandId, environmentId: to.environmentId,
+            botId: from.id, homeConversationId: from.homeConversationId, toBotId: to.id, toHomeConversationId: to.homeConversationId })
+          record = { ...route, replyMessageId: 'r', createdAt: Date.now(), status: 'pending' }
+          throw new Error('ack lost')
+        case 'status': return record
+        case 'list': return { items: [{ ...record, status: 'delivered' }] }
+        default: throw new Error('Unexpected action')
+      }
+    })
+    const receipt = await forwardToBot({ ...input, autoReturn: true }, vi.fn())
+    expect(submissions).toEqual([receipt.request])
+    expect(await inspectDelivery(receipt)).toEqual({ phase: 'received' })
+    expect(writes()).toHaveLength(0)
+    expect(plans.size).toBe(0)
+    localStorage.clear()
+    const history = await hostDeliveryHistory(from.environmentId)
+    expect(history).toMatchObject([{ request: receipt.request, from: { environmentId: 'Mac' },
+      to: { environmentId: 'Windows' }, hostStatus: 'delivered' }])
+    await resumeReturn(receipt, to)
+    expect(writes()).toHaveLength(0)
+  })
+
+  it('shows the direct connection limit without granting access while selecting Bots', async () => {
+    const rpc = invoke.getMockImplementation()!
+    invoke.mockImplementation(async (id, cmd, args, ...rest) => {
+      if (cmd === 'bots_transfer_host' && args.input.action === 'check') {
+        return { status: 'paired', sourceEnvironmentId: id, sourceKey: 'source-key' }
+      }
+      return rpc(id, cmd, args, ...rest)
+    })
+    render(<CrossDeviceBots initialBot={from} zh={false} bots={[from, to]} onOpen={vi.fn()} />)
+    expect(await screen.findByText(/for this task only, up to 24 hours/)).toBeVisible()
+    expect(invoke.mock.calls.some(([, cmd, args]) => cmd === 'bots_transfer_host'
+      && ['send', 'prepare'].includes(args.input.action))).toBe(false)
+  })
+
+  it('introduces one task on two browser-paired hosts without persisting the grant or forwarding twice', async () => {
+    const rpc = invoke.getMockImplementation()!
+    const calls: string[] = []
+    let staged: { body: string; requestId: string } | undefined
+    const baseUrl = 'http://192.168.1.2:4000'
+    invoke.mockImplementation(async (id, cmd, args, commandId) => {
+      if (cmd !== 'bots_transfer_host') return rpc(id, cmd, args, commandId)
+      const { action, body, requestId, paired } = args.input
+      calls.push(id + '/' + action)
+      switch (action) {
+        case 'check':
+          expect(args.input.baseUrl).toBe(baseUrl)
+          return { status: 'paired', sourceEnvironmentId: from.environmentId, sourceKey: 'source-key' }
+        case 'prepare':
+          expect(args.input).toMatchObject({ baseUrl, sourceEnvironmentId: 'Mac', sourceKey: 'source-key', environmentId: 'Windows' })
+          expect(body).toContain(quote.content)
+          expect(commandId).toBeTruthy()
+          staged = { body, requestId }
+          return { targetKey: 'target-key', proof: 'task-proof' }
+        case 'send':
+          expect(paired).toEqual({ baseUrl, targetKey: 'target-key', proof: 'task-proof' })
+          expect({ body, requestId: commandId }).toEqual(staged)
+          throw new Error('ack lost')
+        case 'status':
+          expect(requestId).toBe(staged?.requestId)
+          return { status: 'pending' }
+        default: throw new Error('Unexpected action')
+      }
+    })
+    const receipt = await forwardToBot({ ...input, autoReturn: true }, vi.fn())
+    expect(calls).toEqual(['Mac/check', 'Windows/prepare', 'Mac/send', 'Mac/status'])
+    expect(deliveryHistory()).toEqual([receipt])
+    expect(JSON.stringify(localStorage)).not.toMatch(/source-key|target-key|task-proof|192\.168|Review this change/)
+    expect(writes()).toHaveLength(0)
+    expect(plans.size).toBe(0)
+  })
+
+  it.each(['wrong-source', 'refused', 'missing-proof'])('does not fall back if introduction fails (%s)', async failure => {
+    const rpc = invoke.getMockImplementation()!
+    invoke.mockImplementation(async (id, cmd, args, ...rest) => {
+      if (cmd !== 'bots_transfer_host') return rpc(id, cmd, args, ...rest)
+      if (args.input.action === 'check') return {
+        status: 'paired', sourceEnvironmentId: failure === 'wrong-source' ? 'Other' : id, sourceKey: 'source-key',
+      }
+      if (failure === 'missing-proof') return {}
+      throw new Error('Refused')
+    })
+    await expect(forwardToBot({ ...input, autoReturn: true }, vi.fn())).rejects.toThrow()
+    expect(deliveryHistory()).toHaveLength(0)
+    expect(writes()).toHaveLength(0)
+    expect(plans.size).toBe(0)
+  })
+
+  it('does not silently bypass the source when the route probe fails', async () => {
+    const rpc = invoke.getMockImplementation()!
+    invoke.mockImplementation(async (id, cmd, ...rest) => {
+      if (cmd === 'bots_transfer_host') throw new Error('Disconnected')
+      return rpc(id, cmd, ...rest)
+    })
+    await expect(forwardToBot({ ...input, autoReturn: true }, vi.fn())).rejects.toThrow('Disconnected')
+    expect(writes()).toHaveLength(0)
+    expect(deliveryHistory()).toHaveLength(0)
+  })
+
+  it.each(['revoked', 'detached', 'failed', 'queued', 'unconfirmed'] as const)(
+    'shows the original source state %s without opening a new turn', async status => {
+      invoke.mockResolvedValueOnce({ status })
+      const receipt: Delivery = {
+        request: 'request', response: 'reply', from, to, created: Date.now(), kind: 'question', hostStatus: 'pending',
+      }
+      expect(await inspectDelivery(receipt)).toEqual({ phase: status })
+      expect(invoke).toHaveBeenCalledTimes(1)
+      expect(invoke.mock.calls[0]![0]).toBe(from.environmentId)
+    },
+  )
+
   it('returns a completed reply by default even when both network acknowledgements are lost', async () => {
     lost = true
     const item = await forwardToBot({ ...input, autoReturn: undefined }, vi.fn())

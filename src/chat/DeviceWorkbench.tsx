@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUpRight, CalendarClock, ChevronRight, CircleHelp, Inbox, LayoutGrid,
+  ArrowUpRight, CalendarClock, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Inbox, LayoutGrid,
   MessageSquare, MessagesSquare, RefreshCw, ShieldCheck, X, type LucideIcon,
 } from 'lucide-react'
 import './DeviceWorkbench.css'
@@ -19,6 +19,7 @@ import { SearchInput } from '../settings/public/controls'
 import { notifyError } from '../components/appNoticeStore'
 import { workbenchBots, type BotEndpoint } from './bots/crossDeviceDelivery'
 import { CrossDeviceBots } from './bots/crossDeviceBots'
+import { noticeLabel, useDeviceNotices, type DeviceNotice } from './deviceNotifications'
 import { observeDeviceWorkbench, type DeviceDirectory, type DeviceTask } from './DeviceWorkbenchData'
 
 export interface DeviceWorkbenchTarget {
@@ -31,6 +32,7 @@ export interface DeviceWorkbenchTarget {
 
 type Props = {
   initialBot?: BotEndpoint
+  initialInbox?: boolean
   lang: string
   onClose: () => void
   onNavigate: (target: DeviceWorkbenchTarget) => void
@@ -49,6 +51,7 @@ interface DirectoryRow {
   target: DeviceWorkbenchTarget
   detail?: string
   badge?: string
+  notice?: DeviceNotice
   available: boolean
 }
 
@@ -67,9 +70,11 @@ function threadTime(raw: number | string) {
   return value > 1e12 ? value / 1000 : value
 }
 
-function buildRows(devices: DeviceDirectory[], zh: boolean) {
+function buildRows(devices: DeviceDirectory[], zh: boolean, feeds: ReturnType<typeof useDeviceNotices>['feeds']) {
   const lang = zh ? 'zh' : 'en'
   const inbox: DirectoryRow[] = []
+  const notices: DirectoryRow[] = []
+  const earlier: DirectoryRow[] = []
   const bots: DirectoryRow[] = []
   const projects: DirectoryRow[] = []
   const tasks: DirectoryRow[] = []
@@ -79,11 +84,32 @@ function buildRows(devices: DeviceDirectory[], zh: boolean) {
     const titles = new Map(snapshot?.threads.map(t => [t.id, t.title]))
     const running = new Set(snapshot?.threads.filter(t => t.status === 'running' && t.botId).map(t => t.botId))
     const untitled = zh ? '未命名对话' : 'Untitled conversation'
+    const notified = new Set<string>()
+    const attention = new Set<string>()
+    for (const notice of feeds.get(environmentId)?.items ?? []) {
+      const { conversationId: id, kind } = notice
+      const actionable = kind === 'question' || kind === 'approval'
+      if (notice.read && actionable) continue
+      if (!notice.read) {
+        notified.add(id)
+        if (actionable) attention.add(JSON.stringify([id, kind]))
+      }
+      const failed = kind === 'failed' || kind === 'interrupted'
+      const list = notice.read ? earlier : notices
+      list.push({
+        key: scopedEntityKey(environmentId, 'notice:' + notice.id), host, notice, failed,
+        label: titles.get(id) || notice.title || untitled, available: host.online, muted: notice.read,
+        badge: noticeLabel(notice, zh), updatedAt: notice.createdAt,
+        detail: host.label + ' · ' + formatRelativeTime(Math.floor(notice.createdAt / 1000), i18n[lang]),
+        icon: failed ? CircleAlert : kind === 'question' ? CircleHelp : kind === 'approval' ? ShieldCheck : CircleCheck,
+        target: { environmentId, kind: 'conversation', id },
+      })
+    }
     const pendingIds = new Set<string>()
     for (const request of host.pending) {
       const { conversationId: id, runId, interactionId, kind } = request
       const key = JSON.stringify([environmentId, id, runId, interactionId, kind])
-      if (pendingIds.has(key)) continue
+      if (pendingIds.has(key) || attention.has(JSON.stringify([id, kind === 'input' ? 'question' : 'approval']))) continue
       pendingIds.add(key)
       const approval = kind === 'approval' ? (zh ? '工具审批' : 'Tool approval') : (zh ? '会话授权' : 'Session consent')
       inbox.push({
@@ -137,22 +163,22 @@ function buildRows(devices: DeviceDirectory[], zh: boolean) {
         badge: host.ready && thread.status === 'running' ? 'Running' : undefined,
       }
       threads.push(row)
-      if (host.ready && thread.unread) inbox.push({ ...row, badge: zh ? '未读' : 'Unread' })
+      if (host.ready && thread.unread && !notified.has(thread.id)) inbox.push({ ...row, badge: zh ? '未读' : 'Unread' })
     }
   }
 
-  threads.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-  return { inbox, projects, bots, tasks, threads }
+  for (const list of [notices, earlier, threads]) list.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+  return { notices, earlier, inbox, projects, bots, tasks, threads }
 }
 
 type Tab = 'directory' | 'inbox' | 'tasks' | 'collaboration'
 
-export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot }: Props) {
+export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initialInbox }: Props) {
   const zh = lang.startsWith('zh')
   const dialog = useRef<HTMLDialogElement>(null)
   const observer = useRef<ReturnType<typeof observeDeviceWorkbench>>()
   const [devices, setDevices] = useState<DeviceDirectory[]>([])
-  const [tab, setTab] = useState<Tab>(initialBot ? 'collaboration' : 'directory')
+  const [tab, setTab] = useState<Tab>(initialBot ? 'collaboration' : initialInbox ? 'inbox' : 'directory')
   const [openedCollaboration, setOpenedCollaboration] = useState(!!initialBot)
   const opening = useRef<DeviceWorkbenchTarget>()
   async function openEntry(target: DeviceWorkbenchTarget) {
@@ -187,13 +213,32 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot }: Props
     }
   }, [])
 
-  const rows = useMemo(() => buildRows(devices, zh), [devices, zh])
+  const { inbox: center, feeds } = useDeviceNotices()
+  const [marking, setMarking] = useState(false)
+  const rows = useMemo(() => buildRows(devices, zh, feeds), [devices, zh, feeds])
   const availableBots = useMemo(() => workbenchBots(devices), [devices])
   const term = query.trim().toLowerCase()
   const visible = (row: DirectoryRow) =>
     (!term || [row.host.label, row.label, row.detail, row.badge].some(value => value?.toLowerCase().includes(term)))
   const inbox = rows.inbox.filter(visible)
-  const sections: [string, DirectoryRow[]][] = tab === 'inbox' ? [[zh ? '待处理' : 'Inbox', inbox]]
+  const notices = rows.notices.filter(visible)
+  const count = notices.length + inbox.length
+  const notificationTitle = zh ? '未读通知' : 'Notifications'
+  async function markShown() {
+    if (!center || marking) return
+    setMarking(true)
+    const visibleNotices = notices.slice(0, limit)
+    const writes = devices.flatMap(host => {
+      const ids = visibleNotices.filter(row => row.host === host).map(row => row.notice!.id)
+      return ids.length ? [center.mark(host.environmentId, ids)] : []
+    })
+    const results = await Promise.allSettled(writes)
+    if (results.some(result => result.status === 'rejected')) notifyError(zh ? '部分通知未能标为已读。' : 'Some notifications could not be marked as read.')
+    setMarking(false)
+  }
+  const sections: [string, DirectoryRow[]][] = tab === 'inbox' ? [
+    [notificationTitle, notices], [zh ? '待处理' : 'Inbox', inbox], [zh ? '已读' : 'Earlier', rows.earlier.filter(visible)],
+  ]
     : tab === 'tasks' ? [[zh ? '定时任务' : 'Scheduled tasks', rows.tasks.filter(visible)]]
     : [[zh ? 'Bot' : 'Bots', rows.bots.filter(visible)], [zh ? '项目' : 'Projects', rows.projects.filter(visible)],
       [zh ? '最近对话' : 'Recent conversations', rows.threads.filter(visible)]]
@@ -230,7 +275,7 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot }: Props
         </header>
         <div className="dw-actions">
           <span className="dw-status"><i data-live={online > 0} />{online}/{devices.length} {zh ? '在线' : 'online'}</span>
-          <IconButton variant="ghost" size="sm" label={zh ? '刷新' : 'Refresh'} onClick={() => observer.current?.refresh()}>
+          <IconButton variant="ghost" size="sm" label={zh ? '刷新' : 'Refresh'} onClick={() => { observer.current?.refresh(); center?.refresh() }}>
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
           </IconButton>
           <IconButton variant="ghost" size="sm" label={zh ? '关闭' : 'Close'} onClick={onClose}><X size={17} /></IconButton>
@@ -238,7 +283,7 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot }: Props
         <nav className="dw-nav" aria-label={zh ? '视图' : 'View'}>
           {tabs.map(([id, text, Icon]) => (
             <button key={id} type="button" className="dw-choice" aria-pressed={tab === id}
-              aria-label={id === 'inbox' && inbox.length ? text + ' · ' + inbox.length : text}
+              aria-label={id === 'inbox' && count ? text + ' · ' + count : text}
               onClick={() => {
                 opening.current = undefined
                 if (id === 'collaboration') setOpenedCollaboration(true)
@@ -246,7 +291,7 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot }: Props
                 setLimit(50)
               }}>
               <Icon size={16} strokeWidth={1.8} aria-hidden="true" />{text}
-              {id === 'inbox' && inbox.length > 0 && <span className="dw-count">{inbox.length}</span>}
+              {id === 'inbox' && count > 0 && <span className="dw-count">{count}</span>}
             </button>
           ))}
         </nav>
@@ -291,10 +336,14 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot }: Props
             </p>}
             {sections.map(([label, items]) => items.length > 0 && (
               <section key={label} className="dw-group">
-                <h4>{label}<span>{items.length}</span></h4>
-                {items.slice(0, limit).map(({ key, label: name, host, detail, icon: Icon, badge, target, available, bot, color, failed, muted, updatedAt }) => (
+                <h4>{label}<span>{items.length}</span>
+                  {items === notices && <Button size="sm" variant="ghost" disabled={marking} onClick={() => void markShown()}>
+                    {zh ? '标为已读' : 'Mark as read'}
+                  </Button>}
+                </h4>
+                {items.slice(0, limit).map(({ key, label: name, host, detail, icon: Icon, badge, target, available, bot, color, failed, muted, updatedAt, notice }) => (
                   <button key={key} type="button" disabled={!available} onClick={() => void openEntry(target)}
-                    className="dw-entry" data-kind={target.kind} data-failed={failed} data-muted={muted}>
+                    className="dw-entry" data-kind={target.kind} data-notification={notice?.kind} data-failed={failed} data-muted={muted}>
                     <span className="dw-item-icon" aria-hidden="true">
                       {bot ? <DeviceBotAvatar bot={bot} /> : Icon ? <Icon size={17} strokeWidth={1.8} /> :
                         <svg width="26" height="24" viewBox="0 0 26 24" fill="currentColor" style={{ color: color || undefined }}>

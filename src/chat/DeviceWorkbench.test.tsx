@@ -5,6 +5,7 @@ import {
   type EnvironmentRegistry, type ShellSnapshot,
 } from '../environment-runtime/public/index'
 import { DeviceWorkbench } from './DeviceWorkbench'
+import { createDeviceInbox, DeviceInboxContext } from './deviceNotifications'
 
 vi.mock('../environment-runtime/public/index', async importOriginal => ({
   ...await importOriginal<typeof import('../environment-runtime/public/index')>(),
@@ -83,6 +84,31 @@ describe('Device workbench', () => {
     vi.mocked(invokeOnEnvironment).mockImplementation(read as typeof invokeOnEnvironment)
   })
   afterEach(() => { cleanup(); vi.resetAllMocks() })
+
+  it('opens the right host from a notification, folds duplicate pending rows and only marks matching results', async () => {
+    catalog()
+    const center = createDeviceInbox()
+    const notice = { id: 'event', conversationId: 'topic', createdAt: Date.now(), read: false }
+    const pc = { items: [{ ...notice, kind: 'completed' as const }], unread: 1, notificationsEnabled: false }
+    const mac = { items: [{ ...notice, kind: 'approval' as const }], unread: 1, notificationsEnabled: false }
+    const feeds = new Map<string, typeof pc | typeof mac>([['pc', pc], ['mac', mac]])
+    const snapshot = { feeds, unread: 2 }
+    vi.spyOn(center, 'snapshot').mockReturnValue(snapshot)
+    const mark = vi.spyOn(center, 'mark').mockResolvedValue()
+    const navigate = vi.fn()
+    render(<DeviceInboxContext.Provider value={center}>
+      <DeviceWorkbench lang="en" initialInbox onNavigate={navigate} onClose={vi.fn()} />
+    </DeviceInboxContext.Provider>)
+    const approval = await screen.findByRole('button', { name: /Shared.*Approval needed/ })
+    expect(screen.queryByText('Tool approval')).toBeNull()
+    fireEvent.click(approval)
+    expect(navigate).toHaveBeenCalledWith({ kind: 'conversation', environmentId: 'mac', id: 'topic' })
+    expect(mark).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('Search devices and items'), { target: { value: 'Reply ready' } })
+    fireEvent.click(button(/^Mark as read$/))
+    await waitFor(() => expect(mark).toHaveBeenCalledTimes(1))
+    expect(mark).toHaveBeenCalledWith('pc', ['event'])
+  })
 
   it('routes colliding IDs to their own host, keeps projects independent and subscribes to background changes', async () => {
     const host = catalog()

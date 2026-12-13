@@ -1,5 +1,5 @@
 import type { DeviceDirectory } from '../DeviceWorkbenchData'
-import { invokeOnEnvironment, sha256Base64Url } from '../../environment-runtime/public/index'
+import { invokeOnEnvironment, sha256Base64Url, transferBaseUrl } from '../../environment-runtime/public/index'
 import type { BotSummary } from '../../api/botContracts'
 import type { ChatMessage, Conversation } from '../types'
 
@@ -16,6 +16,7 @@ export function workbenchBots(devices: readonly DeviceDirectory[]): DeviceBot[] 
     : [])
 }
 
+type HostStatus = 'unconfirmed' | 'pending' | 'queued' | 'delivered' | 'detached' | 'revoked' | 'failed'
 type Stopped = 'interrupted' | 'cancelled' | 'error'
 
 export interface Delivery {
@@ -27,11 +28,13 @@ export interface Delivery {
   created: number
   autoReturn?: boolean
   pendingReturn?: { fingerprint: string; zh: boolean }
+  hostStatus?: HostStatus
   returned?: boolean
   stopped?: Stopped
 }
 
 export type DeliveryState =
+  | { phase: 'queued' | 'detached' | 'revoked' | 'failed' }
   | { phase: 'unconfirmed' | 'received' | 'incomplete' | 'returned' }
   | { phase: 'stopped'; reason: Stopped; original: string }
   | { phase: 'answered'; original: string; answer: ForwardedText }
@@ -114,7 +117,65 @@ export async function recentBotText(bot: DeviceBot) {
 const messageId = (commandId: string) => 'msg_' + commandId
 const findRequest = (messages: ChatMessage[], id: string) => messages.findIndex(m => m.id === messageId(id) && m.role === 'user')
 
+type HostRecord = {
+  requestId: string; botId: string; homeConversationId: string; environmentId: string
+  toBotId: string; toHomeConversationId: string; purpose: Delivery['kind']; createdAt: number
+  status: HostStatus; replyMessageId: string
+}
+
+function hostRequest<T>(source: string, input: Record<string, unknown>, commandId?: string) {
+  return invokeOnEnvironment<T>(source, 'bots_transfer_host', { input }, commandId)
+}
+
+function route(item: Pick<Delivery, 'request' | 'from' | 'to' | 'kind'>) {
+  return {
+    requestId: item.request, botId: item.from.id, homeConversationId: item.from.homeConversationId,
+    environmentId: item.to.environmentId, toBotId: item.to.id, toHomeConversationId: item.to.homeConversationId,
+    purpose: item.kind,
+  }
+}
+
+async function backgroundRoute(item: Pick<Delivery, 'request' | 'from' | 'to' | 'kind'>) {
+  const baseUrl = transferBaseUrl(item.to.environmentId)
+  const { status, sourceEnvironmentId, sourceKey } = await hostRequest<{
+    status: string; sourceEnvironmentId?: string; sourceKey?: string
+  }>(item.from.environmentId, { action: 'check', ...route(item), baseUrl })
+  if (status === 'available') return { kind: 'linked' } as const
+  if (status === 'unavailable') return null
+  if (status === 'paired' && baseUrl && sourceEnvironmentId === item.from.environmentId && sourceKey) {
+    return { kind: 'paired', baseUrl, sourceEnvironmentId, sourceKey } as const
+  }
+  throw new Error('Unknown transfer route')
+}
+
+export async function transferMode(from: BotEndpoint, to: BotEndpoint, kind: Delivery['kind']) {
+  const route = await backgroundRoute({ request: crypto.randomUUID(), from, to, kind })
+  return route?.kind ?? 'client'
+}
+
+export async function hostDeliveryHistory(environmentId: string): Promise<Delivery[]> {
+  const { items } = await hostRequest<{ items: HostRecord[] }>(environmentId, { action: 'list' })
+  return items.map(row => ({
+    request: row.requestId, response: row.replyMessageId, kind: row.purpose, created: row.createdAt,
+    from: { environmentId, id: row.botId, homeConversationId: row.homeConversationId },
+    to: { environmentId: row.environmentId, id: row.toBotId, homeConversationId: row.toHomeConversationId },
+    hostStatus: row.status, autoReturn: true,
+  }))
+}
+
+export async function readHostStatus(item: Delivery): Promise<HostStatus> {
+  const { status } = await hostRequest<HostRecord>(item.from.environmentId, { action: 'status', ...route(item) })
+  return status
+}
+
+export function hostState(status: HostStatus): DeliveryState {
+  if (status === 'delivered') return { phase: 'returned' }
+  if (status === 'pending') return { phase: 'received' }
+  return { phase: status }
+}
+
 export async function inspectDelivery(item: Delivery): Promise<DeliveryState> {
+  if (item.hostStatus) return hostState(await readHostStatus(item))
   const origin = await readHome(item.from, messageId(item.response))
   if (findRequest(origin, item.response) >= 0) return { phase: 'returned' }
   const messages = await readHome(item.to, messageId(item.request))
@@ -169,6 +230,38 @@ export async function forwardToBot(input: {
     message ? (zh ? '引用原文' : 'Quoted text') + ' · ' + message.role + '\n' + quote(message.content) : '',
   ].filter(Boolean).join('\n\n')
   if (item.autoReturn) {
+    // A positive route probe is the only hand-off point. Once submitted,
+    // even a lost response must never trigger a second, client-side send.
+    const owner = from.environmentId
+    const background = await backgroundRoute(item)
+    if (background) {
+      if (new TextEncoder().encode(body).length > 32 * 1024) throw new Error('Transfer exceeds 32 KiB')
+      // A direct connection introduces only this exact task. The destination
+      // cannot release the staged text until the source signs its first poll.
+      let paired
+      if (background.kind === 'paired') {
+        const { baseUrl, sourceEnvironmentId, sourceKey } = background
+        const { targetKey, proof } = await hostRequest<{ targetKey: string; proof: string }>(to.environmentId, {
+          action: 'prepare', ...route(item), body, sourceEnvironmentId, sourceKey, baseUrl,
+        }, crypto.randomUUID())
+        if (!targetKey || !proof) throw new Error('Missing task authorization')
+        paired = { baseUrl, targetKey, proof }
+      }
+      const receipt: Delivery = { ...item, hostStatus: 'unconfirmed' }
+      // The source host is authoritative. This pointer only bridges a lost
+      // response until its list can be read, and contains no message text.
+      try { localStorage.setItem(TRANSFER_PREFIX + item.request, JSON.stringify(receipt)) } catch { /* Host owns recovery. */ }
+      saved(receipt)
+      try {
+        await hostRequest(owner, { action: 'send', ...route(item), body, paired }, item.request)
+      } catch (error) {
+        const confirmed = await inspectDelivery(receipt)
+        if (confirmed.phase === 'unconfirmed') throw error
+      } finally {
+        window.dispatchEvent(new Event(RETURN_EVENT))
+      }
+      return receipt
+    }
     item.pendingReturn = { zh, fingerprint: await fingerprint(item, body, zh) }
     if (!await plan(item, 'prepare')) throw new Error('Conflicting return plan')
   }
@@ -241,7 +334,7 @@ function exclusive(item: Delivery, run: () => Promise<void>) {
 export function resumeReturn(item: Delivery, target: DeviceBot) {
   return exclusive(item, async () => {
     const pending = item.pendingReturn
-    if (!pending || typeof pending.zh !== 'boolean' || !item.autoReturn || !stillPending(item)
+    if (item.hostStatus || !pending || typeof pending.zh !== 'boolean' || !item.autoReturn || !stillPending(item)
       || botKey(target) !== botKey(item.to)) return
     const state = await inspectDelivery(item)
     if (state.phase === 'returned') return finish(item)
@@ -265,7 +358,7 @@ export function returnToBot(
 async function deliverReply(
   item: Delivery, target: DeviceBot, reviewed: Extract<DeliveryState, { phase: 'answered' }>, zh: boolean,
 ) {
-  if (botKey(target) !== botKey(item.to)) throw new Error('Bot changed')
+  if (item.hostStatus || botKey(target) !== botKey(item.to)) throw new Error('Bot changed')
   await Promise.all([validateBot(item.from), validateBot(item.to)])
   const state = await inspectDelivery(item)
   if (state.phase === 'returned') return finish(item)

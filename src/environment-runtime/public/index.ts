@@ -265,7 +265,7 @@ export {
 } from '../projectGrouping'
 
 export { useEnvironmentRuntimeSnapshot } from '../useEnvironmentRuntime'
-export { botCommands, createBotOnEnvironment, invokeOnEnvironment } from '../targetedCommand'
+export { botCommands, createBotOnEnvironment, invokeOnEnvironment, showDeviceNotification, transferBaseUrl } from '../targetedCommand'
 export { useEnvironmentNavigation, installEnvironmentNavigation, openEnvironmentRoute, useEditorOwner, editorOwner } from '../navigation'
 
 export {

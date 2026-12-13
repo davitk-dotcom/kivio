@@ -1,12 +1,13 @@
 import { createPortal } from 'react-dom'
 import { ExtensionCenter, catalog, initializeExtensions, extensionIdForPath, useExtensions, useExtensionPath } from '../extensions/public/host'
 import { PluginCenterHeading } from './market/PluginCenterHeading'
-import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ProfilerOnRenderCallback, type ReactNode, type Ref } from 'react'
+import { lazy, memo, Profiler, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ProfilerOnRenderCallback, type ReactNode, type Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
 import type { BotEndpoint } from './bots/crossDeviceDelivery'
 import type { DeviceWorkbenchTarget } from './DeviceWorkbench'
+import { DeviceInboxContext, useDeviceInbox } from './deviceNotifications'
 import { SidebarDeviceProvider } from './SidebarDevices'
 import { ChatSidebarPane, type ChatSidebarPaneProps } from './ChatSidebarPane'
 import { marketUsePrompt } from './market/marketModel'
@@ -400,11 +401,12 @@ export default function Chat(props: ChatProps) {
     })
   }, [])
   const view = useSyncExternalStore(subscribeEnvironmentView, environmentView)
+  const inbox = useDeviceInbox(!!view.environmentId)
   const pendingPanel = useRef<DeviceWorkbenchTarget | null>(null)
   const [panels, setPanels] = useState<WindowPanels>({ sidebar: null, drawerOpen: false })
   const [panelRow, setPanelRow] = useState<HTMLDivElement | null>(null)
   const [titlebar, setTitlebar] = useState<HTMLDivElement | null>(null)
-  return <SidebarDeviceProvider enabled={!!view.environmentId}>
+  return <DeviceInboxContext.Provider value={inbox}><SidebarDeviceProvider enabled={!!view.environmentId}>
     <div
       className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}
       data-mobile-drawer-open={panels.drawerOpen ? '1' : undefined}
@@ -416,7 +418,7 @@ export default function Chat(props: ChatProps) {
           titlebar={titlebar} panelRow={panelRow} setPanels={setPanels} />
       </div>
     </div>
-  </SidebarDeviceProvider>
+  </SidebarDeviceProvider></DeviceInboxContext.Provider>
 }
 
 const ChatEditor = memo(function ChatEditor({
@@ -569,7 +571,7 @@ const ChatEditor = memo(function ChatEditor({
     agentRuntime: loadLastAgentRuntime() ?? BUILTIN_AGENT_RUNTIME,
   }, projectDevelopment)
   const [skills, setSkills] = useState<SkillMeta[]>([])
-  const [devicesOpen, setDevicesOpen] = useState<{ initialBot?: BotEndpoint } | null>(null)
+  const [devicesOpen, setDevicesOpen] = useState<{ initialBot?: BotEndpoint; inbox?: boolean } | null>(null)
   // 给只建一次的 controller 回调读当前语言用，免得把 uiLang 塞进它们的依赖而重建。
   const uiLangRef = useRef(uiLang)
   uiLangRef.current = uiLang
@@ -2685,9 +2687,9 @@ const ChatEditor = memo(function ChatEditor({
     }
   }, [chatApi, handleSelectProject, handleSelectSet])
 
-  const openDevices = useCallback((initialBot?: BotEndpoint) => {
+  const openDevices = useCallback((initialBot?: BotEndpoint, inbox?: boolean) => {
     closeMobileDrawer()
-    setDevicesOpen({ initialBot })
+    setDevicesOpen({ initialBot, inbox })
   }, [closeMobileDrawer])
   const navigateDevice = useCallback((target: DeviceWorkbenchTarget) => {
     const hash = target.kind === 'schedule' ? scheduleHash(target.id)
@@ -2706,6 +2708,13 @@ const ChatEditor = memo(function ChatEditor({
       }
     })
   }, [closeMobileDrawer, pendingPanel, runAfterLeavingEditors, uiLang])
+
+  const inbox = useContext(DeviceInboxContext)
+  const viewedTopic = chatView === 'conversation' && !conversationOccupied && !devicesOpen && !resuming
+    ? currentConversation?.id : undefined
+  useEffect(() => inbox?.view({
+    environmentId: view.environmentId, conversationId: viewedTopic, navigate: navigateDevice, zh: uiLang === 'zh',
+  }), [inbox, view.environmentId, viewedTopic, navigateDevice, uiLang])
 
   const handleSidebarSelectProject = useCallback((project: ChatProject | null) => {
     const owner = project?.environment_id || project?.environmentId
@@ -3767,7 +3776,7 @@ const ChatEditor = memo(function ChatEditor({
     />
     <AppDialogHost />
     {devicesOpen && <Suspense fallback={null}>
-      <DeviceWorkbench initialBot={devicesOpen.initialBot} lang={uiLang} onClose={() => setDevicesOpen(null)} onNavigate={navigateDevice} />
+      <DeviceWorkbench initialInbox={devicesOpen.inbox} initialBot={devicesOpen.initialBot} lang={uiLang} onClose={() => setDevicesOpen(null)} onNavigate={navigateDevice} />
     </Suspense>}
     <PeerThreadViewerDrawer
       lang={uiLang}

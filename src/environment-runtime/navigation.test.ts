@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { bindEmbeddedHost } from './embeddedHost'
 import { editorOwner, installEnvironmentNavigation, openEnvironmentRoute } from './navigation'
 import { getSharedEnvironmentRegistry, type EnvironmentRegistry } from './registry'
-import { botCommands, createBotOnEnvironment, invokeOnEnvironment } from './targetedCommand'
+import { botCommands, createBotOnEnvironment, invokeOnEnvironment, showDeviceNotification, transferBaseUrl } from './targetedCommand'
 
 vi.mock('./registry', () => ({ getSharedEnvironmentRegistry: vi.fn() }))
 
@@ -38,6 +38,19 @@ afterEach(() => {
 const scope = () => new URL(location.href).searchParams.get('env')
 
 describe('environment-scoped navigation', () => {
+  it('always delivers desktop notifications to local IPC and never to the remote conversation host', async () => {
+    const registry = setup('/?env=peer%262#chat/shared', [a, b], true)
+    const native = vi.fn(async () => true)
+    const release = bindEmbeddedHost(registry, native)
+    const target = { environmentId: b, conversationId: 'shared', id: 'notice' }
+    await expect(showDeviceNotification('Remote', 'Complete', target)).resolves.toBe(true)
+    expect(native).toHaveBeenCalledWith('show_device_notification', { title: 'Remote', body: 'Complete', target })
+    await expect(invokeOnEnvironment(b, 'show_device_notification')).rejects.toThrow('Unsupported')
+    release()
+    setup('/?env=peer%262#chat/shared', [b], false)
+    await expect(showDeviceNotification('Remote', 'Complete', target)).resolves.toBe(false)
+  })
+
   it('opens a project without changing the catalog, notifying its listeners or replacing the window host', () => {
     const registry = setup('/?env=peer%262#chat/shared', [a, b], true)
     const listener = vi.fn()
@@ -77,6 +90,36 @@ describe('environment-scoped navigation', () => {
 })
 
 describe('targeted workbench requests', () => {
+  it('introduces only the matching direct host and sends push changes to that owner', async () => {
+    const registry = setup('/#chat')
+    const invokeRpc = vi.fn().mockResolvedValue(null)
+    const prepared = {
+      environmentId: b, target: { environmentId: b, kind: 'Direct' }, httpBaseUrl: 'https://desktop.local:4000/',
+    }
+    const session = { prepared, invokeRpc }
+    vi.mocked(registry.getSupervisor).mockReturnValue({
+      getSession: () => session,
+    } as unknown as ReturnType<EnvironmentRegistry['getSupervisor']>)
+    expect(transferBaseUrl(b)).toBe('https://desktop.local:4000')
+    expect(transferBaseUrl(a)).toBeNull()
+    await invokeOnEnvironment(b, 'device_push_key')
+    await invokeOnEnvironment(b, 'device_push_subscribe', { subscription: {} })
+    await invokeOnEnvironment(b, 'device_push_unsubscribe', { endpoint: 'retired' })
+    expect(invokeRpc.mock.calls.map(call => call[2].commandId)).toEqual([undefined, expect.any(String), expect.any(String)])
+    expect(invokeRpc.mock.calls[1][2].commandId).not.toBe(invokeRpc.mock.calls[2][2].commandId)
+    for (const base of ['https://wrong@host/', 'https://host/t/path', 'http://host/?key=secret', 'https://host/#secret']) {
+      prepared.httpBaseUrl = base
+      expect(transferBaseUrl(b)).toBeNull()
+    }
+    prepared.httpBaseUrl = 'http://localhost:3773'
+    prepared.target.kind = 'Ssh'
+    expect(transferBaseUrl(b)).toBeNull()
+    prepared.target = { environmentId: a, kind: 'Direct' }
+    expect(transferBaseUrl(b)).toBeNull()
+    await expect(invokeOnEnvironment(b, 'device_push_subscribe')).rejects.toThrow()
+    expect(invokeRpc).toHaveBeenCalledTimes(3)
+  })
+
   it('uses captured native IPC even when viewing a peer and rejects unsupported writes', async () => {
     const registry = setup('/?env=peer%262#chat', [a, b], true)
     const native = vi.fn().mockResolvedValue('local')

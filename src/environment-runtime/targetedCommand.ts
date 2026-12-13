@@ -12,13 +12,20 @@ export function matchesTarget(id: string, { prepared }: EnvironmentRpcSession): 
 
 const workbenchReads = new Set([
   'chat_search_conversations', 'chat_get_projects', 'chat_get_sets', 'chat_get_conversations', 'bots_get_snapshot', 'scheduled_tasks_snapshot',
-  'device_pending_interactions', 'chat_get_conversation_window',
+  'device_pending_interactions', 'chat_get_conversation_window', 'device_notifications', 'device_push_key',
 ])
 
 // Explicit workbench requests never change the selected view or fall back to another host.
 export async function invokeOnEnvironment<T>(
   environmentId: string, cmd: string, args: Record<string, unknown> = {}, commandId?: string,
 ): Promise<T> {
+  if (cmd === 'device_notifications_read' || cmd === 'device_push_subscribe' || cmd === 'device_push_unsubscribe') {
+    return dispatch<T>(environmentId, cmd, args, generateRpcCommandId())
+  }
+  if (cmd === 'bots_transfer_host') {
+    const action = (args.input as { action?: string } | undefined)?.action
+    return dispatch<T>(environmentId, cmd, args, action === 'send' || action === 'prepare' ? commandId ?? generateRpcCommandId() : undefined)
+  }
   if (cmd === 'bots_transfer_return') {
     return dispatch<T>(environmentId, cmd, args, args.action === 'check' ? undefined : generateRpcCommandId())
   }
@@ -26,6 +33,29 @@ export async function invokeOnEnvironment<T>(
     throw new Error('Unsupported cross-device command')
   }
   return dispatch<T>(environmentId, cmd, args, commandId)
+}
+
+// A browser may hand the source host only the bare origin of the live
+// direct connection. Never pass tokens, proxy prefixes or SSH loopback ports.
+export function transferBaseUrl(environmentId: string): string | null {
+  const registry = getSharedEnvironmentRegistry()
+  const session = registry.getSupervisor(environmentId)?.getSession()
+  if (!session || !matchesTarget(environmentId, session) || session.prepared.target?.kind !== 'Direct') return null
+  try {
+    const url = new URL(session.prepared.httpBaseUrl)
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+      url.pathname !== '/' || url.search || url.hash) return null
+    return url.origin
+  } catch { return null }
+}
+
+// Never route local OS alerts through the device that produced the event.
+export async function showDeviceNotification(
+  title: string, body: string, target: { environmentId: string; conversationId: string; id: string },
+): Promise<boolean> {
+  const registry = getSharedEnvironmentRegistry()
+  if (!registry.getSnapshot().primaryLocalEnvironmentId) return false
+  return invokeEmbedded<boolean>(registry, 'show_device_notification', { title, body, target })
 }
 
 export function createBotOnEnvironment(environmentId: string, input: BotCreateInput) {

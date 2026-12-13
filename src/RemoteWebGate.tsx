@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Cloud, KeyRound, LogOut } from 'lucide-react'
+import { pruneBrowserPush } from './api/browserPush'
 import { ClientStorageError } from './api/environmentContracts'
 import {
   checkRemoteSession,
@@ -331,6 +332,12 @@ export function RemoteWebGate({
     setBusy(true)
     setError('')
     try {
+      // Revoke even disconnected hosts locally. Push service availability
+      // must not hold up credential revocation or prevent signing out.
+      await Promise.race([
+        pruneBrowserPush(new Set()).catch(() => {}),
+        new Promise(resolve => window.setTimeout(resolve, 2000)),
+      ])
       if (useRegistryTransport) {
         const { unconfirmed } = await registry.signOutRemoteWeb()
         if (unconfirmed) {
