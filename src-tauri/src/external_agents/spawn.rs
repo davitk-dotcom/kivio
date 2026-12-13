@@ -1812,6 +1812,9 @@ mod probe_tests {
     /// （单测 `probe_*` 只覆盖单个候选的判定，覆盖不到这个遍历行为。）
     #[tokio::test]
     async fn which_all_returns_every_candidate_not_just_the_first() {
+        if !crate::external_agents::in_isolated_cli_test() {
+            return;
+        }
         let f = Fixtures::new("multi");
         // 造两个同名的 fake CLI，分别在两个目录里，都挂进 PATH。
         let dir_a = f.0.join("a");
@@ -1830,8 +1833,6 @@ mod probe_tests {
         );
 
         let found = which_all("kivio-fake-cli").await;
-        std::env::set_var("PATH", original);
-
         assert_eq!(
             found.len(),
             2,
@@ -1844,6 +1845,9 @@ mod probe_tests {
     /// 端到端：靠前的候选是坏 shim 时，`resolve_binary` 必须跳过它选后面那个好的。
     #[tokio::test]
     async fn resolve_binary_skips_a_broken_shim_for_the_working_one() {
+        if !crate::external_agents::in_isolated_cli_test() {
+            return;
+        }
         let f = Fixtures::new("shim");
         let bad_dir = f.0.join("bad");
         let good_dir = f.0.join("good");
@@ -1869,7 +1873,6 @@ mod probe_tests {
         def.fallback_bins = &[];
         let resolved = resolve_binary(&def).await;
 
-        std::env::set_var("PATH", original);
         let _ = std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755));
 
         assert_eq!(

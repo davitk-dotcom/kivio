@@ -758,15 +758,19 @@ fn serve_mock_response(mut stream: TcpStream, response: MockResponse) {
 /// memory and usage records go to a unique temp dir, so user settings/providers
 /// are never touched.
 pub(crate) fn test_app_state() -> AppState {
-    let offline_models =
-        crate::offline_models::OfflineModelManager::headless(reqwest::Client::new());
+    // MockModelServer listens on loopback. System proxies may intercept even 127.0.0.1.
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build mock model client");
+    let offline_models = crate::offline_models::OfflineModelManager::headless(http.clone());
     AppState::base(
         Settings::default(),
         std::env::temp_dir().join(format!(
             "kivio-agent-loop-test-usage-{}",
             uuid::Uuid::new_v4()
         )),
-        reqwest::Client::new(),
+        http,
         #[cfg(all(feature = "desktop", target_os = "macos"))]
         crate::macos_ocr::MacOcrClient::disabled(),
         offline_models.clone(),
