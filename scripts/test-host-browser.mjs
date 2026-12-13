@@ -1,5 +1,6 @@
 // Exercise the embedded frontend with real host traffic. Never log URLs, codes or response bodies.
 import { chromium, expect } from '@playwright/test'
+import { probeClient } from './test-host-bots.mjs'
 
 export async function verifyHostBrowser(primary, peer, check, phase, restartPeer, transfer) {
   const lanHost = 'kivio-device.local'
@@ -156,6 +157,13 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
     const writes = []
     const signedOut = new Set()
     const inbox = new Set()
+    let changes = 0
+    first.on('websocket', socket => {
+      if (new URL(socket.url()).host !== new URL(b.origin).host) return
+      socket.on('framereceived', ({ payload }) => {
+        if (typeof payload === 'string' && payload.includes('device-notifications-changed')) changes++
+      })
+    })
     first.on('response', response => {
       if (!response.ok() || response.request().method() !== 'POST') return
       const u = new URL(response.url())
@@ -164,12 +172,21 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
         inbox.add(u.origin)
       }
     })
-    first.on('request', request => {
+    // Browser pairing must not turn either controller into a mail relay.
+    const introductions = []
+    const admissions = []
+    let pairedRequest
+    context.on('request', request => {
       const u = new URL(request.url())
       if (u.pathname !== '/api/v1/rpc' || request.method() !== 'POST') return
       const { cmd, args } = request.postDataJSON()
-      if (cmd === 'chat_get_conversation_window' && args.conversationId === aId) destinations.push(u.origin)
-      if (cmd === 'chat_send_message') writes.push(u.origin)
+      if (cmd === 'bots_transfer_host' && args.input.action === 'prepare') introductions.push(u.origin)
+      if (cmd === 'bots_transfer_host' && args.input.action === 'send') {
+        admissions.push(u.origin)
+        if (args.input.paired && args.input.body.includes(transfer.request)) pairedRequest = args.input
+      }
+      if (cmd === 'chat_get_conversation_window' && args.conversationId === aId && request.frame().page() === first) destinations.push(u.origin)
+      if (cmd === 'chat_send_message' && args.content !== 'Pending question fixture') writes.push(u.origin)
     })
     await first.goto(bookmark.href)
     const bId = await setup(second, b, 'Device Beta')
@@ -210,11 +227,16 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
       node.getBoundingClientRect().width <= innerWidth && node.scrollWidth <= node.clientWidth + 1,
     )).toBe(true)
     phase('resolve a pending question on its original host')
+    const priorChanges = changes
     const turn = second.evaluate(conversationId => window.__TAURI_INTERNALS__.invoke('chat_send_message', {
       conversationId, userMessageId: 'msg_' + crypto.randomUUID(), content: 'Pending question fixture', attachments: [],
     }).then(r => r.success, () => false), bId)
     const readQuestions = () => second.evaluate(() => window.__TAURI_INTERNALS__.invoke('device_pending_interactions'))
     await expect.poll(async () => (await readQuestions()).length, { timeout: 16000 }).toBe(1)
+    await expect.poll(() => changes > priorChanges, { timeout: 8000 }).toBe(true)
+    const queryFeed = () => second.evaluate(() => window.__TAURI_INTERNALS__.invoke('device_notifications'))
+    await expect.poll(async () => (await queryFeed()).items.filter(item =>
+      item.kind === 'question' && item.conversationId === bId).length).toBe(1)
     const [question] = await readQuestions()
     check(question.kind === 'input' && question.conversationId === bId, 'incorrect pending question target')
     await dialog.getByRole('button', { name: /Inbox|待处理/ }).click()
@@ -226,6 +248,7 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
       interactionId, answers: { scope: { selectedOptionIds: ['full'] } }, skipped: false,
     }), question.interactionId)
     check(await turn, 'question turn failed')
+    await expect.poll(async () => (await queryFeed()).items.filter(n => n.kind === 'question').length).toBe(0)
     await refresh.click()
     await row.waitFor({ state: 'detached' })
     phase('preserve a quoted draft across tab changes and a source restart')
@@ -255,21 +278,45 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
     await choose(/Source Bot|来源 Bot/, /Device Alpha/)
     await choose(/Destination Bot|接收 Bot/, /Device Beta/)
     await expect(dialog.locator('blockquote')).toHaveCount(0)
+    await dialog.getByText(/Background return for this task only, up to 24 hours|仅本次任务，24 小时内可后台回传/).waitFor()
     await dialog.locator('textarea').fill('Please check this local fixture.')
     await forward.click()
     phase('automatically return the reply from B to A')
-    await dialog.getByText(/Reply delivered to the source|来源话题已收到答复/).waitFor()
-    check(writes.length === 2 && writes[0] === b.origin && writes[1] === a.origin, 'unexpected Bot delivery targets')
-    phase('reload the only active controller while the destination Bot is working')
+    await dialog.getByText(/Reply delivered to the source|来源话题已收到答复/).waitFor({ timeout: 30000 })
+    check(writes.length === 0 && introductions.length === 1 && introductions[0] === b.origin
+      && admissions.length === 1 && admissions[0] === a.origin, 'task did not use the paired host route')
+    phase('close both pages before releasing the destination Bot without any persistent link')
+    const origin = await probeClient(a, check)
+    const destination = await probeClient(b, check)
+    const read = async (rpc, conversationId) => (await rpc('chat_get_conversation', {
+      conversationId, markViewed: false,
+    })).conversation.messages
     await second.goto('about:blank')
     await dialog.getByRole('button', { name: /New transfer|新建转交/ }).click()
     await dialog.locator('textarea').fill(transfer.request)
     await forward.click()
     await expect.poll(() => transfer.started, { timeout: 15000 }).toBe(true)
     await first.setViewportSize({ width: 1280, height: 800 })
-    await first.reload({ waitUntil: 'domcontentloaded' })
-    await ready(first)
+    const beforeClose = first.url()
+    await first.goto('about:blank')
+    check(pairedRequest, 'missing task-scoped authorization')
+    // Reuse the same operation from an independent session with fresh RPC IDs.
+    // Even a valid proof must not authorize another body or another address.
+    const replay = input => origin('bots_transfer_host', { input })
+    await expect(replay({ ...pairedRequest, body: 'changed' })).rejects.toThrow('bots_transfer_host returned HTTP 400')
+    await expect(replay({ ...pairedRequest, paired: { ...pairedRequest.paired, baseUrl: a.origin } }))
+      .rejects.toThrow('bots_transfer_host returned HTTP 400')
+    await Promise.all(Array.from({ length: 4 }, () => replay(pairedRequest)))
+    pairedRequest = undefined
     transfer.release()
+    const returned = async () => (await read(origin, aId)).filter(m =>
+      m.role === 'user' && m.content.includes(transfer.reply) && m.content.includes(transfer.request)).length
+    await expect.poll(returned, { timeout: 30000 }).toBe(1)
+    check((await read(destination, bId)).filter(m => m.role === 'user' && m.content.includes(transfer.request)).length === 1,
+      'paired receiver executed more than once')
+    console.log('PASS browser-only pairing: source received the original and result once while both pages were closed')
+    await first.goto(beforeClose, { waitUntil: 'domcontentloaded' })
+    await ready(first)
     phase('verify automatic recovery before reopening the workbench')
     const count = (page, id, text) => page.evaluate(async ([conversationId, marker]) => {
       const { conversation } = await window.__TAURI_INTERNALS__.invoke('chat_get_conversation', { conversationId })
@@ -283,8 +330,8 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
     await workbench.click()
     await dialog.getByRole('button', { name: /Collaborate|协作/ }).click()
     const receipt = dialog.locator('.dw-receipt').first()
-    await receipt.getByText(/Reply delivered to the source|来源话题已收到答复/).waitFor()
-    check(writes.length === 4 && writes[2] === b.origin && writes[3] === a.origin, 'unexpected Bot recovery writes')
+    await receipt.getByText(/Reply delivered to the source|来源话题已收到答复/).waitFor({ timeout: 30000 })
+    check(writes.length === 0 && introductions.length === 2 && admissions.length === 2, 'unexpected Bot recovery writes')
     phase('navigate directly to the destination topic')
     await receipt.getByRole('button', { name: /Destination topic|接收话题/ }).click()
     await expect.poll(() => {
@@ -406,19 +453,117 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
     await dialog.locator('textarea').fill(transfer.interrupt)
     await forward.click()
     await expect.poll(() => transfer.running, { timeout: 15000 }).toBe(true)
-    check(writes.length === priorWrites + 2 && writes.at(-1) === b.origin, 'receiver already returned before crash')
+    check(writes.length === priorWrites + 1 && admissions.length === 3, 'receiver already returned before crash')
     await restartPeer(async () => transfer.stop())
-    const stopped = receipt.getByText(/Destination run interrupted|接收方执行中断/)
+    const stopped = receipt.getByText(/Transfer failed|协作未完成/)
     await stopped.waitFor({ timeout: 30000 })
     await first.reload({ waitUntil: 'domcontentloaded' })
     await ready(first)
     await workbench.click()
     await dialog.getByRole('button', { name: /Collaborate|协作/ }).click()
     await stopped.waitFor()
-    check(writes.length === priorWrites + 2 && writes.at(-1) === b.origin, 'interrupted transfer was replayed or returned')
+    check(writes.length === priorWrites + 1 && admissions.length === 3, 'interrupted transfer was replayed or returned')
     await first.keyboard.press('Escape')
     await dialog.waitFor({ state: 'hidden' })
     console.log('PASS recovery: project drafts, lost response and status, interrupted destination')
+    phase('workbench handoff with a lost response and no active controller')
+    const invite = await destination('kivio_peer_settings', { action: 'invite', urls: [b.origin] })
+    await origin('kivio_peer_settings', { action: 'link', url: b.origin,
+      pairing_code: invite.invitation, expected_environment_id: invite.environmentId })
+    const create = (rpc, name) => rpc('bots_create', { input: {
+      name, runtime: { providerId: 'standalone-fixture', model: 'fixture-model' }, includeSchedules: false,
+    } })
+    const owner = await create(origin, 'Nightwatch')
+    const worker = await create(destination, 'Overnight')
+    const topic = owner.homeConversation.id
+    const notices = async () => (await origin('device_notifications', {})).items.filter(item => item.conversationId === topic)
+    // Bot creation has its own asynchronous onboarding turn. Acknowledge only
+    // that event, then replay its stale read receipt after the real return.
+    await expect.poll(async () => (await notices()).some(n => n.kind === 'completed'), { timeout: 15000 }).toBe(true)
+    const onboarding = (await notices()).map(n => n.id)
+    await origin('device_notifications_read', { ids: onboarding })
+    const original = first.url()
+    await first.reload({ waitUntil: 'domcontentloaded' })
+    await ready(first)
+    await workbench.click()
+    await dialog.getByRole('button', { name: /Collaborate|协作/ }).click()
+    await choose(/Source Bot|来源 Bot/, /Nightwatch/)
+    await choose(/Destination Bot|接收 Bot/, /Overnight/)
+    await dialog.locator('textarea').fill(transfer.offline)
+    let admission
+    const dropAck = async route => {
+      const req = route.request()
+      if (req.method() !== 'POST') return route.fallback()
+      const { cmd, args } = req.postDataJSON()
+      if (cmd !== 'bots_transfer_host' || args.input.action !== 'send') return route.fallback()
+      const response = await route.fetch()
+      if (response.ok()) admission = args.input
+      return route.abort('failed')
+    }
+    await first.route('**/api/v1/rpc', dropAck)
+    await forward.click()
+    await expect.poll(() => Boolean(admission) && transfer.accepted, { timeout: 20000 }).toBe(1)
+    await first.unroute('**/api/v1/rpc', dropAck)
+    await Promise.all([first.goto('about:blank'), second.goto('about:blank')])
+    // Repeat from a different authenticated session. Its command receipt scope
+    // differs, so the source host must enforce idempotency by request ID.
+    await origin('bots_transfer_host', { input: admission })
+    transfer.finish()
+    await expect.poll(async () => (await read(origin, topic)).filter(m =>
+      m.role === 'assistant' && m.content === transfer.resume).length, { timeout: 30000 }).toBe(1)
+    const delivered = (await read(origin, topic)).filter(m => m.role === 'user' && m.content.includes(transfer.result))
+    check(delivered.length === 1 && delivered[0].content.includes(transfer.offline),
+      'missing original task context or duplicated result')
+    const journal = await origin('bots_transfer_host', { input: { action: 'list' } })
+    check(!JSON.stringify(journal).includes(transfer.offline), 'receipt leaked the original prompt')
+    check(journal.items.filter(row => row.requestId === admission.requestId).length === 1,
+      'missing or duplicated background receipt')
+    check(transfer.accepted === 1 && transfer.resumed === 1 &&
+      (await read(destination, worker.homeConversation.id)).filter(m => m.role === 'user' && m.content.includes(transfer.offline)).length === 1,
+    'background work was replayed')
+    phase('open the notification from an independent client and sync the read receipt')
+    await origin('device_notifications_read', { ids: onboarding })
+    await expect.poll(async () => (await notices()).filter(n => n.kind === 'completed' && !n.read).length,
+      { timeout: 10000 }).toBe(1)
+    const noticeId = (await notices()).find(n => n.kind === 'completed' && !n.read).id
+    phase('pair a fresh controller')
+    const fresh = await browser.newContext({ locale: 'en-US', serviceWorkers: 'block' })
+    try {
+      await fresh.route('**/*', route => new URL(route.request().url()).origin === a.origin
+        ? route.continue() : route.abort())
+      const page = await fresh.newPage()
+      page.setDefaultTimeout(15000)
+      await page.addLocatorHandler(page.getByRole('button', { name: /^(Skip|跳过)$/ }), button => button.click())
+      await page.goto(a.origin + '/?host=' + encodeURIComponent(a.origin) + '#pair=' + encodeURIComponent(await a.pair()))
+      await ready(page)
+      phase('locate the unread badge on the fresh controller')
+      await page.getByRole('button', { name: /Unread notifications|未读通知/ }).first().click()
+      phase('select the exact background result in the new inbox')
+      await page.locator('.dw-entry[data-notification=completed]').filter({ hasText: /Nightwatch/ }).first().click()
+      phase('navigate from a notification to the original host topic')
+      await expect.poll(() => new URL(page.url()).hash).toBe('#chat/' + encodeURIComponent(topic))
+      check(new URL(page.url()).searchParams.get('env') === bookmark.searchParams.get('env'), 'notification routed to wrong device')
+      phase('check the read receipt in an independent session')
+      await expect.poll(async () => (await notices()).find(n => n.id === noticeId)?.read).toBe(true)
+    } finally {
+      await fresh.close()
+    }
+    if (process.env.KIVIO_TEST_WEB_PUSH === '1') {
+      const { verifyWebPush } = await import('./test-host-push.mjs')
+      await verifyWebPush(a, bookmark.searchParams.get('env'), noticeId, topic, check, phase)
+    }
+    phase('recover the host-owned receipt on reconnect')
+    await Promise.all([first.goto(original), second.goto(secondUrl.href)])
+    await Promise.all([ready(first), ready(second)])
+    await first.bringToFront()
+    await workbench.click()
+    await dialog.getByRole('button', { name: /Collaborate|协作/ }).click()
+    const recovered = dialog.locator('.dw-receipt').filter({ hasText: 'Nightwatch' })
+    await recovered.getByText(/Reply delivered to the source|来源话题已收到答复/).waitFor({ timeout: 30000 })
+    check(transfer.accepted === 1 && transfer.resumed === 1, 'reconnecting the controller duplicated a delivery')
+    await first.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    console.log('PASS background: lost ACK, both controllers closed, one handoff and reply, fresh inbox navigation and synchronized read')
     phase('multi-tab sign-out with a full storage quota')
     await first.evaluate(() => {
       const write = Storage.prototype.setItem

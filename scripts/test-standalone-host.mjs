@@ -46,7 +46,12 @@ let taskCalls = 0
 let completions = 0
 const pendingReply = Promise.withResolvers()
 const interruptedReply = Promise.withResolvers()
+const background = Promise.withResolvers()
 const transfer = {
+  // Exercise a real workbench envelope larger than ordinary 16 KiB queue mail.
+  offline: 'Offline controller ' + randomUUID() + ' ' + '跨机引用'.repeat(1700),
+  result: 'Host result ' + randomUUID(),
+  resume: 'Host resumed ' + randomUUID(), accepted: 0, resumed: 0, finish: background.resolve,
   request: 'Reload transfer ' + randomUUID(), reply: 'Recovered result ' + randomUUID(),
   started: false, release: pendingReply.resolve,
   interrupt: 'Interrupt transfer ' + randomUUID(), running: false, stop: interruptedReply.resolve,
@@ -78,6 +83,17 @@ const provider = httpServer(async (req, res) => {
       } }]
     }
     await linkedBots.respond(body, message)
+    if (body.stream) {
+      const users = JSON.stringify(body.messages.filter(m => m.role === 'user'))
+      if (users.includes(transfer.result)) {
+        transfer.resumed++
+        message.content = transfer.resume
+      } else if (users.includes(transfer.offline)) {
+        transfer.accepted++
+        await background.promise
+        message.content = transfer.result
+      }
+    }
     // The runtime can append user-role context after the actual prompt. Gate
     // only the original request, never the answer quoted back to its sender.
     const request = body.messages.findLast(m => {
@@ -374,6 +390,7 @@ try {
       try {
         await verifyHostBrowser(primary, peer, check, step => { phase = step }, restartPeer, transfer)
       } finally {
+        transfer.finish()
         transfer.release()
         transfer.stop()
       }

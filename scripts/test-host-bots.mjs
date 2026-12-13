@@ -3,6 +3,21 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 
+export async function probeClient(host, check) {
+  const headers = { Origin: host.origin, 'X-Remote-Client': '1', 'Content-Type': 'application/json' }
+  async function post(path, body) {
+    const res = await fetch(host.origin + '/api/v1/' + path, {
+      method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(30000),
+    })
+    check(res.ok, (body.cmd ?? path) + ' returned HTTP ' + res.status)
+    return res
+  }
+  const login = await post('auth/login', { credential: await host.pair(), deviceLabel: 'Bot probe' })
+  headers.Cookie = login.headers.get('set-cookie')?.split(';')[0]
+  check(headers.Cookie, 'missing probe session')
+  return async (cmd, args) => (await post('rpc', { cmd, args, commandId: randomUUID() })).json()
+}
+
 export function linkedBotProbe(check, phase) {
   const prompt = 'Delegate probe ' + randomUUID()
   const task = 'Remote job ' + randomUUID()
@@ -47,25 +62,10 @@ export function linkedBotProbe(check, phase) {
     }
   }
 
-  async function client(host) {
-    const headers = { Origin: host.origin, 'X-Remote-Client': '1', 'Content-Type': 'application/json' }
-    async function post(path, body) {
-      const res = await fetch(host.origin + '/api/v1/' + path, {
-        method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(30000),
-      })
-      check(res.ok, (body.cmd ?? path) + ' returned HTTP ' + res.status)
-      return res
-    }
-    const login = await post('auth/login', { credential: await host.pair(), deviceLabel: 'Bot probe' })
-    headers.Cookie = login.headers.get('set-cookie')?.split(';')[0]
-    check(headers.Cookie, 'missing probe session')
-    return async (cmd, args) => (await post('rpc', { cmd, args, commandId: randomUUID() })).json()
-  }
-
   async function verify(sender, receiver, restartSender, runtime) {
     phase('persistent one-way link')
-    const a = await client(sender)
-    const b = await client(receiver)
+    const a = await probeClient(sender, check)
+    const b = await probeClient(receiver, check)
     const invite = await b('kivio_peer_settings', { action: 'invite', urls: [receiver.origin] })
     const environment = invite.environmentId
     const { link } = await a('kivio_peer_settings', { action: 'link', url: receiver.origin,
