@@ -1914,8 +1914,55 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             created_at INTEGER NOT NULL
         );
         DROP INDEX IF EXISTS idx_bot_remote_pending;
-        CREATE INDEX IF NOT EXISTS idx_bot_remote_poll
-            ON bot_remote_receipts(next_check) WHERE phase IN ('pending','accepted');
+        DROP INDEX IF EXISTS idx_bot_remote_poll;
+        CREATE INDEX IF NOT EXISTS idx_bot_remote_active
+            ON bot_remote_receipts(next_check) WHERE phase IN ('ready','pending','accepted','queued','failed_queued');
+        CREATE TABLE IF NOT EXISTS bot_workbench_transfers (
+            request_id TEXT PRIMARY KEY,
+            operation TEXT NOT NULL UNIQUE REFERENCES bot_remote_receipts(operation) ON DELETE CASCADE,
+            target_bot TEXT NOT NULL,
+            target_home TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            original_body TEXT
+        );
+        CREATE TABLE IF NOT EXISTS bot_transfer_routes (
+            operation TEXT PRIMARY KEY REFERENCES bot_remote_receipts(operation) ON DELETE CASCADE,
+            origin TEXT NOT NULL,
+            target_key_hash TEXT NOT NULL,
+            binding TEXT NOT NULL,
+            session_id TEXT,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bot_transfer_grants (
+            operation TEXT PRIMARY KEY,
+            binding TEXT NOT NULL,
+            source_environment TEXT NOT NULL,
+            source_key_hash TEXT NOT NULL,
+            target_bot TEXT NOT NULL,
+            target_home TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            session_id TEXT,
+            expires_at INTEGER NOT NULL,
+            original_body TEXT,
+            closed_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_transfer_grants_expiry ON bot_transfer_grants(expires_at);
+        CREATE TRIGGER IF NOT EXISTS forget_workbench_transfer_text
+        AFTER UPDATE OF phase ON bot_remote_receipts
+        WHEN NEW.phase IN ('delivered','failed','revoked','detached','unconfirmed')
+        BEGIN
+            UPDATE bot_workbench_transfers SET original_body=NULL WHERE operation=NEW.operation;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS forget_workbench_route
+        AFTER UPDATE OF phase ON bot_remote_receipts
+        WHEN NEW.phase IN ('delivered','failed','revoked','detached','unconfirmed')
+        BEGIN
+            DELETE FROM bot_transfer_routes WHERE operation=NEW.operation;
+        END;
+        DELETE FROM bot_transfer_routes
+        WHERE operation IN (SELECT operation FROM bot_remote_receipts
+            WHERE phase IN ('delivered','failed','revoked','detached','unconfirmed'));
 
         CREATE TABLE IF NOT EXISTS bot_memory_history (
             id               TEXT PRIMARY KEY,
@@ -1933,26 +1980,33 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("initialize bots.sqlite schema: {e}"))?;
 
-    for (column, migration) in [
+    for (table, column, migration) in [
         (
+            "bot_transfer_grants",
+            "closed_reason",
+            "ALTER TABLE bot_transfer_grants ADD COLUMN closed_reason TEXT",
+        ),
+        (
+            "bots",
             "knowledge_base_ids_json",
             "ALTER TABLE bots ADD COLUMN knowledge_base_ids_json TEXT NOT NULL DEFAULT '[]'",
         ),
         (
+            "bots",
             "tool_policy_json",
             "ALTER TABLE bots ADD COLUMN tool_policy_json TEXT",
         ),
     ] {
         let found: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name = ?1)",
-                [column],
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [table, column],
                 |row| row.get(0),
             )
             .map_err(|e| format!("inspect bots schema: {e}"))?;
         if !found {
             conn.execute(migration, [])
-                .map_err(|e| format!("migrate bots {column} column: {e}"))?;
+                .map_err(|e| format!("migrate {table} {column} column: {e}"))?;
         }
     }
 

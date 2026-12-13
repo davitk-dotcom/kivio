@@ -26,6 +26,63 @@ fn start_notification_worker<T: Send + 'static>(
     Ok(tx)
 }
 
+// Local IPC only. No host RPC may trigger an OS alert on a connected client.
+#[cfg(feature = "desktop")]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NotificationTarget {
+    environment_id: String,
+    conversation_id: String,
+    id: String,
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) fn show_device_notification(
+    app: crate::host::AppHandle,
+    window: tauri::WebviewWindow,
+    title: String,
+    body: String,
+    target: NotificationTarget,
+) -> bool {
+    use crate::host::Manager;
+    if window.label() != "chat"
+        || [&target.environment_id, &target.conversation_id, &target.id]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 256 || s.contains(char::is_control))
+    {
+        return false;
+    }
+    if !app
+        .state::<crate::state::AppState>()
+        .settings_read()
+        .chat_completion_notifications
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(app) = app.desktop() else { return false };
+        macos::show_target(
+            app,
+            sanitize_toast_text(&title, 80),
+            sanitize_toast_text(&body, 240),
+            Some(target),
+        );
+        true
+    }
+    #[cfg(target_os = "windows")]
+    {
+        show(&app, &title, &body);
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (title, body);
+        false
+    }
+}
+
 // Standalone has no local notification surface. Clients receive the
 // underlying automation and Chat events through the authenticated gateway.
 #[cfg(not(feature = "desktop"))]

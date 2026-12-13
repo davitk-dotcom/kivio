@@ -253,8 +253,37 @@ impl RemoteBackend for HostBackend {
         }
 
         let app = self.0.clone();
+        if matches!(
+            cmd.as_str(),
+            "device_notifications" | "device_notifications_read" | "bots_transfer_host"
+        ) && !session.has_full_environment_access()
+        {
+            return Err(ApiError::forbidden());
+        }
         if cmd == "bots_transfer_return" && !session.has_write_access() {
             return Err(ApiError::forbidden());
+        }
+        if cmd == "bots_transfer_host" {
+            let caller = (!session.is_local_admin()).then_some(session.session_id);
+            return ok_result(
+                crate::bots::remote::workbench::execute(
+                    &app,
+                    req_arg(&args, "input", "input")?,
+                    caller,
+                )
+                .await,
+            );
+        }
+        if matches!(
+            cmd.as_str(),
+            "device_push_key" | "device_push_subscribe" | "device_push_unsubscribe"
+        ) {
+            if !session.has_full_environment_access() || session.is_local_admin() {
+                return Err(ApiError::forbidden());
+            }
+            let caller = session.session_id.to_string();
+            return run_blocking(move || ok_result(super::push::rpc(&app, &caller, &cmd, args)))
+                .await;
         }
         if cmd == "dock_capabilities" {
             return development::capabilities(app, session, args).await;
@@ -1877,6 +1906,18 @@ async fn dispatch_direct_rust_command(
         "bots_get_snapshot" => {
             run_blocking(move || ok_result(crate::bots::commands::bots_get_snapshot(app))).await
         }
+        "device_notifications" => {
+            run_blocking(move || ok_result(crate::chat::inbox::device_notifications(app))).await
+        }
+        "device_notifications_read" => {
+            run_blocking(move || {
+                ok_result(crate::chat::inbox::device_notifications_read(
+                    app,
+                    req_arg(&args, "ids", "ids")?,
+                ))
+            })
+            .await
+        }
         "bots_transfer_return" => {
             run_blocking(move || {
                 ok_result(crate::bots::commands::bots_transfer_return(
@@ -2838,6 +2879,12 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "bots_delete_page"
             | "bots_get_peer_request"
             | "bots_transfer_return"
+            | "bots_transfer_host"
+            | "device_notifications"
+            | "device_notifications_read"
+            | "device_push_key"
+            | "device_push_subscribe"
+            | "device_push_unsubscribe"
             | "bots_list_templates"
             | "bots_create"
             | "bots_open_home_chat"
@@ -3632,6 +3679,13 @@ mod tests {
         assert!(rpc_allowed("remote_sign_asset_url"));
         assert!(rpc_allowed("device_project_identities"));
         assert!(rpc_allowed("device_pending_interactions"));
+        assert!(rpc_allowed("device_notifications"));
+        assert!(rpc_allowed("device_notifications_read"));
+        assert!(rpc_allowed("device_push_key"));
+        assert!(rpc_allowed("device_push_subscribe"));
+        assert!(rpc_allowed("device_push_unsubscribe"));
+        assert!(rpc_allowed("bots_transfer_host"));
+        assert!(!local_admin_rpc_allowed("show_device_notification"));
         assert!(rpc_allowed("host_resources_snapshot"));
         assert!(rpc_allowed("kivio_peer_settings"));
         assert!(!rpc_allowed("remote_web_create_pairing"));

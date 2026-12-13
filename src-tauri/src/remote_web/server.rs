@@ -115,6 +115,10 @@ fn router<B: RemoteBackend>(state: Arc<ServerState<B>>) -> Router {
             }),
         )
         .route("/descriptor", get(descriptor::<B>))
+        .route(
+            "/bots/transfer",
+            post(paired_transfer::<B>).layer(DefaultBodyLimit::max(8192)),
+        )
         .route("/oauth/token", post(oauth_token::<B>))
         .route("/auth/login", post(login::<B>))
         .route("/auth/logout", post(logout::<B>))
@@ -773,6 +777,27 @@ impl<B: RemoteBackend> FromRequestParts<Arc<ServerState<B>>> for UnifiedAuth {
     }
 }
 
+// This endpoint accepts a task-bound proof, never cookies, arbitrary RPC
+// commands, or a user-selected return URL.
+async fn paired_transfer<B: RemoteBackend>(
+    State(state): State<Arc<ServerState<B>>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if !headers.contains_key(header::ORIGIN)
+        || !origin_matches_host(&headers)
+        || headers.get("x-remote-client") != Some(&HeaderValue::from_static("1"))
+    {
+        return Err(forbidden());
+    }
+    let app = state.app.as_ref().ok_or_else(forbidden)?;
+    state.gateway.check_ownership().map_err(|_| forbidden())?;
+    crate::bots::remote::paired::exchange(app, payload)
+        .await
+        .map(Json)
+        .map_err(|_| forbidden())
+}
+
 async fn descriptor<B: RemoteBackend>(
     State(state): State<Arc<ServerState<B>>>,
 ) -> impl IntoResponse {
@@ -1121,11 +1146,31 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
     cmd: String,
     args: Map<String, Value>,
     command_id: Option<String>,
+    headers: Option<&HeaderMap>,
 ) -> Result<(RpcBody, Option<u64>, bool), ApiError> {
     state
         .gateway
         .check_ownership()
         .map_err(|_| ApiError::forbidden())?;
+    // A one-task grant must name this HTTP origin. Relay and WS requests
+    // without a directly verifiable authority cannot mint it.
+    if cmd == "bots_transfer_host" {
+        if let Some(input) = args.get("input").filter(|i| i["action"] == "prepare") {
+            let mut target = HeaderMap::new();
+            let origin = input["baseUrl"]
+                .as_str()
+                .and_then(|s| HeaderValue::from_str(s).ok())
+                .ok_or_else(forbidden)?;
+            target.insert(header::ORIGIN, origin);
+            let host = headers
+                .and_then(|headers| headers.get(header::HOST))
+                .ok_or_else(forbidden)?;
+            target.insert(header::HOST, host.clone());
+            if !origin_matches_host(&target) {
+                return Err(forbidden());
+            }
+        }
+    }
     // 1-click LAN route upgrade: an authenticated DPoP session with write access can mint
     // a short-lived pairing credential strictly bound to its OWN DPoP key thumbprint!
     if cmd == "remote_web_create_pairing"
@@ -1203,8 +1248,15 @@ async fn rpc<B: RemoteBackend>(
     }
     let command_id = request.command_id.or(header_cid);
 
-    let (body, seq, deduplicated) =
-        execute_rpc_with_receipts(&state, &session, request.cmd, request.args, command_id).await?;
+    let (body, seq, deduplicated) = execute_rpc_with_receipts(
+        &state,
+        &session,
+        request.cmd,
+        request.args,
+        command_id,
+        Some(&headers),
+    )
+    .await?;
 
     let mut resp = match body {
         RpcBody::Json(json) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
@@ -1913,6 +1965,7 @@ fn event_allowed(event: &str) -> bool {
         && (matches!(
             event,
             "remote-web-changed"
+                | "device-notifications-changed"
                 | "usage-changed"
                 | "app-update-changed"
                 | "workspace:activity"
@@ -2120,6 +2173,9 @@ async fn relay<B: RemoteBackend>(
                         }
                         "listen" => {
                             let event = parsed.get("event").and_then(Value::as_str).ok_or(())?.to_owned();
+                            if event == "device-notifications-changed" && !session.has_full_environment_access() {
+                                continue;
+                            }
                             if event_allowed(&event) && listeners.0.len() < 128 && !listeners.0.contains_key(&event) {
                                 let name = event.clone();
                                 let tx = tx.clone();
@@ -2207,7 +2263,7 @@ async fn relay<B: RemoteBackend>(
                                 .and_then(Value::as_str)
                                 .map(str::to_owned);
 
-                            match execute_rpc_with_receipts(state, session, cmd, args, command_id).await {
+                            match execute_rpc_with_receipts(state, session, cmd, args, command_id, None).await {
                                 Ok((body, seq, deduplicated)) => {
                                     let val = match body {
                                         RpcBody::Json(text) => {
@@ -3473,6 +3529,8 @@ mod tests {
     #[test]
     fn event_allowlist_accepts_mcp_server_state_and_rejects_typo() {
         assert!(event_allowed("mcp-server-state"));
+        assert!(event_allowed("device-notifications-changed"));
+        assert!(!event_allowed("device-notification-open"));
         assert!(!event_allowed("mcp-server-state-changed"));
     }
 

@@ -171,7 +171,7 @@ tower-service = "0.3"
 block2 = { optional = true, version = "0.6" }
 objc2 = { optional = true, version = "0.6" }
 objc2-foundation = { optional = true, version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSObject", "NSString"] }
-objc2-user-notifications = { optional = true, version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+objc2-user-notifications = { optional = true, version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationResponse", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 cocoa = { optional = true, version = "0.26" }
 objc = { optional = true, version = "0.2" }
 # objc 0.2.7 内部用的就是 objc_exception 0.1：提供裸 @try/@catch（C 层），用于在 FFI 边界拦截

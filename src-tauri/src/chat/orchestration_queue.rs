@@ -1921,7 +1921,15 @@ impl OrchestrationQueue {
         delegation_options: Option<String>,
         inputs: DeliveryInputs,
     ) -> Result<(QueuedMessage, bool), String> {
-        Self::validate_submission(text, request_id)?;
+        let peer_id = request_id
+            .filter(|_| owner == super::orchestration::BOT_EVENT_OWNER)
+            .and_then(|id| id.strip_prefix(super::orchestration::BOT_PEER_REQUEST_PREFIX));
+        if let Some(id) = peer_id {
+            Self::validate_peer_submission(text, id)?;
+            Self::validate_request_id(request_id)?;
+        } else {
+            Self::validate_submission(text, request_id)?;
+        }
         inputs.validate()?;
         let mut state = self.state.lock().unwrap();
         if state.snapshot.child_admissions.contains_key(thread) {
@@ -2000,8 +2008,22 @@ impl OrchestrationQueue {
         })
     }
 
+    // A host-generated remote envelope may contain both the 32 KiB original
+    // and its answer. Never widen the limit for user-supplied request IDs.
+    pub(crate) fn validate_peer_submission(text: &str, message_id: &str) -> Result<(), String> {
+        if crate::bots::remote::is_remote_message(message_id) {
+            validate_text_limit(text, 96 * 1024)
+        } else {
+            validate_text(text)
+        }
+    }
+
     pub(crate) fn validate_submission(text: &str, request_id: Option<&str>) -> Result<(), String> {
         validate_text(text)?;
+        Self::validate_request_id(request_id)
+    }
+
+    fn validate_request_id(request_id: Option<&str>) -> Result<(), String> {
         if request_id.is_some_and(|id| id.trim().is_empty() || id.len() > MAX_REQUEST_ID_BYTES) {
             return Err(format!(
                 "request_id must contain 1 to {MAX_REQUEST_ID_BYTES} bytes"
@@ -3676,8 +3698,12 @@ pub(super) fn local_completion_task_id<'a>(id: &str, content: &'a str) -> Option
 }
 
 fn validate_text(text: &str) -> Result<(), String> {
-    if text.len() > MAX_TEXT_BYTES {
-        return Err(format!("Message text exceeds {MAX_TEXT_BYTES} bytes"));
+    validate_text_limit(text, MAX_TEXT_BYTES)
+}
+
+fn validate_text_limit(text: &str, limit: usize) -> Result<(), String> {
+    if text.len() > limit {
+        return Err(format!("Message text exceeds {limit} bytes"));
     }
     validate_automation_prompt(text)
 }
@@ -3701,6 +3727,19 @@ fn bounded_text(mut text: String, limit: usize) -> (String, bool) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn only_host_remote_mail_can_carry_a_large_original_and_reply() {
+        let remote = "msg_peer_12345678-1234-8234-9234-123456789abc";
+        let local = "msg_peer_12345678-1234-4234-9234-123456789abc";
+        let body = "文".repeat(16 * 1024);
+        assert!(OrchestrationQueue::validate_peer_submission(&body, remote).is_ok());
+        assert!(OrchestrationQueue::validate_peer_submission(&body, local).is_err());
+        let forged = format!("bot-peer:{remote}");
+        assert!(OrchestrationQueue::validate_submission(&body, Some(&forged)).is_err());
+        assert!(OrchestrationQueue::validate_peer_submission(&body.repeat(3), remote).is_err());
+        assert!(OrchestrationQueue::validate_peer_submission("/goal hostile", remote).is_err());
+    }
 
     #[test]
     fn child_admission_resumes_with_one_identity_and_publishes_its_task_atomically() {

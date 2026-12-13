@@ -57,6 +57,8 @@ pub struct ScheduledTasks {
     /// All in-flight runs, including replies already sending while another run queues.
     active_runs: Mutex<HashMap<String, ActiveRun>>,
     file_watchers: watch::FileWatchRegistry,
+    /// Only routing keys. The notification store starts after scheduler recovery.
+    startup_interruptions: Vec<(String, String)>,
 }
 
 pub(crate) struct Fire {
@@ -100,12 +102,15 @@ impl ScheduledTasks {
 
     fn recover(store: Store) -> Result<Self, String> {
         let tasks = store.load_tasks()?;
+        let mut startup_interruptions = Vec::new();
         // A run cannot survive a restart: close out whatever was in flight.
         let now = now_secs();
         for task in &tasks {
             let mut runs = store.load_runs(&task.id)?;
             let mut changed = false;
             for run in runs.iter_mut().filter(|run| !run.status.is_terminal()) {
+                let target = run.conversation_id.as_ref().unwrap_or(&task.conversation_id);
+                startup_interruptions.push((run.id.clone(), target.clone()));
                 run.status = RunStatus::Interrupted;
                 run.error = Some("应用退出时该次运行尚未完成".into());
                 run.finished_at = Some(now);
@@ -124,7 +129,12 @@ impl ScheduledTasks {
             wake: tokio::sync::Notify::new(),
             active_runs: Mutex::new(HashMap::new()),
             file_watchers: Default::default(),
+            startup_interruptions,
         })
+    }
+
+    pub(crate) fn startup_interruptions(&self) -> &[(String, String)] {
+        &self.startup_interruptions
     }
 
     pub fn list(&self) -> Vec<ScheduledTask> {
@@ -1507,6 +1517,7 @@ impl execution::TaskHost for AppHandle {
     }
 
     fn changed(&self, run: &TaskRun) {
+        crate::chat::inbox::task_changed(self, run);
         emit_changed(self, &run.task_id, Some(run));
     }
 

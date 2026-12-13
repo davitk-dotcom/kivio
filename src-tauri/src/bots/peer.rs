@@ -329,7 +329,7 @@ pub(super) fn record_peer_request(
         "{}\n\n协作请求 ID：{message_id}。移交任务或需要多轮处理的问题：调用 bot_send(action=reply, request_id=该 ID, reply_kind=accepted|progress|needs_input|completed|failed, body=正文)。接手和进度静默更新；需要补充、完成或失败会回传。简单问题可直接回答。",
         admitted.formatted_prompt,
     );
-    OrchestrationQueue::validate_submission(&prompt, None)?;
+    OrchestrationQueue::validate_peer_submission(&prompt, message_id)?;
     store.with_conn(|conn| {
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         tx.execute(
@@ -933,7 +933,7 @@ fn finish_request_turn(store: &BotStore, mail: &PendingMail, text: &str) -> Resu
         if super::connector::should_suppress_outbound_reply(text) {
             return fail_mail(store, mail, "接收方本轮没有可回传的答复");
         }
-        let body = automatic_reply_body(text);
+        let body = automatic_reply_body(text, super::remote::is_remote_message(&mail.request_id));
         record_peer_reply(
             store,
             &mail.request_id,
@@ -946,12 +946,16 @@ fn finish_request_turn(store: &BotStore, mail: &PendingMail, text: &str) -> Resu
     finish_mail(store, mail, None)
 }
 
-fn automatic_reply_body(text: &str) -> String {
+fn automatic_reply_body(text: &str, remote: bool) -> String {
     let text = text.trim();
     let end = text.floor_char_boundary(text.len().min(12 * 1024));
     let mut body: String = text[..end].chars().take(7900).collect();
     if body.len() < text.len() {
-        body.push_str("\n\n［完整答复见来源对话］");
+        body.push_str(if remote {
+            "\n\n［答复已截断，全文见接收方 Bot 的原话题］"
+        } else {
+            "\n\n［完整答复见来源对话］"
+        });
     }
     body
 }
@@ -1058,7 +1062,7 @@ async fn advance_mail(
 
 fn fail_mail(store: &BotStore, mail: &PendingMail, reason: &str) -> Result<(), String> {
     if mail.kind == "request" {
-        let body = automatic_reply_body(reason);
+        let body = automatic_reply_body(reason, super::remote::is_remote_message(&mail.request_id));
         if let Err(error) = record_peer_reply(
             store,
             &mail.request_id,
@@ -1200,6 +1204,51 @@ mod tests {
         store.delete_bot(&sender.id).unwrap();
         assert!(pending_mail(&store).unwrap().is_empty());
         assert!(peer_request_status(&store, "retired").unwrap().is_none());
+    }
+
+    #[test]
+    fn long_remote_reply_preserves_utf8_and_points_to_the_complete_answer() {
+        let body = automatic_reply_body(&"任务".repeat(6000), true);
+        assert!(body.ends_with("［答复已截断，全文见接收方 Bot 的原话题］"));
+        assert!(body.chars().count() <= 8000);
+        assert_eq!(automatic_reply_body("完整", true), "完整");
+    }
+
+    #[test]
+    fn remote_cancelled_turn_stays_failed_across_restart_and_is_scoped_to_its_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || BotStore::open(dir.path().to_path_buf()).unwrap();
+        let store = open();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "Receiver".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let origin = format!("remote_bot:{}", "a".repeat(64));
+        let args = PeerSendArgs {
+            from_bot_id: None,
+            from_label: None,
+            from_conversation_id: origin.clone(),
+            triggering_message_id: None,
+            to_target: bot.id,
+            purpose: "handoff".into(),
+            subject: "Transfer".into(),
+            body: "Check the result".into(),
+            destination: SendDestination::Home,
+        };
+        let delivery = admit_peer_send(&store, &args).unwrap().unwrap();
+        let id = "msg_peer_12345678-1234-8123-8123-123456789abc";
+        record_peer_request(&store, id, &origin, "home", &delivery).unwrap();
+        let mail = pending_mail(&store).unwrap().pop().unwrap();
+        fail_mail(&store, &mail, "Run cancelled").unwrap();
+        drop(store);
+        let store = open();
+        let status = request_status(&store, id, Some(&origin)).unwrap().unwrap();
+        assert_eq!(status.phase, "failed");
+        assert_eq!(status.detail.as_deref(), Some("Run cancelled"));
+        assert!(request_status(&store, id, Some("other")).unwrap().is_none());
+        assert!(pending_mail(&store).unwrap().is_empty());
     }
 
     #[test]

@@ -21,6 +21,13 @@ pub fn bots_get_snapshot(app: AppHandle) -> Result<BotsSnapshot, String> {
     service(&app).store.snapshot()
 }
 
+pub use super::remote::workbench::HostTransferInput;
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn bots_transfer_host(app: AppHandle, input: HostTransferInput) -> Result<Value, String> {
+    super::remote::workbench::execute(&app, input, None).await
+}
+
 // A browser can be paired with both hosts without either host having access
 // to the other. Only the source host can confirm the original return plan.
 // The fingerprint binds both addresses, the exact sent text and both message IDs.

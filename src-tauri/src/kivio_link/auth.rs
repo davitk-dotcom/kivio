@@ -178,6 +178,10 @@ impl AuthenticatedEnvironmentSession {
         self.subject == SUBJECT_ADMIN_BOOTSTRAP
     }
 
+    pub(crate) fn has_full_environment_access(&self) -> bool {
+        self.is_local_admin() || self.scopes.iter().any(|scope| scope == "environment:full")
+    }
+
     pub fn has_write_access(&self) -> bool {
         self.is_local_admin()
             || self.scopes.is_empty()
@@ -549,6 +553,17 @@ impl EnvironmentAuthStore {
             .sessions
             .iter()
             .any(|s| s.session_id == session_id && session_alive(s, now_ms))
+    }
+
+    pub(crate) fn full_session_is_valid(&self, id: Uuid, now_ms: i64) -> bool {
+        self.stored.lock().sessions.iter().any(|session| {
+            session.session_id == id
+                && session_alive(session, now_ms)
+                && session
+                    .scopes
+                    .iter()
+                    .any(|scope| scope == "environment:full")
+        })
     }
 
     pub fn single_active_thumbprint(

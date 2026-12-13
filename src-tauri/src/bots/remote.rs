@@ -1,5 +1,8 @@
-//! Bot-to-Bot requests over existing persistent host links. The destination owns
-//! execution and reply text. The source retains only correlation and routing data.
+//! Bot-to-Bot requests over persistent links or a single authorized task. The destination owns
+//! execution and reply text. After settlement the source keeps only receipt metadata.
+pub(crate) mod paired;
+pub(crate) mod workbench;
+
 use super::{
     peer, routing,
     store::{now_secs, BotStore},
@@ -29,6 +32,8 @@ pub(crate) enum Request {
     Send {
         operation: String,
         to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_home: Option<String>,
         purpose: String,
         subject: String,
         body: String,
@@ -58,7 +63,7 @@ fn message_id(parts: &[&str]) -> String {
     format!("msg_peer_{uuid}")
 }
 
-pub(super) fn is_remote_message(id: &str) -> bool {
+pub(crate) fn is_remote_message(id: &str) -> bool {
     id.strip_prefix("msg_peer_")
         .and_then(|value| Uuid::parse_str(value).ok())
         .is_some_and(|id| id.get_version_num() == 8)
@@ -180,49 +185,41 @@ pub(super) async fn call(
         &body,
     ]);
     let store = &super::service(app).store;
-    let (fresh, mut phase) = reserve(
-        store,
-        &operation,
-        &fingerprint,
-        env,
-        &link.linked_at,
-        &thread.id,
-        &bot,
-    )?;
+    let (fresh, mut phase) = store.with_conn(|conn| {
+        reserve(
+            conn,
+            &operation,
+            &fingerprint,
+            env,
+            &link.linked_at,
+            &thread.id,
+            &bot,
+            "pending",
+        )
+    })?;
     if fresh {
-        // Lost acknowledgements are resolved by lookup only, never a second send.
-        let response = post(
+        phase = dispatch_once(
             app,
             thread,
             env,
+            &operation,
             Request::Send {
                 operation: operation.clone(),
                 to,
+                expected_home: None,
                 purpose,
                 subject,
                 body,
             },
         )
-        .await;
-        if response.is_ok_and(|value| value["phase"] == "queued") {
-            // The watcher may already have observed a reply while the POST was
-            // in flight. Don't roll its state back to accepted.
-            phase = store.with_conn(|conn| {
-                conn.query_row(
-                    "UPDATE bot_remote_receipts SET phase = CASE WHEN phase = 'pending'
-                       THEN 'accepted' ELSE phase END WHERE operation=?1 RETURNING phase",
-                    [&operation],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())
-            })?;
-        }
+        .await?;
     }
     // A local reservation (including older pending rows) proves no admission.
     // Keep the public 'pending' status for acknowledged work awaiting a reply.
     let status = match phase.as_str() {
         "pending" => "unconfirmed",
         "accepted" => "pending",
+        "failed_queued" => "queued",
         "queued" => {
             let reply = message_id(&["reply", &operation]);
             if thread.messages.iter().any(|m| m.id == reply) {
@@ -238,9 +235,37 @@ pub(super) async fn call(
         "unconfirmed" => "未确认对端是否已受理，请勿重复发送或报告完成。",
         "queued" => "答复正在排队送回本话题，请等待回执。",
         "delivered" => "答复已进入本话题，请查看回执。",
+        "failed" => "协作或答复投递失败，请查看本话题和目标设备。",
         _ => "协作已停止，连接或发起话题已变更。",
     };
     Ok(json!({"operation":operation,"status":status,"environment_id":env,"note":note}))
+}
+
+// Only a positive receipt proves admission. After a transport failure the
+// watcher asks for status by the same operation ID and never resubmits.
+async fn dispatch_once(
+    app: &AppHandle,
+    thread: &Conversation,
+    env: Uuid,
+    operation: &str,
+    request: Request,
+) -> Result<String, String> {
+    let response = post(app, thread, env, request).await;
+    let next = match response.as_ref().ok().and_then(|r| r["phase"].as_str()) {
+        Some("queued") => "accepted",
+        Some("detached") => "detached",
+        Some("failed") => "failed",
+        _ => "pending",
+    };
+    super::service(app).store.with_conn(|conn| {
+        conn.query_row(
+            "UPDATE bot_remote_receipts SET phase = CASE WHEN phase = 'pending'
+               THEN ?2 ELSE phase END WHERE operation=?1 RETURNING phase",
+            params![operation, next],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    })
 }
 
 fn validate(to: &str, purpose: &str, subject: &str, body: &str) -> Result<(), String> {
@@ -303,9 +328,31 @@ pub(crate) async fn receive(
         "remote_bot:{}",
         digest(&[&link.link_id.to_string(), &sender.thread_id])
     );
-    let id = message_id(&["request", &origin, operation]);
+    receive_request(
+        app,
+        origin,
+        &format!("{} · {}", link.peer_label, sender.title),
+        operation.clone(),
+        request,
+        active,
+    )
+    .await
+}
+
+async fn receive_request(
+    app: &AppHandle,
+    origin: String,
+    label: &str,
+    operation: String,
+    request: Request,
+    active: impl Fn() -> Result<(), &'static str>,
+) -> Result<Value, String> {
+    let bots = super::try_service(app).ok_or("Bots unavailable")?;
+    let store = &bots.store;
+    let id = message_id(&["request", &origin, &operation]);
     let Request::Send {
         to,
+        expected_home,
         purpose,
         subject,
         body,
@@ -321,14 +368,26 @@ pub(crate) async fn receive(
     validate(&to, &purpose, &subject, &body)?;
     let _lock = bots.peer_send_lock.lock().await;
     active()?;
-    let target = store.get_bot(&to)?;
+    // The operation key belongs to this authenticated source and request.
+    // An acknowledgement lost after commit cannot cause a second queue entry.
+    if peer::request_status(store, &id, Some(&origin))?.is_some() {
+        return Ok(json!({"phase":"queued"}));
+    }
+    let target = match store.get_bot(&to) {
+        Ok(bot) if bot.id == to => bot,
+        _ if expected_home.is_some() => return Ok(json!({"phase":"detached"})),
+        _ => return Err("Bot unavailable".into()),
+    };
+    if expected_home.is_some() && target.home_conversation_id != expected_home {
+        return Ok(json!({"phase":"detached"}));
+    }
     let home = target
         .home_conversation_id
         .as_deref()
         .ok_or("No home topic")?;
     bots.ensure_available(&target.id)?;
-    routing::validate_binding(&load_conversation(app, home)?, &target.id)?;
-    let label = format!("{} · {}", link.peer_label, sender.title)
+    routing::validate_receiving_topic(app, &load_conversation(app, home)?, &target.id)?;
+    let label = label
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"'))
         .take(120)
@@ -355,28 +414,31 @@ pub(crate) async fn receive(
 }
 
 fn reserve(
-    store: &BotStore,
+    conn: &rusqlite::Connection,
     operation: &str,
     fingerprint: &str,
     env: Uuid,
     linked_at: &str,
     thread: &str,
     bot: &str,
+    phase: &str,
 ) -> Result<(bool, String), String> {
-    store.with_conn(|conn| {
-        let now = now_secs();
-        let fresh = conn.execute("INSERT OR IGNORE INTO bot_remote_receipts
+    let now = now_secs();
+    let fresh = conn.execute("INSERT OR IGNORE INTO bot_remote_receipts
             (operation,fingerprint,environment,linked_at,conversation,bot,phase,next_check,created_at)
-            VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8)",
-            params![operation, fingerprint, env.to_string(), linked_at, thread, bot, now+2, now],
+            VALUES (?1,?2,?3,?4,?5,?6,?9,?7,?8)",
+            params![operation, fingerprint, env.to_string(), linked_at, thread, bot, now+2, now,phase],
         ).map_err(|e| e.to_string())? > 0;
-        let phase = conn.query_row(
+    let phase = conn
+        .query_row(
             "SELECT phase FROM bot_remote_receipts WHERE operation=?1 AND fingerprint=?2",
-            params![operation, fingerprint], |r| r.get::<_,String>(0),
-        ).optional().map_err(|e| e.to_string())?
-            .ok_or("operation_key 已用于不同的协作请求")?;
-        Ok((fresh, phase))
-    })
+            params![operation, fingerprint],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or("operation_key 已用于不同的协作请求")?;
+    Ok((fresh, phase))
 }
 
 struct Pending {
@@ -387,13 +449,15 @@ struct Pending {
     bot: String,
     created: i64,
     phase: String,
+    workbench: bool,
 }
 fn pending(store: &BotStore) -> Result<Vec<Pending>, String> {
     store.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
-                "SELECT operation,environment,linked_at,conversation,bot,created_at,phase
-             FROM bot_remote_receipts WHERE phase IN ('pending','accepted') AND next_check<=?1
+                "SELECT operation,environment,linked_at,conversation,bot,created_at,phase,
+                    EXISTS(SELECT 1 FROM bot_workbench_transfers w WHERE w.operation = r.operation)
+             FROM bot_remote_receipts r WHERE phase IN ('ready','pending','accepted','queued','failed_queued') AND next_check<=?1
              ORDER BY next_check LIMIT 8",
             )
             .map_err(|e| e.to_string())?;
@@ -407,6 +471,7 @@ fn pending(store: &BotStore) -> Result<Vec<Pending>, String> {
                     bot: r.get(4)?,
                     created: r.get(5)?,
                     phase: r.get(6)?,
+                    workbench: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -416,12 +481,55 @@ fn pending(store: &BotStore) -> Result<Vec<Pending>, String> {
 }
 
 async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String> {
+    // The local queue owns delivery after admission. A disconnected or
+    // revoked link can no longer alter whether that delivery was committed.
+    if item.workbench && !workbench::same_home(&super::service(app).store, &item.bot, &item.thread)
+    {
+        return Ok("detached");
+    }
+    let thread = load_conversation(app, &item.thread)?;
+    if thread.archived || thread.bot_id.as_deref() != Some(&item.bot) {
+        return Ok("detached");
+    }
+    let id = message_id(&["reply", &item.operation]);
+    if let Some(reply) = thread.messages.iter().find(|m| m.id == id) {
+        // May have crashed between enqueue and updating the receipt.
+        return Ok(
+            if item.phase == "failed_queued"
+                || reply.content.starts_with("[跨设备 Bot 协作回执 · failed ·")
+            {
+                "failed"
+            } else {
+                "delivered"
+            },
+        );
+    }
+    if matches!(item.phase.as_str(), "queued" | "failed_queued") {
+        let queue = app
+            .try_state::<OrchestrationQueue>()
+            .ok_or("Queue unavailable")?;
+        let job = queue.get(orchestration::BOT_EVENT_OWNER, &id)?;
+        if job.thread_id != item.thread {
+            return Ok("detached");
+        }
+        if job.status.is_pending()
+            || job.status == crate::chat::orchestration_queue::QueueStatus::Completed
+        {
+            // The job may have finished just after we read the transcript.
+            return Err("Awaiting persisted reply".into());
+        }
+        return Ok("failed");
+    }
     let env = item
         .environment
         .parse::<Uuid>()
         .map_err(|e| e.to_string())?;
     let svc = ensure_service(app)?;
+    let route = paired::outgoing(&super::service(app).store, &item.operation)?;
     let still_linked = || {
+        if let Some(route) = &route {
+            return route.binding == item.linked_at && route.active(app);
+        }
         svc.store()
             .get_outgoing(env)
             .is_some_and(|l| l.linked_at == item.linked_at && eligible(&l))
@@ -429,36 +537,48 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     if !still_linked() {
         return Ok("revoked");
     }
-    let thread = load_conversation(app, &item.thread)?;
-    if thread.archived || thread.bot_id.as_deref() != Some(&item.bot) {
-        return Ok("detached");
+    if item.phase == "ready" {
+        workbench::dispatch(app, &thread, env, &item.operation).await?;
+        // dispatch owns the ready -> pending -> accepted transitions.
+        return Ok("ready");
     }
-    let id = message_id(&["reply", &item.operation]);
-    if thread.messages.iter().any(|m| m.id == id) {
-        return Ok("delivered");
-    }
-    let result = post(
-        app,
-        &thread,
-        env,
-        Request::Status {
-            operation: item.operation.clone(),
-        },
-    )
-    .await?;
+    let result = if let Some(route) = route.as_ref() {
+        if authorize(app, &thread)? != item.bot {
+            return Ok("detached");
+        }
+        route.poll(app, env, &item.operation).await?
+    } else {
+        post(
+            app,
+            &thread,
+            env,
+            Request::Status {
+                operation: item.operation.clone(),
+            },
+        )
+        .await?
+    };
     let phase = result["phase"].as_str().unwrap_or_default();
     match phase {
+        "revoked" => return Ok("revoked"),
+        "detached" => return Ok("detached"),
         "completed" | "failed" | "needs_input" => {}
         "queued" | "working" | "waiting" | "reply_pending" => return Ok("accepted"),
-        "unconfirmed" if now_secs() - item.created >= 90 => return Ok("unconfirmed"),
-        "unconfirmed" => return Ok("pending"),
+        // Missing history is not proof that an accepted request failed.
+        "unconfirmed" if item.phase == "pending" && now_secs() - item.created >= 90 => {
+            return Ok("unconfirmed");
+        }
+        "unconfirmed" => return Err("Remote receipt not yet available".into()),
         _ => return Err("Unexpected remote Bot receipt".into()),
     }
     if !still_linked() {
         return Ok("revoked");
     }
     let source = load_conversation(app, &item.thread)?;
-    if authorize(app, &source)? != item.bot {
+    if authorize(app, &source)? != item.bot
+        || (item.workbench
+            && !workbench::same_home(&super::service(app).store, &item.bot, &item.thread))
+    {
         return Ok("detached");
     }
     let text = result["detail"]
@@ -475,12 +595,41 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     } else {
         id
     };
-    let message = format!("[跨设备 Bot 协作回执 · {phase} · {} · {}]\n以下是对方的回复，请结合原任务继续处理。\n\n<peer_bot_reply>\n{text}\n</peer_bot_reply>",
+    let context = if item.workbench {
+        workbench::original_context(&super::service(app).store, &item.operation)?
+    } else {
+        String::new()
+    };
+    let message = format!("[跨设备 Bot 协作回执 · {phase} · {} · {}]\n{context}以下是对方的回复，请结合原任务继续处理。\n\n<peer_bot_reply>\n{text}\n</peer_bot_reply>",
         item.environment, item.operation,
     );
     orchestration::enqueue_peer_bot_message(app, Some(&item.bot), &item.thread, &message, &id)
         .await?;
-    Ok(if asking { "accepted" } else { "queued" })
+    Ok(match phase {
+        "needs_input" => "accepted",
+        "failed" => "failed_queued",
+        _ => "queued",
+    })
+}
+
+fn update_receipt(store: &BotStore, item: &Pending, outcome: Option<&str>) -> Result<(), String> {
+    let now = now_secs();
+    let delay = if matches!(outcome.unwrap_or(&item.phase), "queued" | "failed_queued") {
+        2
+    } else if outcome.is_none() || now - item.created > 120 {
+        15
+    } else {
+        3
+    };
+    store.with_conn(|c| {
+        c.execute(
+            "UPDATE bot_remote_receipts SET phase=COALESCE(?1,phase),next_check=?2
+             WHERE operation=?3 AND phase=?4",
+            params![outcome, now + delay, item.operation, item.phase],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
 }
 
 pub(super) fn watch_replies(app: AppHandle) {
@@ -488,36 +637,24 @@ pub(super) fn watch_replies(app: AppHandle) {
         let Some(bots) = super::try_service(&app) else {
             return;
         };
+        let mut next_cleanup = 0;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if now_secs() >= next_cleanup {
+                paired::expire(&bots.store);
+                next_cleanup = now_secs() + 300;
+            }
             let Ok(batch) = pending(&bots.store) else {
                 continue;
             };
-            let outcomes =
-                futures::future::join_all(batch.iter().map(|item| settle(&app, item))).await;
-            for (item, outcome) in batch.iter().zip(outcomes) {
-                let now = now_secs();
-                let delay = if outcome.is_err() {
-                    30
-                } else if now - item.created > 120 {
-                    15
-                } else {
-                    3
-                };
-                let _ = bots.store.with_conn(|c| {
-                    c.execute(
-                        "UPDATE bot_remote_receipts SET phase=COALESCE(?1,phase),next_check=?2
-                         WHERE operation=?3 AND phase=?4",
-                        params![
-                            outcome.as_ref().ok(),
-                            now + delay,
-                            item.operation,
-                            item.phase
-                        ],
-                    )
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-                });
+            use futures::{stream, StreamExt};
+            let mut receipts = stream::FuturesUnordered::new();
+            for item in &batch {
+                let host = &app;
+                receipts.push(async move { (item, settle(host, item).await) });
+            }
+            while let Some((item, outcome)) = receipts.next().await {
+                let _ = update_receipt(&bots.store, item, outcome.ok());
             }
         }
     });

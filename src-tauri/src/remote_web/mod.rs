@@ -1,6 +1,7 @@
 pub mod auth;
 mod backend;
 pub(crate) mod commands;
+pub(crate) mod push;
 mod server;
 pub mod types;
 
@@ -31,6 +32,26 @@ use self::auth::{AuthError, AuthStore};
 use self::types::{RemoteWebBindMode, RemoteWebConfig, RemoteWebPairingInfo, RemoteWebSnapshot};
 
 const CHANGED_EVENT: &str = "remote-web-changed";
+
+// Durable work follows the session that authorized it, even after the
+// controller closes. Never use an open socket as proof of continued access.
+pub(crate) fn full_session_active(app: &AppHandle, id: Uuid) -> bool {
+    let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() else {
+        return false;
+    };
+    let now = Utc::now();
+    if gateway.auth.lock().session_is_valid(id, now) {
+        return true;
+    }
+    gateway
+        .kivio_link
+        .auth()
+        .full_session_is_valid(id, now.timestamp_millis())
+}
+
+fn push_client_active(app: &AppHandle, client_id: &str) -> bool {
+    Uuid::parse_str(client_id).is_ok_and(|id| full_session_active(app, id))
+}
 
 pub(crate) type BoxRpcFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 pub(crate) type ExtensionRpcHandler =

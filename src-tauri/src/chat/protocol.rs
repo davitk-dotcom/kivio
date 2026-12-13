@@ -2623,6 +2623,7 @@ fn emit_protocol<R: crate::host::Runtime>(app: &AppHandle<R>, event: ChatProtoco
     if let Ok(desktop) = app.desktop() {
         crate::desktop_pet::observe_protocol(desktop, &event);
     }
+    super::inbox::observe(app, &event);
     crate::chat::turn_diff::observe_protocol(&event);
     crate::im::observe_protocol(app, &event);
     crate::remote_web::observe_protocol(app, &event);
@@ -3544,6 +3545,7 @@ pub fn resolve_session_consent(app: &AppHandle, run_id: &str) {
         .chat_protocol()
         .hub()
         .resolve_session_consent(run_id);
+    super::inbox::consent_resolved(app, run_id);
     #[cfg(feature = "desktop")]
     if let Ok(desktop) = app.desktop() {
         crate::desktop_pet::resolve_interaction(desktop, run_id, None);
