@@ -3208,9 +3208,10 @@ async fn execute(
         ))
         .await?
         .tools;
-    let root_kb_ids = crate::chat::storage::load_conversation(app, &host.record.root)
-        .ok()
-        .map(|conversation| crate::bots::effective_knowledge_base_ids(app, &conversation))
+    let root = crate::chat::storage::load_conversation(app, &host.record.root).ok();
+    let root_kb_ids = root
+        .as_ref()
+        .map(|conversation| crate::bots::effective_knowledge_base_ids(app, conversation))
         .unwrap_or_default();
     crate::chat::commands::apply_knowledge_base_tool_filter(&mut available, &root_kb_ids);
     super::append_tool_definitions(&mut available, &settings, &[]);
@@ -3232,7 +3233,11 @@ async fn execute(
     );
     settings.chat_tools.approval_policy = current_approval_policy(
         &host.approval_policy,
-        &state.settings_read().chat_tools.approval_policy,
+        state.settings_read().chat_tools.approval_for_project(
+            root.as_ref()
+                .filter(|thread| thread.bot_id.is_none())
+                .and_then(|thread| thread.project_id.as_deref()),
+        ),
     );
     if policies.prewalk.target.is_some() {
         crate::chat::todo::append_tool_definitions(&mut tools);
@@ -3716,6 +3721,7 @@ pub(crate) async fn prepare_idle(
         .ok_or("Subagent has no saved contract")?;
     let state = app.state::<AppState>();
     let settings = state.settings_read().clone();
+    let root = crate::chat::storage::load_conversation(app, &record.root)?;
     let catalog = state
         .chat_resources()
         .resource_catalog(
@@ -3754,7 +3760,9 @@ pub(crate) async fn prepare_idle(
         mcp_server_ids: saved.mcp_server_ids.clone(),
         approval_policy: current_approval_policy(
             &saved.approval_policy,
-            &settings.chat_tools.approval_policy,
+            settings
+                .chat_tools
+                .approval_for_project(root.project_id.as_deref().filter(|_| root.bot_id.is_none())),
         ),
         interactive_host: false,
         completion_probe_enabled: false,

@@ -2673,11 +2673,13 @@ mod tests {
         };
         let owner = create("操作者");
         let peer = create("旁观者");
-        let policy = crate::bots::types::BotToolPolicy {
-            approval_policy: "always_confirm".into(),
-            gate_irreversible_actions: false,
-            allowed_tools: vec!["native:write".into()],
-        };
+        // Old rows can retain the former switch without losing their explicit policy.
+        let policy: crate::bots::types::BotToolPolicy = serde_json::from_value(serde_json::json!({
+            "approvalPolicy": "always_confirm",
+            "gateIrreversibleActions": true,
+            "allowedTools": ["native:write"]
+        }))
+        .unwrap();
         store
             .update_bot(
                 &owner.id,
@@ -2694,7 +2696,6 @@ mod tests {
         let reopened = BotStore::open(root.path().to_path_buf()).unwrap();
         let actual = reopened.get_bot(&owner.id).unwrap().tool_policy;
         assert_eq!(actual.approval_policy, policy.approval_policy);
-        assert!(!actual.gate_irreversible_actions);
         assert_eq!(actual.allowed_tools, vec!["native:write", signature]);
         assert!(reopened
             .get_bot(&peer.id)
@@ -2705,7 +2706,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(actual).unwrap(),
             serde_json::json!({
-                "approvalPolicy":"always_confirm", "gateIrreversibleActions":false,
+                "approvalPolicy":"always_confirm",
                 "allowedTools":["native:write",signature]
             })
         );

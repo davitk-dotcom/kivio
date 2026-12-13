@@ -475,8 +475,8 @@ pub(crate) async fn resolve_bot_runtime_for_conversation(
             default_rt = AgentRuntimeConfig::default();
         }
         let route = delegated_route(caller, &default_agent_id, &[], &policy)?;
-        let source_authority = runtime_authority(&caller.agent_runtime, &policy, None)?;
-        let default_authority = runtime_authority(&default_rt, &policy, None)?;
+        let source_authority = runtime_authority(&caller.agent_runtime, &policy)?;
+        let default_authority = runtime_authority(&default_rt, &policy)?;
         if route.requires_confirmation() || !source_authority.permits(default_authority) {
             let mut details = approval_arguments.clone();
             details["agent"] = json!(route.name());
@@ -2482,13 +2482,12 @@ fn scope_key(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
         "sandbox":thread.agent_runtime.external_sandbox,"preset":thread.agent_runtime.external_agent_preset,
     });
     let queue = app.try_state::<OrchestrationQueue>();
-    let global = builtin_approval_policy(app);
+    let global = builtin_approval_policy(app, thread.project_id.as_deref());
     if let Some(mut policy) = bot_policy_for(app, queue.as_deref(), thread)? {
         policy.allowed_tools.sort_unstable();
         policy.allowed_tools.dedup();
         scope["bot_policy"] = json!({
-            "approval_policy": policy.effective_approval(&global),
-            "gate_irreversible_actions": policy.gate_irreversible_actions,
+            "approval_policy": policy.effective_approval(&builtin_approval_policy(app, None)),
             "allowed_tools": policy.allowed_tools,
         });
     } else if !thread.agent_runtime.is_external() {
@@ -2649,11 +2648,6 @@ struct RuntimeScope<'a> {
 }
 
 impl<'a> RuntimeScope<'a> {
-    fn gate_irreversible(self) -> bool {
-        self.bot_policy
-            .is_some_and(|policy| policy.gate_irreversible_actions)
-    }
-
     fn allowed_tools(self) -> &'a [String] {
         self.bot_policy
             .map_or(&[], |policy| policy.allowed_tools.as_slice())
@@ -2661,9 +2655,7 @@ impl<'a> RuntimeScope<'a> {
 }
 
 fn same_runtime_authority(actor: RuntimeScope<'_>, target: RuntimeScope<'_>) -> bool {
-    if actor.gate_irreversible() != target.gate_irreversible()
-        || actor.allowed_tools() != target.allowed_tools()
-    {
+    if actor.allowed_tools() != target.allowed_tools() {
         return false;
     }
     let actor_rt = actor.runtime;
@@ -2685,11 +2677,10 @@ fn runtime_permits_target(
     if same_runtime_authority(actor, target) {
         return Ok(true);
     }
-    if (actor.gate_irreversible() && !target.gate_irreversible())
-        || target
-            .allowed_tools()
-            .iter()
-            .any(|tool| !actor.allowed_tools().contains(tool))
+    if target
+        .allowed_tools()
+        .iter()
+        .any(|tool| !actor.allowed_tools().contains(tool))
     {
         return Ok(false);
     }
@@ -2704,11 +2695,8 @@ fn runtime_permits_target(
     {
         return Ok(false);
     }
-    Ok(
-        runtime_authority(actor.runtime, actor.approval_policy, actor.bot_policy)?.permits(
-            runtime_authority(target.runtime, target.approval_policy, target.bot_policy)?,
-        ),
-    )
+    Ok(runtime_authority(actor.runtime, actor.approval_policy)?
+        .permits(runtime_authority(target.runtime, target.approval_policy)?))
 }
 
 fn assert_target_within_limits(
@@ -2736,7 +2724,13 @@ fn assert_target_within_limits(
         return Err("The destination thread is read-only".into());
     }
     let target_policy = bot_policy_for(app, Some(queue), target)?;
-    let global = builtin_approval_policy(app);
+    let global = builtin_approval_policy(
+        app,
+        target
+            .project_id
+            .as_deref()
+            .filter(|_| target_policy.is_none()),
+    );
     let target_thread = target;
     let target = RuntimeScope {
         runtime: &target_thread.agent_runtime,
@@ -2749,6 +2743,10 @@ fn assert_target_within_limits(
     let ancestors = ancestor_conversations(app, queue, &caller.id)?;
     for granting in std::iter::once(caller).chain(&ancestors) {
         let policy = bot_policy_for(app, Some(queue), granting)?;
+        let global = builtin_approval_policy(
+            app,
+            granting.project_id.as_deref().filter(|_| policy.is_none()),
+        );
         let actor = RuntimeScope {
             runtime: &granting.agent_runtime,
             approval_policy: policy
@@ -2760,8 +2758,7 @@ fn assert_target_within_limits(
             return Err("Target thread exceeds a granting thread's runtime permission mode".into());
         }
         let unrestricted =
-            runtime_authority(actor.runtime, actor.approval_policy, actor.bot_policy)?
-                == Authority::Unrestricted;
+            runtime_authority(actor.runtime, actor.approval_policy)? == Authority::Unrestricted;
         let owns_target = granting.id != caller.id
             && target_owners
                 .iter()
@@ -3273,17 +3270,23 @@ pub(crate) fn builtin_approval_policy_for(
     queue: Option<&OrchestrationQueue>,
     thread: &Conversation,
 ) -> Result<String, String> {
-    let global = builtin_approval_policy(app);
-    Ok(
-        bot_policy_for(app, queue, thread)?.map_or(global.clone(), |policy| {
-            policy.effective_approval(&global).to_owned()
-        }),
-    )
+    match bot_policy_for(app, queue, thread)? {
+        Some(policy) => Ok(policy
+            .effective_approval(&builtin_approval_policy(app, None))
+            .to_owned()),
+        None => Ok(builtin_approval_policy(app, thread.project_id.as_deref())),
+    }
 }
 
-fn builtin_approval_policy(app: &AppHandle) -> String {
+fn builtin_approval_policy(app: &AppHandle, project_id: Option<&str>) -> String {
     app.try_state::<AppState>()
-        .map(|state| state.settings_read().chat_tools.approval_policy.clone())
+        .map(|state| {
+            state
+                .settings_read()
+                .chat_tools
+                .approval_for_project(project_id)
+                .to_owned()
+        })
         .unwrap_or_else(|| "auto".into())
 }
 
@@ -3306,7 +3309,6 @@ fn builtin_agent_available_for(app: &AppHandle, existing: Option<&Conversation>)
 fn runtime_authority(
     runtime: &AgentRuntimeConfig,
     approval_policy: &str,
-    bot_policy: Option<&crate::bots::types::BotToolPolicy>,
 ) -> Result<Authority, String> {
     let authority = if runtime.is_external() {
         let def = runtime
@@ -3319,15 +3321,7 @@ fn runtime_authority(
     } else {
         Authority::builtin(approval_policy)
     };
-    Ok(
-        if authority == Authority::Unrestricted
-            && bot_policy.is_some_and(|policy| policy.gate_irreversible_actions)
-        {
-            Authority::Prompted
-        } else {
-            authority
-        },
-    )
+    Ok(authority)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3447,7 +3441,7 @@ fn delegated_route<'a>(
     let trimmed = agent.trim();
     let mut route = if trimmed == "kivio" {
         let inherit = !parent.agent_runtime.is_external();
-        let source_authority = runtime_authority(&parent.agent_runtime, policy, None)?;
+        let source_authority = runtime_authority(&parent.agent_runtime, policy)?;
         let target_authority = Authority::builtin(policy);
         DelegatedRoute::Builtin {
             inherit,
@@ -3471,7 +3465,7 @@ fn delegated_route<'a>(
     let target_authority = route.target_authority(policy);
     // Consent is for one child. A later child must also fit the callers whose limits were widened.
     for caller in granting_callers {
-        let caller_authority = runtime_authority(caller, policy, None)?;
+        let caller_authority = runtime_authority(caller, policy)?;
         let same_authority = match (route, caller.is_external()) {
             (DelegatedRoute::Builtin { .. }, false) => true,
             (DelegatedRoute::External(delegated), true) => {
@@ -3505,7 +3499,7 @@ async fn available_agents(
             Ok(policy) => policy,
             Err(_) => return Vec::new(),
         },
-        None => builtin_approval_policy(app),
+        None => builtin_approval_policy(app, None),
     };
     match parent {
         None => agents.push(json!({"id":"kivio","name":"Kivio Agent"})),
@@ -3811,6 +3805,30 @@ async fn launch(
         Some(workspace) => Some(workspace.project_id.clone()),
         None => resolve_conversation_project(app, &parent)?.map(|project| project.id),
     };
+    // A registered destination directory does not authorize wider project
+    // permissions. Check the effective policy before checking out any files.
+    if !runtime.is_external()
+        && project_id != parent.project_id
+        && bot_policy_for(app, Some(queue), &parent)?.is_none()
+    {
+        let target_policy = builtin_approval_policy(app, project_id.as_deref());
+        if target_policy != policy
+            && !runtime_permits_target(
+                RuntimeScope {
+                    runtime: &parent.agent_runtime,
+                    approval_policy: &policy,
+                    bot_policy: None,
+                },
+                RuntimeScope {
+                    runtime: &runtime,
+                    approval_policy: &target_policy,
+                    bot_policy: None,
+                },
+            )?
+        {
+            return Err("Target project exceeds the sender's runtime permissions".into());
+        }
+    }
     let cwd = if parent.agent_runtime.is_external() {
         Some(
             crate::external_agents::workspace::resolve_loaded_cwd(app, &parent)?
@@ -4385,12 +4403,25 @@ mod kivio_agent_delegation_tests {
         )
         .unwrap());
 
-        let strict = crate::bots::types::BotToolPolicy::default();
-        let actor = RuntimeScope {
-            bot_policy: Some(&strict),
-            ..scope(&kivio_auto.agent_runtime)
+        // A Bot inherits automatic approval without a second, implicit restriction.
+        let inherited = crate::bots::types::BotToolPolicy::default();
+        let strict = crate::bots::types::BotToolPolicy {
+            approval_policy: "always_confirm".into(),
+            ..Default::default()
         };
-        assert!(!runtime_permits_target(actor, scope(&kivio_auto.agent_runtime)).unwrap());
+        let target = scope(&kivio_auto.agent_runtime);
+        let bot = RuntimeScope {
+            approval_policy: inherited.effective_approval("auto"),
+            bot_policy: Some(&inherited),
+            ..target
+        };
+        assert!(runtime_permits_target(bot, target).unwrap());
+        let restricted = RuntimeScope {
+            approval_policy: strict.effective_approval("auto"),
+            bot_policy: Some(&strict),
+            ..target
+        };
+        assert!(!runtime_permits_target(restricted, target).unwrap());
 
         // Cross-thread attribution header exempts slash tokens in the sender's title while still
         // blocking unquoted slash command injection in the body.

@@ -81,7 +81,6 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     itemsSeenEventId: 0,
     toolPolicy: {
       approvalPolicy: 'inherit',
-      gateIrreversibleActions: true,
       allowedTools: ['native:write'],
     },
     sortOrder: 0,
@@ -138,30 +137,16 @@ describe('Bot Upgrades UI', () => {
     } satisfies BotUsageReport)
   })
 
-  it('saves per-bot approval policy, irreversible gate toggle, and revokes allowed tools', async () => {
+  it('keeps the configured approval policy when revoking a remembered tool', async () => {
     render(<BotSettingsPanel botId="bot_alpha" active lang="zh" />)
 
-    // Toggle irreversible gate
-    const gateToggle = await screen.findByLabelText('不可逆外部操作强制确认')
-    fireEvent.click(gateToggle)
-    await waitFor(() => {
-      expect(api.botsUpdate).toHaveBeenCalledWith('bot_alpha', {
-        toolPolicy: {
-          approvalPolicy: 'inherit',
-          gateIrreversibleActions: false,
-          allowedTools: ['native:write'],
-        },
-      })
-    })
-
-    // Revoke allowed tool chip
-    const revokeBtn = screen.getByLabelText('撤销放行 native:write')
+    const revokeBtn = await screen.findByLabelText('撤销放行 native:write')
+    expect(screen.queryByLabelText('不可逆外部操作强制确认')).not.toBeInTheDocument()
     fireEvent.click(revokeBtn)
     await waitFor(() => {
       expect(api.botsUpdate).toHaveBeenCalledWith('bot_alpha', {
         toolPolicy: {
           approvalPolicy: 'inherit',
-          gateIrreversibleActions: true,
           allowedTools: [],
         },
       })

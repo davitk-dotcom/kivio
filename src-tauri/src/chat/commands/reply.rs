@@ -574,7 +574,14 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             .expect("Migrated history")
             .active_branch_id
             .clone();
-        let settings = std::sync::Arc::new(state.settings_read().clone());
+        let mut settings = state.settings_read().clone();
+        if conversation.bot_id.is_none() {
+            settings.chat_tools.approval_policy = settings
+                .chat_tools
+                .approval_for_project(conversation.project_id.as_deref())
+                .to_owned();
+        }
+        let settings = std::sync::Arc::new(settings);
         // 多模型臂用自己的 provider/model；单模型用会话级（行为不变）。
         // 提前转成 owned，避免对 `conversation` 的长期不可变借用挡住后续的 `&mut conversation`。
         let (provider_id, model) = options.selection(conversation);

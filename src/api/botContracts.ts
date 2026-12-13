@@ -273,13 +273,11 @@ export type BotApprovalPolicyMode =
 
 export interface BotToolPolicy {
   approvalPolicy: BotApprovalPolicyMode
-  gateIrreversibleActions: boolean
   allowedTools: string[]
 }
 
 export const DEFAULT_BOT_TOOL_POLICY: BotToolPolicy = {
   approvalPolicy: 'inherit',
-  gateIrreversibleActions: true,
   allowedTools: [],
 }
 

@@ -14,10 +14,7 @@ use crate::chat::{ask_user, model::PendingToolCall, tools::ArgumentPolicy};
 use crate::mcp::ChatToolDefinition;
 use crate::settings::Settings;
 use serde_json::Value;
-use std::{
-    sync::{Arc, LazyLock},
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
 pub trait ToolDispatcher: Send + Sync {
     fn read_workspace<'a>(
@@ -91,8 +88,6 @@ impl BotToolScope {
             )
     }
 }
-
-pub(crate) const IRREVERSIBLE_WARNING: &str = "不可逆外部操作，请核对草稿内容后再放行";
 
 pub struct ToolExecutionContext<'a> {
     pub run_tools: &'a [ChatToolDefinition],
@@ -180,13 +175,6 @@ pub trait ApplicationHost: AgentHost {
         ctx: &'a ToolExecutionContext<'a>,
         record: &'a AgentToolCall,
     ) -> AgentHostFuture<'a, bool>;
-    fn request_irreversible_tool_approval<'a>(
-        &'a self,
-        _ctx: &'a ToolExecutionContext<'a>,
-        _record: &'a AgentToolCall,
-    ) -> AgentHostFuture<'a, bool> {
-        Box::pin(async { false })
-    }
     fn request_session_consent<'a>(
         &'a self,
         _ctx: &'a ToolExecutionContext<'a>,
@@ -320,14 +308,15 @@ async fn before_tool_call(
         return Ok(action_rejection(record, error));
     }
     let bot_policy = ctx.bot_tools.map(BotToolScope::current_policy);
-    let (irreversible, bot_allowed) = bot_tool_approval(bot_policy.as_ref(), tool, &call.arguments);
+    let bot_allowed = bot_policy.as_ref().is_some_and(|policy| {
+        tool_signature(&tool.source, tool.server_id.as_deref(), &tool.name)
+            .is_some_and(|signature| policy.allowed_tools.contains(&signature))
+    });
     let policy = bot_policy.as_ref().map_or(ctx.approval_policy, |policy| {
         policy.effective_approval(ctx.approval_policy)
     });
     let requires_approval =
         !bot_allowed && tool_call_requires_approval(policy, tool, &call.arguments);
-    let interactive_approval =
-        host.supports_interactive_approval() && (!irreversible || ctx.interactive_host);
     let asks_user = tool.source == "native" && ask_user::is_ask_user_tool_name(&tool.name);
     let mut needs_consent = !bot_allowed
         && crate::chat::agent_preparation::tool_requires_session_consent(tool)
@@ -350,18 +339,10 @@ async fn before_tool_call(
             }
         }
     }
-    if !interactive_approval
-        && (irreversible
-            || hook_approval_reason.is_some()
-            || requires_approval
-            || needs_consent
-            || asks_user)
+    if !host.supports_interactive_approval()
+        && (hook_approval_reason.is_some() || requires_approval || needs_consent || asks_user)
     {
-        let reason = if irreversible {
-            "不可逆外部操作需要逐次人工审批；当前运行没有审批通道。"
-        } else {
-            "多答模式无法安全审批；请改用单模型执行，或在设置中显式选择自动授权。Interactive approval is unavailable in parallel answers; use single-model mode or explicitly select automatic authorization."
-        };
+        let reason = "多答模式无法安全审批；请改用单模型执行，或在设置中显式选择自动授权。Interactive approval is unavailable in parallel answers; use single-model mode or explicitly select automatic authorization.";
         record.status = AgentToolStatus::Skipped;
         record.duration_ms = Some(0);
         record.completed_at = Some(chrono::Local::now().timestamp());
@@ -369,15 +350,7 @@ async fn before_tool_call(
         return Ok(ToolPreparation::Complete(record, reason.into(), Vec::new()));
     }
 
-    if irreversible && !host.request_irreversible_tool_approval(ctx, &record).await {
-        return Ok(action_rejection(
-            record,
-            "不可逆外部操作未获人工审批".into(),
-        ));
-    }
-    let hook_approved = if irreversible {
-        true
-    } else if let Some(reason) = hook_approval_reason {
+    let hook_approved = if let Some(reason) = hook_approval_reason {
         record.output = Some(reason);
         if !host.request_tool_approval(ctx, &record).await {
             record.status = AgentToolStatus::Skipped;
@@ -483,270 +456,6 @@ pub(crate) fn tool_signature(source: &str, server: Option<&str>, name: &str) -> 
         "mcp" => Some(format!("mcp:{}:{name}", server?)),
         _ => None,
     }
-}
-
-pub(crate) fn bot_tool_approval(
-    policy: Option<&crate::bots::types::BotToolPolicy>,
-    tool: &ChatToolDefinition,
-    arguments: &Value,
-) -> (bool, bool) {
-    let Some(policy) = policy else {
-        return (false, false);
-    };
-    let irreversible =
-        policy.gate_irreversible_actions && is_irreversible_external_action(tool, arguments);
-    let allowed = !irreversible
-        && tool_signature(&tool.source, tool.server_id.as_deref(), &tool.name)
-            .is_some_and(|signature| policy.allowed_tools.contains(&signature));
-    (irreversible, allowed)
-}
-
-pub(crate) fn is_irreversible_external_action(
-    tool: &ChatToolDefinition,
-    arguments: &Value,
-) -> bool {
-    if (!tool.read_only_actions().is_empty() && tool.is_read_only_call(arguments))
-        || tool.server_id.as_deref() == Some(crate::app_mcp::SERVER_NAME)
-    {
-        return false;
-    }
-    if tool.source == "native" {
-        return matches!(
-            tool.name.to_ascii_lowercase().as_str(),
-            "bash" | "run_command"
-        ) && [
-            "command",
-            "cmd",
-            "CommandLine",
-            "commandLine",
-            "command_line",
-        ]
-        .iter()
-        .find_map(|key| arguments.get(key).and_then(Value::as_str))
-        .is_some_and(|command| irreversible_shell(command, 0));
-    }
-    if tool.source != "mcp" {
-        return false;
-    }
-    let name = tool.name.to_ascii_lowercase().replace('-', "_");
-    static MUTATION: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|_)(?:send|post|publish|delete|remove|drop|transfer|pay|purchase|refund)(?:_|$)|merge_pull_request|create_pull_request|add_issue_comment|create_issue").unwrap()
-    });
-    let verbs = ["get_", "list_", "read_", "search_", "inspect_", "preview_"];
-    !verbs.iter().any(|prefix| name.starts_with(prefix)) && MUTATION.is_match(&name)
-}
-
-// Scan substitutions before splitting shell words, while quote and escape information
-// is still available. Replace checked substitutions with an inert word in the outer scan.
-fn scan_shell_command(
-    input: &str,
-    cursor: &mut usize,
-    terminator: Option<u8>,
-    depth: u8,
-) -> Option<(String, bool)> {
-    if depth > 8 {
-        return None;
-    }
-    let bytes = input.as_bytes();
-    let start = *cursor;
-    let mut retained = start;
-    let mut sanitized = String::new();
-    let mut quote = None;
-    while let Some(&byte) = bytes.get(*cursor) {
-        let position = *cursor;
-        *cursor += 1;
-        if quote == Some(b'\'') {
-            if byte == b'\'' {
-                quote = None;
-            }
-            continue;
-        }
-        if byte == b'\\' {
-            if bytes.get(*cursor) == Some(&b'\n') {
-                sanitized.push_str(input.get(retained..position)?);
-                *cursor += 1;
-                retained = *cursor;
-            } else if terminator == Some(b'`') && bytes.get(*cursor) == Some(&b'`') {
-                return None;
-            } else if quote.is_none()
-                || bytes
-                    .get(*cursor)
-                    .is_some_and(|next| b"\"$\\`".contains(next))
-            {
-                *cursor += 1;
-            }
-            continue;
-        }
-        if quote.is_none() && terminator == Some(byte) {
-            sanitized.push_str(input.get(retained..position)?);
-            return Some((sanitized, false));
-        }
-        if byte == b'"' {
-            quote = if quote.is_none() { Some(byte) } else { None };
-            continue;
-        }
-        if byte == b'\'' && quote.is_none() {
-            quote = Some(byte);
-            continue;
-        }
-        let close = match byte {
-            b'`' => Some(b'`'),
-            b'$' | b'<' | b'>' if bytes.get(*cursor) == Some(&b'(') => {
-                *cursor += 1;
-                Some(b')')
-            }
-            _ => None,
-        };
-        if let Some(close) = close {
-            let (inner, irreversible) = scan_shell_command(input, cursor, Some(close), depth + 1)?;
-            if irreversible || irreversible_shell(&inner, depth + 1) {
-                return Some((String::new(), true));
-            }
-            sanitized.push_str(input.get(retained..position)?);
-            sanitized.push_str("substitution");
-            retained = *cursor;
-        } else if quote.is_none() && matches!(byte, b'(' | b')') {
-            // Grouping and arithmetic need a full shell parser to inspect safely.
-            return None;
-        }
-    }
-    if terminator.is_some() || quote.is_some() || *cursor > bytes.len() {
-        return None;
-    }
-    sanitized.push_str(input.get(retained..)?);
-    Some((sanitized, false))
-}
-
-fn irreversible_shell(command: &str, depth: u8) -> bool {
-    static SQL: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\bdrop\s+table\b|\bdelete\s+from\b[^;]*").unwrap()
-    });
-    static WHERE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?i)\bwhere\b").unwrap());
-    let Some((command, false)) = scan_shell_command(command, &mut 0, None, depth) else {
-        return true;
-    };
-    let Some(segments) = super::turn_diff::split_shell_segments(&command, true) else {
-        // A malformed / opaque shell payload cannot be reviewed as safe.
-        return true;
-    };
-    segments.iter().any(|segment| {
-        let first = segment
-            .iter()
-            .position(|word| {
-                !super::turn_diff::is_env_assignment(word)
-                    && !matches!(word.as_str(), "env" | "command" | "sudo" | "exec")
-            })
-            .unwrap_or(segment.len());
-        let Some((program, args)) = segment[first..].split_first() else {
-            return false;
-        };
-        let program = program.rsplit('/').next().unwrap_or(program);
-        if matches!(program, "echo" | "printf") {
-            return false;
-        }
-        if SQL
-            .find_iter(&segment.join(" "))
-            .any(|m| !WHERE.is_match(m.as_str()))
-        {
-            return true;
-        }
-        match program {
-            "rm" => {
-                let flags = args
-                    .iter()
-                    .take_while(|word| *word != "--")
-                    .filter_map(|word| word.strip_prefix('-').filter(|flag| !flag.is_empty()))
-                    .collect::<Vec<_>>();
-                flags.iter().any(|flag| {
-                    *flag == "-recursive" || (!flag.starts_with('-') && flag.contains(['r', 'R']))
-                }) && flags
-                    .iter()
-                    .any(|flag| *flag == "-force" || (!flag.starts_with('-') && flag.contains('f')))
-            }
-            "git" => {
-                let has = |name: &str| args.iter().any(|arg| arg == name);
-                (has("push")
-                    && args.iter().any(|arg| {
-                        matches!(arg.as_str(), "-f" | "--force" | "--force-with-lease")
-                            || arg.starts_with("--force-with-lease=")
-                            || arg.starts_with('+')
-                    }))
-                    || (has("reset") && has("--hard"))
-            }
-            "curl" | "wget" => {
-                let mut urls = Vec::new();
-                let mut write = false;
-                let mut words = args.iter();
-                while let Some(arg) = words.next() {
-                    let mut url_arg = arg.as_str();
-                    if matches!(url_arg, "-X" | "--request" | "--method") {
-                        write |= words.next().is_some_and(|verb| is_http_write_method(verb));
-                        continue;
-                    }
-                    if let Some(method) = ["-X", "--request=", "--method="]
-                        .iter()
-                        .find_map(|prefix| url_arg.strip_prefix(prefix))
-                    {
-                        write |= is_http_write_method(method);
-                        continue;
-                    }
-                    if matches!(
-                        url_arg,
-                        "-d" | "-F" | "-T" | "--form" | "--upload-file" | "--json"
-                    ) || ["--data", "--post-", "--body-"]
-                        .iter()
-                        .any(|prefix| url_arg.starts_with(prefix))
-                    {
-                        write = true;
-                        if !url_arg.contains('=') {
-                            words.next();
-                        }
-                        continue;
-                    }
-                    if (url_arg.starts_with("-d")
-                        || url_arg.starts_with("-F")
-                        || url_arg.starts_with("-T"))
-                        && url_arg.len() > 2
-                    {
-                        write = true;
-                        continue;
-                    }
-                    if url_arg == "--url" {
-                        url_arg = words.next().map_or("", String::as_str);
-                    }
-                    url_arg = url_arg.strip_prefix("--url=").unwrap_or(url_arg);
-                    if let Ok(url) = url::Url::parse(url_arg) {
-                        if matches!(url.scheme(), "http" | "https") {
-                            urls.push(url);
-                        }
-                    }
-                }
-                write
-                    && (urls.is_empty()
-                        || urls.iter().any(|url| match url.host() {
-                            Some(url::Host::Domain(domain)) => !domain
-                                .trim_end_matches('.')
-                                .eq_ignore_ascii_case("localhost"),
-                            Some(url::Host::Ipv4(address)) => !address.is_loopback(),
-                            Some(url::Host::Ipv6(address)) => !address.is_loopback(),
-                            None => true,
-                        }))
-            }
-            "sh" | "bash" | "zsh" => args.windows(2).any(|pair| {
-                pair[0].starts_with('-')
-                    && pair[0].contains('c')
-                    && irreversible_shell(&pair[1], depth + 1)
-            }),
-            _ => false,
-        }
-    })
-}
-
-fn is_http_write_method(method: &str) -> bool {
-    ["POST", "PUT", "PATCH", "DELETE"]
-        .iter()
-        .any(|verb| method.eq_ignore_ascii_case(verb))
 }
 
 fn tool_call_requires_approval(policy: &str, tool: &ChatToolDefinition, arguments: &Value) -> bool {

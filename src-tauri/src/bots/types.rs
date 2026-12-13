@@ -161,8 +161,6 @@ pub struct BotConnectorSlot {
 pub struct BotToolPolicy {
     #[serde(default = "default_bot_approval_policy")]
     pub approval_policy: String,
-    #[serde(default = "default_true")]
-    pub gate_irreversible_actions: bool,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
 }
@@ -175,7 +173,6 @@ impl Default for BotToolPolicy {
     fn default() -> Self {
         Self {
             approval_policy: default_bot_approval_policy(),
-            gate_irreversible_actions: true,
             allowed_tools: Vec::new(),
         }
     }

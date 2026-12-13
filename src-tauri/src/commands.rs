@@ -377,6 +377,7 @@ pub(crate) fn prepare_imported_settings(
         hook.enabled = false;
     }
     settings.chat_tools.approval_policy = "always_confirm".into();
+    settings.chat_tools.project_approval_policies.clear();
 }
 /// Sharing is deliberately separate from a complete local recovery backup. Free-form executable
 /// configuration may embed credentials, so omit it together with credential-bearing fields.

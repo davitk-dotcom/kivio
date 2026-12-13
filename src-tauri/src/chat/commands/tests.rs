@@ -5652,9 +5652,9 @@ fn completed_answer_promotion_distinguishes_handoffs_from_settled_or_substantive
 }
 
 #[tokio::test]
-async fn bot_irreversible_approval_is_once_even_with_a_prior_tool_grant() {
+async fn bot_approval_remembers_an_explicit_permanent_grant() {
     use super::interaction::{chat_confirm_tool_call, request_bot_tool_approval};
-    use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+    use crate::chat::protocol::register_run;
     use crate::host::Manager;
     use crate::state::{test_app_state, AppState};
 
@@ -5689,7 +5689,6 @@ async fn bot_irreversible_approval_is_once_even_with_a_prior_tool_grant() {
         "ordinary",
         &bot.id,
         Some(signature),
-        false,
     );
     tokio::pin!(ordinary);
     assert!(futures::poll!(ordinary.as_mut()).is_pending());
@@ -5703,54 +5702,6 @@ async fn bot_irreversible_approval_is_once_even_with_a_prior_tool_grant() {
     )
     .unwrap();
     assert!(ordinary.await);
-    assert_eq!(
-        bots.store
-            .get_bot(&bot.id)
-            .unwrap()
-            .tool_policy
-            .allowed_tools,
-        [signature]
-    );
-
-    let irreversible = serde_json::from_value(serde_json::json!({
-        "id":"call-2", "name":"bash", "source":"native", "status":"pending",
-        "arguments":"{\"command\":\"git reset --hard\"}"
-    }))
-    .unwrap();
-    let approval = request_bot_tool_approval(
-        app,
-        &state,
-        "conv",
-        "run",
-        generation,
-        &irreversible,
-        "once",
-        &bot.id,
-        Some(signature),
-        true,
-    );
-    tokio::pin!(approval);
-    assert!(futures::poll!(approval.as_mut()).is_pending());
-    let pending = state
-        .chat_protocol()
-        .running_snapshot("conv", "run", "message")
-        .unwrap()
-        .pending_interactions;
-    assert!(matches!(pending.as_slice(),
-        [ChatPendingInteractionSnapshot::ToolApprovalRequested { sensitivity, arguments_preview, .. }]
-            if sensitivity == "once" && arguments_preview.starts_with("Security warning: 不可逆外部操作，请核对草稿内容后再放行\n")
-            && arguments_preview.contains("git reset --hard")
-    ));
-    chat_confirm_tool_call(
-        app.clone(),
-        state.clone(),
-        "once".into(),
-        true,
-        Some(true),
-        None,
-    )
-    .unwrap();
-    assert!(approval.await);
     assert_eq!(
         bots.store
             .get_bot(&bot.id)

@@ -1701,6 +1701,9 @@ pub struct ChatToolsConfig {
     pub max_tool_output_chars: Option<usize>,
     #[serde(default = "default_chat_approval_policy")]
     pub approval_policy: String,
+    /// Host-owned overrides, keyed by the stable project ID, never a repository file.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub project_approval_policies: std::collections::HashMap<String, String>,
     /// Maximum concurrent tasks per spawning session; 0 means unlimited.
     #[serde(default = "default_task_max_concurrency")]
     pub task_max_concurrency: usize,
@@ -1780,6 +1783,12 @@ pub struct ChatToolsConfig {
 }
 
 impl ChatToolsConfig {
+    pub(crate) fn approval_for_project(&self, project_id: Option<&str>) -> &str {
+        project_id
+            .and_then(|id| self.project_approval_policies.get(id))
+            .unwrap_or(&self.approval_policy)
+    }
+
     pub(crate) fn ensure_subagent_role_enabled(&self, name: &str) -> Result<(), String> {
         if self
             .task_disabled_agents
@@ -1807,6 +1816,7 @@ impl Default for ChatToolsConfig {
             mcp_idle_timeout_ms: default_mcp_idle_timeout_ms(),
             max_tool_output_chars: default_max_tool_output_chars(),
             approval_policy: default_chat_approval_policy(),
+            project_approval_policies: Default::default(),
             task_max_concurrency: default_task_max_concurrency(),
             task_max_recursion_depth: default_task_max_recursion_depth(),
             task_soft_request_budget: default_task_soft_request_budget(),
@@ -3228,6 +3238,16 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
     ) {
         settings.chat_tools.approval_policy = default_chat_approval_policy();
     }
+    settings
+        .chat_tools
+        .project_approval_policies
+        .retain(|project, policy| {
+            !project.trim().is_empty()
+                && matches!(
+                    policy.as_str(),
+                    "readonly_auto_sensitive_confirm" | "always_confirm" | "auto"
+                )
+        });
     sanitize_hooks(&mut settings.chat_tools.hooks);
     // One-shot green-light migration: bring a pre-green-light install (native
     // tools defaulted OFF) to the capability baseline. Approval is never weakened. Idempotent
@@ -5627,6 +5647,22 @@ mod tests {
             assert!(settings.chat_tools.native_tools.read_file);
             assert_eq!(settings.chat_tools.approval_policy, policy);
         }
+    }
+
+    #[test]
+    fn project_approval_policies_are_isolated_and_preserve_global_defaults() {
+        let mut settings = Settings::default();
+        settings.chat_tools.approval_policy = "always_confirm".into();
+        settings.chat_tools.project_approval_policies.extend([
+            ("a".into(), "auto".into()),
+            ("b".into(), "bad-policy".into()),
+        ]);
+        let loaded: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let tools = sanitize_settings(loaded).chat_tools;
+        assert_eq!(tools.approval_for_project(Some("a")), "auto");
+        assert_eq!(tools.approval_for_project(Some("b")), "always_confirm");
+        assert_eq!(tools.approval_for_project(None), "always_confirm");
     }
 
     #[test]

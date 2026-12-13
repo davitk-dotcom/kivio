@@ -1131,31 +1131,20 @@ pub(crate) async fn request_bot_tool_approval<R: crate::host::Runtime>(
     interaction_id: &str,
     bot_id: &str,
     signature: Option<&str>,
-    irreversible: bool,
 ) -> bool {
-    let mut record = record.clone();
-    if irreversible {
-        let mut args = serde_json::from_str::<Value>(&record.arguments).unwrap_or(Value::Null);
-        if !args.is_object() {
-            args = serde_json::json!({ "args": args });
-        }
-        args["_kivioApprovalWarning"] = crate::chat::tool_runtime::IRREVERSIBLE_WARNING.into();
-        record.arguments = args.to_string();
-    }
-    let remember = !irreversible && signature.is_some();
     let outcome = request_tool_approval_card(
         app,
         state,
         conversation_id,
         run_id,
         generation,
-        &record,
+        record,
         interaction_id,
-        remember,
+        signature.is_some(),
         signature,
     )
     .await;
-    if let Some(signature) = signature.filter(|_| remember && outcome.approved && outcome.always) {
+    if let Some(signature) = signature.filter(|_| outcome.approved && outcome.always) {
         let stored = crate::bots::try_service(app).is_some_and(|bots| {
             match bots.store.allow_tool(bot_id, signature.to_owned()) {
                 Ok(changed) => {

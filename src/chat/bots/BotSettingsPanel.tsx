@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { ArrowLeft, ArrowUpRight, Check, Copy, FolderOpen, Library, Pause, Save, ShieldAlert, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, Check, Copy, FolderOpen, Library, Pause, Save, Sparkles, Trash2, X } from 'lucide-react'
 import { api, isTauriRuntime, type Settings } from '../../api/tauri'
 import { getSettingsCached, peekSettings, subscribeSettings } from '../../api/settingsCache'
 import {
@@ -183,8 +183,6 @@ export function BotSettingsPanel({
 
   const toolPolicy: BotToolPolicy = {
     approvalPolicy: bot.toolPolicy?.approvalPolicy ?? DEFAULT_BOT_TOOL_POLICY.approvalPolicy,
-    gateIrreversibleActions:
-      bot.toolPolicy?.gateIrreversibleActions ?? DEFAULT_BOT_TOOL_POLICY.gateIrreversibleActions,
     allowedTools: bot.toolPolicy?.allowedTools ?? DEFAULT_BOT_TOOL_POLICY.allowedTools,
   }
 
@@ -349,31 +347,6 @@ export function BotSettingsPanel({
                     }
                     options={approvalPolicyOptions}
                   />
-                </div>
-
-                <div className="flex items-start justify-between gap-2.5 pt-0.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <ShieldAlert size={12.5} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
-                      <span className="text-[12px] font-medium text-[var(--text)]">
-                        {zh ? '不可逆外部操作强制确认' : 'Gate irreversible external actions'}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                      {zh
-                        ? '对外发消息、公开发布、强制推送或破坏性删除默认先出确认草稿，即使本 Bot 选了自动放行。'
-                        : 'Requires draft confirmation before external sends, publishing, force pushes, or destructive deletes—even under Full access.'}
-                    </p>
-                  </div>
-                  <div className="pt-0.5">
-                    <Toggle
-                      ariaLabel={zh ? '不可逆外部操作强制确认' : 'Gate irreversible external actions'}
-                      checked={toolPolicy.gateIrreversibleActions}
-                      onChange={(checked) =>
-                        saveToolPolicy({ gateIrreversibleActions: checked })
-                      }
-                    />
-                  </div>
                 </div>
 
                 {toolPolicy.allowedTools.length > 0 && (

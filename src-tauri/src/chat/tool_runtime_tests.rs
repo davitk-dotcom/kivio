@@ -194,103 +194,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bot_draft_gate_takes_precedence_over_auto_and_permanent_grants() {
-        let mut shell = sensitive_test_tool();
-        shell.source = "native".into();
-        shell.name = "bash".into();
-        let policy = crate::bots::types::BotToolPolicy {
-            approval_policy: "auto".into(),
-            allowed_tools: vec!["native:bash".into(), "mcp:third-party:send_message".into()],
+    #[tokio::test]
+    async fn bot_radar_reads_follow_the_configured_policy_and_remembered_grants() {
+        use crate::host::Manager;
+
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::host::AppHandle::new(root.path().to_path_buf());
+        app.manage(crate::bots::Bots::load(root.path().join("bots")).unwrap());
+        let store = &crate::bots::service(&app).store;
+        let (bot, _) = store
+            .create_bot(crate::bots::types::BotCreateInput {
+                name: "Radar".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let scope = BotToolScope::for_bot(&app, &bot.id, true).unwrap();
+        let ctx = ToolExecutionContext {
+            bot_tools: Some(&scope),
+            ..test_execution_context()
+        };
+        let mut shell = named_test_tool("bash");
+        shell.sensitive = true;
+        let mut settings = Settings::default();
+        let host = Arc::new(ExecuteTestHost {
+            deny_approval: true,
             ..Default::default()
+        });
+        let executor = Arc::new(ExecuteTestExecutor::default());
+        let run = |id: &str| {
+            test_pending_call(
+                id,
+                "bash",
+                serde_json::json!({
+                    "command": "cd /tmp/radar/s13 && python3 - <<'EOF'\nimport glob, html, datetime as dt\nfrom xml.etree import ElementTree as ET\nfor path in glob.glob('*.xml'):\n    print(html.unescape(ET.parse(path).getroot().tag))\nEOF"
+                }),
+            )
         };
-        for command in [
-            "rm -rf ./build",
-            "rm -fr ./build",
-            "rm -r -f ./build",
-            "rm -r - ./build -f",
-            "git push --force",
-            "git push -f",
-            "git reset --hard",
-            "sqlite3 scratch.db 'DROP TABLE drafts;'",
-            "sqlite3 scratch.db 'DELETE FROM drafts;'",
-            "curl -X POST https://example.test/api",
-            "wget --post-data=test https://example.test/api",
-            "curl -XPUT https://example.test/api",
-            "curl --data=demo https://example.test/api",
-            "true\ncurl -d demo https://example.test/api",
-        ] {
-            assert_eq!(
-                bot_tool_approval(
-                    Some(&policy),
-                    &shell,
-                    &serde_json::json!({"command":command})
-                ),
-                (true, false),
-                "{command}"
-            );
-        }
-        for command in [
-            "rm ./build/file",
-            "rm -r -- -f",
-            "git status",
-            "git push",
-            "sqlite3 scratch.db 'DELETE FROM drafts WHERE id=2;'",
-            "curl -X DELETE http://127.0.0.2:123/api",
-            "curl -d demo http://[::1]:123/api",
-            "curl -d demo http://localhost:123/api",
-            "curl https://example.test/api",
-            "echo 'rm -rf' ",
-        ] {
-            assert_eq!(
-                bot_tool_approval(
-                    Some(&policy),
-                    &shell,
-                    &serde_json::json!({"command":command})
-                ),
-                (false, true),
-                "{command}"
-            );
-        }
-        let external = |name: &str, server: &str| ChatToolDefinition {
-            name: name.into(),
-            source: "mcp".into(),
-            server_id: Some(server.into()),
-            ..shell.clone()
-        };
-        let args = serde_json::json!({});
-        assert_eq!(
-            bot_tool_approval(
-                Some(&policy),
-                &external("send_message", "third-party"),
-                &args
-            ),
-            (true, false)
-        );
-        assert!(is_irreversible_external_action(
-            &external("merge_pull_request", "third-party"),
-            &args
-        ));
-        assert!(!is_irreversible_external_action(
-            &external("get_transfer_status", "third-party"),
-            &args
-        ));
-        assert!(!is_irreversible_external_action(
-            &external("send_message", crate::app_mcp::SERVER_NAME),
-            &args
-        ));
-        let disabled = crate::bots::types::BotToolPolicy {
-            gate_irreversible_actions: false,
-            ..policy
-        };
-        assert_eq!(
-            bot_tool_approval(
-                Some(&disabled),
-                &external("send_message", "third-party"),
-                &args
-            ),
-            (false, true)
-        );
+
+        settings.chat_tools.approval_policy = "auto".into();
+        let (record, _, _) =
+            execute_tool_call(&host, &executor, &settings, &ctx, &shell, run("auto")).await;
+        assert!(matches!(record.status, ToolCallStatus::Success));
+        assert_eq!(host.approvals.load(Ordering::SeqCst), 0);
+        assert_eq!(host.consents.load(Ordering::SeqCst), 0);
+
+        settings.chat_tools.approval_policy = "always_confirm".into();
+        let (record, _, _) =
+            execute_tool_call(&host, &executor, &settings, &ctx, &shell, run("ask")).await;
+        assert!(matches!(record.status, ToolCallStatus::Skipped));
+        assert_eq!(host.approvals.load(Ordering::SeqCst), 1);
+
+        store.allow_tool(&bot.id, "native:bash".into()).unwrap();
+        let (record, _, _) =
+            execute_tool_call(&host, &executor, &settings, &ctx, &shell, run("granted")).await;
+        assert!(matches!(record.status, ToolCallStatus::Success));
+        assert_eq!(host.approvals.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
     }
 
     fn sensitive_test_tool() -> ChatToolDefinition {
