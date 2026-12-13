@@ -1,7 +1,7 @@
 import { environmentView } from '../../api/environmentView'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../../api/environmentDialog'
 import {
   ArrowUpRight,
   CalendarClock,

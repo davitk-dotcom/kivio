@@ -6,7 +6,7 @@ import {
   X, RefreshCw,
   ArrowLeft, Palette, CloudUpload, MessageSquareMore, Globe,
 } from 'lucide-react'
-import { confirm, open, save } from '@tauri-apps/plugin-dialog'
+import { confirm, open, save } from '../api/environmentDialog'
 import {
   api,
   type Settings as SettingsType,
@@ -994,9 +994,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     },
     remote: {
       title: zh ? '远程访问' : 'Remote Access',
-      subtitle: zh
-        ? '通过 SSH 隧道、局域网或 Tailscale 从浏览器连接本机，管理配对和设备。'
-        : 'Connect from a browser over SSH, LAN, or Tailscale, and manage pairing and devices.',
+      subtitle: '',
     },
     hooks: {
       title: t.tabHooks,

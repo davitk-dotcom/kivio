@@ -36,7 +36,7 @@ export function QueuedMessages({
               <div className="flex flex-wrap items-center justify-end gap-1 pb-2 text-xs text-neutral-500">
                 <Clock3 size={12} aria-hidden="true" />
                 <span role="status">{message.needsReview
-                  ? lang === 'zh' ? '已切换设备，请先确认原设备是否收到这条消息。' : 'Device changed. Check the original device before retrying.'
+                  ? lang === 'zh' ? '发送结果尚未确认，请先查看原对话，避免重复发送。' : 'Delivery is unconfirmed. Check the original conversation before retrying.'
                   : message.steerRejected ? t.chatSteerRejected : message.followUpRejected ? t.chatFollowUpRejected : t.chatQueuedWaiting}</span>
                 {message.botDirectReply && <span className="max-w-full truncate" title={message.botDirectReply.label}>{message.botDirectReply.label}</span>}
                 {onInsert && !message.needsReview && message.kind !== 'compact' && (

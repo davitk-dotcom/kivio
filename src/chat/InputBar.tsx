@@ -1,7 +1,9 @@
 import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../api/environmentView'
 import { ErrorNotice } from '../components/AppNotice'
+import { PendingSendNotice } from './PendingSendNotice'
+import { hasTrackedSend } from './pendingSends'
 import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { ArrowUp, Check, ChevronDown, Layers, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
@@ -440,7 +442,7 @@ export const InputBar = memo(function InputBar({
   const [sendPending, setSendPending] = useState(false)
   const composerLocked = (Boolean(disabled) || sendPending) && !runningInputMode && !draftOnly
   const [draftView] = useState(environmentView)
-  const draftKeyValue = draftKey(conversationId, draftView)
+  const draftKeyValue = draftKey(conversationId, draftView, { projectId, setId: selectedSet?.id, botId })
   const [input, setInput] = useState(() => getComposerDraft(draftKeyValue)?.input ?? '')
   const historyRef = useRef<{ entries: string[]; index: number; draft: string } | null>(null)
   const historyReadRef = useRef<object | null>(null)
@@ -518,7 +520,7 @@ export const InputBar = memo(function InputBar({
     mountedRef.current = true
     return () => { mountedRef.current = false }
   }, [])
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (draftScopeRef.current.key === draftKeyValue) return
     historyRef.current = null
     historyReadRef.current = null
@@ -1210,12 +1212,12 @@ export const InputBar = memo(function InputBar({
       // editable copy, never automatically replay it or overwrite newer input.
       const unsubscribe = subscribeEnvironmentView(() => {
         unsubscribe()
-        if (!clearedDraftKey || getComposerDraft(clearedDraftKey)) return
+        if (!clearedDraftKey || hasTrackedSend(clearedDraftKey) || getComposerDraft(clearedDraftKey)) return
         setComposerDraft(clearedDraftKey, {
           ...sentSnapshot,
           attachmentError: zh
-            ? '已切换设备，请先确认原设备是否收到这条消息。'
-            : 'Device changed. Check whether the original device received this message before retrying.',
+            ? '发送结果尚未确认，请先查看原对话，避免重复发送。'
+            : 'Delivery is unconfirmed. Check the original conversation before retrying.',
         })
       })
       const notifyAccepted = () => {
@@ -2078,6 +2080,7 @@ export const InputBar = memo(function InputBar({
           {commandStatus && !commandError && (
             <div role="status" className="text-xs text-muted">{commandStatus}</div>
           )}
+          {conversationId && <PendingSendNotice view={draftView} conversationId={conversationId} zh={zh} />}
           {attachmentError && (
             <ErrorNotice message={attachmentError} />
           )}

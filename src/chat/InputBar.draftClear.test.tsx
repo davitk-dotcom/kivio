@@ -486,3 +486,24 @@ describe('InputBar 发送清草稿', () => {
     expect(getComposerDraft(draftKey('c-own-draft'))?.input).toBe('另一条会话自己的草稿')
   })
 })
+
+it('keeps separate welcome drafts for projects on one device and migrates only the committed one', () => {
+  const editor = (projectId?: string, conversationId?: string) =>
+    <InputBar projectId={projectId} conversationId={conversationId} onSend={() => false} />
+  const { rerender } = render(editor('alpha'))
+  const input = () => screen.getByRole('textbox')
+  fireEvent.change(input(), { target: { value: 'alpha only' } })
+  rerender(editor('beta'))
+  expect(input()).toHaveValue('')
+  fireEvent.change(input(), { target: { value: 'beta only' } })
+  rerender(editor('alpha'))
+  expect(input()).toHaveValue('alpha only')
+  const key = draftKey(null, undefined, { projectId: 'alpha' })
+  act(() => { migrateNewChatDraft(key, 'alpha-created', { projectId: 'alpha' }) })
+  rerender(editor('alpha', 'alpha-created'))
+  expect(input()).toHaveValue('alpha only')
+  rerender(editor('beta'))
+  expect(input()).toHaveValue('beta only')
+  rerender(editor('alpha'))
+  expect(input()).toHaveValue('')
+})

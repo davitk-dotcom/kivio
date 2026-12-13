@@ -20,6 +20,7 @@ export interface SendPreparationIntent {
   forceNew: boolean
   providerId: string
   model: string
+  groupOwner?: string | null
   projectName: string | null
   projectId: string | null
   setId: string | null
@@ -34,6 +35,7 @@ export interface SendPreparationIntent {
     replyModels: ModelRef[]
     /** 首次发送前为项目对话新建独立 worktree。 */
     worktree?: boolean
+    repository?: string
   }
   providerOAuthTypes: Record<string, string>
 }
@@ -124,8 +126,14 @@ export async function prepareConversationForSend(
     draft.worktree && intent.projectId && persistence.createConversationWorktree
     && !conversation.worktree && (conversation.messages?.length ?? 0) === 0
   ) {
+    const savedProject = conversation.project_id ?? conversation.projectId
+    if (savedProject && savedProject !== intent.projectId) {
+      return failed('worktree', new Error('对话项目已变更，请重新选择工作树。'))
+    }
     const createWorktree = persistence.createConversationWorktree
-    const error = await apply('worktree', () => createWorktree(conversation!.id))
+    const error = await apply('worktree', () => draft.repository
+      ? createWorktree(conversation!.id, null, draft.repository)
+      : createWorktree(conversation!.id))
     if (error) return error
   }
 

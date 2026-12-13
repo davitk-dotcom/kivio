@@ -61,16 +61,12 @@ button.dw-choice:hover, .dw-entry:enabled:hover { background: var(--theme-surfac
 .dw-devices { grid-area: devices; min-height: 0; overflow: auto; padding: 0 12px 16px; }
 .dw-devices h3 { margin: 0 9px 7px; padding-top: 18px; border-top: 1px solid var(--dw-rule); font-size: 12px; color: var(--text-muted); }
 .dw-devices .dw-choice { font-size: 12px; gap: 8px; }
-.dw-devices .dw-choice[aria-pressed=true] { background: var(--theme-surface-hover); }
-.dw-current { display: block; font-size: 11px; font-weight: 400; color: var(--text-muted); }
-.dw-devices .dw-choice:has(.dw-current) { min-height: 46px; }
 .dw-devices .dw-status { margin-left: auto; font-size: 11px; }
 .dw-body { grid-area: body; min-width: 0; min-height: 0; display: flex; flex-direction: column; grid-row-start: 1; padding-top: 12px; }
 .dw-heading { min-height: 36px; margin: 0 174px 20px 28px; gap: 16px; justify-content: space-between; }
 .dw-heading h3 { font-size: 19px; font-weight: 600; letter-spacing: -.025em; flex: 0 1 auto; min-width: min(100%, 148px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dw-actions { position: relative; z-index: 1; justify-self: end; }
 .dw-heading > .kv-search { flex: 0 1 212px; min-width: 0; }
-.dw-mobile-filter { display: none; }
 .dw-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 18px 20px; }
 .dw-group + .dw-group { margin-top: 19px; }
 .dw-group h4 { gap: 7px; font-size: 12px; font-weight: 500; color: var(--text-muted); margin: 0 10px 6px; }
@@ -79,7 +75,7 @@ button.dw-choice:hover, .dw-entry:enabled:hover { background: var(--theme-surfac
 .dw-entry {
   width: 100%;
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) auto minmax(0, 24%) 14px;
+  grid-template-columns: 30px minmax(0, 1fr) auto auto 14px;
   align-items: center;
   gap: 10px;
   min-height: 44px;
@@ -118,14 +114,13 @@ button.dw-choice:hover, .dw-entry:enabled:hover { background: var(--theme-surfac
   .dw-nav { display: flex; padding: 0 8px 4px; gap: 2px; }
   .dw-choice { padding: 0 4px; justify-content: center; font-size: 12px; gap: 3px; }
   .dw-count { margin: 0; }
-  .dw-devices, .dw-nav svg, .dw-heading h3, .dw-owner svg { display: none; }
+  .dw-devices, .dw-nav svg, .dw-heading h3 { display: none; }
   .dw-body { grid-area: body; padding-top: 0; }
   .dw-heading { margin: 6px 14px 12px; gap: 8px; }
   .dw-heading:not(:has(.kv-search)) { display: none; }
-  .dw-mobile-filter { display: block; min-width: 0; flex: 0 0 36%; }
   .dw-heading > .kv-search { flex: 1; }
   .dw-scroll { padding: 6px 6px 16px; }
-  .dw-entry { grid-template-columns: 26px minmax(0, 1fr) auto minmax(0, 25%) 12px; gap: 6px; padding-inline: 6px; }
+  .dw-entry { grid-template-columns: 26px minmax(0, 1fr) auto auto 12px; gap: 6px; padding-inline: 6px; }
   .dw-badge, .dw-owner { font-size: 11px; }
   .dw-entry[data-kind=project] .dw-badge { display: none; }
 }

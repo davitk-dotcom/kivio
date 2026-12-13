@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -58,9 +58,43 @@ beforeEach(() => {
   })
 })
 
+function showWebAccess(lang: 'zh' | 'en') {
+  const view = render(<RemoteAccessTab lang={lang} />)
+  fireEvent.click(screen.getByRole('tab', { name: lang === 'zh' ? '网页访问' : 'Web access' }))
+  return view
+}
+
 describe('RemoteAccessTab', () => {
-  it('shows the running service, access details, masked token, and device metadata', async () => {
+  it('opens Link independently and lets users return to it after a web service error', async () => {
+    vi.mocked(remoteWebSnapshot).mockRejectedValue(new Error('offline'))
     render(<RemoteAccessTab lang="en" />)
+    const link = screen.getByRole('tab', { name: 'Kivio Link', selected: true })
+    expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Kivio Link')
+    expect(remoteWebSnapshot).not.toHaveBeenCalled()
+    fireEvent.keyDown(link, { key: 'ArrowRight' })
+    expect(screen.getByRole('tab', { name: 'Web access' })).toHaveFocus()
+    await screen.findByRole('button', { name: /reload remote access/i })
+    fireEvent.click(link)
+    expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Kivio Link')
+  })
+
+  it('keeps the pairing and web drafts while switching panels', async () => {
+    render(<RemoteAccessTab lang="en" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Add device' }))
+    const address = 'https://dev.example'
+    fireEvent.change(screen.getByLabelText('Pairing URL or host address'), { target: { value: address } })
+    const web = screen.getByRole('tab', { name: 'Web access' })
+    fireEvent.click(web)
+    fireEvent.change(await screen.findByRole('spinbutton', { name: 'Port' }), { target: { value: '4773' } })
+    fireEvent.click(screen.getByRole('tab', { name: 'Kivio Link' }))
+    expect(screen.getByLabelText('Pairing URL or host address')).toHaveValue(address)
+    fireEvent.click(web)
+    expect(screen.getByRole('spinbutton', { name: 'Port' })).toHaveValue(4773)
+    expect(remoteWebSnapshot).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows the running service, access details, masked token, and device metadata', async () => {
+    showWebAccess('en')
 
     expect(await screen.findByText('Running')).toBeInTheDocument()
     expect(screen.getByText(sample.boundAddr ?? '')).toBeInTheDocument()
@@ -86,7 +120,7 @@ describe('RemoteAccessTab', () => {
       .mockResolvedValueOnce(stopped).mockResolvedValueOnce(autoStarted)
       .mockResolvedValueOnce(lan).mockResolvedValueOnce(moved)
 
-    render(<RemoteAccessTab lang="en" />)
+    showWebAccess('en')
     const enable = await screen.findByRole('switch', { name: 'Enable Remote Web Service' })
     await user.click(enable)
     expect(remoteWebUpdateConfig).toHaveBeenNthCalledWith(1, stopped.config)
@@ -125,7 +159,7 @@ describe('RemoteAccessTab', () => {
     const config = { ...sample.config, sshHostHint: 'dev@100.64.0.2' }
     const sshCommand = 'ssh -N -L 3773:127.0.0.1:3773 dev@100.64.0.2'
     vi.mocked(remoteWebUpdateConfig).mockResolvedValue({ ...sample, config, network: { ...sample.network, sshCommand } })
-    render(<RemoteAccessTab lang="en" />)
+    showWebAccess('en')
 
     await user.type(await screen.findByRole('textbox', { name: 'SSH host hint (optional)' }), config.sshHostHint)
     await user.click(screen.getByRole('button', { name: 'Save host' }))
@@ -144,7 +178,7 @@ describe('RemoteAccessTab', () => {
     const expiresAt = Date.now() + 300_000
     vi.mocked(remoteWebCreatePairing).mockResolvedValue({ code: 'test-code', pairingUrl, qrSvg, expiresAt })
 
-    const { container } = render(<RemoteAccessTab lang="en" />)
+    const { container } = showWebAccess('en')
     await user.click(await screen.findByRole('button', { name: 'Pairing address' }))
     await user.click(screen.getByRole('option', { name: url }))
     await user.click(screen.getByRole('button', { name: 'Generate Pairing QR (5 min)' }))
@@ -162,7 +196,7 @@ describe('RemoteAccessTab', () => {
 
   it('asks the desktop to copy the token on demand without passing the secret through the renderer', async () => {
     const user = userEvent.setup()
-    render(<RemoteAccessTab lang="en" />)
+    showWebAccess('en')
 
     await user.click(await screen.findByRole('button', { name: 'Copy Token' }))
     expect(remoteWebCopyMasterToken).toHaveBeenCalledOnce()
@@ -174,7 +208,7 @@ describe('RemoteAccessTab', () => {
   it('revokes a device and reflects the returned sessions', async () => {
     const user = userEvent.setup()
     vi.mocked(remoteWebRevokeSession).mockResolvedValue({ ...sample, sessions: [] })
-    render(<RemoteAccessTab lang="en" />)
+    showWebAccess('en')
 
     await user.click(await screen.findByRole('button', { name: 'Revoke Phone' }))
     expect(remoteWebRevokeSession).toHaveBeenCalledWith('phone-1')
@@ -185,7 +219,7 @@ describe('RemoteAccessTab', () => {
     const user = userEvent.setup()
     vi.mocked(confirmDialog).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
     vi.mocked(remoteWebResetMasterToken).mockResolvedValue({ ...sample, masterTokenMasked: 'kv_****…abcd', sessions: [] })
-    render(<RemoteAccessTab lang="en" />)
+    showWebAccess('en')
 
     const reset = await screen.findByRole('button', { name: 'Reset Token & Sign Out All' })
     await user.click(reset)
@@ -201,7 +235,7 @@ describe('RemoteAccessTab', () => {
     const user = userEvent.setup()
     let completeInitialRead: (value: RemoteWebSnapshot) => void = () => {}
     vi.mocked(remoteWebSnapshot).mockReturnValue(new Promise(resolve => { completeInitialRead = resolve }))
-    const { unmount } = render(<RemoteAccessTab lang="zh" />)
+    const { unmount } = showWebAccess('zh')
 
     await waitFor(() => expect(remoteWebSnapshot).toHaveBeenCalledOnce())
     act(() => emitSnapshot?.({ ...sample, activeWsCount: 3 }))
@@ -221,7 +255,7 @@ describe('RemoteAccessTab', () => {
   })
 
   it('shows a cleartext HTTP and settings access warning only when LAN bind mode is selected', async () => {
-    const { rerender } = render(<RemoteAccessTab lang="en" />)
+    const { rerender } = showWebAccess('en')
     await screen.findByText('Running')
     expect(screen.queryByText(/plaintext HTTP/i)).not.toBeInTheDocument()
 

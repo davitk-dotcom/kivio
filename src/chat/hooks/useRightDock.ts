@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { environmentView } from '../../api/environmentView'
+import { isEmbeddedDock } from '../dock/useDockCapabilities'
 import { peekSettings, subscribeSettings } from '../../api/settingsCache'
 import { notifyError } from '../../components/appNoticeStore'
 import { useT } from '../../components/i18n'
@@ -62,7 +64,8 @@ export function useRightDock({
     scope: string
     path: string
   } | null>(null)
-  const scope = JSON.stringify([projectId, agentRuntimeKind, workingRoot])
+  const owner = environmentView()
+  const scope = JSON.stringify([owner.environmentId, owner.revision, projectId, agentRuntimeKind, workingRoot])
   const currentDirectory = directory?.scope === scope && directory.conversationId === conversationId
   const workdir = worktreePath || (currentDirectory ? directory.path : '')
   // 同项目切换时可以保留标题栏的画面；文件树和操作仍等待当前对话的目录。
@@ -80,10 +83,11 @@ export function useRightDock({
   const tabRef = useRef(tab)
   tabRef.current = tab
 
-  // 文件树展开状态按 workdir 持久化，workdir 切换时重新载入。
+  const treeKey = owner.environmentId && !owner.primaryLocal ? JSON.stringify([owner.environmentId, workdir]) : workdir
+  // Tree paths are project data. Window width and tab preferences remain local.
   useEffect(() => {
-    setTreeExpandedState(workdir ? getRememberedTreeExpanded(workdir) : [])
-  }, [workdir])
+    setTreeExpandedState(workdir ? getRememberedTreeExpanded(treeKey) : [])
+  }, [treeKey, workdir])
 
   const showTab = useCallback((next: DockTab) => {
     setTabState(next)
@@ -94,11 +98,11 @@ export function useRightDock({
   }, [])
 
   useEffect(() => deviceApi.subscribe(({ conversationId: changed, kind }) => {
-    if (kind === 'opened' && changed === conversationId) showTab('devices')
+    if (isEmbeddedDock() && kind === 'opened' && changed === conversationId) showTab('devices')
   }), [conversationId, showTab])
 
   useTauriEvent(previewApi.subscribe, ({ conversationId: changed, kind }) => {
-    if (kind === 'opened' && changed === conversationId) showTab('preview')
+    if (isEmbeddedDock() && kind === 'opened' && changed === conversationId) showTab('preview')
   }, [conversationId, showTab])
 
   // 按请求对象身份确认，避免旧请求的确认清除更新的请求。
@@ -143,8 +147,8 @@ export function useRightDock({
 
   const setTreeExpanded = useCallback((paths: string[]) => {
     setTreeExpandedState(paths)
-    if (workdir) rememberTreeExpanded(workdir, paths)
-  }, [workdir])
+    if (workdir) rememberTreeExpanded(treeKey, paths)
+  }, [treeKey, workdir])
 
   /** Git 面板「在文件树中定位」：切到文件 tab 并展开定位。 */
   const revealInTree = useCallback((path: string) => {

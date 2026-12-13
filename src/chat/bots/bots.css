@@ -338,14 +338,14 @@
   pointer-events: auto;
 }
 
-.kv-bot-sidebar-row:hover .kv-bot-row-meta,
-.kv-bot-sidebar-row:has(:focus-visible) .kv-bot-row-meta,
+.kv-bot-sidebar-row:hover .kv-bot-row-trailing:has(.kv-bot-row-actions) .kv-bot-row-meta,
+.kv-bot-sidebar-row:has(:focus-visible) .kv-bot-row-trailing:has(.kv-bot-row-actions) .kv-bot-row-meta,
 .kv-bot-sidebar-row.is-menu-open .kv-bot-row-meta {
   visibility: hidden;
 }
 
-.kv-bot-sidebar-row:hover .kv-bot-row-trailing,
-.kv-bot-sidebar-row:has(:focus-visible) .kv-bot-row-trailing,
+.kv-bot-sidebar-row:hover .kv-bot-row-trailing:has(.kv-bot-row-actions),
+.kv-bot-sidebar-row:has(:focus-visible) .kv-bot-row-trailing:has(.kv-bot-row-actions),
 .kv-bot-sidebar-row.is-menu-open .kv-bot-row-trailing {
   min-width: 50px;
 }

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../../api/environmentView'
 import { api, type BackgroundTaskInfo } from '../../api/tauri'
 import { subagentsApi } from '../../api/subagents'
 import { useRightDock } from '../hooks/useRightDock'
@@ -63,6 +64,8 @@ vi.mock('../../api/tauri', () => ({ isTauriRuntime: () => false, api: {
   openLocalFile: vi.fn(async () => {}),
   chatListBackgroundTasks: vi.fn(),
   chatWorkflowRuns: vi.fn(async () => ({ runs: [] })),
+  onAutomationChanged: vi.fn(async () => () => {}),
+  onChatConversationsChanged: vi.fn(async () => () => {}),
   onThreadWorkflowsChanged: vi.fn(async () => () => {}),
   onAutomationRun: vi.fn(async () => () => {}),
   chatKillBackgroundCommand: vi.fn(),
@@ -108,6 +111,19 @@ function dockProps(overrides: Partial<ComponentProps<typeof RightDock>> = {}): C
     ...overrides,
   }
 }
+
+it('clears transient panel state for the same project path and conversation on a different device', () => {
+  selectEnvironmentView('first', true)
+  const view = render(<RightDock {...dockProps()} />)
+  try {
+    fireEvent.change(screen.getByLabelText('File search'), { target: { value: 'private to first' } })
+    act(() => selectEnvironmentView('second'))
+    expect(screen.getByLabelText('File search')).toHaveValue('')
+  } finally {
+    view.unmount()
+    selectEnvironmentView('', true)
+  }
+})
 
 function DockHarness({ mounted = true }: { mounted?: boolean }) {
   const dock = useRightDock({ conversationId: 'conv-1', projectId: null, agentRuntimeKind: 'builtin' })

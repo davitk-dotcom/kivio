@@ -48,6 +48,9 @@ export interface ShellBotRow {
   readonly homeConversationId?: string | null
   readonly needsYouCount?: number
   readonly runningCount?: number
+  readonly workingCount?: number
+  readonly unseenItemActivity?: boolean
+  readonly soulSummary?: string | null
   readonly updatedAt?: string | number
 }
 

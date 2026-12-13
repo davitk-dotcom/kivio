@@ -355,6 +355,7 @@ export interface ChatProject {
 
 /** Chat 集(Set)：助手之上的人设分组。不带工作目录，持有系统提示词 + 默认助手。 */
 export interface ChatSet {
+  environmentId?: string | null
   id: string
   name: string
   system_prompt?: string

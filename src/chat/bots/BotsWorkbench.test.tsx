@@ -21,6 +21,9 @@ import { BotItemsPanel } from './BotItemsPanel'
 import { BotSettingsPanel } from './BotSettingsPanel'
 import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
+import * as targetedCommands from '../../environment-runtime/targetedCommand'
+import { getSharedEnvironmentRegistry, normalizeShellSnapshot } from '../../environment-runtime/public/index'
+import { SidebarDeviceProvider } from '../SidebarDevices'
 import { SidebarBotsSection } from './SidebarBotsSection'
 import { setBotsSnapshotLocal } from './botsStore'
 import { kbListLibraries } from '../knowledgeBase'
@@ -33,6 +36,10 @@ vi.mock('../knowledgeBase', () => ({
 vi.mock('../../api/tauri', () => ({
   isTauriRuntime: () => false,
   api: {
+    getSettings: vi.fn(async () => ({
+      version: { epoch: 'test', revision: 1 },
+      settings: { providers: [], favoriteModels: [] },
+    })),
     botsGetSnapshot: vi.fn(async () => ({ bots: [] })),
     botsGetPeerRequest: vi.fn(),
     onBotPeerChanged: vi.fn(),
@@ -167,11 +174,83 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  window.localStorage.removeItem('kivio-chat-sidebar-bots-collapsed')
   window.localStorage.removeItem('kivio-chat-dev-conversations')
   setBotsSnapshotLocal({ bots: [] })
 })
 
 describe('BotsWorkbench', () => {
+  it('keeps Bot rows, counters and previews stable across project owners, even with duplicate IDs', () => {
+    const hosts = ['Mac', 'Studio'].map(label => ({
+      target: { kind: 'KivioLink' as const, environmentId: label, label }, enabled: true, profile: null,
+    }))
+    const bots = [
+      { ...sampleBot, needsYouCount: 0, workingCount: 2 },
+      { ...sampleBot, name: '工作站助手' },
+    ]
+    const catalog = hosts.map(({ target: { environmentId } }, index) => ({
+      environmentId, label: environmentId, ready: true, online: true, loading: false,
+      partial: false, tasks: [], pending: [],
+      snapshot: normalizeShellSnapshot({ bots: [bots[index]], threads: [
+        { id: 'topic', title: environmentId + ' 话题', botId: sampleBot.id, updatedAt: 1 },
+      ] }),
+    }))
+    const props = {
+      lang: 'zh' as const, conversationPins: {}, onSaveConversationPins: vi.fn(),
+      onSelectConversation: vi.fn(), onNavigateDevice: vi.fn(),
+      onRenameConversation: vi.fn(), onRegenerateConversationTitle: vi.fn(),
+      onTogglePinConversation: vi.fn(), onArchiveConversation: vi.fn(),
+      onExportConversation: vi.fn(), onDeleteConversation: vi.fn(), onSidebarMutated: vi.fn(),
+    }
+    function view(owner: string) {
+      const runtime = { ...getSharedEnvironmentRegistry().getSnapshot(), defaultEnvironmentId: 'Mac', entries: hosts }
+      const devices = catalog.filter(host => host.environmentId !== owner)
+      const conversations = [{
+        id: 'topic', title: owner + ' 话题', bot_id: sampleBot.id,
+        created_at: 1, updated_at: 1, message_count: 0, preview: '', provider_id: '', model: '',
+      }]
+      return <SidebarDeviceProvider enabled={false}>
+        <SidebarBotsSection {...props} conversations={conversations}
+          directory={{ hosts, catalog, runtime, devices, owner, refresh: vi.fn() }} />
+      </SidebarDeviceProvider>
+    }
+    setBotsSnapshotLocal({ bots: [bots[0]] })
+    const { container, rerender } = render(view('Mac'))
+    const checkRows = () => {
+      const rows = container.querySelectorAll('.kv-bot-sidebar-row')
+      expect(rows).toHaveLength(2)
+      expect(rows[0]).toHaveTextContent('小管家')
+      expect(rows[0].querySelector('.kv-bot-count-pill')).toHaveTextContent('2')
+      expect(rows[1]).toHaveTextContent('工作站助手')
+      for (const [index, row] of Array.from(rows).entries()) {
+        expect(row.querySelector('.kv-bot-row-actions')).toBeInTheDocument()
+        expect(row.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '22px' })
+        expect(row.querySelector('[role="img"]')).toHaveAttribute('title', catalog[index].label)
+      }
+    }
+    checkRows()
+    fireEvent.click(screen.getAllByLabelText('展开子话题')[0])
+    expect(screen.getByText('Mac 话题').closest('.kv-bot-collapse')).toHaveClass('is-open')
+    act(() => setBotsSnapshotLocal({ bots: [bots[1]] }))
+    rerender(view('Studio'))
+    checkRows()
+    expect(screen.getByText('Mac 话题').closest('.kv-bot-collapse')).toHaveClass('is-open')
+    expect(screen.getByText('Studio 话题').closest('.kv-bot-collapse')).not.toHaveClass('is-open')
+    fireEvent.click(screen.getByRole('button', { name: 'Bots' }))
+    const preview = screen.getByTitle('小管家 · Mac')
+    expect(preview.querySelector('.kv-bot-avatar-momo')).toHaveStyle({ height: '18px' })
+    expect(screen.getByTitle('工作站助手 · Studio')).toBeInTheDocument()
+    fireEvent.click(preview)
+    expect(props.onNavigateDevice).toHaveBeenCalledWith({
+      kind: 'bot', environmentId: 'Mac', id: sampleBot.id, homeConversationId: sampleBot.homeConversationId,
+    })
+    expect(props.onSelectConversation).not.toHaveBeenCalled()
+    act(() => setBotsSnapshotLocal({ bots: [bots[0]] }))
+    rerender(view('Mac'))
+    expect(screen.getByTitle('小管家 · Mac')).toBeInTheDocument()
+    expect(screen.getByTitle('工作站助手 · Studio')).toBeInTheDocument()
+  })
+
   it('detects first-run kickoff and structured Bot wakeup/peer messages cleanly', () => {
     expect(isBotKickoffMessage('[Kivio Bot: first-run setup]\nBot 刚创建完成。')).toBe(true)
     expect(summarizeBotSystemTurnPreview('[Kivio Bot: first-run setup]\nBot 刚创建完成。')).toBe('初始建档引导')
@@ -444,6 +523,45 @@ describe('BotsWorkbench', () => {
       expect(api.botsDelete).toHaveBeenCalledWith(sampleBot.id)
     } finally {
       confirm.mockRestore()
+    }
+  })
+
+  it('creates on the chosen device and never applies local knowledge or falls back on disconnect', async () => {
+    const create = vi.spyOn(targetedCommands, 'createBotOnEnvironment')
+      .mockResolvedValue({ bot: sampleBot, homeConversation: { id: 'new-home', title: 'Review' } })
+    const onCreated = vi.fn()
+    const hosts = ['Mac', 'Studio'].map(label => ({
+      target: { kind: 'KivioLink' as const, environmentId: label, label }, enabled: true, profile: null,
+    }))
+    const view = (connected: boolean) => {
+      const directory = {
+        owner: 'Mac', hosts: connected ? hosts : hosts.slice(0, 1),
+        runtime: getSharedEnvironmentRegistry().getSnapshot(), refresh: vi.fn(), catalog: [],
+        devices: connected ? [{ environmentId: 'Studio', label: 'Studio', ready: true, online: true, loading: false,
+          partial: false, tasks: [], pending: [], snapshot: null }] : [],
+      }
+      return <NewBotModal open onClose={vi.fn()} onCreated={onCreated} directory={directory} />
+    }
+    try {
+      const { rerender } = render(view(true))
+      fireEvent.change(screen.getByLabelText('Bot 名称'), { target: { value: 'Review' } })
+      fireEvent.click(screen.getByRole('button', { name: '运行设备' }))
+      fireEvent.click(await screen.findByRole('option', { name: 'Studio' }))
+      expect(screen.getByText(/使用该设备的默认智能体/)).toBeTruthy()
+      rerender(view(false))
+      expect(screen.getByRole('button', { name: /创建/ })).toBeDisabled()
+      fireEvent.submit(screen.getByLabelText('Bot 名称').closest('form')!)
+      expect(create).not.toHaveBeenCalled()
+      expect(api.botsCreate).not.toHaveBeenCalled()
+      rerender(view(true))
+      fireEvent.click(screen.getByRole('button', { name: /创建/ }))
+      await waitFor(() => expect(onCreated).toHaveBeenCalledWith(expect.anything(), 'Studio'))
+      expect(create).toHaveBeenCalledWith('Studio', expect.objectContaining({
+        name: 'Review', runtime: expect.objectContaining({ followDefault: true }), knowledgeBaseIds: null,
+      }))
+      expect(api.botsCreate).not.toHaveBeenCalled()
+    } finally {
+      create.mockRestore()
     }
   })
 

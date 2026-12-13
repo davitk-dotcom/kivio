@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../api/environmentDialog'
 import { isRemoteWebSession } from '../api/remoteBridge'
 import { ChevronLeft, ChevronRight, FolderPlus, Folders, Paperclip, Plus, SlidersHorizontal, X } from 'lucide-react'
 import { IconButton } from '../components/Button'

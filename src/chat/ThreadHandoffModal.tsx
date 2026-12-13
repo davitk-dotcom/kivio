@@ -64,7 +64,6 @@ export function ConversationHandoffBanner({
           })
         }
       }
-      registry.setActiveEnvironment(targetEnvId)
       onJumpToRemoteThread?.(targetEnvId, movedTo.movedToThreadId)
     } catch (error) {
       notifyError(error instanceof Error ? error.message : String(error))

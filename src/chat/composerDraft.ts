@@ -6,7 +6,7 @@ export type BotDirectReplyQuote = { messageId: string; label: string }
 
 /**
  * 输入框草稿的内存暂存：切换对话/页面导致 InputBar 卸载重挂时，保住已打的字、引用与附件。
- * 按会话 id 存（新建对话用 NEW_CHAT_KEY）。仅进程内存活——app 关窗销毁即清，符合"本次使用期间"语义。
+ * 按设备和会话存，未建对话按项目、集、Bot 或普通草稿隔离。仅进程内存活——app 关窗销毁即清，符合"本次使用期间"语义。
  * ponytail: 内存 Map 足够；要跨 app 重启保留再换 sessionStorage（附件 temp 路径届时可能已被 GC，需另处理）。
  */
 export interface ComposerDraft {
@@ -49,7 +49,21 @@ export function invalidateComposerAttachmentPath(key: string, path: string): voi
   }
 }
 
-export function draftKey(conversationId: string | null | undefined, { environmentId } = environmentView()): string {
+export interface DraftTarget {
+  projectId?: string | null
+  setId?: string | null
+  botId?: string | null
+}
+
+export function draftKey(
+  conversationId: string | null | undefined, { environmentId } = environmentView(), target?: DraftTarget,
+): string {
+  if (!conversationId && target) {
+    const { projectId, setId, botId } = target
+    if (projectId || setId || botId) return JSON.stringify([
+      environmentId, NEW_CHAT_KEY, projectId ?? null, setId ?? null, botId ?? null,
+    ])
+  }
   const id = conversationId || NEW_CHAT_KEY
   return environmentId ? JSON.stringify([environmentId, id]) : id
 }
@@ -82,8 +96,8 @@ export function updateComposerDraft(key: string, update: (draft: ComposerDraft) 
  * 搬而不是拷：占位键必须腾空，否则下次新建会话又会捡到这条已归属别人的草稿。
  * 目标键已有草稿时不动（那是它自己的，优先），返回 false 让调用方走正常回填。
  */
-export function migrateNewChatDraft(fromKey: string, toKey: string): boolean {
-  if (fromKey !== draftKey(null) || toKey === draftKey(null)) return false
+export function migrateNewChatDraft(fromKey: string, toKey: string, target?: DraftTarget): boolean {
+  if (fromKey !== draftKey(null, undefined, target) || toKey === draftKey(null)) return false
   return migrateComposerDraft(fromKey, toKey)
 }
 

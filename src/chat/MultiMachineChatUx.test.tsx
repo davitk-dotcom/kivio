@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   peerHandoffApi,
@@ -15,7 +15,7 @@ import {
   resetSharedEnvironmentRegistryForTest,
   type ConnectionCatalogEntry,
 } from '../environment-runtime/public/index'
-import { ComposerEnvironmentPicker, ProjectEnvironmentBadge } from './MultiMachineEnvironmentBadge'
+import { ProjectEnvironmentBadge } from './MultiMachineEnvironmentBadge'
 import { PeerThreadViewerDrawer } from './PeerThreadViewerDrawer'
 import {
   closePeerThreadViewer,
@@ -24,7 +24,7 @@ import {
 } from './peerThreadViewerStore'
 import { ConversationHandoffBanner, ThreadHandoffModal } from './ThreadHandoffModal'
 
-describe('Multi-Device Diagnostics, Environment Load-Balance Picker, Peer SSE Drawer & Thread Handoff UI', () => {
+describe('Multi-Device Diagnostics, Project Ownership, Peer SSE Drawer & Thread Handoff UI', () => {
   beforeEach(() => {
     resetSharedEnvironmentRegistryForTest()
     closePeerThreadViewer()
@@ -111,13 +111,39 @@ describe('Multi-Device Diagnostics, Environment Load-Balance Picker, Peer SSE Dr
     expect(screen.getByText('ABCD-2345')).toBeTruthy()
   })
 
-  it('renders ProjectEnvironmentBadge and ComposerEnvironmentPicker with Auto balance mode', () => {
+  it('hides project devices for a single host and shows the correct machine after a second host appears', async () => {
+    const registry = getSharedEnvironmentRegistry()
+    await registry.start()
+    const entries = (registry as unknown as { entries: Map<string, ConnectionCatalogEntry> }).entries
+    entries.set('local', {
+      target: { kind: 'PrimaryLocal', environmentId: 'local', label: 'ZMair',
+        httpBaseUrl: 'http://localhost', wsBaseUrl: 'ws://localhost' },
+      profile: null, enabled: true, machine: 'laptop', alwaysOn: true,
+    })
+    ;(registry as unknown as { notify: () => void }).notify()
+    const project = { id: 'one', name: 'One', created_at: 1, updated_at: 1 }
+    const { rerender } = render(<ProjectEnvironmentBadge project={project} />)
+    expect(screen.queryByRole('img')).toBeNull()
+    rerender(<ProjectEnvironmentBadge project={{ ...project, environment_id: 'local' }} />)
+    expect(screen.queryByRole('img')).toBeNull()
+    entries.set('remote', {
+      target: { kind: 'KivioLink', environmentId: 'remote', label: 'Desk' },
+      profile: null, enabled: true, machine: 'desktop',
+    })
+    act(() => (registry as unknown as { notify: () => void }).notify())
+    rerender(<ProjectEnvironmentBadge project={project} />)
+    const badge = screen.getByRole('img', { name: 'ZMair' })
+    expect(badge).toHaveAttribute('title', 'ZMair')
+    expect(badge.querySelector('.lucide-laptop')).toBeTruthy()
+    expect(badge.textContent).toBe('')
+    rerender(<ProjectEnvironmentBadge project={{ ...project, environmentId: 'offline-id' }} />)
+    expect(screen.getByRole('img')).toHaveAttribute('title', 'offline-id')
+    expect(badge.querySelector('.lucide-laptop')).toBeNull()
+  })
+
+  it('identifies a remote project without a device switch', () => {
     const registry = getSharedEnvironmentRegistry()
     const entriesMap = (registry as unknown as { entries: Map<string, ConnectionCatalogEntry> }).entries
-    const statesMap = (registry as unknown as { states: Map<string, unknown> }).states
-    const resourcesMap = (registry as unknown as { resources: Map<string, unknown> }).resources
-    const nowMs = Date.now()
-
     entriesMap.set('local', {
       target: {
         kind: 'PrimaryLocal',
@@ -138,53 +164,10 @@ describe('Multi-Device Diagnostics, Environment Load-Balance Picker, Peer SSE Dr
       },
       profile: null,
       enabled: true,
+      machine: 'desktop',
       alwaysOn: true,
     })
-    statesMap.set('local', {
-      phase: 'connected',
-      desired: true,
-      network: 'online',
-      stage: null,
-      attempt: 1,
-      generation: 1,
-      lastFailure: null,
-      retryAt: null,
-      activeRouteId: 'primary-local',
-      refusedRouteIds: [],
-    })
-    statesMap.set('env-workstation', {
-      phase: 'connected',
-      desired: true,
-      network: 'online',
-      stage: null,
-      attempt: 1,
-      generation: 1,
-      lastFailure: null,
-      retryAt: null,
-      activeRouteId: 'kivio-link',
-      refusedRouteIds: [],
-    })
-    resourcesMap.set('local', {
-      receivedAt: nowMs,
-      snapshot: {
-        cpuCount: 8,
-        cpuUtilization: 0.4,
-        totalMemoryBytes: 16e9,
-        availableMemoryBytes: 8e9,
-        sampledAt: nowMs,
-      },
-    })
-    resourcesMap.set('env-workstation', {
-      receivedAt: nowMs,
-      snapshot: {
-        cpuCount: 32,
-        cpuUtilization: 0.1,
-        totalMemoryBytes: 128e9,
-        availableMemoryBytes: 96e9,
-        sampledAt: nowMs,
-      },
-    })
-    registry.setActiveEnvironment('local')
+    ;(registry as unknown as { notify: () => void }).notify()
 
     const project = {
       id: 'proj-kivio',
@@ -195,26 +178,15 @@ describe('Multi-Device Diagnostics, Environment Load-Balance Picker, Peer SSE Dr
       updated_at: 1,
     }
 
-    const onSelected = vi.fn()
-    render(
-      <div>
-        <ProjectEnvironmentBadge project={project} />
-        <ComposerEnvironmentPicker project={project} onEnvironmentSelected={onSelected} />
-      </div>,
-    )
+    render(<ProjectEnvironmentBadge project={project} />)
 
-    expect(screen.getByTestId('project-env-badge-proj-kivio').textContent).toContain(
-      'Linux Workstation',
-    )
-    const trigger = screen.getByTestId('composer-environment-picker-trigger')
-    fireEvent.click(trigger)
-
-    const autoOption = screen.getByTestId('composer-env-option-auto')
-    fireEvent.click(autoOption)
-
-    // Always-on Linux Workstation wins Auto balance over MacBook Air laptop!
-    expect(onSelected).toHaveBeenCalledWith('env-workstation', true)
-    expect(registry.getSnapshot().activeEnvironmentId).toBe('env-workstation')
+    const badge = screen.getByTestId('project-env-badge-proj-kivio')
+    expect(badge).toHaveAttribute('title', 'Linux Workstation')
+    expect(badge).toHaveAccessibleName('Linux Workstation')
+    expect(badge.textContent).toBe('')
+    expect(badge.querySelector('.lucide-monitor')).toBeTruthy()
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(registry.getSnapshot().defaultEnvironmentId).toBe('local')
   })
 
   it('parses peer-delegated IDs, streams live SSE events in PeerThreadViewerDrawer, and 1-click connects to interact', async () => {

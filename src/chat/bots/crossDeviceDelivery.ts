@@ -1,30 +1,46 @@
-import { invokeOnEnvironment } from '../../environment-runtime/public/index'
+import type { DeviceDirectory } from '../DeviceWorkbenchData'
+import { invokeOnEnvironment, sha256Base64Url } from '../../environment-runtime/public/index'
 import type { BotSummary } from '../../api/botContracts'
 import type { ChatMessage, Conversation } from '../types'
 
-type Endpoint = { environmentId: string; id: string; homeConversationId: string }
-export type DeviceBot = Endpoint & { environmentLabel: string; name: string; paused?: boolean; avatar?: unknown; color?: string | null }
+export type BotEndpoint = { environmentId: string; id: string; homeConversationId: string }
+export type DeviceBot = BotEndpoint & { environmentLabel: string; name: string; paused?: boolean; avatar?: unknown; color?: string | null }
 export type ForwardedText = Pick<ChatMessage, 'id' | 'role' | 'content'>
+
+export function workbenchBots(devices: readonly DeviceDirectory[]): DeviceBot[] {
+  return devices.flatMap(device => device.ready
+    ? (device.snapshot?.bots ?? []).flatMap(bot => bot.homeConversationId ? [{
+        environmentId: device.environmentId, environmentLabel: device.label,
+        id: bot.id, name: bot.name, avatar: bot.avatar, color: bot.color, homeConversationId: bot.homeConversationId, paused: bot.paused,
+      }] : [])
+    : [])
+}
+
+type Stopped = 'interrupted' | 'cancelled' | 'error'
 
 export interface Delivery {
   request: string
   response: string
-  from: Endpoint
-  to: Endpoint
+  from: BotEndpoint
+  to: BotEndpoint
   kind: 'question' | 'handoff'
   created: number
   autoReturn?: boolean
+  pendingReturn?: { fingerprint: string; zh: boolean }
+  returned?: boolean
+  stopped?: Stopped
 }
 
 export type DeliveryState =
   | { phase: 'unconfirmed' | 'received' | 'incomplete' | 'returned' }
+  | { phase: 'stopped'; reason: Stopped; original: string }
   | { phase: 'answered'; original: string; answer: ForwardedText }
 
-const PREFIX = 'kivio:bot-transfer:1:'
-const address = ({ environmentId, id, homeConversationId }: Endpoint) => ({ environmentId, id, homeConversationId })
-export const botKey = (bot: Endpoint) => JSON.stringify(address(bot))
+export const TRANSFER_PREFIX = 'kivio:bot-transfer:1:'
+const address = ({ environmentId, id, homeConversationId }: BotEndpoint) => ({ environmentId, id, homeConversationId })
+export const botKey = (bot: BotEndpoint) => JSON.stringify(address(bot))
 export const botLabel = (bot: DeviceBot) => bot.environmentLabel + ' · ' + bot.name
-const bound = (bot: Endpoint) => bot && [bot.environmentId, bot.id, bot.homeConversationId].every(value => typeof value === 'string' && value.length > 0)
+const bound = (bot: BotEndpoint) => bot && [bot.environmentId, bot.id, bot.homeConversationId].every(value => typeof value === 'string' && value.length > 0)
 
 // Only save correlation IDs before dispatch. The two hosts own message text and execution.
 // A separate key per delivery avoids overwriting concurrent submissions in another tab.
@@ -32,12 +48,12 @@ export function deliveryHistory(): Delivery[] {
   const entries: Delivery[] = []
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i)
-    if (!key?.startsWith(PREFIX)) continue
+    if (!key?.startsWith(TRANSFER_PREFIX)) continue
     const raw = localStorage.getItem(key)
     if (!raw) continue
     try {
       const item: Delivery = JSON.parse(raw)
-      if (item && key === PREFIX + item.request && typeof item.response === 'string'
+      if (item && key === TRANSFER_PREFIX + item.request && typeof item.response === 'string'
         && bound(item.from) && bound(item.to) && item.from.environmentId !== item.to.environmentId
         && (item.kind === 'question' || item.kind === 'handoff') && Number.isFinite(item.created)) entries.push(item)
     } catch { /* A damaged receipt cannot authorize a send. */ }
@@ -46,7 +62,9 @@ export function deliveryHistory(): Delivery[] {
 }
 
 export function forgetDelivery(item: Delivery) {
-  localStorage.removeItem(PREFIX + item.request)
+  localStorage.removeItem(TRANSFER_PREFIX + item.request)
+  if (item.pendingReturn) void plan(item, 'finish').catch(() => {})
+  window.dispatchEvent(new Event(RETURN_EVENT))
 }
 
 type WindowResult = {
@@ -56,7 +74,7 @@ type WindowResult = {
   history_gap?: { start: number; end: number }
 }
 
-async function readHome(bot: Endpoint, anchorMessageId?: string) {
+async function readHome(bot: BotEndpoint, anchorMessageId?: string) {
   const { conversation, success, history_start, history_gap } = await invokeOnEnvironment<WindowResult>(
     bot.environmentId, 'chat_get_conversation_window',
     { conversationId: bot.homeConversationId, anchorMessageId, deferToolResults: true, markViewed: false },
@@ -73,7 +91,7 @@ async function readHome(bot: Endpoint, anchorMessageId?: string) {
   return messages
 }
 
-async function validateBot(bot: Endpoint) {
+async function validateBot(bot: BotEndpoint) {
   const result = await invokeOnEnvironment<{ bots: BotSummary[] }>(bot.environmentId, 'bots_get_snapshot', {})
   const current = result.bots.find(b => b.id === bot.id)
   if (!current || current.paused || current.homeConversationId !== bot.homeConversationId) {
@@ -105,10 +123,16 @@ export async function inspectDelivery(item: Delivery): Promise<DeliveryState> {
   const answer = messages[index + 1]
   const request = messages[index]!
   if (!answer) return { phase: (request.stream_outcome ?? request.streamOutcome) ? 'incomplete' : 'received' }
-  if (answer.role !== 'assistant' || !publicText(answer) || (answer.stream_outcome ?? answer.streamOutcome) !== 'completed'
-    || (answer.group_id ?? answer.groupId) !== (request.group_id ?? request.groupId)) {
+  if (answer.role !== 'assistant' || (answer.group_id ?? answer.groupId) !== (request.group_id ?? request.groupId)) {
     return { phase: 'incomplete' }
   }
+  // A missing page or a partial stream is not evidence of failure. Only a
+  // terminal outcome on the assistant turn paired with this request is final.
+  const outcome = answer.stream_outcome ?? answer.streamOutcome
+  if (outcome === 'interrupted' || outcome === 'cancelled' || outcome === 'error') {
+    return { phase: 'stopped', reason: outcome, original: request.content }
+  }
+  if (!publicText(answer) || outcome !== 'completed') return { phase: 'incomplete' }
   return { phase: 'answered', original: request.content, answer: textOf(answer) }
 }
 
@@ -116,7 +140,7 @@ function quote(text: string) {
   return text.trim().split(/\r\n?|\n/).map(line => '> ' + line).join('\n')
 }
 
-async function send(bot: Endpoint, commandId: string, content: string) {
+async function send(bot: BotEndpoint, commandId: string, content: string) {
   const result = await invokeOnEnvironment<WindowResult>(bot.environmentId, 'chat_send_message', {
     conversationId: bot.homeConversationId, content, attachments: [], textAttachments: [],
     userMessageId: messageId(commandId),
@@ -144,38 +168,107 @@ export async function forwardToBot(input: {
     header + ' · #' + item.request.slice(0, 8), quote(botLabel(from)), input.note.trim() ? quote(input.note) : '',
     message ? (zh ? '引用原文' : 'Quoted text') + ' · ' + message.role + '\n' + quote(message.content) : '',
   ].filter(Boolean).join('\n\n')
-  localStorage.setItem(PREFIX + item.request, JSON.stringify(item))
+  if (item.autoReturn) {
+    item.pendingReturn = { zh, fingerprint: await fingerprint(item, body, zh) }
+    if (!await plan(item, 'prepare')) throw new Error('Conflicting return plan')
+  }
+  try {
+    localStorage.setItem(TRANSFER_PREFIX + item.request, JSON.stringify(item))
+  } catch (error) {
+    if (item.pendingReturn) void plan(item, 'finish').catch(() => {})
+    throw error
+  }
   saved(item)
   try {
     await send(item.to, item.request, body)
   } catch (error) {
-    // A lost response does not mean the destination rejected the turn.
-    if (!item.autoReturn || (await inspectDelivery(item)).phase !== 'answered') throw error
-  }
-  // Only the live submitting client may initiate automatic return. History is
-  // untrusted and never grants permission to replay a previous transfer.
-  if (item.autoReturn) {
+    // Never repeat the request. The original response might already be on the host.
+    if (!item.autoReturn) throw error
     const state = await inspectDelivery(item)
-    if (state.phase === 'answered' && state.original === body) {
-      try {
-        await returnToBot(item, to, state, zh)
-      } catch (error) {
-        if ((await inspectDelivery(item)).phase !== 'returned') throw error
-      }
-    }
+    if (state.phase !== 'answered' && state.phase !== 'returned' && state.phase !== 'stopped') throw error
+  } finally {
+    if (item.pendingReturn) window.dispatchEvent(new Event(RETURN_EVENT))
   }
+  if (item.pendingReturn) await resumeReturn(item, to)
   return item
+}
+
+export const RETURN_EVENT = 'kivio:bot-transfer-change'
+
+function fingerprint(item: Delivery, body: string, zh: boolean) {
+  return sha256Base64Url(JSON.stringify([
+    'workbench-return-v1', item.request, item.response, botKey(item.from), botKey(item.to),
+    item.kind, item.created, zh, body,
+  ]))
+}
+
+function plan(item: Delivery, action: 'prepare' | 'check' | 'finish') {
+  return invokeOnEnvironment<boolean>(item.from.environmentId, 'bots_transfer_return', {
+    action, botId: item.from.id, homeConversationId: item.from.homeConversationId,
+    requestId: item.request, fingerprint: item.pendingReturn?.fingerprint,
+  })
+}
+
+// A receipt in localStorage is never authority to write. Only the source host
+// can confirm a pending return and only the destination can supply its text.
+function stillPending(item: Delivery) {
+  const raw = localStorage.getItem(TRANSFER_PREFIX + item.request)
+  if (!raw) return false
+  const stored: Delivery = JSON.parse(raw)
+  return stored.autoReturn === true && stored.pendingReturn?.fingerprint === item.pendingReturn?.fingerprint
+    && stored.response === item.response && stored.request === item.request
+    && botKey(stored.from) === botKey(item.from) && botKey(stored.to) === botKey(item.to)
+}
+
+async function finish(item: Delivery, stopped?: Stopped) {
+  if (!item.pendingReturn || !stillPending(item)) return
+  await plan(item, 'finish')
+  if (!stillPending(item)) return
+  localStorage.setItem(TRANSFER_PREFIX + item.request, JSON.stringify({ ...item, pendingReturn: undefined, returned: !stopped, stopped }))
+  window.dispatchEvent(new Event(RETURN_EVENT))
+}
+
+const returning = new Map<string, Promise<void>>()
+function exclusive(item: Delivery, run: () => Promise<void>) {
+  const existing = returning.get(item.request)
+  if (existing) return existing
+  const result = navigator.locks
+    ? navigator.locks.request('kivio:bot-return:' + item.request, run).then(() => {}) : run()
+  returning.set(item.request, result)
+  return result.finally(() => returning.delete(item.request))
+}
+
+export function resumeReturn(item: Delivery, target: DeviceBot) {
+  return exclusive(item, async () => {
+    const pending = item.pendingReturn
+    if (!pending || typeof pending.zh !== 'boolean' || !item.autoReturn || !stillPending(item)
+      || botKey(target) !== botKey(item.to)) return
+    const state = await inspectDelivery(item)
+    if (state.phase === 'returned') return finish(item)
+    if (state.phase !== 'answered' && state.phase !== 'stopped') return
+    if (await fingerprint(item, state.original, pending.zh) !== pending.fingerprint) return
+    // Finishing is idempotent even if the prior acknowledgement was lost.
+    if (state.phase === 'stopped') return finish(item, state.reason)
+    if (!await plan(item, 'check') || !stillPending(item)) return
+    await deliverReply(item, target, state, pending.zh)
+  })
+}
+
+export function returnToBot(
+  item: Delivery, target: DeviceBot, reviewed: Extract<DeliveryState, { phase: 'answered' }>, zh: boolean,
+) {
+  return exclusive(item, () => deliverReply(item, target, reviewed, zh))
 }
 
 // Re-read the exact answer just before release, including in automatic mode.
 // Repeated clicks and reloads reuse the same command ID and user message ID.
-export async function returnToBot(
+async function deliverReply(
   item: Delivery, target: DeviceBot, reviewed: Extract<DeliveryState, { phase: 'answered' }>, zh: boolean,
 ) {
   if (botKey(target) !== botKey(item.to)) throw new Error('Bot changed')
   await Promise.all([validateBot(item.from), validateBot(item.to)])
   const state = await inspectDelivery(item)
-  if (state.phase === 'returned') return
+  if (state.phase === 'returned') return finish(item)
   if (state.phase !== 'answered' || state.original !== reviewed.original
     || state.answer.id !== reviewed.answer.id || state.answer.content !== reviewed.answer.content) {
     throw new Error('Answer changed')
@@ -187,5 +280,10 @@ export async function returnToBot(
     header, quote(botLabel(target)), zh ? '转交原文' : 'Original message', quote(reviewed.original),
     zh ? '答复' : 'Reply', quote(reviewed.answer.content),
   ].join('\n\n')
-  await send(item.from, item.response, body)
+  try {
+    await send(item.from, item.response, body)
+  } catch (error) {
+    if (!item.pendingReturn || (await inspectDelivery(item)).phase !== 'returned') throw error
+  }
+  await finish(item)
 }

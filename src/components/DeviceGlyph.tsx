@@ -1,3 +1,15 @@
+import { Cloud, Laptop, Monitor, Server } from 'lucide-react'
+
+// Use only the host-reported machine. Older hosts can send an Apple model identifier.
+export function MachineGlyph({ machine, size = 14 }: { machine?: string; size?: number }) {
+  const kind = typeof machine === 'string' ? machine.trim().toLowerCase() : ''
+  const Icon = kind === 'laptop' || kind.startsWith('macbook') ? Laptop
+    : kind === 'cloud' ? Cloud
+      : kind === 'server' ? Server
+        : Monitor
+  return <Icon size={size} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+}
+
 type DeviceKind = 'PrimaryLocal' | 'Direct' | 'KivioLink' | 'Ssh' | 'workspace'
 
 // Connection symbols describe the route, never infer the OS from the device name.

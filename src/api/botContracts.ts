@@ -181,6 +181,13 @@ export type BotAvatar =
   | { kind: 'emoji'; emoji: string }
   | { kind: 'image'; dataUrl: string }
 
+// Paths and blob URLs on a different device are not local resources.
+export function portableBotAvatar(value: unknown): BotAvatar {
+  const avatar = parseBotAvatarValue(value)
+  return avatar && (avatar.kind !== 'image' || avatar.dataUrl.startsWith('data:image/'))
+    ? avatar : { kind: 'mascot', id: 'seahorse' }
+}
+
 export function parseBotAvatarValue(value: unknown): BotAvatar | undefined {
   if (!value) return undefined
   if (typeof value === 'string') {

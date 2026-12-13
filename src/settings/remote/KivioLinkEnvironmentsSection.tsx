@@ -15,8 +15,10 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react'
 import {
+  DEFAULT_KIVIO_LINK_PUBLIC_URL,
   desktopPreviewTunnelApi,
   hostKivioLinkApi,
   kivioLinkCloudApi,
@@ -26,7 +28,7 @@ import {
   type KivioLinkHostSnapshot,
 } from '../../api/environmentContracts'
 import { api } from '../../api/tauri'
-import { DeviceGlyph } from '../../components/DeviceGlyph'
+import { MachineGlyph } from '../../components/DeviceGlyph'
 import { deviceLabels } from '../../components/deviceLabels'
 import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -42,16 +44,13 @@ import {
   hasKivioLinkRoute,
   isRelayLearnedRoute,
   joinBaseUrlPath,
-  LOAD_BALANCING_PRESET_WEIGHTS,
   parsePairingInput,
   pendingRouteOrder,
   presentConnectionDiagnosis,
   routeWsBaseUrl,
   toWebSocketBaseUrl,
   useEnvironmentRuntimeSnapshot,
-  weightPresetFromNumber,
   type ConnectionCatalogEntry,
-  type LoadBalancingWeightPreset,
 } from '../../environment-runtime/public/index'
 import { SettingRow, SettingsGroup } from '../components'
 import { KivioLinkSignIn } from './KivioLinkSignIn'
@@ -96,6 +95,7 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const [sshPort, setSshPort] = useState('22')
 
   const [draggingRoute, setDraggingRoute] = useState<{ envId: string; routeId: string } | null>(null)
+  const [deviceDetails, setDeviceDetails] = useState<Record<string, boolean>>({})
   const [pendingOrders, setPendingOrders] = useState<Record<string, ReadonlyArray<string>>>({})
 
   const [tunnels, setTunnels] = useState<DesktopPreviewTunnelInfo[]>([])
@@ -106,19 +106,22 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   useEffect(() => {
     if (!isDesktop) return
     let active = true
+    let receivedUpdate = false
     let unsub: (() => void) | undefined
     void hostKivioLinkApi
       .subscribeChanged((next) => {
+        receivedUpdate = true
         if (active) setHostSnap(next)
       })
       .then((fn) => {
-        unsub = fn
+        if (active) unsub = fn
+        else fn()
       })
       .catch(() => {})
     void hostKivioLinkApi
       .snapshot()
       .then((next) => {
-        if (active) setHostSnap(next)
+        if (active && !receivedUpdate) setHostSnap(next)
       })
       .catch(() => {})
     void desktopPreviewTunnelApi
@@ -212,32 +215,28 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
     })
   }
 
-  const weightOptions: Array<{ value: LoadBalancingWeightPreset; label: string }> = [
-    { value: 'prefer', label: zh ? '优先分配 (Prefer)' : 'Prefer' },
-    { value: 'normal', label: zh ? '正常均衡 (Normal)' : 'Normal' },
-    { value: 'less', label: zh ? '较少分配 (Less often)' : 'Less often' },
-    { value: 'manual', label: zh ? '仅手动选择 (Manual only)' : 'Manual only' },
-  ]
-
+  const linkedCount = runtime.cloudEnvironments.length
+  const linkedLabel = zh
+    ? `已关联 ${linkedCount} 台设备`
+    : `${linkedCount} linked ${linkedCount === 1 ? 'device' : 'devices'}`
   const remoteEntries = runtime.entries.filter((e) => e.target.kind !== 'PrimaryLocal')
   return (
     <div className="space-y-4">
-      {/* 1. Kivio Link 云账号与跨网穿透控制 */}
-      <SettingsGroup title={zh ? 'Kivio Link 账号与外网穿透' : 'Kivio Link & Cloud Relay'}>
+      <SettingsGroup title={isDesktop ? undefined : 'Kivio Link'}>
         {runtime.cloudUser ? (
           <>
             <SettingRow
               label={
                 <span className="flex flex-wrap items-center gap-2">
                   <Cloud size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
-                  <span className="font-medium">{runtime.cloudUser.email}</span>
+                  <span className="break-all font-medium">{runtime.cloudUser.email}</span>
                   <PillBadge active>{zh ? '已登录' : 'Signed in'}</PillBadge>
                 </span>
               }
               description={
-                zh
-                  ? `控制面：${runtime.cloudRelayUrl} · 已发现 ${runtime.cloudEnvironments.length} 台关联主机`
-                  : `Broker: ${runtime.cloudRelayUrl} · ${runtime.cloudEnvironments.length} linked environments`
+                runtime.cloudRelayUrl === DEFAULT_KIVIO_LINK_PUBLIC_URL
+                  ? linkedLabel
+                  : `${linkedLabel} · ${runtime.cloudRelayUrl}`
               }
             >
               <div className="flex flex-wrap items-center gap-2">
@@ -255,11 +254,11 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                 </Button>
                 <Button
                   size="sm"
-                  variant="danger"
+                  variant="ghost"
                   disabled={busy}
                   onClick={() => void runAction(() => registry.signOutKivioLink())}
                 >
-                  {zh ? '退出 Kivio Link' : 'Sign out'}
+                  {zh ? '退出登录' : 'Sign out'}
                 </Button>
               </div>
             </SettingRow>
@@ -336,38 +335,41 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
             ))}
           </>
         ) : (
-          <SettingRow
-            stack
-            label={zh ? '登录 Kivio Link' : 'Sign in to Kivio Link'}
-            description={
-              zh
-                ? '在浏览器中授权，登录后即可查看此账号关联的设备。'
-                : 'Sign in through your browser to see devices linked to this account.'
-            }
-          >
+          <div className="flex flex-wrap items-center justify-between gap-3 py-4">
+            <div className="flex items-center gap-3">
+              <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                <Cloud size={21} aria-hidden="true" />
+              </span>
+              <div className="space-y-1">
+                <div className="text-sm font-semibold">{zh ? '登录 Kivio Link' : 'Sign in to Kivio Link'}</div>
+                <p className="text-xs text-[var(--text-muted)]">
+                  {zh ? '登录后即可连接同一账号下的设备。' : 'Connect to other devices on your account.'}
+                </p>
+              </div>
+            </div>
             <KivioLinkSignIn zh={zh} initialRelayUrl={runtime.cloudRelayUrl} disabled={busy} />
-          </SettingRow>
+          </div>
         )}
 
-        {/* Host Kivio Link Exposure & New Device Approval (when host snapshot is available) */}
         {hostSnap && (
           <>
             <SettingRow
-              label={zh ? '允许通过 Kivio Link 远程连接本机' : 'Expose this host via Kivio Link'}
+              className={runtime.cloudUser ? '' : 'border-t border-[var(--divider)]'}
+              label={zh ? '允许远程访问本机' : 'Allow remote access to this device'}
               description={
-                hostSnap.tunnelConnected
-                  ? zh
-                    ? '出站加密反向隧道已在线，外网设备可通过 Kivio Link 直达本机。'
-                    : 'Outbound multiplexed tunnel is online and reachable via Kivio Link.'
-                  : zh
-                    ? '开启后本机将建立纯出站加密反向隧道，无需公网 IP 或路由器端口映射。'
-                    : 'Establishes an outbound-only multiplexed reverse tunnel without public IP or port forwarding.'
+                !hostSnap.config.enabled
+                  ? (zh ? '开启后，其他设备可通过 Kivio Link 连接本机。' : 'Let other devices connect through Kivio Link.')
+                  : hostSnap.tunnelConnected
+                    ? (zh ? '本机已在线，可通过 Kivio Link 连接。' : 'Online and reachable through Kivio Link.')
+                    : !hostSnap.linked
+                      ? (zh ? '请先将本机关联到 Kivio Link 账号。' : 'Link this device to a Kivio Link account first.')
+                      : (zh ? '本机暂未连接到 Kivio Link。' : 'This device is currently offline on Kivio Link.')
               }
             >
               <Toggle
                 checked={hostSnap.config.enabled}
                 ariaLabel={
-                  zh ? '允许通过 Kivio Link 远程连接本机' : 'Expose this host via Kivio Link'
+                  zh ? '允许远程访问本机' : 'Allow remote access to this device'
                 }
                 disabled={busy}
                 onChange={(enabled) =>
@@ -383,106 +385,8 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
               />
             </SettingRow>
 
-            <SettingRow
-              label={
-                zh
-                  ? '新设备接入需二次短码审批'
-                  : 'Require approval for new Kivio Link devices'
-              }
-              description={
-                zh
-                  ? '开启后，即便登录了同一账号的新设备，首次兑换本机会话时也须核对 XXXX-XXXX 短核验码并批准。'
-                  : 'New devices on your account must display a matching XXXX-XXXX code and be approved before connecting.'
-              }
-            >
-              <Toggle
-                checked={hostSnap.config.requireConnectDeviceApproval}
-                ariaLabel={
-                  zh
-                    ? '新设备接入需二次短码审批'
-                    : 'Require approval for new Kivio Link devices'
-                }
-                disabled={busy}
-                onChange={(requireConnectDeviceApproval) =>
-                  void runAction(async () => {
-                    setHostSnap(
-                      await hostKivioLinkApi.update({ requireConnectDeviceApproval }),
-                    )
-                  })
-                }
-              />
-            </SettingRow>
-
-            <SettingRow
-              label={
-                zh
-                  ? '跨设备活动提醒（脱敏状态同步）'
-                  : 'Agent awareness notifications (redacted)'
-              }
-              description={
-                zh
-                  ? '当回合开始、等待审批/输入、完成或异常时同步脱敏摘要；绝不上传提示词、代码或文件内容。'
-                  : 'Publishes redacted run status (running, waiting, completed, failed); never sends prompts, code, or files.'
-              }
-            >
-              <Toggle
-                checked={hostSnap.config.notificationsEnabled ?? true}
-                ariaLabel={
-                  zh
-                    ? '跨设备活动提醒（脱敏状态同步）'
-                    : 'Agent awareness notifications (redacted)'
-                }
-                disabled={busy}
-                onChange={(notificationsEnabled) =>
-                  void runAction(async () => {
-                    setHostSnap(
-                      await hostKivioLinkApi.update({ notificationsEnabled }),
-                    )
-                  })
-                }
-              />
-            </SettingRow>
-
-            <SettingRow
-              label={
-                zh
-                  ? '本机离线时暂存外部 Webhook'
-                  : 'Hold inbound webhooks while offline'
-              }
-              description={
-                zh
-                  ? '当本机休眠或断网时由 Kivio Link 暂存 Webhook 请求（上限 64 条 / 24 小时），重连后自动唤醒投递。'
-                  : 'Queues up to 64 inbound webhooks for 24h while this host is offline and drains automatically upon reconnect.'
-              }
-            >
-              <Toggle
-                checked={hostSnap.config.holdWebhooksWhileOffline ?? false}
-                ariaLabel={
-                  zh
-                    ? '本机离线时暂存外部 Webhook'
-                    : 'Hold inbound webhooks while offline'
-                }
-                disabled={busy}
-                onChange={(holdWebhooksWhileOffline) =>
-                  void runAction(async () => {
-                    setHostSnap(
-                      await hostKivioLinkApi.update({ holdWebhooksWhileOffline }),
-                    )
-                  })
-                }
-              />
-            </SettingRow>
-
-            {hostSnap.config.requireConnectDeviceApproval && (
-              <SettingRow
-                stack
-                label={
-                  <span className="inline-flex items-center gap-1.5">
-                    <ShieldCheck size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
-                    {zh ? '设备短码审批与白名单' : 'Device approval & trusted keys'}
-                  </span>
-                }
-              >
+            {hostSnap.config.requireConnectDeviceApproval && hostSnap.pendingDevices.length > 0 && (
+              <SettingRow stack label={zh ? '待批准设备 · 请核对验证码' : 'Pending devices · Check the codes before approving'}>
                 <div className="space-y-2">
                   {hostSnap.pendingDevices.map((dev) => (
                     <div
@@ -513,67 +417,6 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                       </Button>
                     </div>
                   ))}
-
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault()
-                      if (!manualDeviceCode.trim()) return
-                      void runAction(async () => {
-                        setHostSnap(
-                          await hostKivioLinkApi.approveDevice(manualDeviceCode.trim()),
-                        )
-                        setManualDeviceCode('')
-                      })
-                    }}
-                    className="flex flex-wrap items-center gap-2"
-                  >
-                    <Input
-                      className="w-44"
-                      mono
-                      aria-label={zh ? '输入设备短核验码' : 'Device verification code'}
-                      placeholder="XXXX-XXXX"
-                      value={manualDeviceCode}
-                      onChange={setManualDeviceCode}
-                      disabled={busy}
-                    />
-                    <Button
-                      type="submit"
-                      size="sm"
-                      disabled={busy || !manualDeviceCode.trim()}
-                    >
-                      {zh ? '按短码批准' : 'Approve code'}
-                    </Button>
-                  </form>
-
-                  {hostSnap.approvedDevices.map((dev) => (
-                    <div
-                      key={dev.proofKeyThumbprint}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input-subtle)] px-3 py-2 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-[var(--text)]">
-                          {dev.label || (zh ? '已信任设备' : 'Trusted device')}
-                        </span>
-                        <code className="font-mono text-[var(--text-muted)]">
-                          {dev.verificationCode}
-                        </code>
-                      </div>
-                      <Button
-                        size="sm"
-                        variant="danger"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(async () => {
-                            setHostSnap(
-                              await hostKivioLinkApi.revokeDevice(dev.proofKeyThumbprint),
-                            )
-                          })
-                        }
-                      >
-                        {zh ? '吊销信任' : 'Revoke'}
-                      </Button>
-                    </div>
-                  ))}
                 </div>
               </SettingRow>
             )}
@@ -581,171 +424,138 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
         )}
       </SettingsGroup>
 
-      {/* 2. 多环境注册表、路由拖拽排序、一键直连升级与算力负载均衡 */}
-      <SettingsGroup title={zh ? '设备与连接' : 'Environments, Routes & Load Balancing'}>
-        <SettingRow
-          label={zh ? '新对话自动负载均衡' : 'Auto-balance new drafts across machines'}
-          description={
-            zh
-              ? '多台设备有同一仓库时，根据 CPU 和可用内存选择设备，优先使用常驻设备。'
-              : 'Automatically routes new conversations for shared Git repositories to the healthiest always-on machine by live CPU and memory.'
-          }
-        >
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              disabled={busy}
-              onClick={() => void runAction(() => registry.refreshHostResources())}
-            >
-              <RefreshCw size={13} aria-hidden="true" />
-              {zh ? '刷新负载' : 'Sample load'}
-            </Button>
-            <Toggle
-              checked={runtime.autoBalanceDrafts}
-              ariaLabel={
-                zh ? '跨机器新建对话自动负载均衡' : 'Auto-balance new drafts across machines'
-              }
-              disabled={busy}
-              onChange={(enabled) => void runAction(() => registry.setAutoBalanceDrafts(enabled))}
-            />
-          </div>
-        </SettingRow>
-
-        <SettingRow
-          stack
-          label={zh ? '添加设备' : 'Add remote environment'}
-          description={
-            zh
-              ? '粘贴配对链接，或输入主机地址和一次性配对码。'
-              : 'Connect via a #pair= pairing link (LAN / Tailscale / Public) or add a Desktop-managed SSH host.'
-          }
-        >
+      <SettingsGroup
+        title={zh ? '我的设备' : 'My devices'}
+        actions={
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
-              variant={addMode === 'direct' ? 'primary' : 'default'}
+              aria-expanded={addMode === 'direct'}
               onClick={() => setAddMode(addMode === 'direct' ? 'none' : 'direct')}
             >
-              <Plus size={13} aria-hidden="true" />
-              {zh ? '直连配对' : 'Add Direct / Pairing Link'}
+              {addMode === 'direct' ? <X size={13} aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}
+              {zh ? '添加设备' : 'Add device'}
             </Button>
             {isDesktop && (
               <Button
                 size="sm"
-                variant={addMode === 'ssh' ? 'primary' : 'default'}
+                aria-expanded={addMode === 'ssh'}
                 onClick={() => setAddMode(addMode === 'ssh' ? 'none' : 'ssh')}
               >
-                <Terminal size={13} aria-hidden="true" />
-                {zh ? '通过 SSH 连接' : 'Add SSH Environment'}
+                {addMode === 'ssh' ? <X size={13} aria-hidden="true" /> : <Terminal size={13} aria-hidden="true" />}
+                SSH
               </Button>
             )}
           </div>
-
-          {addMode === 'direct' && (
-            <form
-              onSubmit={(e) => void handleAddDirect(e)}
-              className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,146px),1fr))] items-end gap-3 rounded-lg bg-[var(--theme-surface-soft)] p-3"
+        }
+      >
+        {addMode === 'direct' && (
+          <form
+            onSubmit={(e) => void handleAddDirect(e)}
+            className="my-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,146px),1fr))] items-end gap-3 rounded-lg bg-[var(--theme-surface-soft)] p-3"
+          >
+            <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
+              <Input
+                mono
+                aria-label={zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
+                placeholder="http://192.168.1.50:3773/#pair=..."
+                value={directInput}
+                onChange={setDirectInput}
+                disabled={busy}
+              />
+            </label>
+            {!directInput.includes('pair=') && (
+              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '一次性配对码' : 'One-time pairing code'}
+                <Input
+                  type="password"
+                  aria-label={zh ? '一次性配对码' : 'One-time pairing code'}
+                  placeholder={zh ? '配对码' : 'Pairing code'}
+                  value={directCode}
+                  onChange={setDirectCode}
+                  disabled={busy}
+                />
+              </label>
+            )}
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={
+                busy ||
+                !directInput.trim() ||
+                (!directInput.includes('pair=') && !directCode.trim())
+              }
             >
-              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
-                <Input
-                  mono
-                  aria-label={zh ? '配对链接或主机地址' : 'Pairing URL or host address'}
-                  placeholder="http://192.168.1.50:3773/#pair=..."
-                  value={directInput}
-                  onChange={setDirectInput}
-                  disabled={busy}
-                />
-              </label>
-              {!directInput.includes('pair=') && (
-                <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? '一次性配对码' : 'One-time pairing code'}
-                  <Input
-                    type="password"
-                    aria-label={zh ? '一次性配对码' : 'One-time pairing code'}
-                    placeholder={zh ? '配对码' : 'Pairing code'}
-                    value={directCode}
-                    onChange={setDirectCode}
-                    disabled={busy}
-                  />
-                </label>
-              )}
-              <Button
-                type="submit"
-                variant="primary"
-                size="sm"
-                disabled={
-                  busy ||
-                  !directInput.trim() ||
-                  (!directInput.includes('pair=') && !directCode.trim())
-                }
-              >
-                {zh ? '验证并连接' : 'Verify & Connect'}
-              </Button>
-            </form>
-          )}
+              {zh ? '验证并连接' : 'Verify & Connect'}
+            </Button>
+          </form>
+        )}
 
-          {addMode === 'ssh' && (
-            <form
-              onSubmit={(e) => void handleAddSsh(e)}
-              className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,146px),1fr))] items-end gap-3 rounded-lg bg-[var(--theme-surface-soft)] p-3"
+        {addMode === 'ssh' && (
+          <form
+            onSubmit={(e) => void handleAddSsh(e)}
+            className="my-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,146px),1fr))] items-end gap-3 rounded-lg bg-[var(--theme-surface-soft)] p-3"
+          >
+            <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 别名' : 'SSH alias'}
+              <Input
+                aria-label={zh ? 'SSH 别名' : 'SSH alias'}
+                placeholder={zh ? '显示名称' : 'Alias'}
+                value={sshAlias}
+                onChange={setSshAlias}
+                disabled={busy}
+              />
+            </label>
+            <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 主机名或 IP' : 'SSH hostname'}
+              <Input
+                mono
+                aria-label={zh ? 'SSH 主机名或 IP' : 'SSH hostname'}
+                placeholder="dev-box.example.com"
+                value={sshHostname}
+                onChange={setSshHostname}
+                disabled={busy}
+              />
+            </label>
+            <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 用户名' : 'SSH username'}
+              <Input
+                mono
+                aria-label={zh ? 'SSH 用户名' : 'SSH username'}
+                placeholder={zh ? '用户名' : 'Username'}
+                value={sshUsername}
+                onChange={setSshUsername}
+                disabled={busy}
+              />
+            </label>
+            <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 端口' : 'SSH port'}
+              <Input
+                type="number"
+                min={1}
+                max={65535}
+                aria-label={zh ? 'SSH 端口' : 'SSH port'}
+                value={sshPort}
+                onChange={setSshPort}
+                disabled={busy}
+              />
+            </label>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={busy || !sshHostname.trim()}
             >
-              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 别名' : 'SSH alias'}
-                <Input
-                  aria-label={zh ? 'SSH 别名' : 'SSH alias'}
-                  placeholder={zh ? '显示名称' : 'Alias'}
-                  value={sshAlias}
-                  onChange={setSshAlias}
-                  disabled={busy}
-                />
-              </label>
-              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 主机名或 IP' : 'SSH hostname'}
-                <Input
-                  mono
-                  aria-label={zh ? 'SSH 主机名或 IP' : 'SSH hostname'}
-                  placeholder="dev-box.example.com"
-                  value={sshHostname}
-                  onChange={setSshHostname}
-                  disabled={busy}
-                />
-              </label>
-              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 用户名' : 'SSH username'}
-                <Input
-                  mono
-                  aria-label={zh ? 'SSH 用户名' : 'SSH username'}
-                  placeholder={zh ? '用户名' : 'Username'}
-                  value={sshUsername}
-                  onChange={setSshUsername}
-                  disabled={busy}
-                />
-              </label>
-              <label className="grid min-w-0 gap-1.5 text-xs text-[var(--text-muted)]">{zh ? 'SSH 端口' : 'SSH port'}
-                <Input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  aria-label={zh ? 'SSH 端口' : 'SSH port'}
-                  value={sshPort}
-                  onChange={setSshPort}
-                  disabled={busy}
-                />
-              </label>
-              <Button
-                type="submit"
-                variant="primary"
-                size="sm"
-                disabled={busy || !sshHostname.trim()}
-              >
-                {zh ? '连接 SSH 主机' : 'Connect SSH'}
-              </Button>
-            </form>
-          )}
-        </SettingRow>
+              {zh ? '连接 SSH 主机' : 'Connect SSH'}
+            </Button>
+          </form>
+        )}
 
-        {/* Registered environment cards */}
+        {runtime.entries.length === 0 && addMode === 'none' && (
+          <p className="py-4 text-xs text-[var(--text-muted)]">
+            {zh ? '暂无设备，可使用配对链接添加。' : 'No devices yet. Add one with a pairing link.'}
+          </p>
+        )}
         {runtime.entries.map((entry) => {
           const envId = entry.target.environmentId
           const envState = runtime.states[envId]
           const isPrimary = entry.target.kind === 'PrimaryLocal'
-          const isActive = runtime.activeEnvironmentId === envId
           const savedRoutes = connectionRoutes(entry)
           const savedIds = savedRoutes.map((r) => connectionRouteId(r.target))
           const pendingOrder = pendingRouteOrder(pendingOrders[envId] ?? null, savedIds)
@@ -755,6 +565,9 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                 .filter((r): r is NonNullable<typeof r> => r !== undefined)
             : savedRoutes
 
+          const showDetails = deviceDetails[envId] ?? orderedRoutes.some(
+            route => envState?.refusedRouteIds.includes(connectionRouteId(route.target)),
+          )
           const cloudMeta = runtime.cloudEnvironments.find((c) => c.environmentId === envId)
           const diagnosis = envState
             ? presentConnectionDiagnosis({
@@ -766,20 +579,19 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
               })
             : null
 
-          const currentPreset = weightPresetFromNumber(runtime.weights[envId])
           const resInfo = runtime.resources[envId]?.snapshot
 
           return (
             <div
               key={envId}
-              className="space-y-3 border-t border-[var(--theme-surface-border)] py-4"
+              className="space-y-2 border-t border-[var(--theme-surface-border)] py-3 first:border-t-0"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 flex-1 basis-52 items-center gap-3">
-                  <span className={`grid size-10 shrink-0 place-items-center rounded-xl ${isActive
+                  <span className={`grid size-10 shrink-0 place-items-center rounded-xl ${isPrimary
                     ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                     : 'bg-[var(--theme-surface-muted)] text-[var(--text-muted)]'}`}>
-                    <DeviceGlyph kind={entry.target.kind} size={23} />
+                    <MachineGlyph machine={entry.machine} size={23} />
                   </span>
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-2">
@@ -806,20 +618,6 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant={isActive ? 'ghost' : 'default'}
-                    disabled={busy || !entry.enabled || isActive}
-                    onClick={() => registry.setActiveEnvironment(envId)}
-                  >
-                    {isActive
-                      ? zh
-                        ? '当前设备'
-                        : 'Active'
-                      : zh
-                        ? '切换设备'
-                        : 'Switch here'}
-                  </Button>
                   {!isPrimary && (
                     <>
                       {cloudMeta && !hasKivioLinkRoute(entry) && (
@@ -842,47 +640,20 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                           void runAction(() => registry.setEnvironmentEnabled(envId, enabled))
                         }
                       />
-                      <IconButton
-                        size="sm"
-                        variant="danger"
-                        label={zh ? `移除 ${entry.target.label}` : `Remove ${entry.target.label}`}
-                        disabled={busy}
-                        onClick={() => void runAction(() => registry.removeEnvironment(envId))}
-                      >
-                        <Trash2 size={14} aria-hidden="true" />
-                      </IconButton>
                     </>
                   )}
+                  <IconButton
+                    size="sm"
+                    label={zh ? `${displayName(entry)} 设备详情` : `Device details for ${displayName(entry)}`}
+                    aria-expanded={showDetails}
+                    onClick={() => setDeviceDetails(prev => ({ ...prev, [envId]: !showDetails }))}
+                  >
+                    <ChevronRight size={15} className={showDetails ? 'rotate-90' : ''} aria-hidden="true" />
+                  </IconButton>
                 </div>
               </div>
-              <details className="group text-xs" open={orderedRoutes.some(r => envState?.refusedRouteIds.includes(connectionRouteId(r.target))) || undefined}>
-                <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[var(--text-muted)]">
-                  <ChevronRight size={14} className="group-open:rotate-90" aria-hidden="true" />
-                  {zh ? '连接线路与负载权重' : 'Routes and load balancing'} · {orderedRoutes.length}
-                </summary>
-                <div className="mt-3 space-y-3 rounded-lg bg-[var(--theme-surface-soft)] p-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <span>{zh ? '负载均衡权重' : 'Load balancing weight'}</span>
-                    <Select
-                      size="sm"
-                      ariaLabel={
-                        zh
-                          ? `${entry.target.label} 负载均衡权重`
-                          : `${entry.target.label} load balancing weight`
-                      }
-                      value={currentPreset}
-                      options={weightOptions}
-                      disabled={busy}
-                      onChange={(preset) =>
-                        void runAction(() =>
-                          registry.setLoadBalancingWeight(
-                            envId,
-                            LOAD_BALANCING_PRESET_WEIGHTS[preset as LoadBalancingWeightPreset] ?? 1.0,
-                          ),
-                        )
-                      }
-                    />
-                  </div>
+              {showDetails && (
+                <div className="space-y-3 rounded-lg bg-[var(--theme-surface-soft)] p-3 text-xs">
                   {/* Routes list with drag-reorder, keyboard/button reorder, and 1-click "Pair directly" */}
                   <div className="space-y-1.5">
                     {orderedRoutes.length > 1 && <span className="text-[11px] font-medium text-[var(--text-muted)]">
@@ -1003,8 +774,22 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                       })}
                     </ul>
                   </div>
+                  {!isPrimary && (
+                    <div className="flex justify-end">
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        aria-label={zh ? `移除 ${entry.target.label}` : `Remove ${entry.target.label}`}
+                        disabled={busy}
+                        onClick={() => void runAction(() => registry.removeEnvironment(envId))}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                        {zh ? '移除设备' : 'Remove device'}
+                      </Button>
+                    </div>
+                  )}
                 </div>
-              </details>
+              )}
 
               {/* 4-Hop Connection Diagnostics Panel */}
               {diagnosis && !envState?.quietOffline && (
@@ -1020,153 +805,320 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
         })}
       </SettingsGroup>
 
-      {/* 3. 桌面端远程 localhost 预览回环隧道 (SOCKS5) */}
-      {isDesktop && remoteEntries.length > 0 && (
-        <SettingsGroup
-          title={
-            zh
-              ? '远程 localhost 预览回环隧道 (SOCKS5)'
-              : 'Remote localhost Preview Loopback Tunnels (SOCKS5)'
-          }
-        >
-          <SettingRow
-            stack
-            label={
-              <span className="inline-flex items-center gap-1.5">
-                <Network size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
-                {zh ? '新建远程开发端口预览转发' : 'Forward remote localhost preview port'}
-              </span>
-            }
-            description={
-              zh
-                ? '仅限当前操作系统登录用户 UID 访问，失败时直接报错，绝不静默回退到本机 localhost。'
-                : 'Restricted to your local OS user UID; fails closed and never silently falls back to local localhost.'
-            }
-          >
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                const targetEnv = tunnelEnvId || remoteEntries[0]?.target.environmentId
-                const port = Number(tunnelRemotePort)
-                if (!targetEnv || !Number.isInteger(port) || port < 1 || port > 65535) return
-                void runAction(async () => {
-                  const targetEntry = remoteEntries.find((en) => en.target.environmentId === targetEnv)
-                  const prepared = registry.getSupervisor(targetEnv)?.getPrepared() ?? null
-                  let previewWsUrl: string | undefined
-                  let bearerToken: string | undefined
-                  let dpopToken: string | undefined
-                  if (targetEntry?.target.kind !== 'Ssh') {
-                    const wsBase = prepared
-                      ? toWebSocketBaseUrl(prepared.httpBaseUrl)
-                      : targetEntry
-                        ? (connectionRoutes(targetEntry)
-                            .map((r) => routeWsBaseUrl(r))
-                            .find((u): u is string => Boolean(u)) ?? undefined)
-                        : undefined
-                    if (wsBase) {
-                      previewWsUrl = joinBaseUrlPath(wsBase, '/api/v1/preview/tunnel')
-                    }
-                    if (prepared?.httpAuthorization.kind === 'Bearer') {
-                      bearerToken = prepared.httpAuthorization.token
-                    } else if (prepared?.httpAuthorization.kind === 'Dpop') {
-                      dpopToken = prepared.httpAuthorization.accessToken
-                    }
-                  }
-                  const created = await desktopPreviewTunnelApi.open({
-                    environmentId: targetEnv,
-                    remotePort: port,
-                    ...(previewWsUrl ? { previewWsUrl } : {}),
-                    ...(bearerToken ? { bearerToken } : {}),
-                    ...(dpopToken ? { dpopToken } : {}),
-                  })
-                  setTunnels((prev) => [...prev.filter((t) => t.tunnelId !== created.tunnelId), created])
-                })
-              }}
-              className="flex flex-wrap items-center gap-2"
+      <details className="group">
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 py-1 group-open:mb-3 text-[13px] font-medium text-[var(--text-muted)] hover:text-[var(--text)]">
+          <ChevronRight size={15} className="group-open:rotate-90" aria-hidden="true" />
+          {zh ? '高级设置' : 'Advanced settings'}
+        </summary>
+        {hostSnap && (
+          <SettingsGroup title={zh ? '设备授权与通知' : 'Device access and notifications'}>
+            <SettingRow
+              label={
+                zh
+                  ? '新设备首次连接需批准'
+                  : 'Require approval for new Kivio Link devices'
+              }
+              description={
+                zh
+                  ? '同一账号的新设备也需要核对验证码。'
+                  : 'New devices on your account must display a matching XXXX-XXXX code and be approved before connecting.'
+              }
             >
-              <Select
-                className="w-52 max-w-full"
-                ariaLabel={zh ? '选择远程主机' : 'Select remote environment'}
-                value={tunnelEnvId || remoteEntries[0]?.target.environmentId || ''}
-                onChange={setTunnelEnvId}
-                options={remoteEntries.map((e) => ({
-                  value: e.target.environmentId,
-                  label: e.target.label,
-                }))}
+              <Toggle
+                checked={hostSnap.config.requireConnectDeviceApproval}
+                ariaLabel={
+                  zh
+                    ? '新设备首次连接需批准'
+                    : 'Require approval for new Kivio Link devices'
+                }
                 disabled={busy}
+                onChange={(requireConnectDeviceApproval) =>
+                  void runAction(async () => {
+                    setHostSnap(
+                      await hostKivioLinkApi.update({ requireConnectDeviceApproval }),
+                    )
+                  })
+                }
               />
-              <Input
-                className="w-28"
-                type="number"
-                min={1}
-                max={65535}
-                aria-label={zh ? '远程 localhost 端口' : 'Remote localhost port'}
-                value={tunnelRemotePort}
-                onChange={setTunnelRemotePort}
-                disabled={busy}
-              />
-              <Button type="submit" size="sm" variant="primary" disabled={busy}>
-                {zh ? '开启回环隧道' : 'Open preview tunnel'}
-              </Button>
-            </form>
+            </SettingRow>
 
-            {tunnels.length > 0 && (
-              <div className="mt-2.5 space-y-2">
-                {tunnels.map((tunnel) => (
-                  <div
-                    key={tunnel.tunnelId}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--theme-surface-soft)] px-3 py-2 text-xs"
+            <SettingRow
+              label={
+                zh
+                  ? '跨设备活动提醒'
+                  : 'Agent awareness notifications (redacted)'
+              }
+              description={
+                zh
+                  ? '只同步运行状态，不发送提示词、代码或文件内容。'
+                  : 'Publishes redacted run status (running, waiting, completed, failed); never sends prompts, code, or files.'
+              }
+            >
+              <Toggle
+                checked={hostSnap.config.notificationsEnabled ?? true}
+                ariaLabel={
+                  zh
+                    ? '跨设备活动提醒'
+                    : 'Agent awareness notifications (redacted)'
+                }
+                disabled={busy}
+                onChange={(notificationsEnabled) =>
+                  void runAction(async () => {
+                    setHostSnap(
+                      await hostKivioLinkApi.update({ notificationsEnabled }),
+                    )
+                  })
+                }
+              />
+            </SettingRow>
+
+            <SettingRow
+              label={
+                zh
+                  ? '本机离线时暂存外部 Webhook'
+                  : 'Hold inbound webhooks while offline'
+              }
+              description={
+                zh
+                  ? '当本机休眠或断网时由 Kivio Link 暂存 Webhook 请求（上限 64 条 / 24 小时），重连后自动唤醒投递。'
+                  : 'Queues up to 64 inbound webhooks for 24h while this host is offline and drains automatically upon reconnect.'
+              }
+            >
+              <Toggle
+                checked={hostSnap.config.holdWebhooksWhileOffline ?? false}
+                ariaLabel={
+                  zh
+                    ? '本机离线时暂存外部 Webhook'
+                    : 'Hold inbound webhooks while offline'
+                }
+                disabled={busy}
+                onChange={(holdWebhooksWhileOffline) =>
+                  void runAction(async () => {
+                    setHostSnap(
+                      await hostKivioLinkApi.update({ holdWebhooksWhileOffline }),
+                    )
+                  })
+                }
+              />
+            </SettingRow>
+
+            {hostSnap.config.requireConnectDeviceApproval && (
+              <SettingRow
+                stack
+                label={
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldCheck size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
+                    {zh ? '设备短码审批与白名单' : 'Device approval & trusted keys'}
+                  </span>
+                }
+              >
+                <div className="space-y-2">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      if (!manualDeviceCode.trim()) return
+                      void runAction(async () => {
+                        setHostSnap(
+                          await hostKivioLinkApi.approveDevice(manualDeviceCode.trim()),
+                        )
+                        setManualDeviceCode('')
+                      })
+                    }}
+                    className="flex flex-wrap items-center gap-2"
                   >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-[var(--text)]">
-                        {tunnel.environmentLabel || tunnel.environmentId} : {tunnel.remotePort}
-                      </span>
-                      <code className="rounded bg-[var(--bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--text)]">
-                        SOCKS5 {tunnel.localSocksAddr}
-                      </code>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        size="sm"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(async () => {
-                            await api.chatWriteClipboardText(tunnel.localSocksAddr)
-                            setCopiedTunnelId(tunnel.tunnelId)
-                            window.setTimeout(() => setCopiedTunnelId(null), 1500)
-                          })
-                        }
-                      >
-                        {copiedTunnelId === tunnel.tunnelId ? (
-                          <Check size={12} aria-hidden="true" />
-                        ) : (
-                          <Copy size={12} aria-hidden="true" />
-                        )}
-                        {zh ? '复制代理' : 'Copy SOCKS5'}
-                      </Button>
+                    <Input
+                      className="w-44"
+                      mono
+                      aria-label={zh ? '输入设备短核验码' : 'Device verification code'}
+                      placeholder="XXXX-XXXX"
+                      value={manualDeviceCode}
+                      onChange={setManualDeviceCode}
+                      disabled={busy}
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      disabled={busy || !manualDeviceCode.trim()}
+                    >
+                      {zh ? '按短码批准' : 'Approve code'}
+                    </Button>
+                  </form>
+
+                  {hostSnap.approvedDevices.map((dev) => (
+                    <div
+                      key={dev.proofKeyThumbprint}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input-subtle)] px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[var(--text)]">
+                          {dev.label || (zh ? '已信任设备' : 'Trusted device')}
+                        </span>
+                        <code className="font-mono text-[var(--text-muted)]">
+                          {dev.verificationCode}
+                        </code>
+                      </div>
                       <Button
                         size="sm"
                         variant="danger"
                         disabled={busy}
                         onClick={() =>
                           void runAction(async () => {
-                            await desktopPreviewTunnelApi.close(tunnel.tunnelId)
-                            setTunnels((prev) =>
-                              prev.filter((t) => t.tunnelId !== tunnel.tunnelId),
+                            setHostSnap(
+                              await hostKivioLinkApi.revokeDevice(dev.proofKeyThumbprint),
                             )
                           })
                         }
                       >
-                        {zh ? '关闭' : 'Close'}
+                        {zh ? '吊销信任' : 'Revoke'}
                       </Button>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              </SettingRow>
             )}
-          </SettingRow>
-        </SettingsGroup>
-      )}
+          </SettingsGroup>
+        )}
+        {isDesktop && remoteEntries.length > 0 && (
+          <SettingsGroup title={zh ? '端口转发' : 'Port forwarding'}>
+            <SettingRow
+              stack
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <Network size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
+                  {zh ? '新建远程端口转发' : 'Forward remote localhost preview port'}
+                </span>
+              }
+              description={
+                zh
+                  ? '仅限当前操作系统登录用户 UID 访问，失败时直接报错，绝不静默回退到本机 localhost。'
+                  : 'Restricted to your local OS user UID; fails closed and never silently falls back to local localhost.'
+              }
+            >
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const targetEnv = tunnelEnvId || remoteEntries[0]?.target.environmentId
+                  const port = Number(tunnelRemotePort)
+                  if (!targetEnv || !Number.isInteger(port) || port < 1 || port > 65535) return
+                  void runAction(async () => {
+                    const targetEntry = remoteEntries.find((en) => en.target.environmentId === targetEnv)
+                    const prepared = registry.getSupervisor(targetEnv)?.getPrepared() ?? null
+                    let previewWsUrl: string | undefined
+                    let bearerToken: string | undefined
+                    let dpopToken: string | undefined
+                    if (targetEntry?.target.kind !== 'Ssh') {
+                      const wsBase = prepared
+                        ? toWebSocketBaseUrl(prepared.httpBaseUrl)
+                        : targetEntry
+                          ? (connectionRoutes(targetEntry)
+                              .map((r) => routeWsBaseUrl(r))
+                              .find((u): u is string => Boolean(u)) ?? undefined)
+                          : undefined
+                      if (wsBase) {
+                        previewWsUrl = joinBaseUrlPath(wsBase, '/api/v1/preview/tunnel')
+                      }
+                      if (prepared?.httpAuthorization.kind === 'Bearer') {
+                        bearerToken = prepared.httpAuthorization.token
+                      } else if (prepared?.httpAuthorization.kind === 'Dpop') {
+                        dpopToken = prepared.httpAuthorization.accessToken
+                      }
+                    }
+                    const created = await desktopPreviewTunnelApi.open({
+                      environmentId: targetEnv,
+                      remotePort: port,
+                      ...(previewWsUrl ? { previewWsUrl } : {}),
+                      ...(bearerToken ? { bearerToken } : {}),
+                      ...(dpopToken ? { dpopToken } : {}),
+                    })
+                    setTunnels((prev) => [...prev.filter((t) => t.tunnelId !== created.tunnelId), created])
+                  })
+                }}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <Select
+                  className="w-52 max-w-full"
+                  ariaLabel={zh ? '选择远程主机' : 'Select remote environment'}
+                  value={tunnelEnvId || remoteEntries[0]?.target.environmentId || ''}
+                  onChange={setTunnelEnvId}
+                  options={remoteEntries.map((e) => ({
+                    value: e.target.environmentId,
+                    label: e.target.label,
+                  }))}
+                  disabled={busy}
+                />
+                <Input
+                  className="w-28"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  aria-label={zh ? '远程 localhost 端口' : 'Remote localhost port'}
+                  value={tunnelRemotePort}
+                  onChange={setTunnelRemotePort}
+                  disabled={busy}
+                />
+                <Button type="submit" size="sm" variant="primary" disabled={busy}>
+                  {zh ? '开启回环隧道' : 'Open preview tunnel'}
+                </Button>
+              </form>
+
+              {tunnels.length > 0 && (
+                <div className="mt-2.5 space-y-2">
+                  {tunnels.map((tunnel) => (
+                    <div
+                      key={tunnel.tunnelId}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--theme-surface-soft)] px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[var(--text)]">
+                          {tunnel.environmentLabel || tunnel.environmentId} : {tunnel.remotePort}
+                        </span>
+                        <code className="rounded bg-[var(--bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--text)]">
+                          SOCKS5 {tunnel.localSocksAddr}
+                        </code>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          size="sm"
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(async () => {
+                              await api.chatWriteClipboardText(tunnel.localSocksAddr)
+                              setCopiedTunnelId(tunnel.tunnelId)
+                              window.setTimeout(() => setCopiedTunnelId(null), 1500)
+                            })
+                          }
+                        >
+                          {copiedTunnelId === tunnel.tunnelId ? (
+                            <Check size={12} aria-hidden="true" />
+                          ) : (
+                            <Copy size={12} aria-hidden="true" />
+                          )}
+                          {zh ? '复制代理' : 'Copy SOCKS5'}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(async () => {
+                              await desktopPreviewTunnelApi.close(tunnel.tunnelId)
+                              setTunnels((prev) =>
+                                prev.filter((t) => t.tunnelId !== tunnel.tunnelId),
+                              )
+                            })
+                          }
+                        >
+                          {zh ? '关闭' : 'Close'}
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </SettingRow>
+          </SettingsGroup>
+        )}
+      </details>
     </div>
   )
 }

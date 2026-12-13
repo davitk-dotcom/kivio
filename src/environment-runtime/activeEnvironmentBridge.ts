@@ -1,14 +1,18 @@
+import { editorOwner, subscribeEditorOwner } from './navigation'
 import { bindEmbeddedHost } from './embeddedHost'
 import { matchesTarget } from './targetedCommand'
-import { SERIALIZE_TO_IPC_FN } from '@tauri-apps/api/core'
+import { convertFileSrc as nativeConvertFileSrc, invoke as nativeInvoke } from '@tauri-apps/api/core'
+import { listen as nativeListen, type EventCallback, type EventName, type Options } from '@tauri-apps/api/event'
+import { bindDesktopIpc, type DesktopIpc } from '../api/environmentIpc'
 import {
   generateRpcCommandId,
   invokeEnvironmentRpc,
   isMutatingRpcCommand,
-  type ActiveEnvironmentBoundSession,
-  type ActiveEnvironmentSessionSource,
+  type BoundHostSession,
+  type EditorSessionSource,
 } from '../api/remoteBridge'
 import { environmentView, requireCurrentView, selectEnvironmentView } from '../api/environmentView'
+import { bindDesktopPreferences } from '../api/clientPreferences'
 import { refreshSettingsSnapshot } from '../api/settingsCache'
 import { joinBaseUrlPath } from './hostClassification'
 import { ConnectionBlockedError, isConnectionAttemptError } from './model'
@@ -47,7 +51,7 @@ class SignedEnvironmentAssetCache {
   private readonly inflight = new Map<string, Promise<string>>()
 
   async sign(
-    session: ActiveEnvironmentBoundSession,
+    session: BoundHostSession,
     path: string,
     options?: { readonly protocol?: string; readonly download?: boolean },
   ): Promise<string> {
@@ -85,7 +89,7 @@ class SignedEnvironmentAssetCache {
   }
 
   peekOrPrefetch(
-    session: ActiveEnvironmentBoundSession,
+    session: BoundHostSession,
     path: string,
     protocol?: string,
   ): string | null {
@@ -110,7 +114,7 @@ class SignedEnvironmentAssetCache {
     cmd: string,
     _args: Record<string, unknown>,
     result: unknown,
-    session: ActiveEnvironmentBoundSession,
+    session: BoundHostSession,
   ): Promise<void> {
     if (cmd === 'create_html_preview' && typeof result === 'string' && result.trim()) {
       await this.sign(session, result, { protocol: 'kivio-preview' }).catch(() => {})
@@ -185,10 +189,10 @@ class SignedEnvironmentAssetCache {
 
 // Signatures are bound to the connection which requested them. Reusing an
 // environment ID after logout must never reuse the old account's signed URLs.
-let wrappers = new WeakMap<EnvironmentRpcSession, ActiveEnvironmentBoundSession>()
-let caches = new WeakMap<ActiveEnvironmentBoundSession, SignedEnvironmentAssetCache>()
+let wrappers = new WeakMap<EnvironmentRpcSession, BoundHostSession>()
+let caches = new WeakMap<BoundHostSession, SignedEnvironmentAssetCache>()
 
-function assetCache(session: ActiveEnvironmentBoundSession): SignedEnvironmentAssetCache {
+function assetCache(session: BoundHostSession): SignedEnvironmentAssetCache {
   let cache = caches.get(session)
   if (!cache) {
     cache = new SignedEnvironmentAssetCache()
@@ -206,11 +210,11 @@ function wrapRpcSession(
   registry: EnvironmentRegistry,
   environmentId: string,
   session: EnvironmentRpcSession,
-): ActiveEnvironmentBoundSession | null {
+): BoundHostSession | null {
   if (!matchesTarget(environmentId, session)) return null
   const existing = wrappers.get(session)
   if (existing) return existing
-  const bound: ActiveEnvironmentBoundSession = {
+  const bound: BoundHostSession = {
     environmentId,
     httpBaseUrl: session.prepared.httpBaseUrl,
     serverVersion: session.prepared.descriptor?.serverVersion,
@@ -243,8 +247,8 @@ function wrapRpcSession(
 }
 
 /**
- * Resolves a 30-minute bucketed HMAC-SHA256 signed asset URL against the active remote environment.
- * Returns `null` when the active environment is the embedded local Tauri backend with no remote session.
+ * Resolves a 30-minute bucketed HMAC-SHA256 signed asset URL against the editor’s remote host.
+ * Returns `null` when the editor’s host is the embedded local Tauri backend with no remote session.
  */
 export async function resolveSignedEnvironmentAssetUrl(
   path: string,
@@ -255,7 +259,7 @@ export async function resolveSignedEnvironmentAssetUrl(
   },
 ): Promise<string | null> {
   const registry = options?.registry ?? getSharedEnvironmentRegistry()
-  const activeId = registry.getSnapshot().activeEnvironmentId
+  const activeId = editorOwner(registry)
   if (registry.isEmbeddedPrimaryLocal(activeId)) return null
   const session = registry.getSupervisor(activeId)?.getSession()
   if (!session) return null
@@ -266,17 +270,16 @@ export async function resolveSignedEnvironmentAssetUrl(
     protocol: options?.protocol,
     download: options?.download,
   })
-  if (target !== environmentView() || registry.getSnapshot().activeEnvironmentId !== activeId) return null
+  if (target !== environmentView() || editorOwner(registry) !== activeId) return null
   return registry.getSupervisor(activeId)?.getSession() === session ? url : null
 }
 
 /**
- * Creates a live `ActiveEnvironmentSessionSource` bound to `EnvironmentRegistry`'s active environment.
- * Automatically tracks `activeEnvironmentId` switches, DPoP token renewals, and 60s LAN route upgrades.
+ * Editor-only channel. Route changes never change the catalog or the primary IPC client.
  */
 export function createRegistrySessionSource(
   registry: EnvironmentRegistry = getSharedEnvironmentRegistry(),
-): ActiveEnvironmentSessionSource {
+): EditorSessionSource {
   const listeners = new Set<() => void>()
   let watchedSupervisor: ReturnType<EnvironmentRegistry['getSupervisor']>
   let watchedEnvId: string | null = null
@@ -291,7 +294,7 @@ export function createRegistrySessionSource(
   }
 
   function syncSupervisorSubscription() {
-    const activeId = registry.getSnapshot().activeEnvironmentId
+    const activeId = editorOwner(registry)
     const sup = registry.getSupervisor(activeId)
     if (watchedEnvId === activeId && watchedSupervisor === sup && (!sup || unsubSupervisorSession)) return
     const replaced = watchedEnvId === activeId && watchedSupervisor !== sup
@@ -316,9 +319,9 @@ export function createRegistrySessionSource(
     }
   }
 
-  function getActiveSession(): ActiveEnvironmentBoundSession | null {
+  function getEditorSession(): BoundHostSession | null {
     syncSupervisorSubscription()
-    const activeId = registry.getSnapshot().activeEnvironmentId
+    const activeId = editorOwner(registry)
     if (registry.isEmbeddedPrimaryLocal(activeId)) return null
     const raw = registry.getSupervisor(activeId)?.getSession() ?? null
     if (!raw) return null
@@ -326,16 +329,16 @@ export function createRegistrySessionSource(
   }
 
   return {
-    getActiveEnvironmentId: () => registry.getSnapshot().activeEnvironmentId,
-    getActiveSession,
-    waitForActiveSession(signal: AbortSignal): Promise<ActiveEnvironmentBoundSession> {
-      const targetId = registry.getSnapshot().activeEnvironmentId
-      const immediate = getActiveSession()
+    getEditorOwner: () => editorOwner(registry),
+    getEditorSession,
+    waitForEditorSession(signal: AbortSignal): Promise<BoundHostSession> {
+      const targetId = editorOwner(registry)
+      const immediate = getEditorSession()
       if (immediate) return Promise.resolve(immediate)
       if (signal.aborted) {
         return Promise.reject(new DOMException('Aborted', 'AbortError'))
       }
-      return new Promise<ActiveEnvironmentBoundSession>((resolve, reject) => {
+      return new Promise<BoundHostSession>((resolve, reject) => {
         let settled = false
         const cleanup = () => {
           signal.removeEventListener('abort', onAbort)
@@ -349,20 +352,20 @@ export function createRegistrySessionSource(
         }
         const check = () => {
           if (settled) return
-          if (targetId !== registry.getSnapshot().activeEnvironmentId) {
+          if (targetId !== editorOwner(registry)) {
             settled = true
             cleanup()
-            reject(new DOMException('已切换设备，未发送此次请求。', 'AbortError'))
+            reject(new DOMException('已离开原页面，未发送此次请求。', 'AbortError'))
             return
           }
-          const session = getActiveSession()
+          const session = getEditorSession()
           if (session) {
             settled = true
             cleanup()
             resolve(session)
             return
           }
-          const activeId = registry.getSnapshot().activeEnvironmentId
+          const activeId = editorOwner(registry)
           const supervisor = registry.getSupervisor(activeId)
           const bound = supervisor?.getSession()
           if (bound && !matchesTarget(targetId, bound)) {
@@ -383,15 +386,17 @@ export function createRegistrySessionSource(
             reject(state.lastFailure)
           }
         }
-        const unsub = this.subscribeActiveSession(check)
+        const unsub = this.subscribeEditorSession(check)
         signal.addEventListener('abort', onAbort, { once: true })
         check()
       })
     },
-    subscribeActiveSession(listener: () => void): () => void {
+    subscribeEditorSession(listener: () => void): () => void {
       listeners.add(listener)
       if (!unsubRegistry) {
-        unsubRegistry = registry.subscribe(syncSupervisorSubscription)
+        const offCatalog = registry.subscribe(syncSupervisorSubscription)
+        const offRoute = subscribeEditorOwner(registry, syncSupervisorSubscription)
+        unsubRegistry = () => { offCatalog(); offRoute() }
         syncSupervisorSubscription()
       }
       return () => {
@@ -409,7 +414,7 @@ export function createRegistrySessionSource(
       }
     },
     resolveAssetUrl(path: string, protocol?: string): string | null {
-      const session = getActiveSession()
+      const session = getEditorSession()
       if (!session) return null
       return assetCache(session).peekOrPrefetch(session, path, protocol)
     },
@@ -455,6 +460,7 @@ const DESKTOP_LOCAL_ONLY_EXACT = new Set([
   'chat_traffic_light_center_y',
   'chat_list_conversation_popouts',
   'chat_open_conversation_popout',
+  'chat_close_conversation_popout',
   'chat_focus_conversation_popout',
   'chat_take_external_sends',
   'chat_ack_external_send',
@@ -504,92 +510,49 @@ function isDesktopAlwaysLocalEvent(event: string): boolean {
   return event.startsWith('tauri://') || DESKTOP_ALWAYS_LOCAL_EVENTS.has(event)
 }
 
-function extractChannelId(raw: unknown): number | undefined {
-  let value = raw
-  if (value && typeof value === 'object' && SERIALIZE_TO_IPC_FN in value) {
-    const serialize = (value as Record<string, unknown>)[SERIALIZE_TO_IPC_FN]
-    if (typeof serialize === 'function') value = serialize.call(value)
-  }
-  const match = typeof value === 'string' && /^__CHANNEL__:(\d+)$/.exec(value)
-  return match ? Number(match[1]) : undefined
-}
+let installed = false
 
-interface TauriInternalsShape {
-  invoke: (cmd: string, args?: Record<string, unknown>, options?: unknown) => Promise<unknown>
-  convertFileSrc: (filePath: string, protocol?: string) => string
-  transformCallback: (callback?: (payload: unknown) => void, once?: boolean) => number
-  unregisterCallback: (id: number) => void
-  runCallback?: (id: number, payload: unknown) => void
-  callbacks?: Record<number, (payload: unknown) => void>
-  metadata?: unknown
-}
-
-/**
- * Installs a zero-overhead multi-environment router around Desktop `window.__TAURI_INTERNALS__`.
- * - When `PrimaryLocal` is active (default), calls pass directly through to native Tauri IPC.
- * - When the user switches `activeEnvironmentId` to a remote machine, environment-owned RPCs,
- *   live `chat_protocol` channels, `ShellStream` updates, Tauri events, and 30m-bucketed signed
- *   asset URLs route dynamically to that remote environment's `EnvironmentRpcSession`.
- */
+/** Route window IPC to the local host and entity IPC to its bound editor. */
 export function installDesktopMultiEnvironmentBridge(
   registry: EnvironmentRegistry = getSharedEnvironmentRegistry(),
 ): () => void {
-  if (typeof window === 'undefined') return () => {}
-  const win = window as unknown as {
-    __TAURI_INTERNALS__?: TauriInternalsShape & { __kivioMultiEnvInstalled?: boolean }
-  }
-  const internals = win.__TAURI_INTERNALS__
-  if (!internals || internals.__kivioMultiEnvInstalled) return () => {}
-
-  const nativeInvoke = internals.invoke.bind(internals)
+  if (installed || typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return () => {}
   const unbindEmbedded = bindEmbeddedHost(registry, nativeInvoke)
-  const nativeConvertFileSrc = internals.convertFileSrc.bind(internals)
-  const nativeTransformCallback = internals.transformCallback.bind(internals)
-  const nativeUnregisterCallback = internals.unregisterCallback.bind(internals)
-
+  const primaryId = registry.getSnapshot().primaryLocalEnvironmentId
+  const unbindPreferences = primaryId && bindDesktopPreferences(
+    () => registry.readEnvironmentSettings(primaryId),
+    (settings, version) => registry.saveEnvironmentSettings(primaryId, settings, version),
+  )
   const sessionSource = createRegistrySessionSource(registry)
   const lifetime = new AbortController()
-  const callbackFns = new Map<number, { fn: (payload: unknown) => void; once: boolean }>()
-  // Native listener IDs and JS callback IDs have different lifetimes.
-  const eventSubscribers = new Map<string, Map<number, number>>()
-  const remoteChannels = new Map<
-    number,
-    { id: number; index: number; conversationId: string | null }
-  >()
-
-  let attachedSession: ActiveEnvironmentBoundSession | null = null
-  let lastActiveEnvId: string | null = null
+  const eventSubscribers = new Map<string, Map<number, EventCallback<unknown>>>()
+  // Native listener IDs are private to Tauri's unlisten closure.
+  let nextSyntheticId = -1
+  const remoteChannels = new Map<string | null, (payload: unknown) => void>()
+  let attachedSession: BoundHostSession | null = null
+  let lastEditorOwner: string | null = null
   let unsubFrames: (() => void) | null = null
 
-  function invokeCallback(id: number, payload: unknown) {
-    const entry = callbackFns.get(id)
-    if (!entry) return
-    if (entry.once) callbackFns.delete(id)
-    try {
-      entry.fn(payload)
-    } catch (err) {
-      queueMicrotask(() => {
-        throw err
-      })
-    }
-  }
-
   function dispatchSyntheticEvent(event: string, payload: unknown) {
-    for (const [id, handlerId] of eventSubscribers.get(event) ?? []) {
-      invokeCallback(handlerId, { event, id, payload })
+    for (const [id, handler] of eventSubscribers.get(event) ?? []) {
+      try {
+        handler({ event, id, payload })
+      } catch (err) {
+        queueMicrotask(() => { throw err })
+      }
     }
   }
 
-  function syncActiveEnvironment() {
+  function syncEditorSession() {
     const snap = registry.getSnapshot()
-    const currentEnvId = snap.activeEnvironmentId
+    const currentEnvId = editorOwner(registry)
     selectEnvironmentView(currentEnvId, snap.primaryLocalEnvironmentId === currentEnvId)
     const isLocal = registry.isEmbeddedPrimaryLocal(currentEnvId)
-    const nextSession = isLocal ? null : sessionSource.getActiveSession()
+    const nextSession = isLocal ? null : sessionSource.getEditorSession()
 
-    const envChanged = lastActiveEnvId !== null && lastActiveEnvId !== currentEnvId
-    const sessionReady = lastActiveEnvId !== null && nextSession !== null && nextSession !== attachedSession
-    lastActiveEnvId = currentEnvId
+    const envChanged = lastEditorOwner !== null && lastEditorOwner !== currentEnvId
+    const sessionReady = lastEditorOwner !== null && nextSession !== null && nextSession !== attachedSession
+    lastEditorOwner = currentEnvId
 
     if (nextSession !== attachedSession) {
       unsubFrames?.()
@@ -603,7 +566,7 @@ export function installDesktopMultiEnvironmentBridge(
         }
         const target = environmentView()
         unsubFrames = nextSession.subscribeFrames((frame) => {
-          if (target !== environmentView() || nextSession !== attachedSession || registry.isEmbeddedPrimaryLocal() || lifetime.signal.aborted) return
+          if (target !== environmentView() || nextSession !== attachedSession || registry.isEmbeddedPrimaryLocal(editorOwner(registry)) || lifetime.signal.aborted) return
           switch (frame.type) {
             case 'tauri_event':
               if (typeof frame.event === 'string' && !isDesktopAlwaysLocalEvent(frame.event)) {
@@ -613,14 +576,8 @@ export function installDesktopMultiEnvironmentBridge(
             case 'chat_protocol': {
               const ev = isRecord(frame.event) ? frame.event : {}
               const cid = ev.conversationId
-              for (const ch of Array.from(remoteChannels.values())) {
-                if (!callbackFns.has(ch.id)) {
-                  remoteChannels.delete(ch.id)
-                  continue
-                }
-                if (!ch.conversationId || cid === ch.conversationId) {
-                  invokeCallback(ch.id, { index: ch.index++, message: frame.event })
-                }
+              for (const [conversationId, receive] of remoteChannels) {
+                if (!conversationId || cid === conversationId) receive(frame.event)
               }
               break
             }
@@ -646,74 +603,48 @@ export function installDesktopMultiEnvironmentBridge(
     }
   }
 
-  const unsubSource = sessionSource.subscribeActiveSession(syncActiveEnvironment)
-  const unsubRegistry = registry.subscribe(syncActiveEnvironment)
-  syncActiveEnvironment()
+  const unsubSource = sessionSource.subscribeEditorSession(syncEditorSession)
+  const unsubRegistry = registry.subscribe(syncEditorSession)
+  syncEditorSession()
 
-  internals.transformCallback = (callback = () => {}, once = false): number => {
-    const wrapped = (payload: unknown) => {
-      // Gate local environment-scoped Tauri events while viewing a remote environment
-      if (
-        !registry.isEmbeddedPrimaryLocal() &&
-        isRecord(payload) &&
-        typeof payload.event === 'string' &&
-        !isDesktopAlwaysLocalEvent(payload.event)
-      ) {
-        return
+  async function listen<T>(event: EventName, handler: EventCallback<T>, options?: Options) {
+    if (isDesktopAlwaysLocalEvent(event)) return nativeListen(event, handler, options)
+    const stop = await nativeListen<T>(event, message => {
+      if (lifetime.signal.aborted) return
+      if (registry.isEmbeddedPrimaryLocal(editorOwner(registry))) handler(message)
+      else if (event === 'kivio-settings-changed' && primaryId && registry.isEmbeddedPrimaryLocal(primaryId)) {
+        // The primary window's appearance may change while a remote item is open.
+        void refreshSettingsSnapshot().catch(() => {})
       }
-      callback(payload)
+    }, options)
+    if (lifetime.signal.aborted) {
+      stop()
+      return () => {}
     }
-    const id = nativeTransformCallback(wrapped, once)
-    callbackFns.set(id, { fn: callback, once })
-    return id
+    const id = nextSyntheticId--
+    const subscribers = eventSubscribers.get(event) ?? new Map<number, EventCallback<unknown>>()
+    subscribers.set(id, handler as EventCallback<unknown>)
+    eventSubscribers.set(event, subscribers)
+    if (subscribers.size === 1) attachedSession?.sendFrame({ type: 'listen', event })
+    const unlisten = () => {
+      if (!subscribers.delete(id)) return
+      lifetime.signal.removeEventListener('abort', unlisten)
+      if (!subscribers.size) {
+        eventSubscribers.delete(event)
+        attachedSession?.sendFrame({ type: 'unlisten', event })
+      }
+      return stop()
+    }
+    lifetime.signal.addEventListener('abort', unlisten, { once: true })
+    return unlisten
   }
 
-  internals.unregisterCallback = (id: number): void => {
-    callbackFns.delete(id)
-    remoteChannels.delete(id)
-    nativeUnregisterCallback(id)
-  }
-
-  internals.invoke = async (
-    cmd: string,
-    rawArgs?: Record<string, unknown>,
-    options?: unknown,
-  ): Promise<unknown> => {
+  const invoke: DesktopIpc['invoke'] = async (cmd, rawArgs, options, owner) => {
     const args = isRecord(rawArgs) ? rawArgs : {}
 
-    if (cmd === 'plugin:event|listen') {
-      const event = typeof args.event === 'string' ? args.event : null
-      const handler = typeof args.handler === 'number' ? args.handler : null
-      const eventId = await nativeInvoke(cmd, rawArgs, options)
-      if (event && handler !== null && typeof eventId === 'number' && !lifetime.signal.aborted) {
-        const subscribers = eventSubscribers.get(event) ?? new Map<number, number>()
-        const wasEmpty = subscribers.size === 0
-        subscribers.set(eventId, handler)
-        eventSubscribers.set(event, subscribers)
-        if (wasEmpty && attachedSession && !isDesktopAlwaysLocalEvent(event)) {
-          attachedSession.sendFrame({ type: 'listen', event })
-        }
-      }
-      return eventId
-    }
-
-    if (cmd === 'plugin:event|unlisten') {
-      const { event, eventId } = args
-      if (typeof event === 'string' && typeof eventId === 'number') {
-        const subscribers = eventSubscribers.get(event)
-        const handler = subscribers?.get(eventId)
-        if (handler !== undefined) callbackFns.delete(handler)
-        if (subscribers?.delete(eventId) && subscribers.size === 0) {
-          eventSubscribers.delete(event)
-          if (attachedSession && !isDesktopAlwaysLocalEvent(event)) {
-            attachedSession.sendFrame({ type: 'unlisten', event })
-          }
-        }
-      }
-      return nativeInvoke(cmd, rawArgs, options)
-    }
-
-    if (PRIMARY_HOST_COMMANDS.has(cmd)) {
+    if (isDesktopLocalOnlyCommand(cmd)) return nativeInvoke(cmd, rawArgs, options)
+    // Window operations have no entity owner. Never inherit the open chat's device.
+    if (!owner || PRIMARY_HOST_COMMANDS.has(cmd)) {
       const primary = registry.getSnapshot().primaryLocalEnvironmentId
       if (primary && registry.isEmbeddedPrimaryLocal(primary)) return nativeInvoke(cmd, rawArgs, options)
       const local = primary && registry.getSupervisor(primary)?.getSession()
@@ -726,12 +657,9 @@ export function installDesktopMultiEnvironmentBridge(
       })
     }
 
-    if (isDesktopLocalOnlyCommand(cmd)) {
-      return nativeInvoke(cmd, rawArgs, options)
-    }
-
-    const target = environmentView()
-    if (registry.isEmbeddedPrimaryLocal()) {
+    const target = owner
+    requireCurrentView(target, editorOwner(registry))
+    if (registry.isEmbeddedPrimaryLocal(target.environmentId)) {
       try {
         const result = await nativeInvoke(cmd, rawArgs, options)
         requireCurrentView(target)
@@ -742,15 +670,11 @@ export function installDesktopMultiEnvironmentBridge(
       }
     }
 
-    if (cmd.startsWith('plugin:dialog|')) {
-      return null
-    }
-
     if (cmd === 'open_html_render') {
       if (typeof args.conversationId === 'string' && typeof args.attachmentId === 'string') {
         const activeSess =
-          sessionSource.getActiveSession() ??
-          (await sessionSource.waitForActiveSession(lifetime.signal))
+          sessionSource.getEditorSession() ??
+          (await sessionSource.waitForEditorSession(lifetime.signal))
         requireCurrentView(target, activeSess.environmentId)
         const url = await assetCache(activeSess).sign(
           activeSess,
@@ -758,49 +682,38 @@ export function installDesktopMultiEnvironmentBridge(
           { protocol: 'kivio-preview' },
         )
         requireCurrentView(target)
-        if (sessionSource.getActiveSession() !== activeSess) throw new DOMException('连接已更换。', 'AbortError')
+        if (sessionSource.getEditorSession() !== activeSess) throw new DOMException('连接已更换。', 'AbortError')
         return nativeInvoke('open_external', { url })
       }
       return null
     }
 
-    if (cmd === 'chat_protocol_subscribe') {
-      const id = extractChannelId(args.channel)
-      if (id === undefined || !callbackFns.has(id)) {
-        throw new Error('Invalid remote chat protocol channel')
-      }
-      const conversationId = typeof args.conversationId === 'string' ? args.conversationId : null
-      for (const [existingId, existing] of remoteChannels) {
-        if (existingId !== id && existing.conversationId === conversationId) {
-          remoteChannels.delete(existingId)
-        }
-      }
-      remoteChannels.set(id, { id, index: 0, conversationId })
-      return null
-    }
-
-    return invokeEnvironmentRpc(sessionSource, cmd, args, lifetime.signal)
+    return invokeEnvironmentRpc(sessionSource, cmd, args, lifetime.signal, target)
   }
 
-  internals.convertFileSrc = (filePath: string, protocol?: string): string => {
-    if (registry.isEmbeddedPrimaryLocal()) {
+  function convertFileSrc(filePath: string, protocol?: string): string {
+    if (registry.isEmbeddedPrimaryLocal(editorOwner(registry))) {
       return nativeConvertFileSrc(filePath, protocol)
     }
     return sessionSource.resolveAssetUrl(filePath, protocol) ?? ''
   }
 
-  internals.__kivioMultiEnvInstalled = true
-
+  const unbindIpc = bindDesktopIpc({
+    invoke, listen, convertFileSrc,
+    isEmbedded: () => registry.isEmbeddedPrimaryLocal(editorOwner(registry)),
+    subscribeRemoteChat: (id, receive) => { remoteChannels.set(id, receive) },
+  })
+  installed = true
   return () => {
+    if (lifetime.signal.aborted) return
     lifetime.abort()
     unsubFrames?.()
     unsubSource()
     unsubRegistry()
+    if (unbindPreferences) unbindPreferences()
     unbindEmbedded()
-    internals.invoke = nativeInvoke
-    internals.convertFileSrc = nativeConvertFileSrc
-    internals.transformCallback = nativeTransformCallback
-    internals.unregisterCallback = nativeUnregisterCallback
-    delete internals.__kivioMultiEnvInstalled
+    unbindIpc()
+    remoteChannels.clear()
+    installed = false
   }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { environmentView } from '../../api/environmentView'
 import { chatApi, type SideAskStreamEvent } from '../api'
 
 export type DockSideAskRequest = {
@@ -29,7 +30,6 @@ export interface SideAskSession {
   activeRequestId: string | null
 }
 
-const DRAFT_SESSION_KEY = '__draft__'
 const MAX_SIDE_ASK_SESSIONS = 50
 
 export function createEmptySideAskSession(): SideAskSession {
@@ -66,8 +66,11 @@ function emitChange() {
   for (const listener of subscribers) listener()
 }
 
-export function sideAskSessionKeyFor(conversationId: string | null): string {
-  return conversationId && conversationId.trim() ? conversationId : DRAFT_SESSION_KEY
+export function sideAskSessionKeyFor(conversationId: string | null, draftScope = ''): string {
+  const { environmentId } = environmentView()
+  return JSON.stringify(conversationId?.trim()
+    ? [environmentId, 'conversation', conversationId]
+    : [environmentId, 'draft', draftScope])
 }
 
 export function getOrCreateSideAskSession(key: string): SideAskSession {

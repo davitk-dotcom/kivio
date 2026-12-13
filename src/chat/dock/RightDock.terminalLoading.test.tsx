@@ -23,6 +23,8 @@ vi.mock('../../api/tauri', async (importOriginal) => {
     ...actual,
     api: {
       ...actual.api,
+      onThreadWorkflowsChanged: vi.fn(async () => () => {}),
+      onAutomationRun: vi.fn(async () => () => {}),
       chatListBackgroundTasks: vi.fn(async () => []),
       chatKillBackgroundCommand: vi.fn(),
       chatStopExternalBackgroundTask: vi.fn(),

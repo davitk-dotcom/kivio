@@ -25,8 +25,6 @@ import { normalizeBaseUrl, toWebSocketBaseUrl } from './hostClassification'
 import {
   AVAILABLE_CONNECTION_STATE,
   ConnectionBlockedError,
-  supportsHostPhysicalFeatures,
-  supportsNativeVoiceHelper,
   type ConnectionCatalogEntry,
   type ConnectionRoute,
   type EnvironmentId,
@@ -73,19 +71,6 @@ export function weightPresetFromNumber(weight: number | undefined): LoadBalancin
 interface PersistedCatalogPayload {
   readonly entries: ConnectionCatalogEntry[]
   readonly removedRelayEnvironmentIds: string[]
-  readonly activeEnvironmentId?: string
-}
-
-const TAB_ENVIRONMENT = 'kivio:active-environment'
-
-function rememberTabEnvironment(id: string | null): void {
-  if (safeIsTauriRuntime()) return
-  try {
-    if (id) sessionStorage.setItem(TAB_ENVIRONMENT, id)
-    else sessionStorage.removeItem(TAB_ENVIRONMENT)
-  } catch {
-    // A tab preference can fall back to the URL. It grants no access.
-  }
 }
 
 interface PersistedCloudSessionPayload {
@@ -96,7 +81,7 @@ interface PersistedCloudSessionPayload {
 }
 
 export interface EnvironmentRuntimeSnapshot {
-  readonly activeEnvironmentId: EnvironmentId
+  readonly defaultEnvironmentId: EnvironmentId
   readonly primaryLocalEnvironmentId: EnvironmentId | null
   readonly entries: ReadonlyArray<ConnectionCatalogEntry>
   readonly states: Readonly<Record<EnvironmentId, SupervisorConnectionState>>
@@ -140,7 +125,6 @@ export class EnvironmentRegistry {
 
   private primaryLocalEnvironmentId: EnvironmentId | null = null
   private reusedPrimaryDaemon = false
-  private activeEnvironmentId: EnvironmentId = 'local'
   private autoBalanceDrafts = false
   private relayGeneration = 0
   private cloudSession: PersistedCloudSessionPayload | null = null
@@ -229,7 +213,9 @@ export class EnvironmentRegistry {
     for (const [id, res] of this.resources) resourcesObj[id] = res
 
     this.snapshotCache = {
-      activeEnvironmentId: this.activeEnvironmentId,
+      // The launch host is derived from the catalog. Opening an entity never writes it.
+      defaultEnvironmentId: this.primaryLocalEnvironmentId ??
+        Array.from(this.entries.values()).find(e => e.enabled)?.target.environmentId ?? 'local',
       primaryLocalEnvironmentId: this.primaryLocalEnvironmentId,
       entries: Array.from(this.entries.values()),
       states: statesObj,
@@ -243,7 +229,7 @@ export class EnvironmentRegistry {
     return this.snapshotCache
   }
 
-  isEmbeddedPrimaryLocal(environmentId: EnvironmentId = this.activeEnvironmentId): boolean {
+  isEmbeddedPrimaryLocal(environmentId: EnvironmentId): boolean {
     return (
       environmentId === this.primaryLocalEnvironmentId &&
       safeIsTauriRuntime() &&
@@ -276,7 +262,6 @@ export class EnvironmentRegistry {
       const { environmentId: envId, label, httpBaseUrl, wsBaseUrl } = localBootstrap
       this.primaryLocalEnvironmentId = envId
       this.reusedPrimaryDaemon = localBootstrap.reusedDaemon
-      this.activeEnvironmentId = envId
       this.platformManagedIds.add(envId)
 
       const primaryEntry: ConnectionCatalogEntry = {
@@ -290,6 +275,7 @@ export class EnvironmentRegistry {
         profile: null,
         enabled: true,
         pinned: true,
+        machine: localBootstrap.descriptor?.platform?.machine ?? undefined,
         alwaysOn: localBootstrap.descriptor?.alwaysOn ?? undefined,
       }
       this.entries.set(envId, primaryEntry)
@@ -317,13 +303,9 @@ export class EnvironmentRegistry {
       }
     }
 
-    let persistedActiveId: string | null = null
     if (rawCatalog) {
       try {
         const parsed = JSON.parse(rawCatalog) as Partial<PersistedCatalogPayload>
-        if (typeof parsed.activeEnvironmentId === 'string') {
-          persistedActiveId = parsed.activeEnvironmentId
-        }
         for (const removedId of parsed.removedRelayEnvironmentIds ?? []) {
           this.removedRelayIds.add(removedId)
         }
@@ -336,21 +318,6 @@ export class EnvironmentRegistry {
       } catch {
         // Ignore corrupt catalog
       }
-    }
-
-    if (!safeIsTauriRuntime()) {
-      try {
-        persistedActiveId = sessionStorage.getItem(TAB_ENVIRONMENT) || persistedActiveId
-      } catch {
-        // Keep the legacy selection as an optional one-time fallback.
-      }
-    }
-    if (!safeIsTauriRuntime() && persistedActiveId && this.entries.has(persistedActiveId)) {
-      this.activeEnvironmentId = persistedActiveId
-      rememberTabEnvironment(persistedActiveId)
-    } else if (!this.entries.has(this.activeEnvironmentId)) {
-      const firstId = this.entries.keys().next().value
-      if (typeof firstId === 'string') this.activeEnvironmentId = firstId
     }
 
     if (rawCloud && generation === this.relayGeneration && !this.cloudSession) {
@@ -392,7 +359,6 @@ export class EnvironmentRegistry {
     if (event.key === null || ((event.key === catalog || event.key === credentials) && event.newValue === null)) {
       const listeners = [...this.browserSignOutListeners]
       this.dispose(true)
-      rememberTabEnvironment(null)
       for (const listener of listeners) listener()
       return
     }
@@ -495,11 +461,14 @@ export class EnvironmentRegistry {
         await this.persistCatalog()
         return supervisor === this.supervisors.get(envId) ? this.entries.get(envId) ?? null : null
       },
-      onFollowLabel: async (label) => {
+      onHostMetadata: async ({ label, platform }) => {
         if (supervisor !== this.supervisors.get(envId)) return null
         const current = this.entries.get(envId)
-        if (!current || current.target.label === label) return null
-        const nextEntry = entryWithLabel(current, label)
+        if (!current) return null
+        const machine = platform?.machine || current.machine
+        const nextLabel = label || current.target.label
+        if (current.target.label === nextLabel && current.machine === machine) return null
+        const nextEntry = { ...entryWithLabel(current, nextLabel), machine }
         this.entries.set(envId, nextEntry)
         this.notify()
         await this.persistCatalog()
@@ -542,33 +511,12 @@ export class EnvironmentRegistry {
     await this.writeWeights(() => clientPrivateStoreWrite('load_balancing', serialized))
   }
 
-  setActiveEnvironment(environmentId: EnvironmentId): void {
-    rememberTabEnvironment(environmentId)
-    if (this.activeEnvironmentId === environmentId) return
-    this.activeEnvironmentId = environmentId
-    this.notify()
-  }
-
   getShellController(environmentId: EnvironmentId): EnvironmentShellController | undefined {
     return this.shellControllers.get(environmentId)
   }
 
   getShellState(environmentId: EnvironmentId): EnvironmentShellState {
     return this.shellControllers.get(environmentId)?.getState() ?? EMPTY_SHELL_STATE
-  }
-
-  isActiveHostPhysicalCapable(): boolean {
-    const entry = this.entries.get(this.activeEnvironmentId)
-    const sup = this.supervisors.get(this.activeEnvironmentId)
-    if (!entry) return safeIsTauriRuntime()
-    return supportsHostPhysicalFeatures(entry.target, sup?.getPrepared()?.descriptor)
-  }
-
-  isActiveNativeVoiceCapable(): boolean {
-    const entry = this.entries.get(this.activeEnvironmentId)
-    const sup = this.supervisors.get(this.activeEnvironmentId)
-    if (!entry) return safeIsTauriRuntime()
-    return supportsNativeVoiceHelper(entry.target, sup?.getPrepared()?.descriptor)
   }
 
   getSupervisor(environmentId: EnvironmentId): EnvironmentSupervisor | undefined {
@@ -718,6 +666,8 @@ export class EnvironmentRegistry {
       }
     }
 
+    const machine = exchanged.descriptor.platform?.machine
+    if (machine) nextEntry = { ...nextEntry, machine }
     const wasRemoved = this.removedRelayIds.delete(envId)
     this.entries.set(envId, nextEntry)
     try {
@@ -868,10 +818,6 @@ export class EnvironmentRegistry {
       this.shellControllers.get(id)?.dispose({ forgetCache: true })
       this.shellControllers.delete(id)
       supervisor?.dispose()
-      if (this.activeEnvironmentId === id) {
-        this.activeEnvironmentId = this.primaryLocalEnvironmentId ?? this.entries.keys().next().value ?? 'local'
-        rememberTabEnvironment(null)
-      }
     }
 
     if (!persistRemoval) return []
@@ -1044,7 +990,6 @@ export class EnvironmentRegistry {
       return response.ok && saved.length <= 1
     }))
     this.dispose(true)
-    rememberTabEnvironment(null)
     // Remove the documents rather than serializing an empty object. This
     // also works when localStorage is full and signals other tabs to exit.
     const clearCredentials = () => clientPrivateStoreWrite('credentials', null)
@@ -1093,14 +1038,11 @@ export class EnvironmentRegistry {
       if (this.removedRelayIds.has(cloudEnv.environmentId)) continue
       if (this.entries.has(cloudEnv.environmentId)) {
         const existing = this.entries.get(cloudEnv.environmentId)!
-        if (
-          cloudEnv.descriptor?.alwaysOn !== undefined &&
-          existing.alwaysOn !== cloudEnv.descriptor.alwaysOn
-        ) {
-          this.entries.set(cloudEnv.environmentId, {
-            ...existing,
-            alwaysOn: cloudEnv.descriptor.alwaysOn ?? undefined,
-          })
+        const machine = cloudEnv.descriptor?.platform?.machine || existing.machine
+        const alwaysOn = cloudEnv.descriptor?.alwaysOn === undefined
+          ? existing.alwaysOn : cloudEnv.descriptor.alwaysOn ?? undefined
+        if (existing.alwaysOn !== alwaysOn || existing.machine !== machine) {
+          this.entries.set(cloudEnv.environmentId, { ...existing, machine, alwaysOn })
           changed = true
         }
         continue
@@ -1113,6 +1055,7 @@ export class EnvironmentRegistry {
         },
         profile: null,
         enabled: true,
+        machine: cloudEnv.descriptor?.platform?.machine ?? undefined,
         alwaysOn: cloudEnv.descriptor?.alwaysOn ?? undefined,
       }
       this.entries.set(cloudEnv.environmentId, adopted)

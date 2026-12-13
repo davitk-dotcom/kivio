@@ -22,7 +22,7 @@ import {
   isConnectionAttemptError,
   openEnvironmentRoute,
   presentConnectionDiagnosis,
-  useEnvironmentNavigation,
+  useEnvironmentNavigation, useEditorOwner,
   useEnvironmentRuntimeSnapshot,
 } from './environment-runtime/public/index'
 import { Input } from './settings/public/controls'
@@ -136,6 +136,7 @@ export function RemoteWebGate({
   const zh = lang === 'zh'
   const t = labels[lang]
   const registry = getSharedEnvironmentRegistry()
+  const routeOwner = useEditorOwner(registry)
   const runtimeSnap = useEnvironmentRuntimeSnapshot(registry)
 
   // Choose the protocol before sending the first request. A failed DPoP exchange
@@ -234,14 +235,14 @@ export function RemoteWebGate({
   useEnvironmentNavigation(registry, authenticated && useRegistryTransport)
   useEffect(() => {
     if (!authenticated || !useRegistryTransport || busy) return
-    const state = runtimeSnap.states[runtimeSnap.activeEnvironmentId]
+    const state = runtimeSnap.states[routeOwner]
     if (runtimeSnap.entries.length &&
       !(state?.phase === 'blocked' && state.lastFailure?.failureCause === 'session_revoked')) return
     clearRemoteRoute()
     setError(t.revoked)
     setAuthTab('direct')
     setStage(runtimeSnap.entries.length > 1 || runtimeSnap.cloudUser ? 'pick-env' : 'sign-in')
-  }, [authenticated, busy, runtimeSnap, t, useRegistryTransport])
+  }, [authenticated, busy, runtimeSnap, routeOwner, t, useRegistryTransport])
   useEffect(() => registry.onBrowserSignOut(() => {
     lifecycle.current?.abort()
     clearRemoteRoute()
@@ -544,9 +545,9 @@ export function RemoteWebGate({
                 <p role="status">{stage === 'loading' ? t.loading : t.verify}</p>
                 {stage === 'loading' && useRegistryTransport && (() => {
                   const activeEntry = runtimeSnap.entries.find(
-                    (e) => e.target.environmentId === runtimeSnap.activeEnvironmentId,
+                    (e) => e.target.environmentId === routeOwner,
                   )
-                  const activeState = runtimeSnap.states[runtimeSnap.activeEnvironmentId]
+                  const activeState = runtimeSnap.states[routeOwner]
                   if (!activeEntry || !activeState || activeState.phase === 'connected') return null
                   const cloudStatus = runtimeSnap.cloudEnvironments.find(
                     (c) => c.environmentId === activeEntry.target.environmentId,

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Check, Copy, ExternalLink } from 'lucide-react'
+import { Check, Copy, ExternalLink, Settings2 } from 'lucide-react'
 import {
   buildKivioLinkOAuthStartUrl,
   DEFAULT_KIVIO_LINK_PUBLIC_URL,
@@ -10,7 +10,7 @@ import {
   type KivioLinkRelayStatus,
 } from '../../api/environmentContracts'
 import { api } from '../../api/tauri'
-import { Button } from '../../components/Button'
+import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { getSharedEnvironmentRegistry } from '../../environment-runtime/public/index'
 import { Input } from '../public/controls'
@@ -92,6 +92,7 @@ export function KivioLinkSignIn({
   const registry = getSharedEnvironmentRegistry()
   const [relayUrlDraft, setRelayUrlDraft] = useState(initialRelayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL)
   const relayUrl = (relayUrlDraft.trim() || DEFAULT_KIVIO_LINK_PUBLIC_URL).replace(/\/+$/, '')
+  const [editingServer, setEditingServer] = useState(relayUrl !== DEFAULT_KIVIO_LINK_PUBLIC_URL)
   const [discovery, setDiscovery] = useState<{ relayUrl: string; status: KivioLinkRelayStatus }>()
   const [pendingDeviceAuth, setPendingDeviceAuth] = useState<DevicePrompt | null>(null)
   const [copiedDeviceLink, setCopiedDeviceLink] = useState(false)
@@ -226,23 +227,27 @@ export function KivioLinkSignIn({
             : `${googleEnabled ? 'GitHub' : 'Google'} sign-in is unavailable on this server.`)
         : null
 
+  const serverField = (
+    <Input
+      className="w-72 max-w-full"
+      mono
+      aria-label={zh ? 'Kivio Link 服务地址' : 'Kivio Link server URL'}
+      value={relayUrlDraft}
+      onChange={(url) => {
+        setError('')
+        setPassword('')
+        setRelayUrlDraft(url)
+      }}
+      disabled={disabled || working}
+    />
+  )
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <Input
-          className="w-72 max-w-full"
-          mono
-          aria-label={zh ? 'Kivio Link 服务地址' : 'Kivio Link server URL'}
-          value={relayUrlDraft}
-          onChange={(url) => {
-            setError('')
-            setPassword('')
-            setRelayUrlDraft(url)
-          }}
-          disabled={disabled || working}
-        />
+        {onSignedIn && serverField}
         <Button
-          variant="primary"
+          variant={onSignedIn ? 'primary' : 'default'}
           disabled={busy || !googleEnabled}
           onClick={() => void signIn('google')}
         >
@@ -250,14 +255,31 @@ export function KivioLinkSignIn({
           {zh ? '使用 Google 登录' : 'Continue with Google'}
         </Button>
         <Button
-          variant="primary"
+          variant={onSignedIn ? 'primary' : 'default'}
           disabled={busy || !githubEnabled}
           onClick={() => void signIn('github')}
         >
           <GitHubMarkIcon />
           {zh ? '使用 GitHub 登录' : 'Continue with GitHub'}
         </Button>
+        {!onSignedIn && relayUrl === DEFAULT_KIVIO_LINK_PUBLIC_URL && (
+          <IconButton
+            label={zh ? '自定义服务地址' : 'Customize server URL'}
+            aria-expanded={editingServer}
+            disabled={disabled || working}
+            onClick={() => setEditingServer(!editingServer)}
+          >
+            <Settings2 size={15} aria-hidden="true" />
+          </IconButton>
+        )}
       </div>
+
+      {!onSignedIn && editingServer && (
+        <label className="grid gap-1.5 text-xs text-[var(--text-muted)]">
+          {zh ? 'Kivio Link 服务地址' : 'Kivio Link server URL'}
+          {serverField}
+        </label>
+      )}
 
       {providerAvailabilityNotice && (
         <p className="text-xs text-[var(--text-muted)]">{providerAvailabilityNotice}</p>

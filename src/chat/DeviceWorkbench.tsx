@@ -1,32 +1,36 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUpRight, CalendarClock, ChevronRight, CircleHelp, Inbox, LayoutGrid, Network,
+  ArrowUpRight, CalendarClock, ChevronRight, CircleHelp, Inbox, LayoutGrid,
   MessageSquare, MessagesSquare, RefreshCw, ShieldCheck, X, type LucideIcon,
 } from 'lucide-react'
 import './DeviceWorkbench.css'
 import { i18n } from '../components/i18n'
 import { formatRelativeTime } from './sessionLibrary/format'
 import { scheduleSummary } from './scheduledTasks/scheduleSummary'
-import { DeviceGlyph } from '../components/DeviceGlyph'
+import { DeviceGlyph, MachineGlyph } from '../components/DeviceGlyph'
 import { DeviceBotAvatar } from './bots/DeviceBotAvatar'
 import { Button, IconButton } from '../components/Button'
 import {
-  buildCrossMachineProjectGroups,
+  botCommands,
   getSharedEnvironmentRegistry,
   scopedEntityKey, type ShellBotRow,
 } from '../environment-runtime/public/index'
-import { SearchInput, Select } from '../settings/public/controls'
+import { SearchInput } from '../settings/public/controls'
+import { notifyError } from '../components/appNoticeStore'
+import { workbenchBots, type BotEndpoint } from './bots/crossDeviceDelivery'
 import { CrossDeviceBots } from './bots/crossDeviceBots'
 import { observeDeviceWorkbench, type DeviceDirectory, type DeviceTask } from './DeviceWorkbenchData'
 
 export interface DeviceWorkbenchTarget {
   environmentId: string
-  kind: 'conversation' | 'project' | 'bot' | 'schedule'
+  kind: 'conversation' | 'project' | 'set' | 'bot' | 'schedule'
   id: string
   homeConversationId?: string
+  botPanel?: 'bot_items' | 'bot_memory' | 'bot_settings'
 }
 
 type Props = {
+  initialBot?: BotEndpoint
   lang: string
   onClose: () => void
   onNavigate: (target: DeviceWorkbenchTarget) => void
@@ -67,11 +71,13 @@ function buildRows(devices: DeviceDirectory[], zh: boolean) {
   const lang = zh ? 'zh' : 'en'
   const inbox: DirectoryRow[] = []
   const bots: DirectoryRow[] = []
+  const projects: DirectoryRow[] = []
   const tasks: DirectoryRow[] = []
   const threads: DirectoryRow[] = []
   for (const host of devices) {
     const { environmentId, snapshot } = host
     const titles = new Map(snapshot?.threads.map(t => [t.id, t.title]))
+    const running = new Set(snapshot?.threads.filter(t => t.status === 'running' && t.botId).map(t => t.botId))
     const untitled = zh ? '未命名对话' : 'Untitled conversation'
     const pendingIds = new Set<string>()
     for (const request of host.pending) {
@@ -86,17 +92,26 @@ function buildRows(devices: DeviceDirectory[], zh: boolean) {
         target: { environmentId, kind: 'conversation', id },
       })
     }
+    for (const project of snapshot?.projects ?? []) {
+      if (project.archivedAt != null) continue
+      projects.push({
+        key: scopedEntityKey(environmentId, 'project:' + project.id),
+        target: { environmentId, kind: 'project', id: project.id },
+        host, color: project.color, available: host.ready, label: project.name, detail: project.workspaceRoot,
+      })
+    }
     for (const bot of snapshot?.bots ?? []) {
       const row: DirectoryRow = {
         key: scopedEntityKey(environmentId, 'bot:' + bot.id),
         target: { environmentId, kind: 'bot', id: bot.id, homeConversationId: bot.homeConversationId ?? undefined },
-        label: bot.name, host, bot, available: host.ready && !!bot.homeConversationId,
-        badge: !bot.homeConversationId ? (zh ? '无主话题' : 'No home chat')
-          : bot.paused ? (zh ? '已暂停' : 'Paused') : undefined,
+        label: bot.name, host, bot, available: host.ready,
+        badge: !host.ready ? undefined : bot.paused ? (zh ? '已暂停' : 'Paused')
+          : bot.runningCount || running.has(bot.id) ? 'Running' : bot.workingCount ? 'Working'
+            : bot.unseenItemActivity ? (zh ? '有更新' : 'New activity') : undefined,
       }
       bots.push(row)
       if (host.ready && bot.needsYouCount) {
-        inbox.push({ ...row, badge: zh ? `${bot.needsYouCount} 个待办` : `Needs you · ${bot.needsYouCount}` })
+        inbox.push({ ...row, target: { ...row.target, botPanel: 'bot_items' }, badge: zh ? `${bot.needsYouCount} 个待办` : `Needs you · ${bot.needsYouCount}` })
       }
     }
     for (const task of host.tasks) {
@@ -126,33 +141,36 @@ function buildRows(devices: DeviceDirectory[], zh: boolean) {
     }
   }
 
-  const projects = buildCrossMachineProjectGroups(devices.flatMap(host =>
-    (host.snapshot?.projects ?? []).map(project => ({
-      ...project, host, environmentId: host.environmentId, title: project.name,
-      repositoryIdentity: host.identities[project.id] ?? project.repositoryIdentity,
-    })),
-  )).flatMap(group => group.members.map((project): DirectoryRow => ({
-    key: scopedEntityKey(project.environmentId, 'project:' + project.id),
-    target: { environmentId: project.environmentId, kind: 'project', id: project.id },
-    host: project.host, color: project.color, available: project.host.ready, label: project.title,
-    detail: project.workspaceRoot,
-    badge: group.isMultiEnvironment
-      ? (zh ? `同仓 · ${group.environmentIds.length} 台` : `Repo · ${group.environmentIds.length} devices`)
-      : undefined,
-  })))
   threads.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
   return { inbox, projects, bots, tasks, threads }
 }
 
 type Tab = 'directory' | 'inbox' | 'tasks' | 'collaboration'
 
-export function DeviceWorkbench({ lang, onClose, onNavigate }: Props) {
+export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot }: Props) {
   const zh = lang.startsWith('zh')
   const dialog = useRef<HTMLDialogElement>(null)
   const observer = useRef<ReturnType<typeof observeDeviceWorkbench>>()
   const [devices, setDevices] = useState<DeviceDirectory[]>([])
-  const [tab, setTab] = useState<Tab>('directory')
-  const [selected, setSelected] = useState<string | null>(null)
+  const [tab, setTab] = useState<Tab>(initialBot ? 'collaboration' : 'directory')
+  const [openedCollaboration, setOpenedCollaboration] = useState(!!initialBot)
+  const opening = useRef<DeviceWorkbenchTarget>()
+  async function openEntry(target: DeviceWorkbenchTarget) {
+    if (target.kind !== 'bot' || target.homeConversationId) {
+      opening.current = undefined
+      return onNavigate(target)
+    }
+    if (opening.current?.environmentId === target.environmentId && opening.current.id === target.id) return
+    opening.current = target
+    try {
+      const { conversation } = await botCommands(target.environmentId, target.id).openHome()
+      if (opening.current === target) onNavigate({ ...target, homeConversationId: conversation.id })
+    } catch {
+      if (opening.current === target) notifyError(zh ? '无法打开该设备上的 Bot 主话题。' : 'Cannot open the Bot home on this device.')
+    } finally {
+      if (opening.current === target) opening.current = undefined
+    }
+  }
   const [query, setQuery] = useState('')
   const [limit, setLimit] = useState(50)
 
@@ -163,27 +181,21 @@ export function DeviceWorkbench({ lang, onClose, onNavigate }: Props) {
     const monitor = observeDeviceWorkbench(registry, setDevices)
     observer.current = monitor
     return () => {
+      opening.current = undefined
       monitor.dispose()
       node?.close?.()
     }
   }, [])
 
-  const activeFilter = devices.some(device => device.environmentId === selected) ? selected : null
   const rows = useMemo(() => buildRows(devices, zh), [devices, zh])
-  const availableBots = useMemo(() => devices.flatMap(device => device.ready
-    ? (device.snapshot?.bots ?? []).flatMap(bot => bot.homeConversationId ? [{
-        environmentId: device.environmentId, environmentLabel: device.label,
-        id: bot.id, name: bot.name, avatar: bot.avatar, color: bot.color, homeConversationId: bot.homeConversationId, paused: bot.paused,
-      }] : [])
-    : []), [devices])
+  const availableBots = useMemo(() => workbenchBots(devices), [devices])
   const term = query.trim().toLowerCase()
   const visible = (row: DirectoryRow) =>
-    (!activeFilter || activeFilter === row.host.environmentId) &&
     (!term || [row.host.label, row.label, row.detail, row.badge].some(value => value?.toLowerCase().includes(term)))
   const inbox = rows.inbox.filter(visible)
   const sections: [string, DirectoryRow[]][] = tab === 'inbox' ? [[zh ? '待处理' : 'Inbox', inbox]]
     : tab === 'tasks' ? [[zh ? '定时任务' : 'Scheduled tasks', rows.tasks.filter(visible)]]
-    : [[zh ? '项目' : 'Projects', rows.projects.filter(visible)], [zh ? 'Bot' : 'Bots', rows.bots.filter(visible)],
+    : [[zh ? 'Bot' : 'Bots', rows.bots.filter(visible)], [zh ? '项目' : 'Projects', rows.projects.filter(visible)],
       [zh ? '最近对话' : 'Recent conversations', rows.threads.filter(visible)]]
   const title = zh ? '多设备工作台' : 'Device workbench'
   const tabs: [Tab, string, LucideIcon][] = [
@@ -198,11 +210,9 @@ export function DeviceWorkbench({ lang, onClose, onNavigate }: Props) {
   const hasMore = sections.some(([, items]) => items.length > limit)
   const empty = sections.every(([, items]) => !items.length)
 
-  const filter = devices.find(host => host.environmentId === activeFilter)
   const all = zh ? '全部设备' : 'All devices'
-  const changeFilter = (value: string) => { setSelected(value || null); setLimit(50) }
   const collab = tab === 'collaboration'
-  const names = { directory: filter?.label ?? all, tasks: zh ? '定时任务' : 'Scheduled tasks',
+  const names = { directory: all, tasks: zh ? '定时任务' : 'Scheduled tasks',
     collaboration: zh ? '跨设备协作' : 'Bot collaboration', inbox: zh ? '待处理' : 'Inbox' }
   return (
     <dialog ref={dialog} aria-label={title} className="kv-modal device-workbench"
@@ -229,54 +239,50 @@ export function DeviceWorkbench({ lang, onClose, onNavigate }: Props) {
           {tabs.map(([id, text, Icon]) => (
             <button key={id} type="button" className="dw-choice" aria-pressed={tab === id}
               aria-label={id === 'inbox' && inbox.length ? text + ' · ' + inbox.length : text}
-              onClick={() => { setTab(id); setLimit(50) }}>
+              onClick={() => {
+                opening.current = undefined
+                if (id === 'collaboration') setOpenedCollaboration(true)
+                setTab(id)
+                setLimit(50)
+              }}>
               <Icon size={16} strokeWidth={1.8} aria-hidden="true" />{text}
               {id === 'inbox' && inbox.length > 0 && <span className="dw-count">{inbox.length}</span>}
             </button>
           ))}
         </nav>
         <div className="dw-devices custom-scrollbar" role="group" aria-label={zh ? '设备' : 'Devices'}>
-          <h3>{collab ? (zh ? '连接状态' : 'Connections') : (zh ? '按设备筛选' : 'Filter by device')}</h3>
-          {!collab && <button className="dw-choice" type="button" aria-pressed={!filter} onClick={() => changeFilter('')}>
-            <Network size={16} aria-hidden="true" />{all}
-          </button>}
+          <h3>{zh ? '连接状态' : 'Connections'}</h3>
           {devices.map(host => {
             const status = host.online ? (host.ready ? (zh ? '在线' : 'Online') : (zh ? '同步中' : 'Syncing')) : (zh ? '离线' : 'Offline')
             const content = <>
-              <DeviceGlyph size={17} kind={host.kind} />
+              <MachineGlyph size={17} machine={host.machine} />
               <span className="min-w-0">
                 <span className="block truncate">{host.label}</span>
-                {host.active && <span className="dw-current">{zh ? '当前设备' : 'Current device'}</span>}
               </span>
               <span className="dw-status" title={status}>
                 <i data-live={host.ready} /><span className="sr-only">{status}</span>
               </span>
             </>
             const name = host.label + ' · ' + status + (host.snapshotAt ? ' · ' + new Date(host.snapshotAt).toLocaleString() : '')
-            return collab
-              ? <div className="dw-choice" key={host.environmentId} title={name}>{content}</div>
-              : <button className="dw-choice" type="button" key={host.environmentId} title={name}
-                  aria-pressed={activeFilter === host.environmentId} onClick={() => changeFilter(host.environmentId)}>{content}</button>
+            return <div className="dw-choice" key={host.environmentId} title={name}>{content}</div>
           })}
         </div>
         <div className="dw-body">
           <div className="dw-heading">
             <h3 title={names[tab]}>{names[tab]}</h3>
-            {!collab && <>
-              <div className="dw-mobile-filter">
-                <Select ariaLabel={zh ? '按设备筛选' : 'Filter by device'} value={activeFilter ?? ''} onChange={changeFilter}
-                  options={[{ value: '', label: all }, ...devices.map(d => ({ value: d.environmentId, label: d.label }))]} />
-              </div>
+            {!collab && (
               <SearchInput value={query} onChange={value => { setQuery(value); setLimit(50) }}
                 placeholder={zh ? '搜索设备和条目' : 'Search…'}
                 aria-label={zh ? '搜索设备和条目' : 'Search devices and items'} clearLabel={zh ? '清除' : 'Clear'} />
-            </>}
+            )}
           </div>
-          {collab ? <div className="dw-scroll custom-scrollbar">
-            <CrossDeviceBots zh={zh} bots={availableBots}
+          {/* Retain the draft and any in-flight receipt for this dialog across tab changes. */}
+          {openedCollaboration && <div hidden={!collab} className="dw-scroll custom-scrollbar">
+            <CrossDeviceBots initialBot={initialBot} zh={zh} bots={availableBots}
               onOpen={(environmentId, id) => onNavigate({ environmentId, kind: 'conversation', id })} />
-          </div> : <div key={JSON.stringify([activeFilter, tab, term])} className="dw-scroll custom-scrollbar">
-            {devices.filter(host => !host.online && host.snapshotAt && (!filter || filter === host)).map(host =>
+          </div>}
+          {!collab && <div key={JSON.stringify([tab, term])} className="dw-scroll custom-scrollbar">
+            {devices.filter(host => !host.online && host.snapshotAt).map(host =>
               <p key={host.environmentId} className="dw-note">
                 {host.label} · {zh ? '快照时间' : 'Snapshot'} {new Date(host.snapshotAt!).toLocaleString(zh ? 'zh-CN' : 'en-US')}
               </p>)}
@@ -285,9 +291,9 @@ export function DeviceWorkbench({ lang, onClose, onNavigate }: Props) {
             </p>}
             {sections.map(([label, items]) => items.length > 0 && (
               <section key={label} className="dw-group">
-                <h4>{tab === 'directory' ? label : filter?.label ?? all}<span>{items.length}</span></h4>
+                <h4>{label}<span>{items.length}</span></h4>
                 {items.slice(0, limit).map(({ key, label: name, host, detail, icon: Icon, badge, target, available, bot, color, failed, muted, updatedAt }) => (
-                  <button key={key} type="button" disabled={!available} onClick={() => onNavigate(target)}
+                  <button key={key} type="button" disabled={!available} onClick={() => void openEntry(target)}
                     className="dw-entry" data-kind={target.kind} data-failed={failed} data-muted={muted}>
                     <span className="dw-item-icon" aria-hidden="true">
                       {bot ? <DeviceBotAvatar bot={bot} /> : Icon ? <Icon size={17} strokeWidth={1.8} /> :
@@ -303,7 +309,11 @@ export function DeviceWorkbench({ lang, onClose, onNavigate }: Props) {
                     {badge ? <span className="dw-badge">{badge}</span> : updatedAt ? (
                       <span className="dw-time">{formatRelativeTime(updatedAt, zh ? i18n.zh : i18n.en)}</span>
                     ) : null}
-                    <span className="dw-owner" title={host.label}><DeviceGlyph size={14} kind={host.kind} /><span className="truncate">{host.label}</span></span>
+                    {devices.length > 1 && (
+                      <span className="dw-owner" role="img" aria-label={host.label} title={host.label}>
+                        <MachineGlyph machine={host.machine} />
+                      </span>
+                    )}
                     {available && (tab === 'inbox' ? <ArrowUpRight size={14} /> : <ChevronRight size={14} />)}
                   </button>
                 ))}

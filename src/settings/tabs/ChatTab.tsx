@@ -1,6 +1,6 @@
 import { FolderIcon as FolderOpen } from '../../components/FileIcon'
 import { RefreshCw } from 'lucide-react'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open } from '../../api/environmentDialog'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import { homeDir, join } from '@tauri-apps/api/path'
 import { Select, Input } from '../public/controls'

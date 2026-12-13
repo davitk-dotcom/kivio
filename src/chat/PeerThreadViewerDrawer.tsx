@@ -325,7 +325,6 @@ export function PeerThreadViewerDrawer({
       } else if (existingPhase !== 'connected') {
         registry.retryEnvironment(target.environmentId)
       }
-      registry.setActiveEnvironment(target.environmentId)
       onConnectedToInteract?.(target.environmentId, target.threadId)
       closePeerThreadViewer()
     } catch (error) {

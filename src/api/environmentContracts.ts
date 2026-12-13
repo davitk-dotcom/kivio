@@ -1,5 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { invoke, listen } from './environmentIpc'
 
 // The host encodes even a void RPC result as JSON null. An HTTP 200 from a
 // proxy or captive portal cannot establish that the requested action ran.
@@ -1358,5 +1357,13 @@ export async function fetchHostResourcesViaRpc(
     }
   } catch {
     return null
+  }
+}
+
+/** A write may have reached its host. Never turn this into a new send. */
+export class UnconfirmedCommandError extends Error {
+  readonly name = 'UnconfirmedCommandError'
+  constructor(message = '提交结果待确认，请在原设备核对后再操作。') {
+    super(message)
   }
 }

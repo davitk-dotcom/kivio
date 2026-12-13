@@ -1,5 +1,5 @@
 import { createMemoryCredentialVault } from './clientStore'
-import { invokeEnvironmentRpc, type ActiveEnvironmentSessionSource } from '../api/remoteBridge'
+import { invokeEnvironmentRpc, type EditorSessionSource } from '../api/remoteBridge'
 import { selectEnvironmentView } from '../api/environmentView'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EnvironmentAuthorizationService } from './authorization'
@@ -297,6 +297,20 @@ describe('mutation receipt recovery', () => {
     return session
   }
 
+  it.each([409, 502])('never reports a lost send with lookup HTTP %i as rejected', async status => {
+    const requests: string[] = []
+    const session = connect(async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)).cmd)
+      if (requests.length === 1) throw new TypeError('response lost')
+      return Response.json({ error: 'pending' }, { status })
+    }, true)
+    try {
+      await expect(session.invokeRpc('chat_send_message', {}, { commandId: 'one' }))
+        .rejects.toMatchObject({ name: 'UnconfirmedCommandError' })
+      expect(requests).toEqual(['chat_send_message', 'kivio_command_status'])
+    } finally { session.close() }
+  })
+
   it.each(['disconnect', 'truncated', 'gateway', 'proxy-page'])('queries the same command once after %s', async (failure) => {
     const requests: unknown[] = []
     const session = connect(async (_input, init) => {
@@ -345,14 +359,14 @@ describe('mutation receipt recovery', () => {
   it('does not dispatch after signing if the user switched away and back', async () => {
     const fetchImpl = vi.fn(async () => Response.json({}))
     const session = connect(fetchImpl, true)
-    const source: ActiveEnvironmentSessionSource = {
-      getActiveEnvironmentId: () => 'env-receipts',
-      getActiveSession: () => ({
+    const source: EditorSessionSource = {
+      getEditorOwner: () => 'env-receipts',
+      getEditorSession: () => ({
         ...session, environmentId: 'env-receipts', httpBaseUrl: session.prepared.httpBaseUrl,
       }),
-      waitForActiveSession: vi.fn(),
+      waitForEditorSession: vi.fn(),
       resolveAssetUrl: () => null,
-      subscribeActiveSession: vi.fn(),
+      subscribeEditorSession: vi.fn(),
     }
     selectEnvironmentView('env-receipts')
     try {

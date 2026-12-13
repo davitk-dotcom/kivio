@@ -1,4 +1,4 @@
-import { readRpcResult, type ReportedDirectEndpoint } from '../api/environmentContracts'
+import { readRpcResult, UnconfirmedCommandError, type ReportedDirectEndpoint } from '../api/environmentContracts'
 import type { EnvironmentAuthorizationService } from './authorization'
 import { recordServerClock } from './clock'
 import { joinBaseUrlPath } from './hostClassification'
@@ -14,7 +14,6 @@ export const DEFAULT_SOCKET_ACK_WINDOW = 16
 export const DEFAULT_PING_INTERVAL_MS = 5_000
 export const DEFAULT_PING_TIMEOUT_MS = 15_000
 export const CLIENT_PING_FRAME = '{"_tag":"Ping"}'
-const UNCONFIRMED_COMMAND = '提交结果待确认，请在原设备核对后再操作。'
 
 export interface WebSocketLike {
   readonly readyState: number
@@ -588,14 +587,14 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       res = await fetchAuthorized('/api/v1/rpc', { method: 'POST', headers, body: payload, signal })
       if (res.ok) return (await readRpcResult(res)) as T
     } catch (error) {
-      if (checkingReceipt && !signal?.aborted) throw new Error(UNCONFIRMED_COMMAND)
+      if (checkingReceipt && !signal?.aborted) throw new UnconfirmedCommandError()
       if (!commandId || signal?.aborted || (error instanceof DOMException && error.name === 'AbortError' && !res)) throw error
       // A dropped body is just as ambiguous as a dropped response header.
       res = undefined
     }
     if (commandId && (!res || res.status >= 500 || res.status === 408)) {
       if (prepared.descriptor?.capabilities.commandStatusLookup !== true || closed) {
-        throw new Error(UNCONFIRMED_COMMAND)
+        throw new UnconfirmedCommandError()
       }
       // The lookup envelope can never execute the original operation, including
       // when this route now reaches a server with an older protocol.
@@ -621,7 +620,10 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     // Only the host's explicit rejection or reconciliation response can
     // resolve this ambiguity. A failed status request says nothing about the write.
     if (checkingReceipt && !((res.status === 400 || res.status === 409) && isRecord(errData) && 'error' in errData)) {
-      throw new Error(UNCONFIRMED_COMMAND)
+      throw new UnconfirmedCommandError()
+    }
+    if ((commandId || checkingReceipt) && res.status === 409) {
+      throw new UnconfirmedCommandError(typeof detail === 'string' ? detail : undefined)
     }
     throw detail instanceof Error ? detail : new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
   }

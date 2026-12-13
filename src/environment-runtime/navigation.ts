@@ -1,8 +1,36 @@
-import { useLayoutEffect } from 'react'
+import { useLayoutEffect, useSyncExternalStore } from 'react'
 import type { EnvironmentRegistry } from './registry'
 
-type Navigator = (id: string, hash: string) => void
-const navigators = new WeakMap<EnvironmentRegistry, Navigator>()
+// The editor route owns a single entity. The catalog and host clients have no
+// selection, so links, background actions and history never reconfigure them.
+type EditorRoute = {
+  owner?: string
+  listeners: Set<() => void>
+}
+const routes = new WeakMap<EnvironmentRegistry, EditorRoute>()
+
+function route(registry: EnvironmentRegistry) {
+  let value = routes.get(registry)
+  if (!value) {
+    value = { listeners: new Set() }
+    routes.set(registry, value)
+  }
+  return value
+}
+
+export function editorOwner(registry: EnvironmentRegistry): string {
+  return routes.get(registry)?.owner ?? registry.getSnapshot().defaultEnvironmentId
+}
+
+export function subscribeEditorOwner(registry: EnvironmentRegistry, fn: () => void) {
+  const { listeners } = route(registry)
+  listeners.add(fn)
+  return () => { listeners.delete(fn) }
+}
+
+export function useEditorOwner(registry: EnvironmentRegistry) {
+  return useSyncExternalStore(fn => subscribeEditorOwner(registry, fn), () => editorOwner(registry))
+}
 
 function available(registry: EnvironmentRegistry, id: string) {
   return registry.getSnapshot().entries.some(entry => entry.enabled && entry.target.environmentId === id)
@@ -18,64 +46,44 @@ function writeRoute(id: string, hash: string, push = false) {
   else history.replaceState(history.state, '', path)
 }
 
-export function openEnvironmentRoute(registry: EnvironmentRegistry, id: string, hash: string) {
-  if (!available(registry, id)) throw new Error('Device is unavailable')
-  const navigate = navigators.get(registry)
-  if (navigate) navigate(id, hash)
-  else {
-    writeRoute(id, hash)
-    registry.setActiveEnvironment(id)
-  }
+function publish(registry: EnvironmentRegistry, id: string) {
+  const state = route(registry)
+  if (state.owner === id) return
+  state.owner = id
+  for (const fn of [...state.listeners]) fn()
 }
 
-// Bind the page before installing any view-dependent API bridge. Query parameter
-// scope survives hash-only changes and keeps persisted legacy chat routes intact.
+export function openEnvironmentRoute(registry: EnvironmentRegistry, id: string, hash: string) {
+  if (!available(registry, id)) throw new Error('Device is unavailable')
+  if (editorOwner(registry) === id && new URL(location.href).searchParams.get('env') === id) {
+    if (location.hash !== hash) location.hash = hash
+    return
+  }
+  writeRoute(id, hash, true)
+  publish(registry, id)
+}
+
 export function installEnvironmentNavigation(registry: EnvironmentRegistry) {
-  const remembered = new Map<string, string>()
-  let active = registry.getSnapshot().activeEnvironmentId
-  let pending: string | undefined
-  const sync = () => {
-    const snapshot = registry.getSnapshot()
-    const next = snapshot.activeEnvironmentId
-    if (active === next) return
-    if (available(registry, active)) remembered.set(active, location.hash)
-    else remembered.delete(active)
-    active = next
-    writeRoute(available(registry, next) ? next : '', pending ?? remembered.get(next) ?? '#chat', pending !== undefined)
-  }
-  const navigate: Navigator = (id, hash) => {
-    if (active === id) {
-      if (location.hash !== hash) location.hash = hash
-      return
-    }
-    pending = hash
-    try { registry.setActiveEnvironment(id) } finally { pending = undefined }
-  }
   const restore = () => {
     const requested = new URL(location.href).searchParams.get('env')
     if (requested && available(registry, requested)) {
-      if (requested !== active) {
-        active = requested
-        registry.setActiveEnvironment(active)
-      }
-    } else if (requested) {
-      // A stale bookmark must not apply its entity id to the next available device.
-      writeRoute(available(registry, active) ? active : '', '#chat')
-    } else if (available(registry, active)) {
-      // Desktop's legacy launch hash belongs to its local host. A shared
-      // browser bookmark without a host cannot identify one of several peers.
-      const snapshot = registry.getSnapshot()
-      const ambiguous = !snapshot.primaryLocalEnvironmentId && snapshot.entries.length > 1 &&
-        /^#chat[/?]/.test(location.hash)
-      writeRoute(active, ambiguous ? '#chat' : location.hash)
+      publish(registry, requested)
+      return
     }
+    const snapshot = registry.getSnapshot()
+    const fallback = snapshot.defaultEnvironmentId
+    // Never replay a missing device's id against another host.
+    const ambiguous = !snapshot.primaryLocalEnvironmentId && snapshot.entries.length > 1 &&
+      /^#chat[/?]/.test(location.hash)
+    writeRoute(available(registry, fallback) ? fallback : '', requested || ambiguous ? '#chat' : location.hash)
+    publish(registry, fallback)
   }
   restore()
-  navigators.set(registry, navigate)
-  const unsubscribe = registry.subscribe(sync)
+  const unsubscribe = registry.subscribe(() => {
+    if (!available(registry, editorOwner(registry))) restore()
+  })
   window.addEventListener('popstate', restore)
   return () => {
-    navigators.delete(registry)
     unsubscribe()
     window.removeEventListener('popstate', restore)
   }

@@ -1,5 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { invokeEntity as invoke, listen } from './environmentIpc'
 import { safeIsTauriRuntime } from './environmentContracts'
 
 export type PeerAccessLevel =

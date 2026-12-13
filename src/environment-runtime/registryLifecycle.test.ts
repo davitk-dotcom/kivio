@@ -54,6 +54,27 @@ describe('Environment registry lifetime', () => {
     vi.restoreAllMocks()
   })
 
+  it('keeps host machine kinds through bootstrap and an offline discovery refresh', async () => {
+    const descriptor = (environmentId: string, machine: string) => ({
+      environmentId, label: environmentId, serverVersion: '1', capabilities: {},
+      platform: { os: 'darwin', arch: 'arm64', machine },
+    })
+    vi.spyOn(contracts, 'safeIsTauriRuntime').mockReturnValue(true)
+    vi.spyOn(contracts, 'getPrimaryLocalBootstrap').mockResolvedValue({
+      environmentId: 'local', label: 'Desk', reusedDaemon: false,
+      httpBaseUrl: 'http://localhost', wsBaseUrl: 'ws://localhost', descriptor: descriptor('local', 'desktop'),
+    })
+    await registry.start()
+    expect(registry.getSnapshot().entries[0]?.machine).toBe('desktop')
+    await registry.setCloudSession(account('user'))
+    vi.mocked(contracts.kivioLinkCloudApi.listEnvironments)
+      .mockResolvedValueOnce([{ ...host('mac'), descriptor: descriptor('mac', 'laptop') }])
+      .mockResolvedValueOnce([{ ...host('mac'), status: 'offline' }])
+    await registry.refreshCloudEnvironments()
+    await registry.refreshCloudEnvironments()
+    expect(registry.getSnapshot().entries.find(e => e.target.environmentId === 'mac')?.machine).toBe('laptop')
+  })
+
   it('retires delisted registrations and their caches but keeps offline hosts across a restart', async () => {
     const cache = createBrowserShellCacheStorage()
     await cache.save('mac', normalizeShellSnapshot({ snapshotSequence: 2 }))
@@ -100,10 +121,9 @@ describe('Environment registry lifetime', () => {
       key: contracts.browserClientStoreKey('catalog'),
       newValue: JSON.stringify({ entries: [...registry.getSnapshot().entries, next], activeEnvironmentId: 'win' }),
     }))
-    expect(registry.getSnapshot().activeEnvironmentId).toBe('mac')
+    expect(registry.getSnapshot().defaultEnvironmentId).toBe('mac')
     expect(registry.getSupervisor('win')).toBeDefined()
-    registry.setActiveEnvironment('win')
-    expect(sessionStorage.getItem('kivio:active-environment')).toBe('win')
+    expect(sessionStorage.getItem('kivio:active-environment')).toBeNull()
     expect(contracts.clientPrivateStoreWrite).not.toHaveBeenCalled()
     const logout = vi.fn()
     registry.onBrowserSignOut(logout)
@@ -187,7 +207,6 @@ describe('Environment registry lifetime', () => {
 
   it('ignores a stale account listing and removes already adopted hosts on account switch', async () => {
     await registry.setCloudSession(account('old'))
-    registry.setActiveEnvironment('mac')
     const pending = deferred<contracts.KivioLinkCloudEnvironment[]>()
     vi.mocked(contracts.kivioLinkCloudApi.listEnvironments)
       .mockReturnValueOnce(pending.promise)
@@ -198,7 +217,7 @@ describe('Environment registry lifetime', () => {
     await refresh
     expect(registry.getSnapshot().cloudEnvironments).toEqual([host('win')])
     expect(registry.getSnapshot().entries.map(e => e.target.environmentId)).toEqual(['win'])
-    expect(registry.getSnapshot().activeEnvironmentId).not.toBe('mac')
+    expect(registry.getSnapshot().defaultEnvironmentId).not.toBe('mac')
     expect(registry.getSupervisor('mac')).toBeUndefined()
   })
 

@@ -1,13 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  buildCrossMachineProjectGroups, getSharedEnvironmentRegistry, invokeOnEnvironment, normalizeShellSnapshot,
+  botCommands, buildCrossMachineProjectGroups, getSharedEnvironmentRegistry, invokeOnEnvironment, normalizeShellSnapshot,
   type EnvironmentRegistry, type ShellSnapshot,
 } from '../environment-runtime/public/index'
 import { DeviceWorkbench } from './DeviceWorkbench'
 
 vi.mock('../environment-runtime/public/index', async importOriginal => ({
   ...await importOriginal<typeof import('../environment-runtime/public/index')>(),
+  botCommands: vi.fn(),
   getSharedEnvironmentRegistry: vi.fn(),
   invokeOnEnvironment: vi.fn(),
 }))
@@ -56,8 +57,6 @@ function catalog(sameNames = false) {
 let pending: typeof request[]
 async function read(id: string, cmd: string) {
   switch (cmd) {
-    case 'device_project_identities':
-      return { repo: { canonicalKey: 'same', rootPath: id === 'pc' ? 'C:\\repo' : '/private/work' } }
     case 'device_pending_interactions':
       return id === 'mac' ? pending : []
     case 'scheduled_tasks_snapshot':
@@ -85,10 +84,11 @@ describe('Device workbench', () => {
   })
   afterEach(() => { cleanup(); vi.resetAllMocks() })
 
-  it('routes colliding IDs to their own host, groups repositories and subscribes to background changes', async () => {
+  it('routes colliding IDs to their own host, keeps projects independent and subscribes to background changes', async () => {
     const host = catalog()
     const openTarget = open()
-    await waitFor(() => expect(screen.getAllByText('Repo · 2 devices')).toHaveLength(2))
+    await screen.findByText('PC project')
+    expect(screen.queryByText(/Repo ·/)).toBeNull()
     fireEvent.click(button(/Editor PC/))
     fireEvent.click(button(/Editor Mac/))
     fireEvent.click(button(/^Mac project/))
@@ -103,20 +103,56 @@ describe('Device workbench', () => {
     fireEvent.click(button(/^Tasks$/))
     fireEvent.click(button(/Daily Running PC/))
     expect(openTarget).toHaveBeenLastCalledWith({ kind: 'schedule', environmentId: 'pc', id: 'job' })
-    expect(vi.mocked(invokeOnEnvironment).mock.calls.filter(([, cmd]) => cmd === 'device_project_identities')).toHaveLength(2)
+    expect(vi.mocked(invokeOnEnvironment).mock.calls.filter(([, cmd]) => cmd === 'device_project_identities')).toHaveLength(0)
   })
 
-  it('filters by device and search together without switching the working device', async () => {
+  it('opens a missing home only on its owner, and ignores a late response after another selection', async () => {
+    catalog()
+    vi.mocked(invokeOnEnvironment).mockImplementation(((id: string, cmd: string) =>
+      cmd === 'bots_get_snapshot' ? Promise.resolve({ bots: [{ id: 'bot', name: 'New' }] }) : read(id, cmd)) as typeof invokeOnEnvironment)
+    let resolve!: (value: { conversation: { id: string } }) => void
+    const openHome = vi.fn(() => new Promise<{ conversation: { id: string } }>(done => { resolve = done }))
+    vi.mocked(botCommands).mockReturnValue({ openHome, createTopic: vi.fn(), remove: vi.fn(), update: vi.fn() })
+    const navigate = open()
+    const home = await screen.findByRole('button', { name: /New PC/ })
+    fireEvent.click(home)
+    fireEvent.click(home)
+    expect(openHome).toHaveBeenCalledTimes(1)
+    expect(botCommands).toHaveBeenCalledWith('pc', 'bot')
+    fireEvent.click(button(/Editor Mac/))
+    await act(async () => resolve({ conversation: { id: 'late' } }))
+    expect(navigate).toHaveBeenCalledTimes(1)
+    expect(navigate).toHaveBeenCalledWith({ kind: 'bot', environmentId: 'mac', id: 'bot', homeConversationId: 'topic' })
+  })
+
+  it('keeps the whole collaboration draft while browsing the directory and inbox', async () => {
+    catalog()
+    render(<DeviceWorkbench lang="en" initialBot={{ environmentId: 'pc', id: 'bot', homeConversationId: 'topic' }}
+      onNavigate={vi.fn()} onClose={vi.fn()} />)
+    const field = await screen.findByLabelText('Message')
+    fireEvent.change(field, { target: { value: 'unfinished' } })
+    fireEvent.click(button(/^Delegate task$/))
+    fireEvent.click(screen.getByLabelText('Automatically return replies'))
+    fireEvent.click(button(/^Directory$/))
+    expect(screen.queryByRole('textbox', { name: 'Message' })).toBeNull()
+    fireEvent.click(button(/^Inbox/))
+    fireEvent.click(button(/^Collaborate$/))
+    expect(screen.getByLabelText('Message')).toHaveValue('unfinished')
+    expect(button(/^Source Bot$/)).toHaveTextContent('PC')
+    expect(button(/^Destination Bot$/)).toHaveTextContent('Mac')
+    expect(button(/^Delegate task$/)).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('Review before returning')).toBeTruthy()
+  })
+
+  it('searches all connected devices without a device selector', async () => {
     catalog()
     const onNavigate = open()
     await screen.findByText('PC project')
     expect(screen.getByText('🌿')).toBeTruthy()
-    fireEvent.click(button(/^Mac Online/))
-    expect(screen.queryByText('PC project')).toBeNull()
+    expect(screen.queryByRole('button', { name: /Mac Online|All devices/ })).toBeNull()
+    expect(screen.getByText('Mac project')).toBeTruthy()
     const input = screen.getByLabelText('Search devices and items')
     fireEvent.change(input, { target: { value: 'PC project' } })
-    expect(screen.getByText('No matching items')).toBeTruthy()
-    fireEvent.click(button(/^All devices$/))
     expect(screen.getByText('PC project')).toBeTruthy()
     expect(screen.queryByText('Mac project')).toBeNull()
     fireEvent.change(input, { target: { value: '' } })
@@ -150,7 +186,10 @@ describe('Device workbench', () => {
     pending = []
     fireEvent.click(button(/Refresh/))
     await waitFor(() => expect(screen.queryByText('Tool approval')).toBeNull())
-    expect(screen.getByText('Needs you · 1')).toBeTruthy()
+    fireEvent.click(screen.getByText('Needs you · 1'))
+    expect(onNavigate).toHaveBeenLastCalledWith({
+      kind: 'bot', environmentId: 'mac', id: 'bot', homeConversationId: 'topic', botPanel: 'bot_items',
+    })
   })
 
   it('keeps the native unread flag scoped to its device', async () => {

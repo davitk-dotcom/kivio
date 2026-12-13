@@ -2,13 +2,16 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CrossDeviceBots } from './crossDeviceBots'
 import {
-  deliveryHistory, forwardToBot, inspectDelivery, recentBotText, returnToBot,
+  deliveryHistory, forwardToBot, inspectDelivery, recentBotText, resumeReturn, returnToBot,
   type Delivery, type DeviceBot,
 } from './crossDeviceDelivery'
 import type { ChatMessage } from '../types'
 
 const invoke = vi.hoisted(() => vi.fn())
-vi.mock('../../environment-runtime/public/index', () => ({ invokeOnEnvironment: invoke }))
+vi.mock('../../environment-runtime/public/index', async () => ({
+  invokeOnEnvironment: invoke,
+  sha256Base64Url: (await import('../../environment-runtime/dpop')).sha256Base64Url,
+}))
 
 const endpoint = (environmentId: string): DeviceBot => ({
   environmentId, environmentLabel: environmentId, homeConversationId: 'home', id: 'same', name: 'Bot',
@@ -21,6 +24,7 @@ const input = { from, to, kind: 'handoff', autoReturn: false, note: 'Please audi
 type Message = Pick<ChatMessage, 'id' | 'role' | 'content' | 'stream_outcome'>
 const logs = new Map<string, Message[]>()
 const writes = () => invoke.mock.calls.filter(call => call[1] === 'chat_send_message')
+const plans = new Map<string, string>()
 let paused = false
 let lost = false
 let gap = false
@@ -28,11 +32,17 @@ let gap = false
 beforeEach(() => {
   localStorage.clear()
   invoke.mockReset()
+  plans.clear()
   paused = lost = gap = false
   logs.set('Mac', [{ ...quote }])
   logs.set('Windows', [])
   invoke.mockImplementation(async (envId, cmd, args) => {
     const messages = logs.get(envId)!
+    if (cmd === 'bots_transfer_return') {
+      if (args.action === 'prepare') plans.set(args.requestId, args.fingerprint)
+      if (args.action === 'finish') return plans.delete(args.requestId)
+      return plans.get(args.requestId) === args.fingerprint
+    }
     if (cmd === 'bots_get_snapshot') return { bots: [{ ...endpoint(envId), paused }] }
     if (cmd === 'chat_send_message') {
       messages.push({ role: 'user', id: args.userMessageId, content: args.content }, { ...answer })
@@ -127,13 +137,117 @@ describe('user-directed Bot transfers', () => {
     target[1]!.content = 'changed after review'
     await expect(returnToBot(item, to, reviewed, false)).rejects.toThrow()
     target[1]!.stream_outcome = 'interrupted'
-    expect(await inspectDelivery(item)).toEqual({ phase: 'incomplete' })
+    expect(await inspectDelivery(item)).toMatchObject({ phase: 'stopped', reason: 'interrupted' })
     target[1] = { role: 'user', id: 'another', content: 'other question' }
     target.push(answer)
     expect(await inspectDelivery(item)).toEqual({ phase: 'incomplete' })
     target.shift()
     expect(await inspectDelivery(item)).toEqual({ phase: 'unconfirmed' })
     expect(writes()).toHaveLength(1)
+  })
+
+  it('keeps the exact quote while the source is offline and sends it only to the original destination', async () => {
+    const form = (bots: DeviceBot[]) => <CrossDeviceBots initialBot={from} zh={false} bots={bots} onOpen={vi.fn()} />
+    const panel = render(form([from, to]))
+    fireEvent.click(screen.getByRole('button', { name: 'Quote from source' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Select message' }))
+    fireEvent.click(await screen.findByRole('option', { name: /Review this change/ }))
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Follow this quote' } })
+    const send = () => screen.getByRole('button', { name: 'Forward to Bot' })
+    panel.rerender(form([to]))
+    expect(send()).toBeDisabled()
+    panel.rerender(form([{ ...from, homeConversationId: 'different' }, to]))
+    expect(send()).toBeDisabled()
+    panel.rerender(form([from, to]))
+    expect(screen.getByRole('blockquote')).toHaveTextContent(quote.content)
+    fireEvent.click(send())
+    await waitFor(() => expect(writes()).toHaveLength(2))
+    expect(writes()[0][2].content).toContain(quote.content)
+    expect(writes()[0][2].content).toContain('Follow this quote')
+  })
+
+  it('reconciles the original job once and ignores untrusted, changed or unapproved transfers', async () => {
+    gap = true
+    await forwardToBot({ ...input, autoReturn: true }, vi.fn())
+    const [item] = deliveryHistory() as [Delivery]
+    expect(item.pendingReturn).toBeDefined()
+    expect(writes()).toHaveLength(1)
+    gap = false
+    const request = logs.get('Windows')![0]!
+    const original = request.content
+    request.content = 'edited'
+    await resumeReturn(item, to)
+    request.content = original
+    plans.clear()
+    await resumeReturn(item, to)
+    expect(writes()).toHaveLength(1)
+    plans.set(item.request, item.pendingReturn!.fingerprint)
+    await Promise.all([resumeReturn(item, to), resumeReturn(item, to)])
+    await resumeReturn(item, to)
+    expect(writes().map(([id]) => id)).toEqual(['Windows', 'Mac'])
+    expect(writes()[1][2].userMessageId).toBe('msg_' + item.response)
+    expect(deliveryHistory()[0].pendingReturn).toBeUndefined()
+    expect(plans.size).toBe(0)
+    const manual = await forwardToBot(input, vi.fn())
+    await resumeReturn({ ...manual, autoReturn: true }, to)
+    expect(writes()).toHaveLength(3)
+  })
+
+  it('does not retire an ambiguous or unrelated answer on a live transfer', async () => {
+    gap = true
+    await forwardToBot({ ...input, autoReturn: true }, vi.fn())
+    const [item] = deliveryHistory() as [Delivery]
+    const dest = logs.get('Windows')!
+    gap = false
+    dest[1]!.stream_outcome = null
+    await resumeReturn(item, to)
+    expect(deliveryHistory()[0]?.pendingReturn).toBeDefined()
+    Object.assign(dest[1]!, { group_id: 'unrelated', stream_outcome: 'interrupted' })
+    await resumeReturn(item, to)
+    expect(deliveryHistory()[0]?.pendingReturn).toBeDefined()
+    expect(plans.size).toBe(1)
+    expect(writes()).toHaveLength(1)
+  })
+
+  it.each(['interrupted', 'cancelled', 'error'] as const)('retires a confirmed %s receipt without forwarding a partial answer', async phase => {
+    gap = true
+    await forwardToBot({ ...input, autoReturn: true }, vi.fn())
+    const [item] = deliveryHistory() as [Delivery]
+    gap = false
+    const dest = logs.get('Windows')!
+    dest[1]!.stream_outcome = phase
+    await resumeReturn(item, to)
+    expect(deliveryHistory()[0]?.pendingReturn).toBeUndefined()
+    expect(deliveryHistory()[0]?.stopped).toBe(phase)
+    expect(plans.size).toBe(0)
+    await resumeReturn(item, to)
+    expect(writes()).toHaveLength(1)
+  })
+
+  it('preaddresses a sidebar request and never retargets a draft on disconnect or home replacement', async () => {
+    const cloud = endpoint('Cloud')
+    const form = (bots: DeviceBot[]) => <CrossDeviceBots initialBot={from} zh={false} bots={bots} onOpen={vi.fn()} />
+    const view = render(form([from, to]))
+    const send = () => screen.getByRole('button', { name: 'Forward to Bot' }) as HTMLButtonElement
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Check this' } })
+    await waitFor(() => expect(send().disabled).toBe(false))
+    view.rerender(form([from, cloud]))
+    expect(send().disabled).toBe(true)
+    view.rerender(form([from, { ...to, homeConversationId: 'changed' }]))
+    expect(send().disabled).toBe(true)
+    view.rerender(form([cloud, to]))
+    expect(send().disabled).toBe(true)
+    expect(writes()).toHaveLength(0)
+    view.rerender(form([cloud, to, from]))
+    fireEvent.click(send())
+    await waitFor(() => expect(writes().map(([id]) => id)).toEqual(['Windows', 'Mac']))
+  })
+
+  it('does not pick between multiple possible recipients', () => {
+    render(<CrossDeviceBots initialBot={from} zh={false} bots={[from, to, endpoint('Cloud')]} onOpen={vi.fn()} />)
+    fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'Check this' } })
+    expect((screen.getByRole('button', { name: 'Forward to Bot' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(writes()).toHaveLength(0)
   })
 
   it('continues a live transfer after the panel closes and never replays it on mount', async () => {

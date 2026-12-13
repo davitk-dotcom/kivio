@@ -42,7 +42,7 @@ export interface ConversationTitlebarControlsProps {
   onSandboxChange: (value: string) => void | Promise<void>
   /** 当前会话有运行中的回合：锁住 CLI 沙盒档位。 */
   busy: boolean
-  onOpenPopout: (conversationId: string) => void
+  onOpenPopout?: (conversationId: string) => void
   onOpenHandoff?: (conversationId: string) => void
   onToggleDock: () => void
   /** 会话工作目录；无项目对话也可能有（Git 仍只给项目对话）。 */
@@ -217,7 +217,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
             </IconButton>
           </div>
         )}
-        {conversationId && !isRemoteWebSession() && (
+        {conversationId && onOpenPopout && !isRemoteWebSession() && (
           <div className="shrink-0" data-tauri-drag-region="false">
             <IconButton
               label={i18n[uiLang].chatOpenInNewWindow}

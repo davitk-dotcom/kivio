@@ -1,3 +1,4 @@
+import { environmentView } from '../api/environmentView'
 import { lazy, memo, Profiler, Suspense, useEffect, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
@@ -5,8 +6,8 @@ import { ChatImageViewer } from './ChatImageViewer'
 import { ConversationLoadingState } from './ConversationLoadingState'
 import { DelegationOrigin } from './DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
-import { environmentView } from '../api/environmentView'
-import { conversationHash, setHash } from './chatRoutes'
+import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
+import { conversationHash } from './chatRoutes'
 import { useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
 import { useBackgroundTaskWait } from './useBackgroundTaskWait'
@@ -195,7 +196,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || awaitingConversation ? null : currentConversationId, lang)
   const runtimeSnapshot = useEnvironmentRuntimeSnapshot()
   const activeEntry = runtimeSnapshot.entries.find(
-    (entry) => entry.target.environmentId === runtimeSnapshot.activeEnvironmentId,
+    (entry) => entry.target.environmentId === (environmentView().environmentId || runtimeSnapshot.defaultEnvironmentId),
   )
   const canUseNativeVoiceHelper =
     !isRemoteWebSession() &&
@@ -244,7 +245,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
           conversation={awaitingConversation ? null : currentConversation}
           lang={lang}
           onJumpToRemoteThread={(envId, threadId) => {
-            if (environmentView().environmentId === envId) setHash(conversationHash(threadId))
+            openEnvironmentRoute(getSharedEnvironmentRegistry(), envId, conversationHash(threadId))
           }}
           onConversationAdopted={(id) => {
             onReloadConversation?.(id)

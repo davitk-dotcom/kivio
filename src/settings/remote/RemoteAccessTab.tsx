@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react'
-import { AlertTriangle, Check, Copy, KeyRound, QrCode, RefreshCw, Terminal, Wifi } from 'lucide-react'
+import { AlertTriangle, Check, Cloud, Copy, Globe, KeyRound, QrCode, RefreshCw, Terminal, Wifi } from 'lucide-react'
 import {
   remoteWebCreatePairing,
   remoteWebResetMasterToken,
@@ -77,6 +77,62 @@ function formatCountdown(remainingMs: number): string {
 }
 
 export function RemoteAccessTab({ lang }: { lang: Lang }) {
+  const id = useId()
+  const [page, setPage] = useState<'link' | 'web'>('link')
+  // Load the web service on demand, then keep both panels mounted during pairing.
+  const [webVisited, setWebVisited] = useState(false)
+  const tabs = [
+    { key: 'link', label: 'Kivio Link', Icon: Cloud },
+    { key: 'web', label: lang === 'zh' ? '网页访问' : 'Web access', Icon: Globe },
+  ] as const
+
+  function selectPage(key: typeof page) {
+    setPage(key)
+    if (key === 'web') setWebVisited(true)
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="border-b border-[var(--border)]">
+        <div role="tablist" aria-label={lang === 'zh' ? '远程访问' : 'Remote access'} className="usage-nav-tabs">
+          {tabs.map(({ key, label, Icon }) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              id={`${id}-${key}`}
+              aria-controls={`${id}-${key}-panel`}
+              aria-selected={page === key}
+              tabIndex={page === key ? 0 : -1}
+              className={`usage-nav-tab${page === key ? ' active' : ''}`}
+              onClick={() => selectPage(key)}
+              onKeyDown={event => {
+                if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+                event.preventDefault()
+                const next = key === 'link' ? 'web' : 'link'
+                selectPage(next)
+                document.getElementById(`${id}-${next}`)?.focus()
+              }}
+            >
+              <span className="flex items-center gap-1.5">
+                <Icon size={15} aria-hidden="true" />
+                {label}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <div role="tabpanel" id={`${id}-link-panel`} aria-labelledby={`${id}-link`} hidden={page !== 'link'}>
+        <KivioLinkEnvironmentsSection lang={lang} />
+      </div>
+      <div role="tabpanel" id={`${id}-web-panel`} aria-labelledby={`${id}-web`} hidden={page !== 'web'}>
+        {webVisited && <WebAccessSettings lang={lang} />}
+      </div>
+    </div>
+  )
+}
+
+function WebAccessSettings({ lang }: { lang: Lang }) {
   const zh = lang === 'zh'
   const [snapshot, setSnapshot] = useState<RemoteWebSnapshot | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
@@ -644,9 +700,6 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
           </div>
         </SettingRow>
       </SettingsGroup>
-
-      {/* 7. Kivio Link 云穿透、多环境路由管理、设备审批、负载均衡与四跳诊断 */}
-      <KivioLinkEnvironmentsSection lang={lang} />
     </div>
   )
 }

@@ -107,6 +107,7 @@ function ReasoningBlock({
 }
 
 interface SideAskPanelProps {
+  draftScope?: string
   active: boolean
   lang: Lang
   conversationId: string | null
@@ -125,12 +126,13 @@ export const SideAskPanel = memo(function SideAskPanel({
   conversationId,
   defaultProviderId,
   defaultModel,
+  draftScope,
   request,
   onRequestHandled,
   onBack,
 }: SideAskPanelProps) {
   const t = i18n[lang]
-  const sessionKey = sideAskSessionKeyFor(conversationId)
+  const sessionKey = sideAskSessionKeyFor(conversationId, draftScope)
   const session = useSideAskSession(sessionKey)
   const scrollRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)

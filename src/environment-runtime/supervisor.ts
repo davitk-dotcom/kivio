@@ -1,4 +1,4 @@
-import type { ReportedDirectEndpoint } from '../api/environmentContracts'
+import type { ExecutionEnvironmentDescriptor, ReportedDirectEndpoint } from '../api/environmentContracts'
 import type { ConnectionDriver, EnvironmentConnectionLease, RoutePreflight } from './driver'
 import {
   ConnectionTransientError,
@@ -59,7 +59,7 @@ export interface EnvironmentSupervisorOptions {
     readonly activeRoute: ConnectionRoute
     readonly reported: ReadonlyArray<ReportedDirectEndpoint>
   }) => Promise<ConnectionCatalogEntry | null>
-  readonly onFollowLabel?: (label: string) => Promise<ConnectionCatalogEntry | null>
+  readonly onHostMetadata?: (descriptor: ExecutionEnvironmentDescriptor) => Promise<ConnectionCatalogEntry | null>
   readonly now?: () => number
   readonly random?: () => number
   readonly betterRouteCheckIntervalMs?: number
@@ -831,12 +831,8 @@ export class EnvironmentSupervisor {
       }
     })
 
-    // Follow server label changes
-    if (
-      lease.prepared.descriptor?.label &&
-      lease.prepared.descriptor.label !== this.currentEntry.target.label
-    ) {
-      void this.handleServerLabel(enrichedLease, lease.prepared.descriptor.label)
+    if (lease.prepared.descriptor) {
+      void this.handleHostMetadata(enrichedLease, lease.prepared.descriptor)
     }
 
     // Start 60s background preflight loop to hot-switch back to LAN/Tailscale when available!
@@ -885,9 +881,9 @@ export class EnvironmentSupervisor {
     }
   }
 
-  private async handleServerLabel(lease: EnvironmentConnectionLease, label: string): Promise<void> {
-    if (!this.options.onFollowLabel) return
-    const updated = await this.options.onFollowLabel(label).catch(() => null)
+  private async handleHostMetadata(lease: EnvironmentConnectionLease, descriptor: ExecutionEnvironmentDescriptor): Promise<void> {
+    if (!this.options.onHostMetadata) return
+    const updated = await this.options.onHostMetadata(descriptor).catch(() => null)
     if (updated && this.activeLease === lease) {
       this.currentEntry = updated
     }

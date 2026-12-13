@@ -4,7 +4,6 @@ import {
   invokeOnEnvironment,
   normalizeShellSnapshot,
   type EnvironmentRegistry,
-  type ShellRepositoryIdentity,
   type ShellSnapshot,
 } from '../environment-runtime/public/index'
 
@@ -23,13 +22,11 @@ export type DeviceTask = Pick<ScheduledTask, 'id' | 'name' | 'enabled' | 'lastRu
 export interface DeviceDirectory {
   environmentId: string
   label: string
-  kind?: 'PrimaryLocal' | 'Direct' | 'Ssh' | 'KivioLink'
-  active?: boolean
+  machine?: string
   online: boolean
   ready: boolean
   snapshot: ShellSnapshot | null
   snapshotAt?: number
-  identities: Record<string, ShellRepositoryIdentity>
   pending: PendingInteraction[]
   tasks: DeviceTask[]
   loading: boolean
@@ -51,21 +48,23 @@ function compactTasks({ tasks, liveRuns }: ScheduledTasksSnapshot): DeviceTask[]
 
 // Only the embedded desktop host lacks a shell subscription. Its catalog IPC
 // returns snake_case rows. Keep previews, task prompts and tool inputs out of this view.
-async function embeddedSnapshot(id: string) {
-  const [projects, bots, chats] = await Promise.all([
+async function embeddedSnapshot(id: string, includeSets: boolean) {
+  const [projects, bots, chats, sets] = await Promise.all([
     invokeOnEnvironment<{ projects: unknown[] }>(id, 'chat_get_projects', {}),
     invokeOnEnvironment<{ bots: unknown[] }>(id, 'bots_get_snapshot', {}),
     invokeOnEnvironment<{ conversations: {
       id: string; title: string; updated_at: number; created_at: number; archived: boolean
-      bot_id?: string; project_id?: string; is_subagent?: boolean; triage?: { unread?: boolean }
+      bot_id?: string; project_id?: string; set_id?: string; pinned?: boolean; is_subagent?: boolean; triage?: { unread?: boolean }
     }[] }>(id, 'chat_get_conversations', { offset: 0, limit: 150 }),
+    includeSets ? invokeOnEnvironment<{ sets: unknown[] }>(id, 'chat_get_sets', {}) : undefined,
   ])
   return normalizeShellSnapshot({
+    sets: sets?.sets,
     projects: projects.projects,
     bots: bots.bots,
     threads: chats.conversations.map(row => ({
       id: row.id, title: row.title, updatedAt: row.updated_at, createdAt: row.created_at, unread: row.triage?.unread,
-      botId: row.bot_id, projectId: row.project_id, archived: row.archived, isSubagent: row.is_subagent,
+      botId: row.bot_id, projectId: row.project_id, setId: row.set_id, pinned: row.pinned, archived: row.archived, isSubagent: row.is_subagent,
     })),
   })
 }
@@ -76,16 +75,18 @@ async function embeddedSnapshot(id: string) {
 export function observeDeviceWorkbench(
   registry: EnvironmentRegistry,
   publish: (rows: DeviceDirectory[]) => void,
+  mode: 'workbench' | 'sidebar' = 'workbench',
 ) {
+  const sidebar = mode === 'sidebar'
   const devices = new Map<string, ReturnType<typeof observe>>()
   let disposed = false
   const emit = () => {
     if (disposed) return
-    const { entries, activeEnvironmentId } = registry.getSnapshot()
+    const { entries } = registry.getSnapshot()
     const label = deviceLabels(entries)
-    publish(entries.flatMap(({ target }) => {
+    publish(entries.flatMap(({ target, machine }) => {
       const device = devices.get(target.environmentId)
-      return device ? [{ ...device.current(), kind: target.kind, active: target.environmentId === activeEnvironmentId, label: label({ target }) }] : []
+      return device ? [{ ...device.current(), machine, label: label({ target }) }] : []
     }))
   }
 
@@ -96,12 +97,11 @@ export function observeDeviceWorkbench(
     const online = enabled && (local || !!session)
     let retired = false
     let refreshing = false
-    let identityKey = ''
     let sourceBots: ShellSnapshot['bots'] | undefined
     let displayBots: ShellSnapshot['bots'] = []
     let data: DeviceDirectory = {
       environmentId, label: '', online, ready: false, snapshot: null,
-      identities: {}, pending: [], tasks: [], loading: online, partial: false,
+      pending: [], tasks: [], loading: online, partial: false,
     }
 
     function acceptSnapshot(snapshot: ShellSnapshot | null, ready: boolean, snapshotAt?: number) {
@@ -111,20 +111,6 @@ export function observeDeviceWorkbench(
         displayBots = sourceBots.map(bot => ({ ...bot, name: name(bot.id, bot.name) }))
       }
       data = { ...data, snapshot: snapshot && { ...snapshot, bots: displayBots }, ready, snapshotAt }
-      const key = ready && snapshot?.projects.length
-        ? JSON.stringify(snapshot.projects.map(p => [p.id, p.workspaceRoot]))
-        : ''
-      if (key === identityKey) return
-      identityKey = key
-      data.identities = {}
-      if (!key) return
-      // Git probes are independent of initial paint and pending-item refresh.
-      void invokeOnEnvironment<DeviceDirectory['identities']>(environmentId, 'device_project_identities', {})
-        .then(identities => {
-          if (retired || key !== identityKey) return
-          data = { ...data, identities }
-          emit()
-        }).catch(() => { /* Unidentified projects stay separate. */ })
     }
 
     function updateShell() {
@@ -140,11 +126,24 @@ export function observeDeviceWorkbench(
 
     async function refresh() {
       if (!online || retired || refreshing || document.hidden) return
+      if (sidebar && !local) return // Remote catalogs already receive shell deltas.
       refreshing = true
+      if (sidebar) {
+        try {
+          const snapshot = await embeddedSnapshot(environmentId, true)
+          if (!retired) acceptSnapshot(snapshot, true, Date.now())
+        } catch {
+          data = { ...data, ready: false }
+        } finally {
+          refreshing = false
+          if (!retired) emit()
+        }
+        return
+      }
       const [pending, tasks, catalog] = await Promise.allSettled([
         invokeOnEnvironment<PendingInteraction[]>(environmentId, 'device_pending_interactions', {}),
         invokeOnEnvironment<ScheduledTasksSnapshot>(environmentId, 'scheduled_tasks_snapshot', {}).then(compactTasks),
-        local ? embeddedSnapshot(environmentId) : undefined,
+        local ? embeddedSnapshot(environmentId, false) : undefined,
       ])
       refreshing = false
       if (retired) return
@@ -178,6 +177,7 @@ export function observeDeviceWorkbench(
     const remaining = new Set(devices.keys())
     for (const { target, enabled } of snapshot.entries) {
       const id = target.environmentId
+      if (sidebar && (!enabled || snapshot.states[id]?.phase === 'blocked')) continue
       remaining.delete(id)
       const previous = devices.get(id)
       const allowed = enabled && snapshot.states[id]?.phase !== 'blocked'
@@ -195,7 +195,7 @@ export function observeDeviceWorkbench(
   const refresh = () => { for (const device of devices.values()) void device.refresh() }
   const unsubscribe = registry.subscribe(reconcile)
   reconcile()
-  const timer = window.setInterval(refresh, 8_000)
+  const timer = window.setInterval(refresh, sidebar ? 30_000 : 8_000)
   document.addEventListener('visibilitychange', refresh)
   return {
     refresh,

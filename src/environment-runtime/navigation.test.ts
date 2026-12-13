@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { bindEmbeddedHost } from './embeddedHost'
-import { installEnvironmentNavigation, openEnvironmentRoute } from './navigation'
+import { editorOwner, installEnvironmentNavigation, openEnvironmentRoute } from './navigation'
 import { getSharedEnvironmentRegistry, type EnvironmentRegistry } from './registry'
-import { invokeOnEnvironment } from './targetedCommand'
+import { botCommands, createBotOnEnvironment, invokeOnEnvironment } from './targetedCommand'
 
 vi.mock('./registry', () => ({ getSharedEnvironmentRegistry: vi.fn() }))
 
@@ -13,15 +13,10 @@ let dispose: (() => void) | undefined
 
 function setup(path: string, ids = [a, b], desktop = false) {
   history.replaceState(null, '', path)
-  let activeEnvironmentId = a
   const listeners = new Set<() => void>()
   const entries = ids.map(environmentId => ({ enabled: true, target: { environmentId } }))
   const registry = {
-    getSnapshot: () => ({ entries, activeEnvironmentId, primaryLocalEnvironmentId: desktop ? a : null }),
-    setActiveEnvironment: (id: string) => {
-      activeEnvironmentId = id
-      for (const listener of listeners) listener()
-    },
+    getSnapshot: () => ({ entries, defaultEnvironmentId: a, primaryLocalEnvironmentId: desktop ? a : null }),
     subscribe: (listener: () => void) => {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -43,16 +38,17 @@ afterEach(() => {
 const scope = () => new URL(location.href).searchParams.get('env')
 
 describe('environment-scoped navigation', () => {
-  it('selects the requested device before startup and restores each device independently', () => {
-    const registry = setup('/?env=peer%262#chat/shared')
-    expect(registry.getSnapshot().activeEnvironmentId).toBe(b)
-    registry.setActiveEnvironment(a)
-    expect([scope(), location.hash]).toEqual([a, '#chat'])
+  it('opens a project without changing the catalog, notifying its listeners or replacing the window host', () => {
+    const registry = setup('/?env=peer%262#chat/shared', [a, b], true)
+    const listener = vi.fn()
+    registry.subscribe(listener)
+    expect(editorOwner(registry)).toBe(b)
     openEnvironmentRoute(registry, a, '#chat?project=alpha')
-    registry.setActiveEnvironment(b)
-    expect([scope(), location.hash]).toEqual([b, '#chat/shared'])
-    registry.setActiveEnvironment(a)
-    expect([scope(), location.hash]).toEqual([a, '#chat?project=alpha'])
+    expect([scope(), location.hash, editorOwner(registry)]).toEqual([a, '#chat?project=alpha', a])
+    openEnvironmentRoute(registry, b, '#chat?project=alpha')
+    expect([scope(), location.hash, editorOwner(registry)]).toEqual([b, '#chat?project=alpha', b])
+    expect(registry.getSnapshot().defaultEnvironmentId).toBe(a)
+    expect(listener).not.toHaveBeenCalled()
   })
 
   it('goes back and forward across devices even when entity ids match', async () => {
@@ -60,9 +56,9 @@ describe('environment-scoped navigation', () => {
     openEnvironmentRoute(registry, b, '#chat/shared')
     expect(scope()).toBe(b)
     history.back()
-    await vi.waitFor(() => expect(registry.getSnapshot().activeEnvironmentId).toBe(a))
+    await vi.waitFor(() => expect(editorOwner(registry)).toBe(a))
     history.forward()
-    await vi.waitFor(() => expect(registry.getSnapshot().activeEnvironmentId).toBe(b))
+    await vi.waitFor(() => expect(editorOwner(registry)).toBe(b))
     expect(location.hash).toBe('#chat/shared')
   })
 
@@ -88,9 +84,41 @@ describe('targeted workbench requests', () => {
     await expect(invokeOnEnvironment(a, 'bots_get_snapshot')).resolves.toBe('local')
     await expect(invokeOnEnvironment(a, 'chat_send_message')).rejects.toThrow()
     expect(native).toHaveBeenCalledTimes(1)
-    expect(registry.getSnapshot().activeEnvironmentId).toBe(b)
+    expect(editorOwner(registry)).toBe(b)
     release()
     await expect(invokeOnEnvironment(a, 'bots_get_snapshot')).rejects.toThrow()
+  })
+
+  it('routes identical bot IDs to their owners independently of the editor', async () => {
+    const registry = setup('/?env=peer%262#chat/shared', [a, b], true)
+    const native = vi.fn().mockResolvedValue({ conversation: { id: 'topic' } })
+    const release = bindEmbeddedHost(registry, native)
+    const invokeRpc = vi.fn().mockResolvedValue({ success: true })
+    const session = { prepared: { environmentId: b }, invokeRpc }
+    vi.mocked(registry.getSupervisor).mockReturnValue({
+      getSession: () => session,
+    } as unknown as ReturnType<EnvironmentRegistry['getSupervisor']>)
+    try {
+      const remoteBot = botCommands(b, 'shared')
+      await botCommands(a, 'shared').createTopic()
+      expect(native).toHaveBeenCalledWith('bots_create_topic_chat', { botId: 'shared' })
+      expect(editorOwner(registry)).toBe(b)
+      openEnvironmentRoute(registry, a, '#chat/shared')
+      await remoteBot.update({ paused: true })
+      expect(invokeRpc).toHaveBeenCalledWith('bots_update', { botId: 'shared', patch: { paused: true } },
+        { commandId: expect.any(String) })
+      expect(editorOwner(registry)).toBe(a)
+      await createBotOnEnvironment(b, { name: 'Assistant' })
+      expect(invokeRpc).toHaveBeenLastCalledWith('bots_create', { input: { name: 'Assistant' } }, { commandId: expect.any(String) })
+      expect(editorOwner(registry)).toBe(a)
+      session.prepared.environmentId = a
+      await expect(createBotOnEnvironment(b, { name: 'Assistant' })).rejects.toThrow()
+      await expect(remoteBot.remove()).rejects.toThrow()
+      expect(invokeRpc).toHaveBeenCalledTimes(2)
+      expect(native).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+    }
   })
 
   it('rejects a mismatched identity and a result from a retired connection', async () => {
@@ -107,6 +135,6 @@ describe('targeted workbench requests', () => {
     const result = invokeOnEnvironment(b, 'bots_get_snapshot')
     connected = false
     await expect(result).rejects.toMatchObject({ name: 'AbortError' })
-    expect(registry.getSnapshot().activeEnvironmentId).toBe(a)
+    expect(editorOwner(registry)).toBe(a)
   })
 })

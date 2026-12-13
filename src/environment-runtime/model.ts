@@ -74,6 +74,7 @@ export interface ConnectionCatalogEntry {
   readonly enabled: boolean
   readonly pinned?: boolean
   readonly alwaysOn?: boolean
+  readonly machine?: string
   readonly unsupportedReason?: string
   readonly serverUpdateRequired?: boolean
 }

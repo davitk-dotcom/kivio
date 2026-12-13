@@ -14,6 +14,7 @@ type Persistence = Pick<typeof chatApi, 'createConversation' | 'setAgentRuntime'
 export type SendResult =
   | { kind: 'persisted'; conversation: Conversation; composerAccepted: true }
   | { kind: 'persisted_error'; conversation: Conversation; error: Error; composerAccepted: true }
+  | { kind: 'unconfirmed'; error: Error; composerAccepted: true }
   | { kind: 'not_committed'; error: Error; partialConversation?: Conversation; composerAccepted: false }
 
 /** The view owns route commitment; the send transaction only carries this
@@ -76,7 +77,7 @@ export function createChatSendController({
 }: SendDependencies) {
   const target = environmentView()
   const stale = (): SendResult => ({
-    kind: 'not_committed', error: new DOMException('已切换设备，未继续发送。', 'AbortError'), composerAccepted: false,
+    kind: 'not_committed', error: new DOMException('已离开原对话，未继续发送。', 'AbortError'), composerAccepted: false,
   })
   return {
     async send(intent: SendIntent): Promise<SendResult> {
@@ -95,6 +96,10 @@ export function createChatSendController({
         return { kind: 'not_committed', error: new Error('消息为空'), composerAccepted: false }
       }
       const queued = 'queuedConversation' in intent
+      const existing = queued ? intent.queuedConversation :
+        intent.preparation.forceNew && !intent.preparation.override ? null : intent.preparation.conversation
+      const owner = existing?.environmentId ?? existing?.environment_id ?? (!queued ? intent.preparation.groupOwner : null)
+      if (owner && owner !== target.environmentId) return stale()
       const sendTarget = queued
         ? intent.queuedConversation.id
         : intent.preparation.override && intent.preparation.conversation

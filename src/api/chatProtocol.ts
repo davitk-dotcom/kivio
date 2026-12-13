@@ -1,5 +1,5 @@
+import { invokeEntity as invoke, listen, subscribeChatChannel } from './environmentIpc'
 import { environmentView, subscribeEnvironmentView } from './environmentView'
-import { Channel, invoke } from '@tauri-apps/api/core'
 import { validateEvent, validateSync } from 'virtual:chat-protocol-validators'
 import {
   CHAT_PROTOCOL_VERSION,
@@ -419,9 +419,9 @@ function hookChannelResetListener() {
   channelResetHooked = true
   // 必须绑当前 WebView：全局 listen 会收到其它窗口的 emit_to（见 App.tsx chat-open-request）。
   void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => (
-    getCurrentWindow().listen(CHAT_PROTOCOL_CHANNEL_RESET_EVENT, () => {
+    listen(CHAT_PROTOCOL_CHANNEL_RESET_EVENT, () => {
       void resubscribeChatProtocol()
-    })
+    }, { target: { kind: 'Window', label: getCurrentWindow().label } })
   )).catch(() => {
     channelResetHooked = false
   })
@@ -440,15 +440,9 @@ function conversationIdsToResync(): string[] {
 
 async function startListener() {
   const generation = ++subscribeGeneration
-  const channel = new Channel<unknown>()
-  channel.onmessage = (payload) => {
+  await subscribeChatChannel(subscribeConversationId, (payload) => {
     if (generation !== subscribeGeneration) return
     handleLiveEvent(payload)
-  }
-  const conversationId = subscribeConversationId
-  await invoke('chat_protocol_subscribe', {
-    channel,
-    conversationId,
   })
   hookChannelResetListener()
   if (generation !== subscribeGeneration) return

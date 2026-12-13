@@ -136,6 +136,11 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     expect(screen.queryByPlaceholderText(/email/i)).toBeNull()
     expect(screen.queryByPlaceholderText(/password/i)).toBeNull()
 
+    expect(screen.queryByLabelText('Kivio Link server URL')).toBeNull()
+    const serverSettings = screen.getByRole('button', { name: 'Customize server URL' })
+    fireEvent.click(serverSettings)
+    expect(screen.getByLabelText('Kivio Link server URL')).toBeTruthy()
+    fireEvent.click(serverSettings)
     const googleBtn = screen.getByRole('button', { name: /continue with google/i })
     expect(screen.getByRole('button', { name: /continue with github/i })).toBeTruthy()
     fireEvent.click(googleBtn)
@@ -227,6 +232,11 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     })
     ;(registry as unknown as { notify: () => void }).notify()
 
+    expect(screen.queryByRole('button', { name: /switch here/i })).toBeNull()
+    expect(screen.queryByText('Active')).toBeNull()
+    expect(screen.queryByRole('button', { name: /remove cloud linux rig/i })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /device details for cloud linux rig/i }))
+    expect(screen.getByRole('button', { name: /remove cloud linux rig/i })).toBeTruthy()
     const pairDirectBtn = await screen.findByRole('button', { name: /pair directly/i })
     fireEvent.click(pairDirectBtn)
 
@@ -380,6 +390,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
         expect(approveSpy).toHaveBeenCalledWith('tp-dev-1')
       })
 
+      fireEvent.click(screen.getByText('Advanced settings'))
       const openTunnelBtn = screen.getByRole('button', { name: /open preview tunnel/i })
       fireEvent.click(openTunnelBtn)
 

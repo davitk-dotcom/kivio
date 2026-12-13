@@ -1,5 +1,5 @@
-import { listen } from '@tauri-apps/api/event'
-import { open } from '@tauri-apps/plugin-dialog'
+import { listen } from '../../api/environmentIpc'
+import { open } from '../../api/environmentDialog'
 import { isTauriRuntime } from '../../api/tauri'
 import { MARKET_CHANGED_EVENT, marketApi, marketplaceApi, type Marketplace, type MarketplacePlugin, type MarketPlugin, type MarketSnapshot } from '../../api/market'
 import { packageApi, type PluginPackage } from '../../api/pluginPackages'

@@ -1,10 +1,10 @@
+import { listen } from './api/environmentIpc'
 import { AppNoticeHost } from './components/AppNotice'
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
 import { Select, TextArea } from './settings/public/controls'
-import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { api, isTauriRuntime } from './api/tauri'
-import { getSettingsCached, subscribeSettings, updateSettingsCached } from './api/settingsCache'
+import { getWindowPreferences, subscribeSettings, updateSettingsCached } from './api/settingsCache'
 import { applyThemeSettings, disposeTheme } from './theme/theme'
 import { i18n, LangContext, type Lang } from './components/i18n'
 import { useWindowInteractionFocus } from './api/windowFocus'
@@ -317,14 +317,14 @@ function App() {
     }
   }, [])
 
-  // 迟到的 getSettingsCached 不能盖住更新的设置。主题色由 theme 模块负责。
+  // 迟到的 getWindowPreferences 不能盖住更新的设置。主题色由 theme 模块负责。
   const applyGeneration = useRef(0)
   const applyThemeRef = useRef<() => Promise<void>>(async () => {})
 
   // 字体、半透明和语言仍在这里应用。明暗色板与系统监听归 theme 模块。
   const applyTheme = async () => {
     const generation = ++applyGeneration.current
-    const settings = await getSettingsCached()
+    const settings = await getWindowPreferences()
     if (generation !== applyGeneration.current) return
     applyThemeSettings(settings)
     setTranslucentSidebar(settings.translucentSidebar)
@@ -349,8 +349,10 @@ function App() {
           : UI_MONO_FALLBACK_STACK,
       )
     }
-    setTargetLang(settings.targetLang || 'auto')
-    setTranslateSource(settings.translatorModel || 'AI')
+    if ('targetLang' in settings) {
+      setTargetLang(settings.targetLang || 'auto')
+      setTranslateSource(settings.translatorModel || 'AI')
+    }
     setLang((settings.settingsLanguage as Lang) || 'zh')
     // 首次应用主题后（下一帧）再开启主题色过渡，避免初始 light↔dark 闪烁；
     // 之后用户切换主题/系统主题变化时才平滑过渡。classList.add 幂等。
@@ -363,7 +365,9 @@ function App() {
 
   // 设置缓存更新（含其它窗口）重新应用。冷启动不会通知订阅者，所以这里先读一次。
   useEffect(() => {
-    void applyThemeRef.current()
+    void applyThemeRef.current().catch(error => {
+      if (error?.name !== 'AbortError') console.error('[App] Unable to load window preferences', error)
+    })
     const unsubscribe = subscribeSettings(() => {
       void applyThemeRef.current()
     })
@@ -595,7 +599,7 @@ function App() {
         <AppNoticeHost lang={lang} />
         <Suspense fallback={chatSuspenseFallback}>
           <ChatErrorBoundary>
-            <Chat onSettingsChange={applyTheme} onContentReady={revealChatWindowNow} />
+            <Chat lang={lang} onSettingsChange={applyTheme} onContentReady={revealChatWindowNow} />
           </ChatErrorBoundary>
         </Suspense>
       </ChatWindowHost>

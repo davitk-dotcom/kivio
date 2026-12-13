@@ -1,5 +1,5 @@
 import { SERIALIZE_TO_IPC_FN } from '@tauri-apps/api/core'
-import { readRpcResult } from './environmentContracts'
+import { readRpcResult, UnconfirmedCommandError } from './environmentContracts'
 import { copyToClipboard } from '../utils/clipboard'
 import { environmentView, requireCurrentView, selectEnvironmentView, subscribeEnvironmentView } from './environmentView'
 
@@ -84,7 +84,7 @@ export async function logoutRemote(): Promise<void> {
   if (response.status !== 401) await responseValue(response)
 }
 
-export interface ActiveEnvironmentBoundSession {
+export interface BoundHostSession {
   readonly environmentId: string
   readonly httpBaseUrl: string
   readonly serverVersion?: string
@@ -97,31 +97,32 @@ export interface ActiveEnvironmentBoundSession {
   subscribeFrames(listener: (frame: Record<string, unknown>) => void): () => void
 }
 
-export interface ActiveEnvironmentSessionSource {
-  getActiveEnvironmentId(): string
-  getActiveSession(): ActiveEnvironmentBoundSession | null
-  waitForActiveSession(signal: AbortSignal): Promise<ActiveEnvironmentBoundSession>
-  subscribeActiveSession(listener: () => void): () => void
+export interface EditorSessionSource {
+  getEditorOwner(): string
+  getEditorSession(): BoundHostSession | null
+  waitForEditorSession(signal: AbortSignal): Promise<BoundHostSession>
+  subscribeEditorSession(listener: () => void): () => void
   resolveAssetUrl(path: string, protocol?: string): string | null
   prewarmRpcAssets?(
     cmd: string,
     args: Record<string, unknown>,
     result: unknown,
-    session: ActiveEnvironmentBoundSession,
+    session: BoundHostSession,
   ): Promise<void>
 }
 
 /** Capture the target before waiting for a connection. Neither route upgrades
- * nor a user switching hosts may redirect an existing command. */
+ * nor opening a different entity may redirect an existing command. */
 export async function invokeEnvironmentRpc(
-  source: ActiveEnvironmentSessionSource,
+  source: EditorSessionSource,
   cmd: string,
   args: Record<string, unknown>,
   signal: AbortSignal,
+  target = environmentView(),
 ): Promise<unknown> {
-  const target = environmentView()
-  const commandId = isMutatingRpcCommand(cmd, args) ? generateRpcCommandId() : undefined
-  const session = source.getActiveSession() ?? await source.waitForActiveSession(signal)
+  requireCurrentView(target, source.getEditorOwner())
+  const commandId = commandIdFor(cmd, args)
+  const session = source.getEditorSession() ?? await source.waitForEditorSession(signal)
   requireCurrentView(target, session.environmentId)
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
   // Building a DPoP proof or a local IPC signature can yield before fetch.
@@ -175,6 +176,12 @@ const READ_ONLY_COMMAND_PREFIXES = [
 ]
 
 const READ_ONLY_COMMAND_EXACT = new Set([
+  'dock_capabilities', 'dock_project_repositories', 'dock_project_preview',
+  'dock_terminal_read',
+  'dock_fs_list', 'dock_fs_search', 'dock_fs_read', 'dock_project_icon', 'dock_resolve_cwd',
+  'dock_git_status', 'dock_git_snapshot', 'dock_git_diff', 'dock_git_log', 'dock_git_commit_diff',
+  'dock_git_branches', 'dock_git_diff_stat', 'dock_git_publish_readiness',
+  'dock_pr_list', 'dock_pr_links', 'dock_pr_detail',
   'chat_sync_state',
   'chat_thinking_capabilities_for_model',
   'chat_subagent_snapshot',
@@ -222,6 +229,8 @@ const READ_ONLY_COMMAND_EXACT = new Set([
 ])
 
 export function isMutatingRpcCommand(cmd: string, args?: Record<string, unknown>): boolean {
+  // PTY keystrokes and resizes are live stream frames, never replayable commands.
+  if (cmd === 'dock_terminal_write' || cmd === 'dock_terminal_resize') return false
   if (READ_ONLY_COMMAND_EXACT.has(cmd)) return false
   if (READ_ONLY_COMMAND_PREFIXES.some((prefix) => cmd.startsWith(prefix))) return false
   if (cmd === 'kivio_peer_handoff') return asRecord(args?.action).action !== 'options'
@@ -230,6 +239,12 @@ export function isMutatingRpcCommand(cmd: string, args?: Record<string, unknown>
     return action !== 'list' && action !== 'targets'
   }
   return true
+}
+
+function commandIdFor(cmd: string, args: Record<string, unknown>) {
+  if (cmd === 'chat_send_message' && typeof args.userMessageId === 'string'
+    && /^msg_[0-9a-f-]{36}$/i.test(args.userMessageId)) return args.userMessageId.slice(4)
+  return isMutatingRpcCommand(cmd, args) ? generateRpcCommandId() : undefined
 }
 
 export function generateRpcCommandId(): string {
@@ -242,8 +257,8 @@ export function generateRpcCommandId(): string {
 type BridgeOptions = {
   onStatusChange: (status: RemoteConnectionStatus) => void
   onRevoked: () => void
-  /** Live active-environment session source backed by `EnvironmentRegistry` / `EnvironmentSupervisor`. */
-  sessionSource?: ActiveEnvironmentSessionSource
+  /** Live editor session source backed by `EnvironmentRegistry` / `EnvironmentSupervisor`. */
+  sessionSource?: EditorSessionSource
   /** Optional custom HTTP base URL (e.g. cross-origin Kivio Link tunnel or LAN DPoP host). */
   httpBaseUrl?: string
   /** Optional custom WS base URL (defaults to `httpBaseUrl` converted to `ws:`/`wss:`). */
@@ -452,7 +467,7 @@ export function installRemoteTauriBridge({
   const signedAssets = new Map<string, { url: string; expiresAt: number }>()
 
   function endpointUrl(subPath: string): string {
-    const dynamicBase = sessionSource?.getActiveSession()?.httpBaseUrl ?? httpBaseUrl
+    const dynamicBase = sessionSource?.getEditorSession()?.httpBaseUrl ?? httpBaseUrl
     if (!dynamicBase) return `${API}${subPath}`
     const parsed = new URL(dynamicBase, window.location.href)
     const base = parsed.pathname.replace(/\/+$/, '')
@@ -523,7 +538,7 @@ export function installRemoteTauriBridge({
 
   function send(frame: Record<string, unknown>) {
     if (sessionSource) {
-      sessionSource.getActiveSession()?.sendFrame(frame)
+      sessionSource.getEditorSession()?.sendFrame(frame)
       return
     }
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame))
@@ -531,7 +546,7 @@ export function installRemoteTauriBridge({
 
   let unsubSessionSource: (() => void) | undefined
   let unsubSessionFrames: (() => void) | undefined
-  let attachedSession: ActiveEnvironmentBoundSession | null = null
+  let attachedSession: BoundHostSession | null = null
 
   function handleInboundFrame(frame: Record<string, unknown>) {
     switch (frame.type) {
@@ -569,8 +584,8 @@ export function installRemoteTauriBridge({
 
   function syncBoundSession() {
     if (!sessionSource || disposed || lifetime.signal.aborted) return
-    selectEnvironmentView(sessionSource.getActiveEnvironmentId())
-    const next = sessionSource.getActiveSession()
+    selectEnvironmentView(sessionSource.getEditorOwner())
+    const next = sessionSource.getEditorSession()
     if (next === attachedSession) return
     unsubSessionFrames?.()
     unsubSessionFrames = undefined
@@ -930,7 +945,7 @@ export function installRemoteTauriBridge({
     if (sessionSource) {
       return invokeEnvironmentRpc(sessionSource, cmd, args, lifetime.signal)
     }
-    const commandId = isMutatingRpcCommand(cmd, args) ? generateRpcCommandId() : undefined
+    const commandId = commandIdFor(cmd, args)
     try {
       const payload = commandId ? { cmd, args, commandId } : { cmd, args }
       const response = await bridgePost('/rpc', payload, lifetime.signal, commandId)
@@ -938,11 +953,14 @@ export function installRemoteTauriBridge({
     } catch (error) {
       if (error instanceof RemoteHttpError) {
         if (error.status === 401) revoke()
+        if (commandId && (error.status === 408 || error.status === 409 || error.status >= 500)) {
+          throw new UnconfirmedCommandError()
+        }
         // Tauri rejects with the command's original value, including objects.
         throw error.detail ?? error
       }
       if (commandId && !lifetime.signal.aborted && error instanceof TypeError) {
-        throw new Error('连接中断，请在原设备确认操作结果后再重试。', { cause: error })
+        throw new UnconfirmedCommandError('连接中断，请在原设备确认操作结果后再重试。')
       }
       throw error
     }
@@ -1039,7 +1057,7 @@ export function installRemoteTauriBridge({
   }
   onStatusChange('connecting')
   if (sessionSource) {
-    unsubSessionSource = sessionSource.subscribeActiveSession(syncBoundSession)
+    unsubSessionSource = sessionSource.subscribeEditorSession(syncBoundSession)
     syncBoundSession()
   } else {
     void connect()

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+import { openEnvironmentRoute } from './navigation'
+import { convertFileSrc, invokeEntity as invoke, listen } from '../api/environmentIpc'
 import { createMemoryCredentialVault } from './clientStore'
 import { render, screen, waitFor } from '@testing-library/react'
-import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { Channel } from '@tauri-apps/api/core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installRemoteTauriBridge } from '../api/remoteBridge'
 import { RemoteWebGate } from '../RemoteWebGate'
@@ -316,7 +317,7 @@ describe('Multi-device production parity seams', () => {
       httpBaseUrl: 'http://host-b.local:3773',
       pairingCode: 'CODE-B',
     })
-    registry.setActiveEnvironment('env-host-a')
+    openEnvironmentRoute(registry, 'env-host-a', '#chat/shared')
 
     await waitFor(() => {
       expect(registry.getSupervisor('env-host-a')?.getSession()).not.toBeNull()
@@ -361,7 +362,7 @@ describe('Multi-device production parity seams', () => {
     expect(convertFileSrc('conversations/conv_a/attachments/diagram.png')).toBe(signedOnA)
 
     // 2. Switch active environment to env-host-b -> live re-route of RPCs, ShellStream events & signed assets!
-    registry.setActiveEnvironment('env-host-b')
+    openEnvironmentRoute(registry, 'env-host-b', '#chat/shared')
     expect(onConvsChanged).toHaveBeenCalled()
 
     await expect(invoke('chat_create_conversation', { title: 'On B' })).resolves.toEqual({
@@ -487,7 +488,7 @@ describe('Multi-device production parity seams', () => {
     await waitFor(() => {
       expect(desktopRegistry.getSupervisor('env-host-b')?.getSession()).not.toBeNull()
     })
-    desktopRegistry.setActiveEnvironment('env-host-b')
+    openEnvironmentRoute(desktopRegistry, 'env-host-b', '#chat/shared')
 
     await expect(invoke('chat_get_conversations', { limit: 5 })).resolves.toEqual({
       servedBy: 'env-host-b',

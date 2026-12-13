@@ -1,11 +1,14 @@
+import { createPortal } from 'react-dom'
 import { ExtensionCenter, catalog, initializeExtensions, extensionIdForPath, useExtensions, useExtensionPath } from '../extensions/public/host'
 import { PluginCenterHeading } from './market/PluginCenterHeading'
 import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ProfilerOnRenderCallback, type ReactNode, type Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
+import type { BotEndpoint } from './bots/crossDeviceDelivery'
 import type { DeviceWorkbenchTarget } from './DeviceWorkbench'
-import { ChatSidebarPane } from './ChatSidebarPane'
+import { SidebarDeviceProvider } from './SidebarDevices'
+import { ChatSidebarPane, type ChatSidebarPaneProps } from './ChatSidebarPane'
 import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
 import { getChatSettingsRoute } from './chatSettingsRoute'
@@ -34,6 +37,7 @@ import { useExternalSendQueue } from './hooks/useExternalSendQueue'
 import { useMessageQueue } from './hooks/useMessageQueue'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import { useComposerDraft } from './hooks/useComposerDraft'
+import { useProjectDevelopment } from './projectDevelopment'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import {
   getRouteConversationId,
@@ -80,7 +84,8 @@ import { ContextIndicator } from './ContextIndicator'
 import {
   agentRuntimesEqual,
   BUILTIN_AGENT_RUNTIME,
-  chatApi,
+  chatApi as standaloneApi,
+  chatApiFor,
   normalizeAgentRuntime,
 } from './api'
 import { loadLastAgentRuntime } from './lastAgentRuntime'
@@ -133,7 +138,7 @@ import {
   resolveProviderWebSearchMode,
   type ChatHookPayload,
 } from '../api/tauri'
-import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../api/settingsCache'
+import { getSettingsCached, updateSettingsCached } from '../api/settingsCache'
 import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../api/environmentView'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
 import { notifyError, publishNotice } from '../components/appNoticeStore'
@@ -149,6 +154,7 @@ import {
   forgetRememberedChatRoute,
 } from './persistence'
 import { RightDock } from './dock/RightDock'
+import { useProjectRepositories } from './dock/useProjectRepositories'
 import { useRightDock } from './hooks/useRightDock'
 import { insertTextIntoComposer } from './composerInsert'
 import { draftKey, updateComposerDraft, type BotDirectReplyQuote } from './composerDraft'
@@ -237,6 +243,7 @@ const TasksCenter = lazy(() => import('./scheduledTasks/TasksCenter').then((modu
 type ChatView = import('./routeCodec').ChatView
 
 interface ChatProps {
+  lang?: Lang
   onSettingsChange: () => void
   /**
    * 首屏内容就绪回调（一次性）。宿主（App）据此把窗口 show 从“App 挂载即弹出”推迟到
@@ -351,8 +358,38 @@ type SendMessageOptions = {
 /** 稳定空数组：没有排队消息时不要每次渲染都造一个新引用。 */
 const NO_QUEUED_MESSAGES: QueuedMessage[] = []
 
-// A conversation ID, task editor, approval and optimistic reply all belong to
-// one environment. Recreate their owners on a switch, never on a route upgrade.
+interface WindowPanels {
+  sidebar: ReactNode
+  drawerOpen: boolean
+}
+
+// Keep the sidebar mounted in the window. Only republish when its inputs
+// change, so streaming updates in the editor do not rerender the window.
+const SidebarBinding = memo(function SidebarBinding({
+  setPanels, hidden, drawerOpen, showTab, ...props
+}: ChatSidebarPaneProps & {
+  setPanels: (panels: WindowPanels) => void
+  hidden: boolean
+  drawerOpen: boolean
+  showTab: React.ContextType<typeof ChatDockTabContext>
+}) {
+  useLayoutEffect(() => {
+    setPanels({
+      drawerOpen,
+      sidebar: hidden ? null : (
+        <LangContext.Provider value={props.lang}>
+          <ChatDockTabContext.Provider value={showTab}>
+            <ChatSidebarPane {...props} />
+          </ChatDockTabContext.Provider>
+        </LangContext.Provider>
+      ),
+    })
+  })
+  return null
+})
+
+// The window owns the sidebar and the title strip. Only the editor's stream,
+// draft and command leases are retired when the entity belongs to another host.
 export default function Chat(props: ChatProps) {
   useLayoutEffect(() => {
     return subscribeEnvironmentView(() => {
@@ -363,11 +400,35 @@ export default function Chat(props: ChatProps) {
     })
   }, [])
   const view = useSyncExternalStore(subscribeEnvironmentView, environmentView)
-  return <EnvironmentChat key={view.revision} {...props} />
+  const pendingPanel = useRef<DeviceWorkbenchTarget | null>(null)
+  const [panels, setPanels] = useState<WindowPanels>({ sidebar: null, drawerOpen: false })
+  const [panelRow, setPanelRow] = useState<HTMLDivElement | null>(null)
+  const [titlebar, setTitlebar] = useState<HTMLDivElement | null>(null)
+  return <SidebarDeviceProvider enabled={!!view.environmentId}>
+    <div
+      className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}
+      data-mobile-drawer-open={panels.drawerOpen ? '1' : undefined}
+    >
+      {!usesNativeTitlebar && <div className="contents" ref={setTitlebar} />}
+      <div ref={setPanelRow} className="relative flex min-h-0 w-full flex-1">
+        {panels.sidebar}
+        <ChatEditor key={view.revision} {...props} pendingPanel={pendingPanel}
+          titlebar={titlebar} panelRow={panelRow} setPanels={setPanels} />
+      </div>
+    </div>
+  </SidebarDeviceProvider>
 }
 
-function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
+const ChatEditor = memo(function ChatEditor({
+  lang: uiLang = 'zh', onSettingsChange, onContentReady, pendingPanel, panelRow, titlebar, setPanels,
+}: ChatProps & {
+  pendingPanel: { current: DeviceWorkbenchTarget | null }
+  panelRow: HTMLDivElement | null
+  titlebar: HTMLDivElement | null
+  setPanels: (panels: WindowPanels) => void
+}) {
   const [view] = useState(environmentView)
+  const [chatApi] = useState(() => view.environmentId ? chatApiFor(view) : standaloneApi)
   useChatPerfRenderProbe('Chat', { view: hashPath() })
   useChatPerfLongTaskProbe()
   const extensions = useExtensions()
@@ -431,13 +492,18 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   const [searchOpen, setSearchOpen] = useState(false)
   const createProjectRef = useRef<() => void>(null)
   const [selectedProject, setSelectedProject] = useState<ChatProject | null>(null)
+  const currentConversationIsBlank = isPlainBlankConversation(currentConversation)
+  const draftProjectId = currentConversation
+    ? currentConversationIsBlank ? currentConversation.project_id ?? currentConversation.projectId : null
+    : selectedProject?.id
+  const projectDevelopment = useProjectDevelopment(draftProjectId)
   const [selectedSet, setSelectedSet] = useState<ChatSet | null>(null)
   // 流式高频状态已移到 streamingStore（useSyncExternalStore）。Chat 只订阅 coarse 这一片
   // （streaming/streamFrozen/cancelling/streamError，边沿才变），用于 showEmptyHero / drain 判定；
   // 内容快照由 MessageList 直接订阅，避免每帧 token 拖着整个 Chat 重渲。
   const streamCoarse = useStreamCoarse()
   /** 会话执行身份与乐观用户消息跨导航存活；高频正文仍在专用展示 store。 */
-  const executionOwner = useRef(createChatExecutionOwner()).current
+  const [executionOwner] = useState(() => createChatExecutionOwner(undefined, chatApi))
   useTurnModelUpdates(executionOwner, setCurrentConversation)
   const [previewOwner] = useState(createStreamPreviewOwner)
   const [streamLifecycleOwner] = useState(() => createChatStreamLifecycleOwner(executionOwner, previewOwner))
@@ -463,7 +529,8 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   const [generatingConversationIds, setGeneratingConversationIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   )
-  const [popoutOwner] = useState(createChatPopoutOwnershipOwner)
+  const supportsPopouts = view.primaryLocal && !isRemoteWebSession()
+  const [popoutOwner] = useState(() => createChatPopoutOwnershipOwner(chatApi))
   const popoutConversationIds = useSyncExternalStore(popoutOwner.subscribe, popoutOwner.membership)
   const conversationOccupied = Boolean(currentConversation?.id && popoutConversationIds.has(currentConversation.id))
   const {
@@ -500,10 +567,9 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     model: '',
     thinkingLevel: loadLastThinkingLevel(),
     agentRuntime: loadLastAgentRuntime() ?? BUILTIN_AGENT_RUNTIME,
-  })
+  }, projectDevelopment)
   const [skills, setSkills] = useState<SkillMeta[]>([])
-  const [devicesOpen, setDevicesOpen] = useState(false)
-  const [uiLang, setUiLang] = useState<Lang>('zh')
+  const [devicesOpen, setDevicesOpen] = useState<{ initialBot?: BotEndpoint } | null>(null)
   // 给只建一次的 controller 回调读当前语言用，免得把 uiLang 塞进它们的依赖而重建。
   const uiLangRef = useRef(uiLang)
   uiLangRef.current = uiLang
@@ -524,7 +590,12 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     refresh: refreshToolIndicator,
     setApprovalPolicy: handleApprovalPolicyChange,
     toggleMcpServer: handleToggleMcpServer,
-  } = useChatToolIndicator({ onSettingsChange })
+  } = useChatToolIndicator({
+    onSettingsChange,
+    projectId: currentConversation
+      ? (currentConversation.bot_id ?? currentConversation.botId) ? null : currentConversation.project_id ?? currentConversation.projectId
+      : selectedProject?.id,
+  })
   // Hook 执行失败：非阻断警告条。ponytail: 只留最新一条 —— Hook 是旁路观测，
   // 堆一个可滚动的失败列表没有对应的用户动作。
   const [hookWarning, setHookWarning] = useState<ChatHookPayload | null>(null)
@@ -588,7 +659,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     return () => {
       cancelled = true
     }
-  }, [currentConversation?.id])
+  }, [chatApi, currentConversation?.id])
   const streamErrorsRef = useRef<Record<string, string>>({})
   const settingsRef = useRef<SettingsShellHandle>(null)
   // A 合帧（render coalescing）：高频 stream/tool/subagent/userprompt 事件不再每条都同步
@@ -644,7 +715,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   const handleStopCompression = useCallback(() => {
     const id = currentConversationIdRef.current
     if (id) void chatApi.cancelStream(id).catch((err) => console.error('Failed to stop compaction:', err))
-  }, [])
+  }, [chatApi])
   const handleCompressContext = useCallback(async () => {
     const conversation = currentConversationRef.current
     if (!conversation || compactingConversationIds.has(conversation.id)) return
@@ -763,12 +834,12 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       console.error('Failed to load input history:', error)
       return null
     }
-  }, [setStreamErrorForConversation])
+  }, [chatApi, setStreamErrorForConversation])
 
   const readingAnchor = useCallback((id: string) =>
     readingWindowAnchor(id, previewOwner.summary(id)?.messageId), [previewOwner])
   const readDisplayWindow = useCallback((id: string) =>
-    chatApi.getConversationWindow(id, readingAnchor(id), { markViewed: true }), [readingAnchor])
+    chatApi.getConversationWindow(id, readingAnchor(id), { markViewed: true }), [chatApi, readingAnchor])
 
   const rememberDisplayedConversation = useCallback(() => {
     const leaving = currentConversationRef.current
@@ -887,8 +958,9 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [interactionInbox, previewOwner, syncGeneratingConversationIds])
 
   const activeAgentRuntime = useMemo(
-    () => (currentConversation ? normalizeAgentRuntime(currentConversation) : draftAgentRuntime),
-    [currentConversation, draftAgentRuntime],
+    () => (currentConversation && !projectDevelopment?.target.agentRuntime
+      ? normalizeAgentRuntime(currentConversation) : draftAgentRuntime),
+    [currentConversation, draftAgentRuntime, projectDevelopment],
   )
   const usesExternalRuntime = activeAgentRuntime.kind === 'external' && !!activeAgentRuntime.externalAgentId
   const usesChatRuntime = activeAgentRuntime.kind === 'chat'
@@ -929,7 +1001,12 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   const currentGoal = currentConversation?.goal_state ?? currentConversation?.goalState
   const visibleGoal = composerGoal(currentGoal, currentConversation?.messages ?? [])
   const goalActive = !!currentGoal && !['completed', 'cancelled'].includes(currentGoal.status)
-  const goalDraft = useGoalDraft(currentConversation?.id)
+  const newDraftTarget = useMemo(() => ({
+    projectId: selectedProject?.id, setId: selectedSet?.id,
+  }), [selectedProject?.id, selectedSet?.id])
+  const newDraftTargetRef = useRef(newDraftTarget)
+  useLayoutEffect(() => { newDraftTargetRef.current = newDraftTarget }, [newDraftTarget])
+  const goalDraft = useGoalDraft(currentConversation?.id, newDraftTarget)
   const composerModes = useMemo(
     () => derivePermissionModes({
       target: 'composer',
@@ -943,7 +1020,6 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     () => deriveDshPresetModes(activeAgentRuntime, dshCustomPresets),
     [activeAgentRuntime, dshCustomPresets],
   )
-  const currentConversationIsBlank = isPlainBlankConversation(currentConversation)
   const activeProviderId = currentConversation && !currentConversationIsBlank
     ? currentConversation.provider_id
     : draftProviderId
@@ -1048,6 +1124,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   // Navigation owns the route/load/popout commit lease. The page supplies only
   // its display effects and the Tauri read adapter; no hook is wired back via ref.
   const navigation = useMemo(() => createChatNavigationController({
+    newDraftTarget: () => newDraftTargetRef.current,
     currentConversation: () => currentConversationRef.current,
     currentConversationId: () => currentConversationIdRef.current,
     knownConversationRevision: knownChatConversationRevision,
@@ -1161,7 +1238,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       refreshSidebar()
       setStreamError(error.message)
     },
-  }), [
+  }), [chatApi,
     applyConversation, clearDisplayedConversation, clearRunMark,
     dropConversationLocally, executionOwner, markConversationRead, occupyConversationInMain, popoutOwner,
     previewOwner, readDisplayWindow, rememberDisplayedConversation, refreshSidebar, resetComposerDraftContext, resetContext, restoreStreamingPreview,
@@ -1210,7 +1287,6 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   const loadDefaultModel = useCallback(async () => {
     try {
       const settings = await getSettingsCached()
-      setUiLang((settings.settingsLanguage as Lang) || 'zh')
       const last = loadLastModel()
       const preferred = resolvePreferredChatModel({
         providers: settings.providers || [],
@@ -1272,12 +1348,6 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     void loadDefaultModel()
   }, [loadDefaultModel])
 
-  useEffect(() => {
-    return subscribeSettings((next) => {
-      setUiLang((next.settingsLanguage as Lang) || 'zh')
-    })
-  }, [])
-
   const onReturnedToConversation = useCallback(() => {
     void loadSkills()
     void refreshToolIndicator()
@@ -1323,10 +1393,11 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [popoutOwner])
 
   useTauriEvent(api.onConversationPopoutsChanged, (payload) => {
+    if (!supportsPopouts || view !== environmentView()) return
     const change = popoutOwner.changed(payload.conversationIds)
     setExclusiveConversationIds(change.next)
     void navigation.reconcilePopouts(change.previous, change.next)
-  }, [navigation, popoutOwner])
+  }, [navigation, popoutOwner, supportsPopouts, view])
 
   useEffect(() => {
     if (!popoutNotice) return
@@ -1430,7 +1501,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
         void wakeAfterRun()
       },
     )
-  }, [
+  }, [chatApi,
     view, applyConversation, clearStreamSnapshot, freezeStreamSnapshot, markConversationCompacting,
     popoutOwner, queueCommands, readDisplayWindow, recordRunOutcome, refreshSidebar, setStreamErrorForConversation, settleStreamingPreview,
     streamLifecycleOwner, syncGeneratingConversationIds, wakeAfterRun,
@@ -1717,7 +1788,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     void chatApi.syncConversation(conversationId).catch((error) => {
       console.error('Failed to synchronize chat protocol state:', error)
     })
-  }, [currentConversation?.id, conversationOccupied])
+  }, [chatApi, currentConversation?.id, conversationOccupied])
 
   useEffect(() => {
     currentConversationIdRef.current = currentConversation?.id ?? null
@@ -1852,7 +1923,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     refreshSidebar()
     navigation.commitCreatedConversation(creation, conversation)
     return conversation
-  }, [activeModel, activeProviderId, currentConversation, draftAgentRuntime, navigation, refreshSidebar, selectedProject?.id, selectedProject?.name, selectedSet?.id, view])
+  }, [chatApi, activeModel, activeProviderId, currentConversation, draftAgentRuntime, navigation, refreshSidebar, selectedProject?.id, selectedProject?.name, selectedSet?.id, view])
 
   const handleAgentPlanModeChange = useCallback(async (mode: AgentPlanMode) => {
     const creation = currentConversation ? null : navigation.beginConversationCreation()
@@ -1876,10 +1947,10 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
         setStreamError(typeof err === 'string' ? err : (err as Error).message || 'Plan 模式切换失败')
       }
     }
-  }, [applyConversationIfCurrent, currentConversation, ensureConversationForAgentPlan, navigation, refreshContextStats, refreshSidebar, setStreamErrorForConversation, view])
+  }, [chatApi, applyConversationIfCurrent, currentConversation, ensureConversationForAgentPlan, navigation, refreshContextStats, refreshSidebar, setStreamErrorForConversation, view])
 
   const handleSelectProject = useCallback((project: ChatProject | null) => {
-    composerDraftSetters.setWorktree(false)
+    composerDraftSetters.resetProject()
     setSelectedProject(project)
     setSelectedSet(null)
     setAssistantStreamStatsByMessageId({})
@@ -1890,7 +1961,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [clearDisplayedConversation, composerDraftSetters, rememberDisplayedConversation, syncConversationRoute])
 
   const handleSelectSet = useCallback((set: ChatSet | null) => {
-    composerDraftSetters.setWorktree(false)
+    composerDraftSetters.resetProject()
     setSelectedSet(set)
     setSelectedProject(null)
     setAssistantStreamStatsByMessageId({})
@@ -2006,6 +2077,11 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       refreshSidebar()
       return
     }
+    if (outcome.kind === 'unconfirmed') {
+      setOptimisticSidebarConversations(items => settleOptimisticConversationListItems(items, conversationId, null))
+      refreshSidebar()
+      return
+    }
     console.error('Failed to send message:', outcome.error)
     const keptConversation = outcome.kind === 'persisted_error' ? outcome.conversation : null
     if (keptConversation && currentConversationIdRef.current === conversationId) {
@@ -2021,6 +2097,29 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     clearStreamSnapshot, freezeStreamSnapshot, refreshSidebar,
     setStreamErrorForConversation, syncGeneratingConversationIds,
   ])
+
+  // ---------- Right Dock ----------
+  const dock = useRightDock({
+    conversationId: currentConversation?.id ?? null,
+    projectId: currentConversation ? conversationProject?.id ?? null : selectedProject?.id ?? null,
+    agentRuntimeKind: activeAgentRuntime.kind,
+    worktreePath: currentConversation?.worktree?.path,
+  })
+  const {
+    open: dockOpen,
+    workdir: dockWorkdir,
+    toggle: handleToggleDock,
+    openGit: handleOpenDockGit,
+    openTasks: handleOpenDockTasks,
+  } = dock
+
+  const dockProjectId = currentConversation ? conversationProject?.id : selectedProject?.id
+  const draftRoot = selectedProject?.root_path ?? selectedProject?.rootPath
+  const repositories = useProjectRepositories(
+    dockProjectId ? (!currentConversation && draftRoot ? draftRoot : dockWorkdir) : '',
+    !currentConversation || (dockOpen && ['files', 'git', 'pulls', 'terminal'].includes(dock.tab)),
+    JSON.stringify([dockProjectId, currentConversation?.id, activeAgentRuntime.kind, activeAgentRuntime.externalAgentId]),
+  )
 
   const sendController = useMemo(() => createChatSendController({
     executionOwner,
@@ -2038,7 +2137,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       },
       present: presentSendEvent,
     },
-  }), [executionOwner, navigation, previewOwner, settlementPorts, presentSendEvent])
+  }), [chatApi, executionOwner, navigation, previewOwner, settlementPorts, presentSendEvent])
 
   const handleSendMessage = useCallback(async (
     content: string,
@@ -2061,6 +2160,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
         forceNew: Boolean(options.forceNewConversation),
         providerId: activeProviderId,
         model: activeModel,
+        groupOwner: options.embedded ? null : selectedProject?.environmentId ?? selectedProject?.environment_id ?? selectedSet?.environmentId,
         projectName: options.embedded ? null : selectedProject?.name ?? null,
         projectId: options.embedded ? null : selectedProject?.id ?? null,
         setId: options.embedded ? null : selectedSet?.id ?? null,
@@ -2075,6 +2175,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
           rememberedWebSearchMode: loadLastWebSearchMode(),
           replyModels: options.embedded ? [] : draftReplyModels,
           worktree: options.embedded ? false : draftWorktree,
+          repository: options.embedded ? undefined : repositories.relative,
         },
         providerOAuthTypes,
       },
@@ -2089,9 +2190,9 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [
     activeModel, activeProviderId, currentConversation, draftAgentRuntime,
     draftKnowledgeBaseIds, draftForceKnowledgeSearch, draftAdditionalDirectories,
-    draftThinkingLevel, draftReplyModels, draftWebSearchMode, draftWorktree, providerOAuthTypes,
+    draftThinkingLevel, draftReplyModels, draftWebSearchMode, draftWorktree, repositories.relative, providerOAuthTypes,
     effectiveSkillId, enabledSkills, usesChatRuntime, selectedProject?.id,
-    selectedProject?.name, selectedSet?.id, sendDisabledReason, sendController,
+    selectedProject?.name, selectedProject?.environmentId, selectedProject?.environment_id, selectedSet?.id, selectedSet?.environmentId, sendDisabledReason, sendController,
   ])
   const activateExtensionConversation = useCallback(async (id: string | null) => {
     if (!id) { navigation.resetRouteConversation(); return }
@@ -2109,7 +2210,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     const updated = await chatApi.updateConversation(conversation.id, { title: name })
     refreshSidebar()
     return updated
-  }, [refreshSidebar])
+  }, [chatApi, refreshSidebar])
   const sendExtensionMessage = useCallback((conversation: Conversation, content: string, attachments: PendingAttachment[], onAccepted?: () => void) =>
     handleSendMessage(content, attachments, { conversationOverride: conversation, embedded: true, onAccepted }), [handleSendMessage])
   // 历史预置（Lens「在 AI 客户端继续」交接）：用最新 reactive 值（provider/model/project）创建带历史的新会话。
@@ -2143,7 +2244,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       skillId: null,
     })
     if (!accepted) throw new Error(uiLang === 'zh' ? '开场消息未发送，请在对话中重试。' : 'The first message was not sent. Retry in the conversation.')
-  }, [
+  }, [chatApi,
     view, activeModel, activeProviderId, handleSendMessage, loadSkills, navigation, refreshSidebar,
     selectedProject?.id, selectedProject?.name, selectedSet?.id, uiLang, usesChatRuntime, usesExternalRuntime,
   ])
@@ -2171,7 +2272,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       }
       return false
     }
-  }, [activeModel, activeProviderId, navigation, refreshSidebar, selectedProject?.id])
+  }, [chatApi, activeModel, activeProviderId, navigation, refreshSidebar, selectedProject?.id])
 
   const currentQueuedMessages = currentConversation
     ? messageQueue.queued[currentConversation.id] ?? NO_QUEUED_MESSAGES
@@ -2394,7 +2495,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     persistence: chatApi,
     settlementPorts,
     presentation: { present: presentRunCommandEvent },
-  }), [executionOwner, previewOwner, settlementPorts, presentRunCommandEvent])
+  }), [chatApi, executionOwner, previewOwner, settlementPorts, presentRunCommandEvent])
 
   const handleRegenerateMessage = useCallback(async (messageId: string, newContent?: string) => {
     await runCommands.regenerate({
@@ -2441,7 +2542,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     }
     if (result.kind !== 'ignored' && result.kind !== 'superseded'
       && currentConversationIdRef.current === conversationId) setStreamCoarse({ cancelling: false })
-  }, [executionOwner, previewOwner, setStreamErrorForConversation, streamLifecycleOwner, syncGeneratingConversationIds])
+  }, [chatApi, executionOwner, previewOwner, setStreamErrorForConversation, streamLifecycleOwner, syncGeneratingConversationIds])
 
   const displayMessages = executionOwner.overlayMessages(
     currentConversation?.id,
@@ -2530,20 +2631,15 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     ],
   )
 
-  // ---------- Right Dock ----------
-  const dock = useRightDock({
-    conversationId: currentConversation?.id ?? null,
-    projectId: currentConversation ? conversationProject?.id ?? null : selectedProject?.id ?? null,
-    agentRuntimeKind: activeAgentRuntime.kind,
-    worktreePath: currentConversation?.worktree?.path,
-  })
-  const {
-    open: dockOpen,
-    workdir: dockWorkdir,
-    toggle: handleToggleDock,
-    openGit: handleOpenDockGit,
-    openTasks: handleOpenDockTasks,
-  } = dock
+  const showDockTab = dock.showTab
+  // Consume the requested panel only after the owning conversation and Bot match.
+  useEffect(() => {
+    const target = pendingPanel.current
+    if (!target?.botPanel || target.environmentId !== view.environmentId) return
+    if (!currentConversation) return
+    pendingPanel.current = null
+    if (target.id === activeBotId && target.homeConversationId === currentConversation.id) showDockTab(target.botPanel)
+  }, [activeBotId, currentConversation, showDockTab, pendingPanel, view])
 
   // The backend resolves a saved conversation's skill directory itself.
   const draftSkillDirectory = currentConversation?.id ? '' : dockWorkdir
@@ -2560,17 +2656,25 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       const ticket = ++generation
       const hash = window.location.hash
       if (!hash.startsWith('#chat?')) return
-      const id = new URLSearchParams(hash.slice(6)).get('project')
-      if (!id) return
+      const params = new URLSearchParams(hash.slice(6))
+      const projectId = params.get('project')
+      const setId = params.get('set')
+      if (!projectId && !setId) return
       const target = environmentView()
       const current = () => generation === ticket && location.hash === hash && environmentView() === target
-      void chatApi.getProjects().then(projects => {
-        if (!current()) return
-        const project = projects.find(item => item.id === id)
-        if (!project) throw new Error('Project unavailable')
-        handleSelectProject(project)
-      }).catch(() => {
-        if (current()) notifyError(uiLangRef.current === 'zh' ? '无法打开目标设备上的项目。' : 'Project unavailable on the selected device.')
+      const load = async () => {
+        if (projectId) {
+          const project = (await chatApi.getProjects()).find(item => item.id === projectId)
+          if (!project) throw new Error('Project unavailable')
+          if (current()) handleSelectProject(project)
+        } else {
+          const set = (await chatApi.getSets()).find(item => item.id === setId)
+          if (!set) throw new Error('Set unavailable')
+          if (current()) handleSelectSet(set)
+        }
+      }
+      void load().catch(() => {
+        if (current()) notifyError(uiLangRef.current === 'zh' ? '无法打开目标设备上的分组。' : 'Group unavailable on the selected device.')
       })
     }
     resolveProject()
@@ -2579,41 +2683,59 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       generation++
       window.removeEventListener('hashchange', resolveProject)
     }
-  }, [handleSelectProject])
+  }, [chatApi, handleSelectProject, handleSelectSet])
 
-  const openDevices = useCallback(() => {
+  const openDevices = useCallback((initialBot?: BotEndpoint) => {
     closeMobileDrawer()
-    setDevicesOpen(true)
+    setDevicesOpen({ initialBot })
   }, [closeMobileDrawer])
-  const navigateDevice = (target: DeviceWorkbenchTarget) => {
+  const navigateDevice = useCallback((target: DeviceWorkbenchTarget) => {
     const hash = target.kind === 'schedule' ? scheduleHash(target.id)
-      : target.kind === 'project' ? '#chat?project=' + encodeURIComponent(target.id)
+      : target.kind === 'project' || target.kind === 'set' ? '#chat?' + target.kind + '=' + encodeURIComponent(target.id)
         : conversationHash(target.kind === 'bot' ? target.homeConversationId ?? null : target.id)
     runAfterLeavingEditors(() => {
       try {
-        openEnvironmentRoute(getSharedEnvironmentRegistry(), target.environmentId, hash)
-        setDevicesOpen(false)
+        const registry = getSharedEnvironmentRegistry()
+        if (registry.getSnapshot().states[target.environmentId]?.phase !== 'connected') throw new Error('Offline')
+        closeMobileDrawer()
+        pendingPanel.current = target.botPanel ? target : null
+        openEnvironmentRoute(registry, target.environmentId, hash)
+        setDevicesOpen(null)
       } catch {
         notifyError(uiLang === 'zh' ? '目标设备不可用，请重新连接。' : 'Reconnect the target device first.')
       }
     })
-  }
+  }, [closeMobileDrawer, pendingPanel, runAfterLeavingEditors, uiLang])
 
   const handleSidebarSelectProject = useCallback((project: ChatProject | null) => {
+    const owner = project?.environment_id || project?.environmentId
+    if (project && owner && owner !== environmentView().environmentId) {
+      navigateDevice({ kind: 'project', environmentId: owner, id: project.id })
+      return
+    }
     closeMobileDrawer()
     runAfterLeavingEditors(() => handleSelectProject(project))
-  }, [closeMobileDrawer, handleSelectProject, runAfterLeavingEditors])
+  }, [closeMobileDrawer, handleSelectProject, navigateDevice, runAfterLeavingEditors])
 
   const handleSidebarSelectSet = useCallback((set: ChatSet | null) => {
+    if (set?.environmentId && set.environmentId !== view.environmentId) {
+      navigateDevice({ kind: 'set', environmentId: set.environmentId, id: set.id })
+      return
+    }
     closeMobileDrawer()
     runAfterLeavingEditors(() => handleSelectSet(set))
-  }, [closeMobileDrawer, handleSelectSet, runAfterLeavingEditors])
+  }, [closeMobileDrawer, handleSelectSet, navigateDevice, runAfterLeavingEditors, view.environmentId])
 
   const handleSidebarSelectConversation = useCallback((
     id: string,
     conversation?: ConversationListItem | ConversationSearchHit,
     scope?: ConversationSelectionScope,
   ) => {
+    const owner = conversation?.environmentId ?? conversation?.environment_id
+    if (owner && owner !== view.environmentId) {
+      navigateDevice({ kind: 'conversation', environmentId: owner, id })
+      return
+    }
     const peerTarget = parsePeerDelegatedThreadId(id)
     if (peerTarget) {
       closeMobileDrawer()
@@ -2653,7 +2775,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
         focusReasoning,
       })
     }, { restoreCurrentRoute: false })
-  }, [closeMobileDrawer, handleSelectConversation, markConversationRead, occupyConversationInMain, popoutOwner, runAfterLeavingEditors, warmConversationCache])
+  }, [chatApi, closeMobileDrawer, handleSelectConversation, markConversationRead, occupyConversationInMain, popoutOwner, runAfterLeavingEditors, warmConversationCache, navigateDevice, view.environmentId])
 
   const handleTimelineOpenConversation = useCallback((id: string, focusMessageId?: string) => {
     const peerTarget = parsePeerDelegatedThreadId(id)
@@ -2749,7 +2871,6 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   // 侧栏账户菜单：语言切换 / 用量。都是全局行为，所以留在 Chat 这层，
   // 侧栏只负责触发（它拿不到 settings 也不该自己全量保存）。
   const handleSidebarSelectLang = useCallback((next: Lang) => {
-    setUiLang(next)
     void (async () => {
       try {
         await updateSettingsCached((settings) => ({ ...settings, settingsLanguage: next }))
@@ -2862,12 +2983,12 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
       onApprovalPolicyChange={handleApprovalPolicyChange}
       onSandboxChange={handleExternalSandboxChange}
       busy={isCurrentConversationBusy() || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling}
-      onOpenPopout={(conversationId) => { void handleOpenConversationPopout(conversationId) }}
+      onOpenPopout={supportsPopouts ? handleOpenConversationPopout : undefined}
       onOpenHandoff={setHandoffConversationId}
       onToggleDock={handleToggleDock}
-      workdir={dock.workspaceWorkdir}
+      workdir={repositories.selected || dock.workspaceWorkdir}
       workspaceReadOnly={dock.workspaceReadOnly}
-      projectName={selectedProject?.name || conversationProject?.name || null}
+      projectName={repositories.relative || selectedProject?.name || conversationProject?.name || null}
       onOpenGitPanel={handleOpenDockGit}
       onOpenTasks={handleOpenDockTasks}
       onOpenConversation={handleSidebarSelectConversation}
@@ -2910,9 +3031,12 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     handleExternalModelChange,
     handleModelChange,
     handleOpenConversationPopout,
+    supportsPopouts,
     handleRuntimeChange,
     handleThinkingLevelChange,
     handleToggleDock,
+    repositories.selected,
+    repositories.relative,
     dock.workspaceWorkdir,
     dock.workspaceReadOnly,
     handleOpenDockGit,
@@ -2977,6 +3101,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     projectId: selectedProject?.id ?? conversationProject?.id,
     workspacePicker: currentConversation ? undefined : {
       project: selectedProject,
+      repositories,
       worktree: draftWorktree,
       onWorktreeChange: composerDraftSetters.setWorktree,
       onSelectProject: handleSidebarSelectProject,
@@ -3030,6 +3155,7 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     composerModes,
     composerDraftSetters,
     draftWorktree,
+    repositories,
     handleSidebarSelectProject,
     composerPresets,
     composerContextSlot,
@@ -3188,7 +3314,6 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   const [dockMounted, setDockMounted] = useState(showConversationDock)
   if (showConversationDock && !dockMounted) setDockMounted(true)
   const mobileDrawerVisible = isMobileViewport && !sidebarCollapsed && !settingsPanelActive && chatView !== 'onboarding'
-  const remoteWeb = isRemoteWebSession()
   useEffect(() => {
     if (!mobileDrawerVisible) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -3262,7 +3387,6 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   ])
   // 侧栏 / 右侧面板开合时，主区内容平移到新位置（只动 transform，不逐帧重排）。
   // 手机端侧栏和右侧 Dock 都是覆盖抽屉，不需要平移底层主区。
-  const [panelRow, setPanelRow] = useState<HTMLDivElement | null>(null)
   usePanelShiftMotion(
     panelRow,
     isMobileViewport
@@ -3272,18 +3396,55 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
   )
   return (
     <LangContext.Provider value={uiLang}>
+    <SidebarBinding
+      setPanels={setPanels}
+      drawerOpen={mobileDrawerVisible}
+      hidden={chatView === 'onboarding'}
+      showTab={dock.showTab}
+      onRender={onChatPerfProfiler}
+      lang={uiLang}
+      currentConversationId={currentConversation?.id}
+      generatingConversationIds={generatingConversationIds}
+      waitingConversations={interactionSnapshot.waitingConversations}
+      conversationRunMarks={conversationRunMarks}
+      optimisticConversations={optimisticSidebarConversations}
+      openConversation={openSidebarConversation}
+      createProjectRef={createProjectRef}
+      selectedProject={selectedProject}
+      onSelectProject={handleSidebarSelectProject}
+      selectedSet={selectedSet}
+      onSelectSet={handleSidebarSelectSet}
+      onSelectConversation={handleSidebarSelectConversation}
+      onOpenDevices={view.environmentId ? openDevices : undefined}
+      onNavigateDevice={view.environmentId ? navigateDevice : undefined}
+      onNewConversation={handleSidebarNewConversation}
+      onOpenInPopout={supportsPopouts ? handleOpenConversationPopout : undefined}
+      onConversationDeleted={handleSidebarConversationDeleted}
+      onForceDropConversation={handleSidebarForceDropConversation}
+      onConversationsLoaded={handleSidebarConversationsLoaded}
+      onOpenExtensionsItem={handleSidebarOpenExtensionsItem}
+      onOpenSettings={handleSidebarOpenSettings}
+      onSelectLang={handleSidebarSelectLang}
+      onOpenUsage={handleSidebarOpenUsage}
+      settingsActive={settingsPanelActive}
+      extensionsActive={extensionsActive}
+      extensionEntries={extensionEntries}
+      collapsed={sidebarCollapsed || settingsPanelActive}
+      onToggleCollapsed={handleCollapseSidebar}
+      width={sidebarWidth}
+      onWidthChange={handleSidebarWidthChange}
+      refreshKey={sidebarRefreshKey}
+      profileRefreshKey={sidebarProfileRefreshKey}
+      searchOpen={searchOpen}
+      onSearchOpenChange={handleSidebarSearchOpenChange}
+    />
     <AsyncQuestionsContext.Provider value={asyncQuestionsValue}>
     <Profiler id="ChatShell" onRender={onChatPerfProfiler}>
     <ChatDockTabContext.Provider value={dock.showTab}>
     <VoiceCallContext.Provider value={voiceCall}>
     <BotDirectHistoryProvider botId={chatView === 'conversation' ? activeBotId : null} conversationId={currentConversation?.id ?? null}
       onOpen={dockOpen ? dock.close : undefined} onOpenTopic={handleTimelineOpenConversation}>
-      <div
-        className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}
-        data-mobile-drawer-open={mobileDrawerVisible ? '1' : undefined}
-      >
-      {/* 引导页整窗铺满：不渲染标题栏带，窗口三键由引导页自己的顶栏承载。 */}
-      {!usesNativeTitlebar && chatView !== 'onboarding' && (
+      {titlebar && chatView !== 'onboarding' && createPortal(
         <ChatTitlebar
           sidebarExpanded={!sidebarCollapsed}
           /* 与下方 <Sidebar collapsed> 取反同源：设置页里侧栏也是收起的，
@@ -3304,53 +3465,8 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
             : chatView === 'automations'
               ? <div ref={setAutomationToolbarHost} className="flex min-w-0 flex-1 items-center pr-2" data-tauri-drag-region />
               : null}
-        </ChatTitlebar>
+        </ChatTitlebar>, titlebar,
       )}
-      {/* relative：收起中的侧面板以绝对定位浮在这一行上层淡出。 */}
-      <div ref={setPanelRow} className="relative flex min-h-0 w-full flex-1">
-        {chatView !== 'onboarding' ? (
-        /* 设置页自带 200px 导航栏，聊天侧栏此时借用已有的折叠过渡整体滑出（不再直接卸载，
-           否则左列会先空一帧、且关闭时侧栏是瞬间 pop 回来的）。退场期保持折叠，
-           等视图真正切回会话后再滑入，与会话页入场同时发生 —— 否则侧栏会在设置页
-           淡出的同时把它挤窄。 */
-        <ChatSidebarPane
-          onRender={onChatPerfProfiler}
-          lang={uiLang}
-          currentConversationId={currentConversation?.id}
-          generatingConversationIds={generatingConversationIds}
-          waitingConversations={interactionSnapshot.waitingConversations}
-          conversationRunMarks={conversationRunMarks}
-          optimisticConversations={optimisticSidebarConversations}
-          openConversation={openSidebarConversation}
-          createProjectRef={createProjectRef}
-          selectedProject={selectedProject}
-          onSelectProject={handleSidebarSelectProject}
-          selectedSet={selectedSet}
-          onSelectSet={handleSidebarSelectSet}
-          onSelectConversation={handleSidebarSelectConversation}
-          onOpenDevices={environmentView().environmentId ? openDevices : undefined}
-          onNewConversation={handleSidebarNewConversation}
-          onOpenInPopout={remoteWeb ? undefined : handleOpenConversationPopout}
-          onConversationDeleted={handleSidebarConversationDeleted}
-          onForceDropConversation={handleSidebarForceDropConversation}
-          onConversationsLoaded={handleSidebarConversationsLoaded}
-          onOpenExtensionsItem={handleSidebarOpenExtensionsItem}
-          onOpenSettings={handleSidebarOpenSettings}
-          onSelectLang={handleSidebarSelectLang}
-          onOpenUsage={handleSidebarOpenUsage}
-          settingsActive={settingsPanelActive}
-          extensionsActive={extensionsActive}
-          extensionEntries={extensionEntries}
-          collapsed={sidebarCollapsed || settingsPanelActive}
-          onToggleCollapsed={handleCollapseSidebar}
-          width={sidebarWidth}
-          onWidthChange={handleSidebarWidthChange}
-          refreshKey={sidebarRefreshKey}
-          profileRefreshKey={sidebarProfileRefreshKey}
-          searchOpen={searchOpen}
-          onSearchOpenChange={handleSidebarSearchOpenChange}
-        />
-        ) : null}
         {mobileDrawerVisible && (
           <div
             className="chat-mobile-drawer-backdrop"
@@ -3580,6 +3696,8 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
               activeTab={dock.tab}
               openTabRequest={dock.openTabRequest}
               workdir={dockWorkdir}
+              projectId={dockProjectId}
+              repositories={repositories}
               lang={uiLang}
               botId={activeBotId}
               onBotUpdated={() => {
@@ -3617,7 +3735,6 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
             />
           </div>
         )}
-      </div>
       {popoutNotice && (
         <div className="pointer-events-none absolute bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-neutral-900/90 px-3 py-1.5 text-[12px] text-neutral-50 shadow-lg">
           {popoutNotice}
@@ -3633,7 +3750,6 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
           />
         </Suspense>
       )}
-      </div>
     </BotDirectHistoryProvider>
     </VoiceCallContext.Provider>
     </ChatDockTabContext.Provider>
@@ -3651,12 +3767,12 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     />
     <AppDialogHost />
     {devicesOpen && <Suspense fallback={null}>
-      <DeviceWorkbench lang={uiLang} onClose={() => setDevicesOpen(false)} onNavigate={navigateDevice} />
+      <DeviceWorkbench initialBot={devicesOpen.initialBot} lang={uiLang} onClose={() => setDevicesOpen(null)} onNavigate={navigateDevice} />
     </Suspense>}
     <PeerThreadViewerDrawer
       lang={uiLang}
       onConnectedToInteract={(envId, threadId) => {
-        if (environmentView().environmentId === envId) setHash(conversationHash(threadId))
+        openEnvironmentRoute(getSharedEnvironmentRegistry(), envId, conversationHash(threadId))
       }}
     />
     <ThreadHandoffModal
@@ -3674,4 +3790,4 @@ function EnvironmentChat({ onSettingsChange, onContentReady }: ChatProps) {
     />
     </LangContext.Provider>
   )
-}
+})
