@@ -10,6 +10,7 @@ pub mod cli;
 pub mod commands;
 pub mod crypto;
 pub mod environment;
+mod machine;
 pub mod ownership;
 pub use kivio_host_core::{shell, storage};
 pub mod ssh_and_preview;

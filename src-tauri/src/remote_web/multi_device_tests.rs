@@ -80,7 +80,7 @@ impl RemoteBackend for StatefulTestBackend {
         &self,
         cmd: String,
         args: Value,
-        is_local_admin: bool,
+        session: &crate::kivio_link::auth::AuthenticatedEnvironmentSession,
         reserved_creation_id: Option<String>,
     ) -> ApiResult<RpcBody> {
         let call_no = self.rpc_count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -102,7 +102,7 @@ impl RemoteBackend for StatefulTestBackend {
             "cmd": cmd,
             "args": args,
             "callNo": call_no,
-            "isLocalAdmin": is_local_admin,
+            "isLocalAdmin": session.is_local_admin(),
             "id": format!("conv_{call_no}"),
         });
         Ok(RpcBody::Json(out.to_string()))

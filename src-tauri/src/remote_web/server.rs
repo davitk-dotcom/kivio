@@ -50,8 +50,8 @@ use crate::kivio_link::tunnel::{
 
 use super::auth::{AuthError, SESSION_TTL, WS_TICKET_TTL};
 use super::backend::{
-    allowed_asset, data_root, local_admin_rpc_allowed, rpc_allowed, ApiError, RemoteBackend,
-    RpcBody, Unlisten,
+    allowed_asset, data_root, development, local_admin_rpc_allowed, rpc_allowed, ApiError,
+    RemoteBackend, RpcBody, Unlisten,
 };
 use super::RemoteWebGateway;
 
@@ -1045,6 +1045,7 @@ fn classify_rpc_command_for_shell(
             true,
         ),
         "chat_update_conversation"
+        | "chat_create_conversation_worktree"
         | "chat_delete_conversation"
         | "chat_send_message"
         | "chat_cancel_stream"
@@ -1131,7 +1132,8 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
         && session.method == AuthSessionMethod::Dpop
         && args.get("bindToSessionKey").and_then(Value::as_bool) == Some(true)
     {
-        if !session.has_write_access() {
+        // A route upgrade issues a full-scope grant. Never elevate a restricted key.
+        if development::owner(session).is_none() {
             return Err(ApiError::forbidden());
         }
         let Some(jkt) = session.proof_key_thumbprint.clone() else {
@@ -2645,7 +2647,7 @@ mod tests {
             &self,
             cmd: String,
             args: Value,
-            _is_local_admin: bool,
+            _session: &AuthenticatedEnvironmentSession,
             _reserved_creation_id: Option<String>,
         ) -> ApiResult<RpcBody> {
             let fail = cmd == "chat_get_conversation";
@@ -2985,6 +2987,11 @@ mod tests {
             "chat_mcp_test_server",
             "dock_available_editors",
             "dock_terminal_create",
+            "dock_terminal_read",
+            "dock_fs_write",
+            "dock_git_commit",
+            "dock_pr_create",
+            "chat_create_conversation_worktree",
             "plugin:shell|execute",
             "future_desktop_command",
         ] {

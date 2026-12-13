@@ -8,6 +8,9 @@ use axum::http::StatusCode;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
+pub(super) mod development;
+
+use crate::kivio_link::auth::AuthenticatedEnvironmentSession;
 use crate::kivio_link::shell::{
     build_trimmed_shell_snapshot, ShellAggregateChange, ShellAggregateKind, ShellConversationRow,
     ShellResolvedChangeRow, ShellSnapshot,
@@ -46,7 +49,7 @@ pub(super) trait RemoteBackend: Send + Sync + 'static {
         &self,
         cmd: String,
         args: Value,
-        is_local_admin: bool,
+        session: &AuthenticatedEnvironmentSession,
         reserved_creation_id: Option<String>,
     ) -> impl Future<Output = ApiResult<RpcBody>> + Send;
 
@@ -242,7 +245,7 @@ impl RemoteBackend for HostBackend {
         &self,
         cmd: String,
         args: Value,
-        is_local_admin: bool,
+        session: &AuthenticatedEnvironmentSession,
         reserved_creation_id: Option<String>,
     ) -> ApiResult<RpcBody> {
         if has_native_channel_arg(&args) {
@@ -250,11 +253,22 @@ impl RemoteBackend for HostBackend {
         }
 
         let app = self.0.clone();
-        if !is_local_admin {
+        if cmd == "bots_transfer_return" && !session.has_write_access() {
+            return Err(ApiError::forbidden());
+        }
+        if cmd == "dock_capabilities" {
+            return development::capabilities(app, session, args).await;
+        }
+        if let Some(command) = development::Command::parse(&cmd) {
+            return command.dispatch(app, session, &cmd, args).await;
+        }
+        if !session.is_local_admin() {
             let app_check = app.clone();
             let cmd_check = cmd.clone();
             let args_check = args.clone();
-            run_blocking(move || validate_args(&app_check, &cmd_check, &args_check)).await?;
+            let developer = development::owner(session).is_some();
+            run_blocking(move || validate_args(&app_check, &cmd_check, &args_check, developer))
+                .await?;
         }
 
         // Check registered extension handlers first (e.g. peer-handoff RPC extensions).
@@ -1863,6 +1877,19 @@ async fn dispatch_direct_rust_command(
         "bots_get_snapshot" => {
             run_blocking(move || ok_result(crate::bots::commands::bots_get_snapshot(app))).await
         }
+        "bots_transfer_return" => {
+            run_blocking(move || {
+                ok_result(crate::bots::commands::bots_transfer_return(
+                    app,
+                    req_arg(&args, "action", "action")?,
+                    req_arg(&args, "botId", "bot_id")?,
+                    req_arg(&args, "homeConversationId", "home_conversation_id")?,
+                    req_arg(&args, "requestId", "request_id")?,
+                    req_arg(&args, "fingerprint", "fingerprint")?,
+                ))
+            })
+            .await
+        }
         "bots_get_peer_request" => {
             run_blocking(move || {
                 ok_result(crate::bots::commands::bots_get_peer_request(
@@ -2403,6 +2430,10 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
+        "dock_project_repositories" => ok_result(
+            crate::dock::git::dock_project_repositories(req_arg(&args, "workdir", "workdir")?)
+                .await,
+        ),
         "dock_project_icon" => ok_result(
             crate::dock::fs::dock_project_icon(req_arg(&args, "workdir", "workdir")?).await,
         ),
@@ -2484,6 +2515,7 @@ async fn dispatch_direct_rust_command(
             crate::dock::pull_requests::dock_pr_links(
                 app,
                 req_arg(&args, "conversationId", "conversation_id")?,
+                opt_arg(&args, "workdir", "workdir")?,
             )
             .await,
         ),
@@ -2805,6 +2837,7 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "bots_open_page_preview"
             | "bots_delete_page"
             | "bots_get_peer_request"
+            | "bots_transfer_return"
             | "bots_list_templates"
             | "bots_create"
             | "bots_open_home_chat"
@@ -2866,6 +2899,8 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "workspace_board_update_config"
             | "workspace_board_update_items"
             | "dock_resolve_cwd"
+            | "dock_capabilities"
+            | "dock_project_repositories"
             | "dock_project_icon"
             | "dock_fs_list"
             | "dock_fs_search"
@@ -3060,8 +3095,9 @@ fn settings_security_changed(
     current: &crate::settings::Settings,
     next: &crate::settings::Settings,
 ) -> bool {
-    if current.chat_tools.native_tools.working_directory.trim()
-        != next.chat_tools.native_tools.working_directory.trim()
+    if current.chat_tools.project_approval_policies != next.chat_tools.project_approval_policies
+        || current.chat_tools.native_tools.working_directory.trim()
+            != next.chat_tools.native_tools.working_directory.trim()
     {
         return true;
     }
@@ -3345,7 +3381,7 @@ fn bot_watch_path_allowed(requested: &Path, resolved: &Path, home: &Path) -> boo
             .is_some_and(|name| private_asset(Path::new(name)))
 }
 
-fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
+fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> ApiResult<()> {
     if has_native_channel_arg(args) {
         return Err(ApiError::forbidden());
     }
@@ -3504,37 +3540,11 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
         }
     }
 
-    if cmd.starts_with("dock_") && cmd != "dock_resolve_cwd" {
-        let workdir = args["workdir"].as_str().ok_or_else(ApiError::forbidden)?;
-        let workdir = Path::new(workdir)
-            .canonicalize()
-            .map_err(|_| ApiError::forbidden())?;
-        let projects = crate::chat::storage::get_projects(app).map_err(|_| ApiError::internal())?;
-        let allowed = projects
-            .iter()
-            .filter_map(|project| project.root_path.as_deref())
-            .filter_map(|root| Path::new(root).canonicalize().ok())
-            .any(|root| workdir.starts_with(root));
-        let data = data_root(app)?;
-        if !allowed || workdir.starts_with(&data) || data.starts_with(&workdir) {
-            return Err(ApiError::forbidden());
-        }
-        if let Some(path) = args["path"].as_str() {
-            let path = Path::new(path);
-            if path
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-            {
-                return Err(ApiError::forbidden());
-            }
-            if workdir
-                .join(path)
-                .canonicalize()
-                .is_ok_and(|path| !path.starts_with(&workdir))
-            {
-                return Err(ApiError::forbidden());
-            }
-        }
+    if cmd.starts_with("dock_")
+        && cmd != "dock_resolve_cwd"
+        && !(cmd == "dock_pr_links" && args["workdir"].is_null())
+    {
+        development::checked_workdir(app, cmd, args, developer)?;
     }
     Ok(())
 }
@@ -3704,6 +3714,13 @@ mod tests {
         let mut benign = base.clone();
         benign.settings_language = Some("en".into());
         assert!(!settings_security_changed(&base, &benign));
+
+        let mut policies_changed = base.clone();
+        policies_changed
+            .chat_tools
+            .project_approval_policies
+            .insert("project-id".into(), "auto".into());
+        assert!(settings_security_changed(&base, &policies_changed));
 
         let mut working_dir_changed = base.clone();
         working_dir_changed

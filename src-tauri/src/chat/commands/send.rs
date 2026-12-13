@@ -446,6 +446,10 @@ pub(crate) async fn send_automation_with_inputs(
     };
     let outcome = async {
         validate_automation_prompt(&content)?;
+        let content = match crate::bots::peer::check_ci_delivery(app, &id).await? {
+            Some(header) => format!("{header}\n{content}"),
+            None => content,
+        };
         let (inputs, delegation_task_id) = load_inputs(&id)?;
         let directory = if inputs.attachments.is_empty() {
             None

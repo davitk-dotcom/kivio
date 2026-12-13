@@ -359,14 +359,103 @@ pub(super) fn record_peer_request(
     })
 }
 
+// CI deduplication lasts for the lifetime of the request, including after delivery.
+// Ordinary peer messages keep their short duplicate window.
+pub(crate) fn ci_request(store: &BotStore, key: &str) -> Result<Option<String>, String> {
+    store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT message_id FROM bot_work_requests WHERE send_key GLOB 'ci:*' AND send_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+    })
+}
+
+pub(crate) async fn dispatch_ci(
+    app: &AppHandle,
+    key: &str,
+    bot: &str,
+    source: &str,
+    subject: String,
+    body: String,
+) -> Result<(), String> {
+    let bots = super::try_service(app).ok_or("Bots unavailable")?;
+    let args = PeerSendArgs {
+        from_bot_id: None,
+        from_label: Some("GitHub CI".into()),
+        from_conversation_id: source.into(),
+        triggering_message_id: None,
+        to_target: bot.into(),
+        purpose: "question".into(),
+        subject,
+        body,
+        destination: SendDestination::Home,
+    };
+    dispatch(app, &bots.store, args, Some(key)).await?;
+    Ok(())
+}
+
+// The queue can sit behind a busy Bot for hours. Revalidate after it becomes idle,
+// including on restored queues. Replies must not wake a different workspace either.
+pub(crate) async fn check_ci_delivery(
+    app: &AppHandle,
+    message: &str,
+) -> Result<Option<String>, String> {
+    if !message.starts_with(PEER_MESSAGE_PREFIX) {
+        return Ok(None);
+    }
+    let bots = super::try_service(app).ok_or("Bots unavailable")?;
+    let ci: Option<(String, bool)> = bots.store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT r.send_key, m.kind = 'request' FROM bot_peer_mail m
+         JOIN bot_work_requests r ON m.request_id = r.message_id
+         WHERE m.message_id = ?1 AND r.send_key GLOB 'ci:*'",
+            [message],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+    })?;
+    if let Some((key, request)) = ci {
+        return crate::app_mcp::developer::verify_ci_delivery(app, &key, request).await;
+    }
+    Ok(None)
+}
+
 pub(crate) async fn dispatch_peer_send(
     app: &AppHandle,
     store: &BotStore,
     args: PeerSendArgs,
 ) -> Result<PeerSendReceipt, String> {
+    dispatch(app, store, args, None).await
+}
+
+async fn dispatch(
+    app: &AppHandle,
+    store: &BotStore,
+    args: PeerSendArgs,
+    ci_key: Option<&str>,
+) -> Result<PeerSendReceipt, String> {
     let bots = super::service(app);
     let _send = bots.peer_send_lock.lock().await;
-    let admitted = match admit_peer_send(store, &args)? {
+    if let Some(key) = ci_key {
+        let bot = store.get_bot(&args.to_target)?;
+        if let Some(id) = ci_request(store, key)? {
+            return Ok(PeerSendReceipt {
+                receipt_kind: "work_request",
+                status: "deduplicated",
+                to_bot_id: bot.id,
+                to_bot_name: bot.name,
+                purpose: args.purpose,
+                target_conversation_id: None,
+                message_id: Some(id),
+                note: "CI request already recorded".into(),
+            });
+        }
+    }
+    let mut admitted = match admit_peer_send(store, &args)? {
         Ok(admitted) => admitted,
         Err(receipt) => return Ok(receipt),
     };
@@ -374,6 +463,12 @@ pub(crate) async fn dispatch_peer_send(
         return Err("协作队列不可用".into());
     }
 
+    if let Some(key) = ci_key {
+        if admitted.to_bot_id != args.to_target {
+            return Err("CI bot identity changed".into());
+        }
+        admitted.send_key = key.into();
+    }
     let target_conversation_id = routing::resolve_destination(
         app,
         store,

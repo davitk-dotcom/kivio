@@ -552,35 +552,8 @@ pub fn current_platform_info() -> EnvironmentPlatformInfo {
     EnvironmentPlatformInfo {
         os,
         arch,
-        machine: detect_machine_label(),
+        machine: super::machine::machine_kind(),
     }
-}
-
-fn detect_machine_label() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut buf = [0u8; 128];
-        let mut len = buf.len();
-        let name = std::ffi::CString::new("hw.model").ok()?;
-        let rc = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                buf.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 && len > 0 {
-            let slice = &buf[..len];
-            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-            let model = String::from_utf8_lossy(&slice[..end]).trim().to_owned();
-            if !model.is_empty() {
-                return Some(model);
-            }
-        }
-    }
-    None
 }
 
 pub fn default_capabilities(agent_activity_publishing: bool) -> BTreeMap<String, Value> {

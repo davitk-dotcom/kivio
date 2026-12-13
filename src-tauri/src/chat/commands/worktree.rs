@@ -20,6 +20,7 @@ pub(crate) async fn chat_create_conversation_worktree(
     app: AppHandle,
     conversation_id: String,
     base_branch: Option<String>,
+    repository: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let conversation = load_conversation(&app, &conversation_id)?;
     ensure_worktree_allowed(&app, &conversation)?;
@@ -32,7 +33,8 @@ pub(crate) async fn chat_create_conversation_worktree(
         .ok_or_else(|| format!("项目 {} 没有配置目录。", project.name))?;
     let id = conversation_id.clone();
     let (path, branch) = crate::host::async_runtime::spawn_blocking(move || {
-        crate::dock::git::create_conversation_worktree(&root, &id, base_branch.as_deref())
+        let repo = crate::dock::git::worktree_repository(&root, repository.as_deref())?;
+        crate::dock::git::create_conversation_worktree(&repo, &id, base_branch.as_deref())
     })
     .await
     .map_err(|e| format!("create worktree join: {e}"))??;

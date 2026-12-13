@@ -68,13 +68,13 @@ async fn dock_projects_only_pull_requests_for_conversation_origin() {
     assert_eq!(read(&sibling, &repo.slug).len(), 1);
 }
 
-struct Fixture {
-    directory: tempfile::TempDir,
-    repository: Repository,
+pub(super) struct Fixture {
+    pub(super) directory: tempfile::TempDir,
+    pub(super) repository: Repository,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("mock_gh.rs");
         let binary = directory

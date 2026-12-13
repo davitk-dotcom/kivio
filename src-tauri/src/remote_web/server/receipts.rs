@@ -236,8 +236,10 @@ pub(super) async fn dispatch<B: RemoteBackend>(
         mut args,
         command_id,
     } = request;
-    let admin = session.is_local_admin();
-    let allowed = if admin {
+    let development = development::Command::parse(&cmd);
+    let allowed = if development.is_some() {
+        development::owner(session).is_some()
+    } else if session.is_local_admin() {
         local_admin_rpc_allowed(&cmd)
     } else {
         rpc_allowed(&cmd)
@@ -253,6 +255,16 @@ pub(super) async fn dispatch<B: RemoteBackend>(
             .or_else(|| args.get("command_id"))
             .and_then(Value::as_str)
     });
+    // A development mutation must be recoverable by its ID. Live PTY input,
+    // resize and output are never journaled and cannot be replayed.
+    if let Some(command) = development {
+        if command.requires_receipt() != identifier.is_some() {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "Invalid development command ID".into(),
+            ));
+        }
+    }
     let mut creation_id = None;
     let mut key = None;
     if let Some(id) = identifier {
@@ -305,7 +317,7 @@ pub(super) async fn dispatch<B: RemoteBackend>(
         .check_ownership()
         .map_err(|_| ApiError::forbidden())?;
     let result = tokio::select! {
-        result = state.backend.rpc(cmd.clone(), Value::Object(args.clone()), admin, creation_id) => result,
+        result = state.backend.rpc(cmd.clone(), Value::Object(args.clone()), session, creation_id) => result,
         _ = state.shutdown.cancelled() => return Err(unavailable()),
     };
     state

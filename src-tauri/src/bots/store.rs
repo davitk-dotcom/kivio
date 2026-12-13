@@ -1874,6 +1874,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_bot_requests_pair
             ON bot_requests(from_bot_id, to_bot_id, created_at DESC);
 
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_ci_event
+            ON bot_requests(send_key) WHERE send_key GLOB 'ci:*';
         CREATE VIEW IF NOT EXISTS bot_work_requests AS
             SELECT * FROM bot_requests WHERE from_bot_id IS NULL AND root_key GLOB 'work_request_*';
 
@@ -1893,6 +1895,13 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_bot_peer_mail_pending
             ON bot_peer_mail(next_attempt_at) WHERE delivery IN ('pending','queued','running');
 
+        CREATE TABLE IF NOT EXISTS bot_transfer_returns (
+            request_id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            home TEXT NOT NULL,
+            fingerprint TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS bot_remote_receipts (
             operation TEXT PRIMARY KEY,
             fingerprint TEXT NOT NULL,
@@ -1904,8 +1913,9 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             next_check INTEGER NOT NULL,
             created_at INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_bot_remote_pending
-            ON bot_remote_receipts(next_check) WHERE phase = 'pending';
+        DROP INDEX IF EXISTS idx_bot_remote_pending;
+        CREATE INDEX IF NOT EXISTS idx_bot_remote_poll
+            ON bot_remote_receipts(next_check) WHERE phase IN ('pending','accepted');
 
         CREATE TABLE IF NOT EXISTS bot_memory_history (
             id               TEXT PRIMARY KEY,

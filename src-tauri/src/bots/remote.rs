@@ -204,17 +204,43 @@ pub(super) async fn call(
             },
         )
         .await;
-        if response.is_err() {
-            phase = "unconfirmed".into();
+        if response.is_ok_and(|value| value["phase"] == "queued") {
+            // The watcher may already have observed a reply while the POST was
+            // in flight. Don't roll its state back to accepted.
+            phase = store.with_conn(|conn| {
+                conn.query_row(
+                    "UPDATE bot_remote_receipts SET phase = CASE WHEN phase = 'pending'
+                       THEN 'accepted' ELSE phase END WHERE operation=?1 RETURNING phase",
+                    [&operation],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })?;
         }
     }
-    let note = match phase.as_str() {
+    // A local reservation (including older pending rows) proves no admission.
+    // Keep the public 'pending' status for acknowledged work awaiting a reply.
+    let status = match phase.as_str() {
+        "pending" => "unconfirmed",
+        "accepted" => "pending",
+        "queued" => {
+            let reply = message_id(&["reply", &operation]);
+            if thread.messages.iter().any(|m| m.id == reply) {
+                "delivered"
+            } else {
+                "queued"
+            }
+        }
+        other => other,
+    };
+    let note = match status {
         "pending" => "对端已受理，结果会自动返回本话题，请结束本轮等待。",
         "unconfirmed" => "未确认对端是否已受理，请勿重复发送或报告完成。",
-        "queued" | "delivered" => "答复已进入本话题，请查看回执。",
+        "queued" => "答复正在排队送回本话题，请等待回执。",
+        "delivered" => "答复已进入本话题，请查看回执。",
         _ => "协作已停止，连接或发起话题已变更。",
     };
-    Ok(json!({"operation":operation,"status":phase,"environment_id":env,"note":note}))
+    Ok(json!({"operation":operation,"status":status,"environment_id":env,"note":note}))
 }
 
 fn validate(to: &str, purpose: &str, subject: &str, body: &str) -> Result<(), String> {
@@ -360,13 +386,14 @@ struct Pending {
     thread: String,
     bot: String,
     created: i64,
+    phase: String,
 }
 fn pending(store: &BotStore) -> Result<Vec<Pending>, String> {
     store.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
-                "SELECT operation,environment,linked_at,conversation,bot,created_at
-             FROM bot_remote_receipts WHERE phase='pending' AND next_check<=?1
+                "SELECT operation,environment,linked_at,conversation,bot,created_at,phase
+             FROM bot_remote_receipts WHERE phase IN ('pending','accepted') AND next_check<=?1
              ORDER BY next_check LIMIT 8",
             )
             .map_err(|e| e.to_string())?;
@@ -379,6 +406,7 @@ fn pending(store: &BotStore) -> Result<Vec<Pending>, String> {
                     thread: r.get(3)?,
                     bot: r.get(4)?,
                     created: r.get(5)?,
+                    phase: r.get(6)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -419,11 +447,12 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     )
     .await?;
     let phase = result["phase"].as_str().unwrap_or_default();
-    if !matches!(phase, "completed" | "failed" | "needs_input") {
-        if phase == "unconfirmed" && now_secs() - item.created >= 90 {
-            return Ok("unconfirmed");
-        }
-        return Ok("pending");
+    match phase {
+        "completed" | "failed" | "needs_input" => {}
+        "queued" | "working" | "waiting" | "reply_pending" => return Ok("accepted"),
+        "unconfirmed" if now_secs() - item.created >= 90 => return Ok("unconfirmed"),
+        "unconfirmed" => return Ok("pending"),
+        _ => return Err("Unexpected remote Bot receipt".into()),
     }
     if !still_linked() {
         return Ok("revoked");
@@ -440,7 +469,7 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     let id = if asking {
         let question_id = message_id(&["question", &item.operation, &text]);
         if source.messages.iter().any(|m| m.id == question_id) {
-            return Ok("pending");
+            return Ok("accepted");
         }
         question_id
     } else {
@@ -451,7 +480,7 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     );
     orchestration::enqueue_peer_bot_message(app, Some(&item.bot), &item.thread, &message, &id)
         .await?;
-    Ok(if asking { "pending" } else { "queued" })
+    Ok(if asking { "accepted" } else { "queued" })
 }
 
 pub(super) fn watch_replies(app: AppHandle) {
@@ -475,11 +504,16 @@ pub(super) fn watch_replies(app: AppHandle) {
                 } else {
                     3
                 };
-                let phase = outcome.unwrap_or_else(|_| "pending");
                 let _ = bots.store.with_conn(|c| {
                     c.execute(
-                        "UPDATE bot_remote_receipts SET phase=?1,next_check=?2 WHERE operation=?3",
-                        params![phase, now + delay, item.operation],
+                        "UPDATE bot_remote_receipts SET phase=COALESCE(?1,phase),next_check=?2
+                         WHERE operation=?3 AND phase=?4",
+                        params![
+                            outcome.as_ref().ok(),
+                            now + delay,
+                            item.operation,
+                            item.phase
+                        ],
                     )
                     .map(|_| ())
                     .map_err(|e| e.to_string())

@@ -21,6 +21,64 @@ pub fn bots_get_snapshot(app: AppHandle) -> Result<BotsSnapshot, String> {
     service(&app).store.snapshot()
 }
 
+// A browser can be paired with both hosts without either host having access
+// to the other. Only the source host can confirm the original return plan.
+// The fingerprint binds both addresses, the exact sent text and both message IDs.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn bots_transfer_return(
+    app: AppHandle,
+    action: String,
+    bot_id: String,
+    home_conversation_id: String,
+    request_id: String,
+    fingerprint: String,
+) -> Result<bool, String> {
+    let bots = service(&app);
+    let bot = bots.store.get_bot(&bot_id)?;
+    if bot.paused || bot.home_conversation_id.as_deref() != Some(&home_conversation_id) {
+        return Err("Bot unavailable or home changed".into());
+    }
+    if uuid::Uuid::parse_str(&request_id).is_err()
+        || fingerprint.len() != 43
+        || !fingerprint
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err("Invalid transfer identity".into());
+    }
+    bots.store.with_conn(|conn| {
+        let key = rusqlite::params![request_id, bot_id, home_conversation_id, fingerprint];
+        let matches = "request_id=?1 AND bot_id=?2 AND home=?3 AND fingerprint=?4";
+        match action.as_str() {
+            "prepare" => {
+                conn.execute(
+                    "INSERT INTO bot_transfer_returns(request_id,bot_id,home,fingerprint)
+                     VALUES(?1,?2,?3,?4) ON CONFLICT(request_id) DO NOTHING",
+                    key,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            "check" => {}
+            "finish" => {
+                return conn
+                    .execute(
+                        &format!("DELETE FROM bot_transfer_returns WHERE {matches}"),
+                        key,
+                    )
+                    .map(|_| true)
+                    .map_err(|e| e.to_string());
+            }
+            _ => return Err("Unknown transfer action".into()),
+        }
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM bot_transfer_returns WHERE {matches})"),
+            key,
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    })
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn bots_get_usage(
     app: AppHandle,

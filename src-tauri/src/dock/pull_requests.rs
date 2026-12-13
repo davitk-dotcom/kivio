@@ -508,8 +508,9 @@ pub async fn dock_pr_list(
 pub async fn dock_pr_links(
     app: AppHandle,
     conversation_id: String,
+    workdir: Option<String>,
 ) -> Result<Vec<LinkedPullRequest>, String> {
-    let (_, links) = load_linked_pull_requests(&app, &conversation_id).await?;
+    let (_, links) = load_linked_pull_requests(&app, &conversation_id, workdir.as_deref()).await?;
     Ok(links)
 }
 
@@ -543,7 +544,8 @@ pub async fn dock_pr_detail(
     conversation_id: Option<String>,
 ) -> Result<PullRequestDetail, String> {
     let (workdir, reference) = if let Some(conversation_id) = conversation_id {
-        let (cwd, links) = load_linked_pull_requests(&app, &conversation_id).await?;
+        let (cwd, links) =
+            load_linked_pull_requests(&app, &conversation_id, Some(&workdir)).await?;
         let link = links
             .into_iter()
             .find(|link| link.number == number)

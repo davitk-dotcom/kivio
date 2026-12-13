@@ -38,12 +38,12 @@ use crate::html_render;
 
 mod catalog;
 mod client;
-mod developer;
+pub(crate) mod developer;
 mod services;
 #[cfg(feature = "desktop")]
 pub(crate) use developer::device;
 pub(crate) use developer::remove_thread_watches;
-pub(crate) use developer::{load_linked_pull_requests, LinkedPullRequest};
+pub(crate) use developer::{dock_pr_watch, load_linked_pull_requests, LinkedPullRequest};
 pub(crate) mod gemini_questions;
 pub(crate) mod peers;
 pub(crate) mod stdio;
