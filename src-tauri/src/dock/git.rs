@@ -2415,7 +2415,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp");
         let project = temp.path().join("shop");
         let web = project.join("web");
-        let api = project.join("packages/api");
+        let api = project.join("packages").join("api");
         let outside = temp.path().join("outside");
         for repo in [&web, &api, &outside, &project.join("node_modules/nested")] {
             fs::create_dir_all(repo).unwrap();

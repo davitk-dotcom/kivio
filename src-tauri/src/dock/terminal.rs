@@ -507,6 +507,7 @@ impl TerminalService {
             .name("dock-terminal-watch".into())
             .spawn(move || {
                 let mut exited = false;
+                let mut draining = None;
                 loop {
                     thread::sleep(if exited {
                         Duration::from_secs(30)
@@ -516,21 +517,27 @@ impl TerminalService {
                     let Some(session) = weak.upgrade() else {
                         return;
                     };
-                    if !exited {
+                    if !exited && draining.is_none() {
                         let mut process = session.process.lock().unwrap();
                         let Some(pty) = process.as_mut() else { return };
-                        let code = match pty.child.try_wait() {
+                        draining = match pty.child.try_wait() {
                             Ok(Some(status)) => Some(status.exit_code()),
                             Ok(None) => None,
                             Err(_) => Some(1),
                         };
-                        // Consume the last bytes before exposing exit to reconnecting clients.
-                        if let Some(code) = code.filter(|_| reader_thread.is_finished()) {
-                            process.take();
-                            session.output.send_modify(|out| out.code = Some(code));
-                            *session.last_used.lock().unwrap() = Instant::now();
-                            exited = true;
+                        if draining.is_some() {
+                            // ConPTY keeps its output pipe open until the master is closed.
+                            // Drop it outside the lock while the reader drains the final bytes.
+                            let finished = process.take();
+                            drop(process);
+                            drop(finished);
                         }
+                    }
+                    if let Some(code) = draining.filter(|_| reader_thread.is_finished()) {
+                        session.output.send_modify(|out| out.code = Some(code));
+                        *session.last_used.lock().unwrap() = Instant::now();
+                        draining = None;
+                        exited = true;
                     }
                     let ttl = if exited { EXITED_TTL } else { DETACHED_TTL };
                     if session.last_used.lock().unwrap().elapsed() >= ttl {
@@ -821,15 +828,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn project_action_runs_once_and_keeps_final_output_and_status_via_rpc() {
         use serde_json::json;
         let service = Arc::new(TerminalService::default());
         let dir = std::env::temp_dir().join(make_session_id());
         std::fs::create_dir(&dir).unwrap();
+        let command = if cfg!(windows) {
+            "Add-Content -LiteralPath runs -Value x -NoNewline -Encoding ASCII; Write-Output 'done 测试'; exit 7"
+        } else {
+            "printf x >> runs; printf 'done 测试'; exit 7"
+        };
         let args = json!({"workdir":dir,"conversationId":"thread","cols":80,"rows":24,
-            "action":{"id":"run-1","name":"test","command":"printf x >> runs; printf 'done 测试'; exit 7"}});
+            "action":{"id":"run-1","name":"test","command":command}});
         let rpc = |cmd: &'static str, args| {
             let service = service.clone();
             async move {
