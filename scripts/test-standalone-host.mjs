@@ -1,5 +1,6 @@
 // node scripts/test-standalone-host.mjs <desktop or standalone kivio binary> [--require-ui] [--browser]
 // No model, relay or desktop session required. Keep credentials and child output in memory only.
+import { linkedBotProbe } from './test-host-bots.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -43,6 +44,14 @@ const taskPrompt = 'Task probe ' + randomUUID()
 const taskAnswer = 'Task result ' + randomUUID()
 let taskCalls = 0
 let completions = 0
+const pendingReply = Promise.withResolvers()
+const interruptedReply = Promise.withResolvers()
+const transfer = {
+  request: 'Reload transfer ' + randomUUID(), reply: 'Recovered result ' + randomUUID(),
+  started: false, release: pendingReply.resolve,
+  interrupt: 'Interrupt transfer ' + randomUUID(), running: false, stop: interruptedReply.resolve,
+}
+const linkedBots = linkedBotProbe(check, step => { phase = step })
 
 // The only configured provider is this loopback Chat Completions endpoint.
 // A fresh response marker proves the persisted assistant turn came from this server.
@@ -67,6 +76,24 @@ const provider = httpServer(async (req, res) => {
         name: 'ask_user', arguments: JSON.stringify({ questions: [{ id: 'scope', prompt: 'Which scope?',
           options: [{ id: 'full', label: 'Full' }, { id: 'small', label: 'Small' }] }] }),
       } }]
+    }
+    await linkedBots.respond(body, message)
+    // The runtime can append user-role context after the actual prompt. Gate
+    // only the original request, never the answer quoted back to its sender.
+    const request = body.messages.findLast(m => {
+      if (m.role !== 'user') return false
+      const text = JSON.stringify(m.content)
+      return text?.includes(transfer.request) || text?.includes(transfer.interrupt)
+    })
+    const content = JSON.stringify(request?.content)
+    if (body.stream && content?.includes(transfer.request) && !content.includes(transfer.reply)) {
+      transfer.started = true
+      await pendingReply.promise
+      message.content = transfer.reply
+    }
+    if (body.stream && content?.includes(transfer.interrupt) && !content.includes('Continue the original task')) {
+      transfer.running = true
+      await interruptedReply.promise
     }
     const meta = { id: 'chatcmpl-fixture', model, created: Math.floor(Date.now() / 1000) }
     if (body.stream) {
@@ -292,9 +319,13 @@ async function configureProjects(root, name, remote) {
   git('init', '--quiet')
   git('remote', 'add', 'origin', remote)
   // Intentionally use the same project ID on both devices.
-  await writeFile(join(index, 'projects.json'), JSON.stringify({ projects: [{
-    id: 'proj_shared', name, root_path: join(repo, 'app'), created_at: 1, updated_at: 1,
-  }] }), { mode: 0o600 })
+  const projects = [{ id: 'proj_shared', name, root_path: join(repo, 'app'), created_at: 1, updated_at: 1 }]
+  if (root === data) {
+    const sibling = join(home, 'Gamma workspace')
+    await mkdir(sibling, { recursive: true })
+    projects.push({ id: 'proj_gamma', name: 'Gamma workspace', root_path: sibling, created_at: 2, updated_at: 2 })
+  }
+  await writeFile(join(index, 'projects.json'), JSON.stringify({ projects }), { mode: 0o600 })
 }
 
 function terminateChildren() {
@@ -329,17 +360,24 @@ try {
     await configureProjects(peerRoot, 'Beta workspace', 'git@example.invalid:team/fixture.git')
     const peerPort = await freePort()
     let peer = await start(peerId, peerRoot, peerPort)
-    async function restartPeer() {
+    async function restartPeer(whileOffline) {
       const prior = peer
       check(prior.child.kill('SIGKILL'), 'peer stopped unexpectedly')
       await prior.done
+      await whileOffline?.()
       peer = await start(peerId, peerRoot, peerPort)
       check(peer.owner !== prior.owner, 'peer owner unchanged after restart')
     }
     try {
       phase = 'browser launch'
       const { verifyHostBrowser } = await import('./test-host-browser.mjs')
-      await verifyHostBrowser(primary, peer, check, step => { phase = step }, restartPeer)
+      try {
+        await verifyHostBrowser(primary, peer, check, step => { phase = step }, restartPeer, transfer)
+      } finally {
+        transfer.release()
+        transfer.stop()
+      }
+      await linkedBots.verify(peer, primary, restartPeer, { providerId, model })
     } finally {
       peer.child.kill('SIGKILL')
       await peer.done
