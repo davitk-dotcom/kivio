@@ -57,8 +57,10 @@ import {
   outlineItemsForSource,
   type MarkdownHeadingOutlineItem,
 } from './markdownHeadingOutline'
+import { ScrollFollowingContext } from './scroll/useScrollFollow'
 import { ChatHeavyIsland } from './ChatHeavyIsland'
-import { HtmlFrame } from './HtmlFrame'
+import { contentRevision } from './messageListVirtualization'
+import { HtmlFrame, TimelineHtmlPage } from './HtmlFrame'
 import { readThemeKey, readThemeToken, useThemeKey } from './chatTheme'
 import { getConversationTransitionSnapshot } from './conversationTransitionStore'
 import { api } from '../api/tauri'
@@ -826,6 +828,16 @@ function htmlPreviewSrcDoc(html: string): string {
 }
 
 function HtmlCodePreview({ html }: { html: string }) {
+  const streaming = useContext(MarkdownStreamingContext)
+  const preview = <HtmlCodePreviewContent html={html} streaming={streaming} />
+  const { conversationId } = useContext(MarkdownReferencesContext)
+  if (streaming) return preview
+  // Preview URLs are temporary. Cache only a geometry hint, never the document.
+  const sizeKey = `inline:${conversationId ?? ''}:${contentRevision(html)}`
+  return <TimelineHtmlPage sizeKey={sizeKey}>{preview}</TimelineHtmlPage>
+}
+
+function HtmlCodePreviewContent({ html, streaming }: { html: string; streaming: boolean }) {
   const t = useT()
   const { onSendPrompt } = useContext(MarkdownReferencesContext)
   const [view, setView] = useState<'preview' | 'source'>('preview')
@@ -834,7 +846,6 @@ function HtmlCodePreview({ html }: { html: string }) {
   const [livePreviewUrl, setLivePreviewUrl] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
   // Avoid reloading the frame on every streaming delta; opt-in live preview streams DOM patches into one frame.
-  const streaming = useContext(MarkdownStreamingContext)
   const showPreview = view === 'preview' && !streaming
   const showLiveStream = view === 'preview' && streaming && livePreview
 
@@ -1933,31 +1944,79 @@ function parseStreamingBlocks(markdown: string): string[] {
   return next
 }
 
-// A CSV-style result may contain thousands of cells. Streamdown already split
-// this block from the surrounding Markdown. Only bypass inline parsing when
-// every cell is plain text and every row has exactly the declared columns.
-function renderPlainDataTable({ content, components }: BlockProps) {
+// Allow only unambiguous whole-cell formatting. Markdown escapes, embedded
+// pipes, nested markup and special link schemes stay on the full GFM path.
+const DATA_TEXT = /^[\p{L}\p{N} .,:%+;/()（）#—–'"、，。：；-]*$/u
+const DATA_BOLD = /^\*\*([\p{L}\p{N}][\p{L}\p{N} .,:/+%()-]*)\*\*$/u
+const DATA_CODE = /^`([^\s`\\|](?:[^`\\|]*[^\s`\\|])?)`$/
+const DATA_LINK = /^\[([\p{L}\p{N}][\p{L}\p{N} .-]*)\]\((https?:\/\/[a-zA-Z0-9.-]+(?:\/[a-zA-Z0-9._~/#-]*)?)\)$/u
+
+function isDataCell(value: string) {
+  if (value.startsWith('`')) return DATA_CODE.test(value)
+  if (value.startsWith('[')) return DATA_LINK.test(value)
+  if (SIMPLE_URL_RE.test(value)) return false
+  return value.startsWith('**') ? !value.endsWith(' **') && DATA_BOLD.test(value) : DATA_TEXT.test(value)
+}
+
+function dataCell(value: string, components: Components) {
+  const { strong: Strong = 'strong', code: Code = 'code', a: Link = 'a' } = components
+  if (value.startsWith('**') && DATA_BOLD.test(value)) return <Strong>{value.slice(2, -2)}</Strong>
+  if (value.startsWith('`') && DATA_CODE.test(value)) return <Code>{value.slice(1, -1)}</Code>
+  if (value.startsWith('[')) {
+    const match = DATA_LINK.exec(value)
+    if (match) return <Link href={match[2]}>{match[1]}</Link>
+  }
+  return value
+}
+
+// Keep cells in children so the settled-block cache counts them toward its limit.
+// Compare values rather than offsets: a stream can also revise a previous row.
+const DataRow = memo(function DataRow({ children: cells, styles, components }: {
+  children: string[]
+  styles: ({ textAlign: 'left' | 'center' | 'right' } | undefined)[]
+  components: Components
+}) {
+  const { tr: Row = 'tr', td: Cell = 'td' } = components
+  return <Row>{cells.map((value, col) => <Cell key={col} style={styles[col]}>{dataCell(value, components)}</Cell>)}</Row>
+}, (prev, next) => prev.components === next.components && prev.children.length === next.children.length
+  && prev.children.every((value, i) => value === next.children[i] && prev.styles[i]?.textAlign === next.styles[i]?.textAlign))
+
+// Only a streaming tail may have missing cells. Match GFM's empty-cell padding
+// while it grows, without remounting the table or resetting horizontal scroll.
+function renderDataTable({ content, components, isIncomplete }: BlockProps) {
   if (!content.startsWith('|') || !components) return null
   const lines = content.trimEnd().split('\n')
-  if (lines.length < 3 || !lines.every(line => line.startsWith('|') && line.endsWith('|'))) return null
+  if (lines.length < 3 || !lines.every((line, i) => line.startsWith('|')
+    && (line.endsWith('|') || (isIncomplete && i === lines.length - 1)))) return null
   const cells = (line: string) => line.slice(1, -1).split('|').map(cell => cell.replace(/^[ \t]+|[ \t]+$/g, ''))
   const delimiters = cells(lines[1])
   if (!delimiters.every(cell => /^:?-+:?$/.test(cell))) return null
+  const last = lines.length - 1
+  const partial = !lines[last].endsWith('|')
+  if (partial) lines[last] += '|'
   const rows = [lines[0], ...lines.slice(2)].map(cells)
-  if (!rows.every(row => row.length === delimiters.length
-    && row.every(cell => /^[\p{L}\p{N} .,:%+;/()（）#—–'"、，。：；-]*$/u.test(cell) && !/https?:\/\/|www\.|mailto:/i.test(cell)))) return null
+  const tail = rows[rows.length - 1]
+  const pendingColumn = partial ? tail.length - 1 : -1
+  // remend substitutes a synthetic destination until the URL is complete.
+  if (partial) tail[pendingColumn] = tail[pendingColumn].replace(/^\[([^\]]+)\]\(streamdown:incomplete-link\)$/, '$1')
+  if (isIncomplete) {
+    while (tail.length < delimiters.length) tail.push('')
+  }
+  // A reveal tick may end after a single backtick or star. Keep that text
+  // literal until the delimiter closes instead of reparsing thousands of cells.
+  if (!rows.every(row => row.length === delimiters.length && row.every((value, column) =>
+    isDataCell(value) || (row === tail && column === pendingColumn
+      && /^(?:\*\*[^*]*\*?|\*[^*]*|`[^`]*|\[[^\]]*\]?(?:\([^)]*)?)$/.test(value))))) return null
   const styles = delimiters.map(cell => {
     const left = cell.startsWith(':')
     if (cell.endsWith(':')) return { textAlign: left ? 'center' as const : 'right' as const }
     return left ? { textAlign: 'left' as const } : undefined
   })
   const { table: Table = 'table', thead: Head = 'thead', tbody: Body = 'tbody',
-    tr: Row = 'tr', th: Header = 'th', td: Cell = 'td' } = components
-  return <Table key={content}>
-    <Head><Row>{rows[0].map((value, i) => <Header key={i} style={styles[i]}>{value}</Header>)}</Row></Head>
-    <Body>{rows.slice(1).map((row, i) => <Row key={i}>
-      {row.map((value, col) => <Cell key={col} style={styles[col]}>{value}</Cell>)}
-    </Row>)}</Body>
+    tr: Row = 'tr', th: Header = 'th' } = components
+  return <Table>
+    <Head><Row>{rows[0].map((value, i) => <Header key={i} style={styles[i]}>{dataCell(value, components)}</Header>)}</Row></Head>
+    <Body>{rows.slice(1).map((row, i) => <DataRow key={i} styles={styles} components={components}>{row}</DataRow>)}</Body>
   </Table>
 }
 
@@ -2023,6 +2082,16 @@ function tokenizeSimpleInlineLine(line: string, components: Components | undefin
 function renderSimpleInlineBlock(source: string, components: Components | undefined): ReactNode | null {
   // 1. Single-line paragraph with plain text, **bold**, and/or `inline code`
   if (!source.includes('\n') && !source.includes('\r')) {
+    // An ordinary paragraph surrounding one explicit inline equation.
+    // Currency and escaped delimiters were handled during normalization.
+    if (source.includes('$')) {
+      const match = /^([^$]*)\$([^$]+)\$([^$]*)$/.exec(source)
+      if (!match || (match[1] && !/^\p{L}/u.test(match[1]))) return null
+      const [, before, tex, after] = match
+      if (tex.trim() !== tex || tex.endsWith('\\') || !DATA_TEXT.test(before)
+        || !DATA_TEXT.test(after) || SIMPLE_URL_RE.test(before + after)) return null
+      return <p data-chat-equation="">{before}<MarkdownMath tex={tex} display={false} />{after}</p>
+    }
     if (!SIMPLE_BLOCK_START_RE.test(source)) return null
     if (!source.includes('*') && !source.includes('`')) {
       return SIMPLE_PLAIN_SEGMENT_RE.test(source) && !SIMPLE_URL_RE.test(source) ? <p>{source}</p> : null
@@ -2053,7 +2122,80 @@ function renderSimpleInlineBlock(source: string, components: Components | undefi
   return null
 }
 
-const ChatMarkdownBlock = memo(function ChatMarkdownBlock(props: BlockProps) {
+// One observer pair per long document, created only when it contains math.
+// The weak keys are immutable React elements from the bounded block cache.
+type EquationSize = { width: number; height: number; font: string }
+const equationSizes = new WeakMap<React.JSX.Element, EquationSize>()
+
+function createEquationObserver() {
+  const pending = new Map<Element, { paragraph: React.JSX.Element; saved?: EquationSize; reveal: () => void }>()
+  let sizes: ResizeObserver | undefined
+  let visibility: IntersectionObserver | undefined
+  return (node: HTMLParagraphElement, root: HTMLElement | null, paragraph: React.JSX.Element,
+    saved: EquationSize | undefined, reveal: () => void) => {
+    pending.set(node, { paragraph, saved, reveal })
+    sizes ??= new ResizeObserver(entries => {
+      for (const { target, contentRect: { width, height } } of entries) {
+        const item = pending.get(target)
+        if (!item || !width || !height) continue
+        const font = getComputedStyle(target).fontSize
+        if (item.saved) {
+          if (width !== item.saved.width || font !== item.saved.font) item.reveal()
+        } else if (target.querySelector('.katex')) {
+          equationSizes.set(item.paragraph, { width, height, font })
+        }
+      }
+    })
+    sizes.observe(node)
+    if (saved) {
+      visibility ??= new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) pending.get(entry.target)?.reveal()
+        }
+      }, { root, rootMargin: '600px 0px' })
+      visibility.observe(node)
+    }
+    return () => {
+      pending.delete(node)
+      visibility?.unobserve(node)
+      sizes?.unobserve(node)
+    }
+  }
+}
+
+function MeasuredEquation({ paragraph, source, observe }: {
+  paragraph: React.JSX.Element
+  source: string
+  observe: ReturnType<typeof createEquationObserver>
+}) {
+  const { viewportRef } = useContext(ScrollFollowingContext)
+  const ref = useRef<HTMLParagraphElement>(null)
+  const [saved, setSaved] = useState(() => viewportRef && typeof IntersectionObserver !== 'undefined'
+    && typeof ResizeObserver !== 'undefined' ? equationSizes.get(paragraph) : undefined)
+  useLayoutEffect(() => {
+    if (!ref.current || !viewportRef || typeof ResizeObserver === 'undefined') return
+    return observe(ref.current, viewportRef.current, paragraph, saved, () => setSaved(undefined))
+  }, [observe, paragraph, saved, viewportRef])
+  // Keep selectable text and the measured footprint until the equation is near.
+  return saved
+    ? <p ref={ref} data-chat-deferred-equation="" style={{ height: saved.height, overflow: 'hidden' }}>{source}</p>
+    : <p ref={ref}>{paragraph.props.children}</p>
+}
+
+function isEquationParagraph(value: ReactNode): value is React.JSX.Element {
+  if (!isValidElement<{ 'data-chat-equation'?: string; node?: Root['children'][number] }>(value)) return false
+  if (value.props['data-chat-equation'] !== undefined) return true
+  // Streamed blocks may have entered the cache through the full renderer.
+  const node = value.props.node
+  return node?.type === 'element' && node.tagName === 'p'
+    && node.children.some(child => child.type === 'element')
+    && node.children.every(child => child.type === 'text' || (child.type === 'element'
+      && child.tagName === MARKDOWN_MATH_TAG && child.properties.dataMath === 'inline'))
+}
+
+const ChatMarkdownBlock = memo(function ChatMarkdownBlock({ observeEquation, ...props }: BlockProps & {
+  observeEquation: ReturnType<typeof createEquationObserver> | null
+}) {
   const streaming = useContext(MarkdownStreamingContext)
   // Only reuse a cached element at mount. A live reply keeps its mounted
   // images, previews and selection when its final text is committed.
@@ -2089,9 +2231,13 @@ const ChatMarkdownBlock = memo(function ChatMarkdownBlock(props: BlockProps) {
     }
     return { content: props.content, children }
   })
-  if (!props.content.trim()) return null
-  if (warm?.children != null && warm.content === props.content && !streaming && !props.isIncomplete) return <>{warm.children}</>
-  const table = !streaming && !props.isIncomplete && renderPlainDataTable(props)
+  if (warm?.children != null && warm.content === props.content && !streaming && !props.isIncomplete) {
+    if (observeEquation && isEquationParagraph(warm.children)) {
+      return <MeasuredEquation paragraph={warm.children} source={props.content} observe={observeEquation} />
+    }
+    return <>{warm.children}</>
+  }
+  const table = renderDataTable(props)
   if (table) return <RenderedMarkdownBlock source={props.content}>{table}</RenderedMarkdownBlock>
   return <Block {...props} />
 })
@@ -2131,6 +2277,10 @@ const MarkdownDocument = memo(function MarkdownDocument({
       : (entry.blocks ??= parseMarkdownIntoBlocks(entry.normalized))),
     [entry, streaming],
   )
+  // Streamdown includes blank separators. About forty paragraphs fill more
+  // than a viewport even at the smallest chat text size.
+  const longDocument = !streaming && blocks.length >= 80
+  const observeEquation = useMemo(() => longDocument ? createEquationObserver() : null, [longDocument])
   const outlineItems = useMemo<MarkdownHeadingOutlineItem[]>(() => {
     if (!outlineSourceId || streaming || !entry.outline) return []
     return outlineItemsForSource(outlineSourceId, entry.outline)
@@ -2186,10 +2336,11 @@ const MarkdownDocument = memo(function MarkdownDocument({
   // images and previews stay mounted; repair incomplete syntax only while generating.
   return (
     <div className="space-y-4 whitespace-normal [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 chat-markdown-flow">
-      {blocks.map((block, index) => (
+      {blocks.map((block, index) => !block.trim() ? null : (
         <ChatMarkdownBlock
           key={`${blockScopeId}-${index}`}
           content={block}
+          observeEquation={observeEquation}
           index={index}
           isIncomplete={streaming && index === blocks.length - 1}
           components={components}

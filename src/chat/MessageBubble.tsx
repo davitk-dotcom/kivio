@@ -48,7 +48,7 @@ import { resolveTurnChanges } from './turnChanges'
 import { ChatAttachments } from './ChatAttachments'
 import { ChatDotGridBackground } from './ChatDotGridBackground'
 import { ChatMarkdown, type ChatMarkdownOutlineSource, type MarkdownOutlineSourceUpdate } from './ChatMarkdown'
-import { HtmlFrame } from './HtmlFrame'
+import { HtmlFrame, TimelineHtmlPage } from './HtmlFrame'
 import { McpAppFrame } from './McpAppFrame'
 import { MessagePromptSenderContext } from './messagePromptSender'
 import { GeneratedFileArtifacts } from './GeneratedFileArtifacts'
@@ -407,11 +407,13 @@ function ToolPresentationBlock({
     if (!reference || !conversationId) return null
     const src = api.htmlRenderUrl(conversationId, reference.attachmentId)
     if (!src) return null
-    return <HtmlFrame key={src} published src={src} title={reference.title} initialHeight={reference.height}
-      onSendPrompt={onSendPrompt}
-      onOpenInBrowser={(themeCss) => void api.openHtmlRender(conversationId, reference.attachmentId, themeCss)
-        .catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))}
-      fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
+    return <TimelineHtmlPage key={src} sizeKey={src} initialHeight={reference.height}>
+      <HtmlFrame published src={src} title={reference.title} initialHeight={reference.height}
+        onSendPrompt={onSendPrompt}
+        onOpenInBrowser={(themeCss) => void api.openHtmlRender(conversationId, reference.attachmentId, themeCss)
+          .catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))}
+        fallback={<div className="my-3 text-[13px] text-[var(--text-muted)]" role="status">{t.chatMsgPageUnavailable}</div>} />
+    </TimelineHtmlPage>
   }
   const mcpApp = mcpAppReferenceFromToolCall(toolCall)
   if (mcpApp && conversationId && toolCall.id) {

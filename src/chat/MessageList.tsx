@@ -213,7 +213,6 @@ const NAVIGATOR_ALIGN_EPSILON_PX = 1
 const HEADING_NAVIGATOR_TOP_INSET_PX = 16
 // 布局稳定后尽早揭开；慢媒体或持续重排最多挡住已挂载的正文 2 秒。
 const OPEN_SETTLE_MAX_MS = 2_000
-const OPEN_SETTLE_QUIET_MS = 80
 const MAX_RETAINED_HTML_FRAMES = 2
 
 type CachedMessageEstimate = { width: number; cost: number; height: number }
@@ -681,10 +680,32 @@ function retainedHtmlIndexes(
   return retained
 }
 
+// Pin only rows the browser actually selected. A range can cross a gap
+// between two mounted windows and must never materialize the missing history.
+function useSelectedRowKeys(root: HTMLElement | null, layoutKey: string) {
+  const [selection, setSelection] = useState<{ layout: string; keys: string[] } | null>(null)
+  useEffect(() => {
+    if (!root) return
+    let last: string[] | undefined
+    const update = () => {
+      const current = document.getSelection()
+      const range = current && !current.isCollapsed && current.rangeCount ? current.getRangeAt(0) : null
+      const keys = range && range.intersectsNode(root)
+        ? [...root.querySelectorAll<HTMLElement>('[data-chat-row-key]')]
+          .filter(row => range.intersectsNode(row)).map(row => row.dataset.chatRowKey!)
+        : []
+      if (last && keys.length === last.length && keys.every((key, i) => key === last?.[i])) return
+      last = keys
+      setSelection(keys.length ? { layout: layoutKey, keys } : null)
+    }
+    document.addEventListener('selectionchange', update)
+    update()
+    return () => document.removeEventListener('selectionchange', update)
+  }, [root, layoutKey])
+  return selection?.layout === layoutKey ? selection.keys : null
+}
 
-
-
-// 历史窗口按行虚拟化；离开挂载范围的气泡只为最近使用的 HTML 页面保留少量实例。
+// 历史窗口按行虚拟化，额外保留选区和最近使用的 HTML 页面。
 type HistoryRenderItem =
   | { kind: 'spacer'; key: 'padding-top' | 'padding-bottom'; size: number }
   | { kind: 'message'; key: string; message: ChatMessage; sentModels?: GroupModelLabel[]; estimatedWorkDurationMs?: number }
@@ -1377,12 +1398,22 @@ function MessageListBase({
     let timeoutId: number | null = null
     let previousLayout = ''
     let stableFrames = 0
-    let stableSince = performance.now()
+    // Overscan may contain lazy images and HTML documents which never report a
+    // size. Only pending content in the reading viewport can delay the reveal.
+    const pendingSelector = `img, ${NAVIGATOR_PENDING_SELECTOR}, [data-chat-html-placeholder], [data-chat-deferred-equation]`
+    const hasVisiblePending = (bounds: DOMRect) => {
+      for (const node of contentEl.querySelectorAll(pendingSelector)) {
+        if (node instanceof HTMLImageElement && node.complete && !node.matches(NAVIGATOR_PENDING_SELECTOR)) continue
+        const rect = node.getBoundingClientRect()
+        if (!bounds.height || (rect.bottom >= bounds.top && rect.top <= bounds.bottom
+          && (!bounds.width || (rect.right >= bounds.left && rect.left <= bounds.right)))) return true
+      }
+      return false
+    }
 
     const completeNow = () => {
       if (cancelled || committedRenderRequestRef.current === renderRequestId) return
       committedRenderRequestRef.current = renderRequestId
-      observer.disconnect()
       if (readyRaf !== null) cancelAnimationFrame(readyRaf)
       if (timeoutId !== null) window.clearTimeout(timeoutId)
       onInitialRender?.(conversationId, renderRequestId)
@@ -1394,15 +1425,10 @@ function MessageListBase({
         completeNow()
         return true
       }
-      const pendingMedia = [...contentEl.querySelectorAll('img')].some(image => !image.complete)
-        || document.fonts?.status === 'loading'
-      const pendingBlock = Boolean(contentEl.querySelector(NAVIGATOR_PENDING_SELECTOR))
-      // Images update their aspect ratio on load; a stable placeholder is not
-      // their final geometry. Failed images are complete and do not block.
-      if (pendingMedia || pendingBlock) {
+      const bounds = viewportEl.getBoundingClientRect()
+      if (document.fonts?.status === 'loading' || hasVisiblePending(bounds)) {
         previousLayout = ''
         stableFrames = 0
-        stableSince = now
         return false
       }
       // 虚拟列表总高是估算值；相邻行一增一减、宽度重排、滚动补偿都可能
@@ -1411,7 +1437,6 @@ function MessageListBase({
       // 只比较整像素、且不受 transform 影响的几何：进场动画（如 chat-motion-pane-in）会逐帧
       // 平移 rect.top，并让行高在 88.37/88.38 这类亚像素值间抖动；计入签名的话，动画播完前
       // 永远判不稳定。
-      const bounds = viewportEl.getBoundingClientRect()
       const layout = JSON.stringify([
         Math.round(viewportEl.scrollTop), viewportEl.scrollHeight, viewportEl.clientWidth, viewportEl.clientHeight,
         contentEl.scrollHeight, contentEl.clientWidth,
@@ -1427,9 +1452,10 @@ function MessageListBase({
       else {
         previousLayout = layout
         stableFrames = 0
-        stableSince = now
       }
-      if (stableFrames < 2 || now - stableSince < OPEN_SETTLE_QUIET_MS) return false
+      // Three consecutive identical layouts suffice. Text deltas and offscreen
+      // mutations that do not move the reading surface must not restart a timer.
+      if (stableFrames < 2) return false
 
       completeNow()
       return true
@@ -1442,24 +1468,11 @@ function MessageListBase({
       })
     }
 
-    const observer = new MutationObserver(() => {
-      // 内容在两个采样之间换过，即使占位高度相同也重新等待布局交接。
-      stableFrames = 0
-      stableSince = performance.now()
-      scheduleReadyCheck()
-    })
-    observer.observe(contentEl, {
-      attributes: true,
-      attributeFilter: ['data-chat-heavy-hydrated', 'data-chat-async-pending'],
-      childList: true,
-      subtree: true,
-    })
     // rAF 暂停时也能结束等待；媒体加载和虚拟列表测高在揭开后继续。
     timeoutId = window.setTimeout(completeNow, Math.max(0, deadline - performance.now()))
     scheduleReadyCheck()
     return () => {
       cancelled = true
-      observer.disconnect()
       if (readyRaf !== null) cancelAnimationFrame(readyRaf)
       if (timeoutId !== null) window.clearTimeout(timeoutId)
     }
@@ -1543,6 +1556,7 @@ function MessageListBase({
   // 回到底部按钮：消失时收缩淡出再卸载。
   const jumpButton = usePresence(showJumpButton)
   const followContext = useMemo(() => ({
+    viewportRef: scrollRef,
     following,
     isFollowing: followHandle.isFollowing,
     notifyContentGrowth: followHandle.notifyContentGrowth,
@@ -2044,6 +2058,7 @@ function MessageListBase({
     switchingVirtualizer.scrollOffset = openingOffset()
   }
   const widthAnchorIndex = widthAnchorRef.current?.index ?? null
+  const selectedRows = useSelectedRowKeys(contentEl, layoutKey)
   const htmlRowRetention = useMemo(() => ({ layoutKey, lastSeen: new WeakMap<Element, number>() }), [layoutKey])
   const renderIndexByKey = useMemo(
     () => settledTimeline?.renderIndexByKey ?? new Map(historyItems.map((item, index) => [item.key, index])),
@@ -2100,7 +2115,7 @@ function MessageListBase({
         // 行内还有未 hydrate 的 heavy island（Mermaid/HTML 预览等 fallback 与真身
         // 几何不同）时，只让 TanStack 内部照常测量，不写持久 measurement cache：
         // fallback 高度一旦入缓存，下次打开该会话会先按错误高度布局、hydrate 后再跳。
-        if (!element.querySelector(NAVIGATOR_PENDING_SELECTOR)) {
+        if (!element.querySelector(`${NAVIGATOR_PENDING_SELECTOR}, [data-chat-html-placeholder]`)) {
           if (logicalKey) estimateSizeRef.current.set(logicalKey, size)
           setCachedRowMeasurement(layoutKey, key, size)
         }
@@ -2148,9 +2163,13 @@ function MessageListBase({
       }
       const indexes = Array.from({ length: to - from + 1 }, (_, index) => from + index)
       const retained = retainedHtmlIndexes(contentEl, htmlRowRetention, renderIndexByKey, range)
-      if (!retained.length && forceMountRenderIndex == null && widthAnchorIndex == null) return indexes
+      if (!retained.length && !selectedRows && forceMountRenderIndex == null && widthAnchorIndex == null) return indexes
       const set = new Set(indexes)
       for (const index of retained) set.add(index)
+      for (const key of selectedRows ?? []) {
+        const index = renderIndexByKey.get(key)
+        if (index !== undefined) set.add(index)
+      }
       // 消息导航：目标行附近强制挂载渲染测高，再一次性跳转。
       for (const forced of [forceMountRenderIndex, widthAnchorIndex]) {
         if (forced == null || itemCount === 0) continue
@@ -2159,7 +2178,7 @@ function MessageListBase({
         for (let index = from; index <= to; index += 1) set.add(index)
       }
       return [...set].sort((a, b) => a - b)
-    }, [contentEl, forceMountRenderIndex, historyItems, htmlRowRetention, itemCount, renderIndexByKey, viewportHeight, widthAnchorIndex]),
+    }, [contentEl, forceMountRenderIndex, historyItems, htmlRowRetention, itemCount, renderIndexByKey, selectedRows, viewportHeight, widthAnchorIndex]),
 
 
     overscan: 6,

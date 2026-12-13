@@ -50,7 +50,7 @@ const NOOP = () => {}
 
 export function isChatPerfProbeEnabled(): boolean {
   if (enabledCache !== null) return enabledCache
-  if (!import.meta.env.DEV) {
+  if (!import.meta.env.DEV && import.meta.env.MODE !== 'chat-performance') {
     enabledCache = false
     return false
   }
@@ -171,7 +171,8 @@ export function resetChatPerfProbeForTests(): void {
   windowSamples.length = 0
   reportSamples.length = 0
   longTaskSamples.length = 0
-  longTaskSupport = 'unknown'
+  // Clearing warm-up samples does not remount the browser observer.
+  if (flushTimer !== null) window.clearTimeout(flushTimer)
   flushTimer = null
   enabledCache = null
 }
@@ -234,7 +235,7 @@ export function useChatPerfRenderProbe(name: string, detail?: unknown) {
 export function useChatPerfLongTaskProbe() {
   useEffect(() => {
     if (!probeEnabled()) return
-    if (typeof PerformanceObserver === 'undefined') {
+    if (typeof PerformanceObserver === 'undefined' || !PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
       longTaskSupport = 'unsupported'
       return
     }

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { expect, test } from '@playwright/test'
 
 const fixture = '/scripts/fixtures/chat-timeline.html'
@@ -16,6 +17,8 @@ test('shows Grok subagents during a live chat reply', async ({ page }) => {
   }, input)
   const group = page.getByRole('button', { name: /2 subagents|2 个子代理/ })
   await expect(group).toBeVisible()
+  // The live row glides into view. Let the chat finish following before clicking.
+  await expect.poll(async () => (await readingPosition(page)).gap).toBeLessThanOrEqual(2)
   await group.click()
   const running = page.getByRole('button', { name: /Review project structure running/i })
   await expect(running).toBeVisible()
@@ -1235,6 +1238,149 @@ async function open(page) {
   await page.waitForFunction(() => window.chatTimeline)
 }
 
+test('restores measured equations on demand without changing the length of a long reply', async ({ page }) => {
+  await open(page)
+  const content = Array.from({ length: 160 }, (_, i) =>
+    'Equation ' + i + ' $\\frac{a_{' + i + '}+b}{\\sqrt{x^2+y^2}}=c$').join('\n\n')
+  const show = () => page.evaluate(content => chatTimeline.showConversation({
+    id: 'equations', messages: [{ id: 'eq', role: 'assistant', timestamp: 2, content }],
+  }), content)
+  await show()
+  const equations = page.locator('[data-message-id="eq"] .chat-markdown-flow p')
+  await expect(equations.locator('math')).toHaveCount(160)
+  await expect(equations.last()).toBeInViewport()
+  const height = () => page.locator(viewport).evaluate(el => el.scrollHeight)
+  const measured = await height()
+  await page.evaluate(() => chatTimeline.switchTo('beta'))
+  await expect(equations).toHaveCount(0)
+  await show()
+  await expect(equations).toHaveCount(160)
+  await expect(equations.last().locator('math')).toBeInViewport()
+  expect(await equations.locator('math').count()).toBeLessThan(80)
+  expect(Math.abs(await height() - measured)).toBeLessThan(3)
+  await page.mouse.move(600, 400)
+  await page.mouse.wheel(0, -20000)
+  await expect(equations.first().locator('math')).toBeInViewport()
+  await expect(equations.first().locator('annotation')).toHaveText(String.raw`\frac{a_{0}+b}{\sqrt{x^2+y^2}}=c`)
+  expect(Math.abs(await height() - measured)).toBeLessThan(3)
+  await page.evaluate(() => chatTimeline.resize())
+  await expect(equations.locator('math')).toHaveCount(160)
+})
+
+test('preserves a cross-message selection while scrolling and releases it after clearing', async ({ page }) => {
+  await open(page)
+  const rows = page.locator('[data-message-id="alpha-answer-12"], [data-message-id="alpha-answer-13"]')
+  await expect(rows).toHaveCount(2)
+  const selected = await rows.evaluateAll(([first, last]) => {
+    const range = document.createRange()
+    range.setStartBefore(first.querySelector('p'))
+    range.setEndAfter(last.querySelector('p'))
+    const selection = getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+    return selection.toString()
+  })
+  expect(selected).toContain('alpha answer 12')
+  expect(selected).toContain('alpha answer 13')
+  await page.mouse.move(600, 400)
+  await page.mouse.wheel(0, -20000)
+  await expect(page.locator('[data-message-id="alpha-answer-0"]')).toBeInViewport()
+  await expect(rows).toHaveCount(2)
+  expect(await page.evaluate(() => getSelection().toString())).toBe(selected)
+  await page.evaluate(() => getSelection().removeAllRanges())
+  await expect(rows).toHaveCount(0)
+})
+
+test('renders inline algebra once and keeps complex and display math on the full layout', async ({ page }) => {
+  await open(page)
+  const algebra = String.raw`\frac{a_{12}+b}{\sqrt{x^2+y^2}}=c`
+  const content = ['Inline $' + algebra + '$', 'Sum $\\sum_{i=1}^n i$', '$$\nx^2\n$$'].join('\n\n')
+  await page.evaluate(content => chatTimeline.showConversation({
+    id: 'conv_math', messages: [{ id: 'math', role: 'assistant', timestamp: 2, content }],
+  }), content)
+  const inline = page.locator('[data-markdown-math="inline"]').first()
+  await expect(inline.locator('annotation')).toHaveText(algebra)
+  await expect(inline.locator('math')).toBeVisible()
+  await expect(inline.locator('.katex-html')).toHaveCount(0)
+  await expect(page.locator('[data-markdown-math="inline"]').last().locator('.katex-html')).toBeVisible()
+  await expect(page.locator('[data-markdown-math="display"] .katex-display')).toBeVisible()
+})
+
+async function openInlinePreviews(page) {
+  const bootstrap = readFileSync(new URL('../../src-tauri/src/html_preview_bootstrap.html', import.meta.url), 'utf8')
+  await page.addInitScript(() => {
+    window.previewCalls = []
+    window.releasedPreviews = []
+    window.__TAURI_INTERNALS__ = {
+      convertFileSrc: path => '/inline-page/' + path,
+      transformCallback: () => 1,
+      unregisterCallback() {},
+      invoke: async (command, args) => {
+        if (command === 'release_html_preview') window.releasedPreviews.push(args.id)
+        if (command !== 'create_html_preview') return null
+        const id = args.html.match(/example-\d+/)[0]
+        window.previewCalls.push(id)
+        return id
+      },
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  })
+  await page.route('**/inline-page/**', route => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><head>${bootstrap}</head><body style="height:464px"><input aria-label="Notes"></body>`,
+  }))
+  await open(page)
+  const content = Array.from({ length: 12 }, (_, i) =>
+    '```html\n<html><body>example-' + i + '</body></html>\n```').join('\n\n')
+  const show = () => page.evaluate(content => chatTimeline.showConversation({
+    id: 'conv_previews', messages: [{ id: 'pages', role: 'assistant', timestamp: 2, content }],
+  }), content)
+  await show()
+  await expect(page.locator('iframe[src*="/example-11"]')).toHaveCSS('height', '480px')
+  return show
+}
+
+test('starts HTML previews near the viewport and keeps a visited page in the same reply', async ({ page }) => {
+  await openInlinePreviews(page)
+  const last = page.locator('iframe[src*="/example-11"]')
+  await expect(last).toBeInViewport()
+  const notes = last.contentFrame().getByRole('textbox', { name: 'Notes' })
+  await notes.fill('draft')
+  const other = page.locator('iframe[src*="/example-10"]').contentFrame().getByRole('textbox', { name: 'Notes' })
+  await other.fill('second draft')
+  await page.mouse.click(12, 400)
+  expect(await page.evaluate(() => window.previewCalls)).not.toContain('example-0')
+  await page.mouse.wheel(0, -20000)
+  await expect(page.locator('iframe[src*="/example-0"]')).toBeInViewport()
+  await expect.poll(() => page.evaluate(() => window.releasedPreviews.length)).toBeGreaterThan(0)
+  await expect.poll(() => page.locator('iframe').count()).toBeLessThan(8)
+  await expect(notes).toHaveValue('draft')
+  await expect(other).toHaveValue('second draft')
+  expect(await page.evaluate(() => window.previewCalls.filter(id => id === 'example-11'))).toHaveLength(1)
+})
+
+test('restores the visible HTML preview and its position after switching conversations', async ({ page }) => {
+  const show = await openInlinePreviews(page)
+  await page.mouse.move(12, 400)
+  await page.mouse.wheel(0, -20000)
+  await expect(page.locator('iframe[src*="/example-0"]')).toBeInViewport()
+  const height = () => page.locator(viewport).evaluate(el => el.scrollHeight)
+  const middle = page.locator('iframe[src*="/example-3"]')
+  await page.mouse.wheel(0, 1400)
+  await expect(middle).toBeInViewport()
+  await expect(middle).toHaveCSS('height', '480px')
+  const top = () => middle.evaluate(el => el.getBoundingClientRect().top)
+  const before = await top()
+  const length = await height()
+  await page.evaluate(() => chatTimeline.switchTo('beta'))
+  await expect(page.locator('iframe')).toHaveCount(0)
+  await show()
+  await expect(middle).toBeInViewport()
+  await expect(middle).toHaveCSS('height', '480px')
+  await expect.poll(async () => Math.abs(await top() - before)).toBeLessThan(2)
+  expect(Math.abs(await height() - length)).toBeLessThan(2)
+})
+
 test('keeps the two most recently visited published HTML pages alive within their conversation', async ({ page }) => {
   await page.addInitScript(() => {
     window.__TAURI_INTERNALS__ = {
@@ -1267,6 +1413,8 @@ test('keeps the two most recently visited published HTML pages alive within thei
   }).flat()
   const show = (id, messages) => page.evaluate(conversation => chatTimeline.showConversation(conversation), { id, messages })
   await show('conv_html_retention', messages)
+  // sameSearch reads the committed conversation, not the queued React state.
+  await expect(page.locator('[data-message-id="reply-79"]')).toBeInViewport()
   const visit = async i => {
     await page.evaluate(i => chatTimeline.sameSearch('reply-' + i), i)
     await expect(page.locator(`[data-message-id="reply-${i}"]`)).toBeInViewport()
