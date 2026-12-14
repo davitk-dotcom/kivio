@@ -92,6 +92,8 @@ pub mod windows_ocr;
 use std::time::Duration;
 
 #[cfg(feature = "desktop")]
+use plugin_link::PluginLink;
+#[cfg(feature = "desktop")]
 use tauri::Manager;
 #[cfg(feature = "desktop")]
 use tauri::State;
@@ -99,8 +101,6 @@ use tauri::State;
 use tauri_plugin_autostart::MacosLauncher;
 #[cfg(feature = "desktop")]
 use tauri_plugin_single_instance::init as init_single_instance;
-#[cfg(feature = "desktop")]
-use plugin_link::PluginLink;
 
 #[cfg(feature = "desktop")]
 use commands::initialize_launch_at_startup;
