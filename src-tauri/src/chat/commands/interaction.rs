@@ -133,7 +133,7 @@ pub(crate) enum UserStopScope {
     BackgroundWait,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 pub(crate) struct StopOutcome {
     pub(crate) warning: Option<String>,
 }
@@ -151,6 +151,7 @@ pub(crate) async fn chat_cancel_stream(
         StopTarget::User(scope.unwrap_or_default()),
     )
     .await
+    .map(Option::unwrap_or_default)
 }
 
 pub(super) fn cancel_user_generation<R>(
@@ -174,13 +175,24 @@ pub(crate) async fn cancel_stream(
     app: &AppHandle,
     conversation_id: &str,
 ) -> Result<StopOutcome, String> {
-    stop_generation(app, conversation_id, StopTarget::Conversation).await
+    stop_generation(app, conversation_id, StopTarget::Conversation)
+        .await
+        .map(Option::unwrap_or_default)
+}
+
+pub(crate) async fn stop_matching_run(
+    app: &AppHandle,
+    conversation_id: &str,
+    run: String,
+) -> Result<Option<StopOutcome>, String> {
+    stop_generation(app, conversation_id, StopTarget::Run(run)).await
 }
 
 enum StopTarget {
     User(UserStopScope),
     Conversation,
     Reservation(String),
+    Run(String),
 }
 
 pub(crate) async fn cancel_reserved_stream(
@@ -201,11 +213,11 @@ async fn stop_generation(
     app: &AppHandle,
     conversation_id: &str,
     target: StopTarget,
-) -> Result<StopOutcome, String> {
+) -> Result<Option<StopOutcome>, String> {
     let app_for_stop = app.clone();
     let stopped_id = conversation_id.to_owned();
     let repository = crate::chat::repository::repository(app);
-    let (goal, fence_result) = repository
+    let stopped = repository
         .with_conversation_storage(
             conversation_id,
             move || {
@@ -218,7 +230,7 @@ async fn stop_generation(
                     .and_then(|path| crate::chat::storage::conversation_stop_goal(path))
                     .map(|goal| goal.filter(|goal| crate::chat::goal::is_running(goal.status)));
                 let state = app_for_stop.state::<AppState>();
-                let persist_fence = matches!(target, StopTarget::User(_));
+                let persist_fence = matches!(target, StopTarget::User(_) | StopTarget::Run(_));
                 let capture = || {
                     let fence = if persist_fence {
                         path.and_then(|path| write_stop_fence(&app_for_stop, &stopped_id, &path))
@@ -227,7 +239,14 @@ async fn stop_generation(
                     };
                     (goal, fence)
                 };
-                Ok(match target {
+                Ok(Some(match target {
+                    StopTarget::Run(id) => {
+                        return Ok(state.sub_agents.interrupt_matching_turn(
+                            &stopped_id,
+                            || state.chat_runtime().cancel_run(&stopped_id, &id),
+                            capture,
+                        ));
+                    }
                     StopTarget::User(scope) => {
                         cancel_user_generation(state.inner(), &stopped_id, scope, capture)
                     }
@@ -253,13 +272,16 @@ async fn stop_generation(
                             (Ok(None), Ok(()))
                         }
                     }
-                })
+                }))
             },
             "stop conversation",
         )
         .await
         .map_err(crate::chat::repository::repository_error)?;
 
+    let Some((goal, fence_result)) = stopped else {
+        return Ok(None);
+    };
     let goal_result = match goal {
         Ok(Some(goal)) => pause_stopped_goal(app, conversation_id, &goal).await,
         Ok(None) => Ok(()),
@@ -271,7 +293,7 @@ async fn stop_generation(
         (Ok(()), Err(goal)) => Some(format!("Generation stopped. Goal state could not be published. {goal}")),
         (Err(fence), Err(goal)) => Some(format!("Generation stopped. Its stop marker and Goal state could not be published. {fence}\n{goal}")),
     };
-    Ok(StopOutcome { warning })
+    Ok(Some(StopOutcome { warning }))
 }
 
 /// A stop can win before a reply or its first token is written. Anchor that stop

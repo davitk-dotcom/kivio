@@ -39,6 +39,7 @@ import { clampSidebarWidth, SIDEBAR_DEFAULT_WIDTH, getRememberedRecentHidesProje
 import { useChatPerfRenderProbe } from './chatPerformanceProbe'
 import type { ConversationMenuAnchor } from './ConversationContextMenu'
 import type { ChatUserProfile } from './types'
+import { useRemoteWebSession } from '../components/remoteWebSession'
 import { UserAvatar } from './UserAvatar'
 import { i18n, useT, type I18n, type Lang } from '../components/i18n'
 import { conversationMarkdownFilename } from './conversationExport'
@@ -261,6 +262,7 @@ function SidebarUserFooter({
   const rowRef = useRef<HTMLDivElement>(null)
   const t = i18n[lang]
 
+  const webSession = useRemoteWebSession(lang)
   const updateStore = getSharedAppUpdateStore()
   const updateSnapshot = useSyncExternalStore(
     updateStore.subscribe,
@@ -317,7 +319,14 @@ function SidebarUserFooter({
           aria-haspopup="menu"
           aria-expanded={menuRect !== null}
         >
-          <UserAvatar profile={profile} size={22} />
+          <span className="relative flex shrink-0" title={webSession?.label}>
+            <UserAvatar profile={profile} size={22} />
+            {webSession && (
+              <span className="remote-session-dot" data-status={webSession.status} role="status">
+                <span className="sr-only">{webSession.label}</span>
+              </span>
+            )}
+          </span>
           <span
             className="min-w-0 flex-1 truncate text-[12px] text-neutral-700"
             title={profile.displayName || undefined}

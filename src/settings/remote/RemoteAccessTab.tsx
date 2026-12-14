@@ -23,6 +23,18 @@ import { SettingRow, SettingsGroup } from '../components'
 import { Input, Select, Toggle } from '../public/controls'
 import { KivioLinkEnvironmentsSection } from './KivioLinkEnvironmentsSection'
 
+function mobilePairingAddress(raw: string) {
+  const value = raw.trim()
+  if (!/^https:\/\/[^/?#@\\\s]+(?:\/[^?#\\\s]*)?$/i.test(value)) return ''
+  try {
+    const url = new URL(value)
+    if (url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\./.test(url.hostname)) return ''
+    return url.href.replace(/\/+$/, '')
+  } catch {
+    return ''
+  }
+}
+
 function StatusBadge({ active, children }: { active: boolean; children: string }) {
   return (
     <span
@@ -142,6 +154,7 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
   const [portDraft, setPortDraft] = useState<string | null>(null)
   const [hostDraft, setHostDraft] = useState<string | null>(null)
   const [preferredBase, setPreferredBase] = useState('')
+  const [mobileAddress, setMobileAddress] = useState('')
   const [pairing, setPairing] = useState<{ info: RemoteWebPairingInfo; scope: string } | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const portErrorId = useId()
@@ -246,8 +259,10 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
     { value: 'lan', label: zh ? '局域网 / Tailscale' : 'LAN / Tailscale' },
   ]
   const lanPairingUrls = config.bindMode === 'lan' ? network.lanUrls : []
-  const pairingBase = lanPairingUrls.includes(preferredBase) || preferredBase === network.localUrl ? preferredBase : ''
-  const pairingScope = `${config.bindMode}:${config.port}:${snapshot.masterTokenMasked}`
+  const mobile = preferredBase === 'mobile'
+  const selectedBase = mobile || lanPairingUrls.includes(preferredBase) || preferredBase === network.localUrl ? preferredBase : ''
+  const pairingBase = mobile ? mobilePairingAddress(mobileAddress) : selectedBase
+  const pairingScope = JSON.stringify([config.bindMode, config.port, snapshot.masterTokenMasked, selectedBase, pairingBase || lanPairingUrls[0] || network.localUrl])
   const activePairing = pairing?.scope === pairingScope ? pairing.info : null
   const dateTime = new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en', { dateStyle: 'medium', timeStyle: 'short' })
   const expiryTime = new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en', { timeStyle: 'medium' })
@@ -331,12 +346,12 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
 
       {/* 2. 手机快速配对前置：扫码即连 */}
       <SettingsGroup title={zh ? '快速配对（手机 / 浏览器）' : 'Quick pairing (Phone / Browser)'}>
-        {config.bindMode === 'loopback' && network.lanUrls.length > 0 && (
+        {!mobile && config.bindMode === 'loopback' && network.lanUrls.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--theme-surface-border)] py-3 text-xs text-[var(--text-muted)]">
             <span>
               {zh
-                ? '当前仅允许本机或 SSH 访问。同一 Wi-Fi 下扫码需先开启局域网直连。'
-                : 'Currently local/SSH only. Switch to LAN / Tailscale to let a phone on the same Wi-Fi scan and connect directly.'}
+                ? '当前仅允许本机或 SSH 访问。要让同一 Wi-Fi 下的浏览器直连，请开启局域网访问。'
+                : 'Currently local/SSH only. Switch to LAN / Tailscale for browser access on the same Wi-Fi.'}
             </span>
             <Button size="sm" disabled={busy} onClick={() => void run(() => updateConfig({ bindMode: 'lan' }))}>
               {zh ? '切换为局域网直连' : 'Switch to LAN'}
@@ -347,30 +362,40 @@ function WebAccessSettings({ lang }: { lang: Lang }) {
         <SettingRow
           stack
           label={zh ? '一次性配对' : 'One-time pairing'}
-          description={zh
-            ? '生成 5 分钟有效的单次配对二维码或链接，扫码即可完成登录，无需手动输入主口令。'
-            : 'Generate a single-use QR code or link valid for 5 minutes to sign in without typing the master token.'}
+          description={mobile
+            ? (zh ? '填写手机可访问、证书受信任的 HTTPS 反向代理地址，需支持 WebSocket。' : 'Use a trusted HTTPS reverse proxy reachable from your phone with WebSocket support.')
+            : (zh ? 'HTTP 二维码仅供浏览器使用。Kivio Mobile 推荐通过 Kivio Link 登录同一账号，也可选择 HTTPS 直连。' : 'HTTP codes are for browsers only. For Kivio Mobile, sign in with the same Kivio Link account or select HTTPS below.')}
         >
           <div className="flex flex-wrap items-center gap-2">
-            {lanPairingUrls.length > 0 && (
-              <Select
+            <Select
+              className="w-60 max-w-full"
+              ariaLabel={pairingLabel}
+              disabled={busy}
+              value={selectedBase}
+              onChange={value => { setPreferredBase(value); setPairing(null) }}
+              options={[
+                { value: '', label: zh ? '浏览器 · 自动选择地址' : 'Browser · Automatic address' },
+                ...lanPairingUrls.map(url => ({ value: url, label: url })),
+                { value: network.localUrl, label: `${zh ? '本机 / SSH' : 'Local / SSH'} · ${network.localUrl}` },
+                { value: 'mobile', label: 'Kivio Mobile · HTTPS' },
+              ]}
+            />
+            {mobile && (
+              <Input
                 className="w-60 max-w-full"
-                ariaLabel={pairingLabel}
+                aria-label={zh ? '手机直连 HTTPS 地址' : 'Mobile HTTPS address'}
+                aria-invalid={!!mobileAddress && !pairingBase || undefined}
+                value={mobileAddress}
+                placeholder="https://host.example/kivio"
+                onChange={value => { setMobileAddress(value); setPairing(null) }}
                 disabled={busy}
-                value={pairingBase}
-                onChange={setPreferredBase}
-                options={[
-                  { value: '', label: zh ? '自动选择地址' : 'Automatic address' },
-                  ...lanPairingUrls.map(url => ({ value: url, label: url })),
-                  { value: network.localUrl, label: `${zh ? '本机 / SSH' : 'Local / SSH'} · ${network.localUrl}` },
-                ]}
               />
             )}
             <Button
               variant="primary"
-              disabled={busy}
+              disabled={busy || (mobile && !pairingBase)}
               onClick={() => void run(async () => {
-                const info = await remoteWebCreatePairing(lanPairingUrls.length > 0 && pairingBase ? pairingBase : undefined)
+                const info = await remoteWebCreatePairing(pairingBase || undefined)
                 setNowMs(Date.now())
                 setPairing({ info, scope: pairingScope })
               })}

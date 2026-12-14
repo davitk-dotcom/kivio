@@ -247,6 +247,7 @@ pub(super) async fn capabilities(
         )
         .await?;
     ok_body(json!({
+        "filePages": true, "projectPreview": granted,
         "fileWrite": granted, "gitWrite": granted, "pullRequestWrite": granted,
         "terminal": granted && terminal,
     }))

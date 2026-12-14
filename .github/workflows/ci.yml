@@ -33,7 +33,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/kivio-host-core -> target
+          workspaces: |
+            crates/kivio-host-core -> target
+            crates/kivio-link-server -> target
       - name: Verify that host services run without desktop libraries
         working-directory: crates/kivio-host-core
         run: |
@@ -43,6 +45,9 @@ jobs:
             exit 1
           fi
           cargo test --locked
+      - name: Verify Link authentication, tunnels and mobile notifications
+        working-directory: crates/kivio-link-server
+        run: cargo test --locked
 
   standalone-host:
     name: Kivio up without a display

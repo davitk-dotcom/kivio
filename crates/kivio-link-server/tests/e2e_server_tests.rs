@@ -789,6 +789,38 @@ async fn full_e2e_auth_dpop_broker_subpath_tunnel_ws_reaper_host_requests_and_we
     let client_dpop = DpopKeyPair::generate();
     let connect_url = format!("{base_subpath}/api/v1/environments/{env_id}/connect");
 
+    // A Bearer token alone cannot manage a mobile route, even on a
+    // deployment without a configured provider.
+    let push_url = format!("{base_subpath}/api/v1/environments/{env_id}/mobile-push");
+    let push_status = || {
+        http.post(&push_url)
+            .bearer_auth(&login.access_token)
+            .json(&json!({"action":"status","channel":"unsupported"}))
+    };
+    assert_eq!(push_status().send().await.unwrap().status(), 400);
+    let proof = client_dpop
+        .sign_proof(
+            "POST",
+            &push_url,
+            now_secs(),
+            "push-jti-1",
+            Some(&login.access_token),
+        )
+        .unwrap();
+    let status = push_status().header("DPoP", &proof).send().await.unwrap();
+    assert_eq!(status.status(), 200);
+    assert_eq!(
+        status.json::<serde_json::Value>().await.unwrap(),
+        json!({"available":false})
+    );
+    assert!(!push_status()
+        .header("DPoP", &proof)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+
     // 5a. Clock-skewed DPoP proof (>300s) -> explicit 401 clock_skew + serverTimeMs header
     let skewed_proof = client_dpop
         .sign_proof(

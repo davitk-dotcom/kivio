@@ -90,6 +90,26 @@ describe('environment-scoped navigation', () => {
 })
 
 describe('targeted workbench requests', () => {
+  it('routes only managed catalog operations to the chosen device with stable write receipts', async () => {
+    const registry = setup('/#chat')
+    const invokeRpc = vi.fn().mockResolvedValue(null)
+    const session = { prepared: { environmentId: b }, invokeRpc }
+    vi.mocked(registry.getSupervisor).mockReturnValue({
+      getSession: () => session,
+    } as unknown as ReturnType<EnvironmentRegistry['getSupervisor']>)
+    await invokeOnEnvironment(b, 'market_snapshot')
+    await invokeOnEnvironment(b, 'market_install', { id: 'example' }, 'retry-id')
+    await invokeOnEnvironment(b, 'market_refresh')
+    await invokeOnEnvironment(b, 'market_set_enabled', { id: 'example', enabled: false })
+    await invokeOnEnvironment(b, 'market_uninstall', { id: 'example' })
+    expect(invokeRpc.mock.calls.map(call => call[2].commandId)).toEqual([
+      undefined, 'retry-id', expect.any(String), expect.any(String), expect.any(String),
+    ])
+    await expect(invokeOnEnvironment(a, 'market_install', { id: 'example' })).rejects.toThrow()
+    await expect(invokeOnEnvironment(b, 'plugin_packages_import')).rejects.toThrow()
+    expect(invokeRpc).toHaveBeenCalledTimes(5)
+  })
+
   it('introduces only the matching direct host and sends push changes to that owner', async () => {
     const registry = setup('/#chat')
     const invokeRpc = vi.fn().mockResolvedValue(null)

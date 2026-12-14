@@ -1583,6 +1583,61 @@ impl KivioLinkHostConnector {
         })
     }
 
+    /// Issue only a short-lived proof for an existing durable inbox delivery.
+    /// The phone never chooses the network destination.
+    pub(crate) fn mobile_notification(
+        &self,
+        route: &str,
+        owner: &str,
+        notice: &str,
+        kind: &str,
+        ttl: i64,
+        ciphertext: &[u8],
+    ) -> Option<reqwest::RequestBuilder> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let cfg = self.config.lock().clone();
+        if !cfg.enabled || !cfg.notifications_enabled || !(1..=300).contains(&ttl) {
+            return None;
+        }
+        let environment = self.descriptor_service.environment_id();
+        let now = Utc::now().timestamp();
+        let claims = json!({
+            "iss": env_issuer(environment), "aud": cfg.relay_issuer?, "sub": environment,
+            "iat": now, "exp": now + ttl.min(90), "jti": Uuid::new_v4().to_string(),
+            "environmentId": environment, "route": route, "device": owner, "notice": notice,
+            "kind": kind, "ttl": ttl, "ciphertext": URL_SAFE_NO_PAD.encode(ciphertext),
+        });
+        let proof = self
+            .signing_key
+            .sign_jwt("kivio-mobile-push+jwt", &claims)
+            .ok()?;
+        let target = reqwest::Url::parse(&format!(
+            "{}/api/v1/mobile-push/publish",
+            cfg.relay_url.trim_end_matches('/')
+        ))
+        .ok()?;
+        let local =
+            target.scheme() == "http" && matches!(target.host_str(), Some("127.0.0.1" | "[::1]"));
+        if !local && target.scheme() != "https" {
+            return None;
+        }
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        if local {
+            builder = builder.no_proxy();
+        }
+        Some(
+            builder
+                .build()
+                .ok()?
+                .post(target)
+                .bearer_auth(cfg.environment_credential?)
+                .json(&json!({"proof":proof})),
+        )
+    }
+
     /// Publishes a strictly redacted `AgentAwareness` status update (`running` / `waiting_for_approval` /
     /// `waiting_for_input` / `completed` / `failed` / `null`) signed with `ACTIVITY_PUBLISH_TYP`.
     /// Zero prompts, code, tool parameters, or raw error messages ever leave the host!

@@ -435,6 +435,53 @@ pub async fn dock_fs_search(
     .map_err(|e| format!("dock_fs_search join: {e}"))?
 }
 
+/// Explicitly page only validated text under the same root as dock_fs_read.
+/// Seek to a byte offset returned by the previous page, never split a UTF-8 codepoint.
+pub(crate) fn mobile_page(
+    workdir: &str,
+    path: String,
+    offset: u64,
+) -> Result<serde_json::Value, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let root = canonicalize_workdir(workdir)?;
+    let target = resolve_target(&root, &sanitize_rel_path(&path)?)?;
+    if !target.is_file() {
+        return Err("Expected a regular file".into());
+    }
+    let mut file = fs::File::open(&target).map_err(|_| "Cannot open file")?;
+    let info = file.metadata().map_err(|_| "Cannot read file metadata")?;
+    let size = info.len();
+    if !info.is_file() || offset > size {
+        return Err("Invalid file or offset".into());
+    }
+    let modified = info
+        .modified()
+        .ok()
+        .and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string());
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| "Invalid offset")?;
+    let mut bytes = Vec::new();
+    file.take((size - offset).min(65536))
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Cannot read file")?;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(s) if !s.contains('\0') => Some(s),
+        Err(e)
+            if e.error_len().is_none()
+                && offset + (bytes.len() as u64) < size
+                && !bytes.contains(&0) =>
+        {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()
+        }
+        _ => None,
+    };
+    let next = offset + text.map_or(0, str::len) as u64;
+    Ok(
+        serde_json::json!({"size":size,"modified":modified,"content":text,"next":next,"binary":text.is_none()}),
+    )
+}
+
 /// 文本读取：拒绝二进制（含 NUL 字节）与超大文件；非法 UTF-8 有损替换。
 fn fs_read_impl(workdir: &Path, path: String) -> Result<FsReadResponse, String> {
     let rel = sanitize_rel_path(&path)?;
@@ -1070,6 +1117,21 @@ pub async fn dock_open_in_editor(workdir: String, editor: String) -> Result<(), 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn page_keeps_multibyte_characters_and_rejects_invalid_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        let data = "a".repeat(65535) + "中🧡";
+        fs::write(root.path().join("file.txt"), data).unwrap();
+        let page = |offset| mobile_page(root.path().to_str().unwrap(), "file.txt".into(), offset);
+        let first = page(0).unwrap();
+        assert_eq!(first["next"], 65535);
+        assert_eq!(page(65535).unwrap()["content"], "中🧡");
+        assert!(page(99999).is_err());
+        assert!(mobile_page(root.path().to_str().unwrap(), "../file.txt".into(), 0).is_err());
+        fs::write(root.path().join("file.txt"), b"a\0b").unwrap();
+        assert_eq!(page(0).unwrap()["binary"], true);
+    }
 
     static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
 

@@ -1,3 +1,4 @@
+import { useRemoteWebSession } from '../../components/remoteWebSession'
 import { useEffect, useState, type FormEvent } from 'react'
 import {
   ArrowDown,
@@ -76,6 +77,7 @@ function PillBadge({ active, children }: { active: boolean; children: string }) 
 
 export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const zh = lang === 'zh'
+  const webSession = useRemoteWebSession(lang)
   const isDesktop = safeIsTauriRuntime()
   const registry = getSharedEnvironmentRegistry()
   const runtime = useEnvironmentRuntimeSnapshot(registry)
@@ -222,6 +224,19 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const remoteEntries = runtime.entries.filter((e) => e.target.kind !== 'PrimaryLocal')
   return (
     <div className="space-y-4">
+      {webSession && (
+        <SettingsGroup>
+          <SettingRow
+            label={zh ? '当前网页会话' : 'Current web session'}
+            description={webSession.label}
+          >
+            <Button size="sm" disabled={webSession.busy} onClick={() => void webSession.signOut()}>
+              {zh ? '退出远程会话' : 'Sign out of Remote Web'}
+            </Button>
+          </SettingRow>
+          {webSession.error && <p role="alert" className="text-xs text-[var(--danger)]">{webSession.error}</p>}
+        </SettingsGroup>
+      )}
       <SettingsGroup title={isDesktop ? undefined : 'Kivio Link'}>
         {runtime.cloudUser ? (
           <>
@@ -360,7 +375,7 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                 !hostSnap.config.enabled
                   ? (zh ? '开启后，其他设备可通过 Kivio Link 连接本机。' : 'Let other devices connect through Kivio Link.')
                   : hostSnap.tunnelConnected
-                    ? (zh ? '本机已在线，可通过 Kivio Link 连接。' : 'Online and reachable through Kivio Link.')
+                    ? (zh ? '本机已在线。在 Kivio Mobile 登录同一账号即可连接，无需扫码。' : 'Online. Sign in to Kivio Mobile with the same account to connect without a QR code.')
                     : !hostSnap.linked
                       ? (zh ? '请先将本机关联到 Kivio Link 账号。' : 'Link this device to a Kivio Link account first.')
                       : (zh ? '本机暂未连接到 Kivio Link。' : 'This device is currently offline on Kivio Link.')

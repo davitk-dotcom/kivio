@@ -106,6 +106,23 @@ impl ChatInteractionState {
         Some(pending.run_id)
     }
 
+    pub(crate) fn respond_matching_consent(
+        &self,
+        conversation: &str,
+        expected: &str,
+        granted: bool,
+    ) -> Result<(), &'static str> {
+        let mut waiting = Self::lock(&self.pending_session_consents);
+        if !waiting
+            .get(conversation)
+            .is_some_and(|p| p.run_id == expected)
+        {
+            return Err("This request is no longer pending");
+        }
+        let pending = waiting.remove(conversation).ok_or("Request expired")?;
+        pending.sender.send(granted).map_err(|_| "Request expired")
+    }
+
     pub(crate) fn cancel_session_consent(&self, conversation_id: &str) -> Option<String> {
         Self::lock(&self.pending_session_consents)
             .remove(conversation_id)
@@ -450,5 +467,25 @@ mod tests {
             state.take_answered_ask_user("second-run", "same-tool"),
             Some(second)
         );
+    }
+}
+
+#[cfg(test)]
+mod mobile_consent_tests {
+    use super::*;
+    #[test]
+    fn stale_consent_cannot_consume_new_request() {
+        let state = ChatInteractionState::default();
+        let mut rx = state.begin_session_consent("thread", "new");
+        assert!(state
+            .respond_matching_consent("thread", "old", true)
+            .is_err());
+        state
+            .respond_matching_consent("thread", "new", false)
+            .unwrap();
+        assert!(!rx.try_recv().unwrap());
+        assert!(state
+            .respond_matching_consent("thread", "new", true)
+            .is_err());
     }
 }

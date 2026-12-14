@@ -64,8 +64,7 @@
   gap: 16px;
 }
 
-.remote-web-login-card p,
-.remote-web-status {
+.remote-web-login-card p {
   font-size: 12px;
   color: var(--text-muted);
 }
@@ -76,56 +75,24 @@
   font-size: 13px;
 }
 
-.remote-web-login-card .remote-web-error,
-.remote-web-status .remote-web-error {
+.remote-web-login-card .remote-web-error {
   color: var(--danger);
 }
 
-.remote-web-status {
-  position: fixed;
-  z-index: 60;
-  inset-inline-start: max(8px, env(safe-area-inset-left));
-  inset-block-end: max(8px, env(safe-area-inset-bottom));
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 1px 3px 1px 9px;
-  border: 1px solid var(--theme-surface-border);
-  border-radius: 999px;
-  background: var(--theme-surface);
-}
-
-.remote-web-status [role="status"] {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.remote-web-status i {
-  width: 6px;
-  height: 6px;
+.remote-session-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid var(--theme-surface);
   border-radius: 50%;
-  background: currentColor;
+  background: var(--text-muted);
+  pointer-events: none;
 }
 
-.remote-web-status i[data-status="connected"] {
+.remote-session-dot[data-status="connected"] {
   background: var(--success);
-}
-
-@media (min-width: 768px) {
-  [data-remote-web="1"]:has(.remote-web-status) .chat-sidebar-footer {
-    margin-bottom: 40px;
-  }
-
-  .remote-web-status {
-    inset-block-end: max(4px, env(safe-area-inset-bottom));
-    max-width: calc(100vw - 16px);
-  }
-
-  [data-remote-web="1"]:has(.chat-sidebar-shell:not(.is-collapsed)) .remote-web-status:not(:has(.remote-web-error)) {
-    background: transparent;
-    border-color: transparent;
-  }
 }
 
 /* ===== 移动端抽屉遮罩层 ===== */
@@ -274,28 +241,6 @@
     padding-left: 10px !important;
     padding-right: 10px !important;
     border-bottom: 1px solid var(--theme-surface-border);
-  }
-
-  /* 4. 远程状态胶囊移至顶栏右上安全区，绝不遮挡底部输入栏左下角按钮 */
-  [data-remote-web="1"] .chat-titlebar-strip,
-  [data-remote-web="1"] .chat-titlebar-row:not(.chat-sidebar-titlebar-row) {
-    padding-right: 78px !important;
-  }
-
-  .remote-web-status {
-    position: fixed;
-    z-index: 55;
-    inset-inline-start: auto;
-    inset-block-end: auto;
-    inset-inline-end: max(8px, env(safe-area-inset-right));
-    inset-block-start: calc(var(--kv-vvt, 0px) + env(safe-area-inset-top) + 9px);
-    gap: 4px;
-    padding: 2px 3px 2px 8px;
-    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
-  }
-
-  .remote-web-status-label {
-    display: none;
   }
 
   /* 登录页手机端舒适留白与安全区 */

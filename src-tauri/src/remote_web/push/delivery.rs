@@ -1,6 +1,6 @@
 //! Durable, single-consumer delivery. The only routing value in SQLite is an
 //! opaque generation. It stops resolving immediately on rotation or revocation.
-use super::{crypto, enabled, endpoint, push_client_active, Service};
+use super::{crypto, enabled, Service};
 use crate::host::{async_runtime, AppHandle, Manager};
 use chrono::Utc;
 use futures::{stream, StreamExt};
@@ -177,11 +177,10 @@ fn prepare(
     if visible.is_empty() {
         return Err(Outcome::Done);
     }
-    let url = endpoint(&sub.endpoint).map_err(|_| Outcome::Done)?;
-    let auth = crypto::vapid(&secret, &url.origin().ascii_serialization(), now / 1000)
-        .map_err(|_| Outcome::Retry(0))?;
-    let mut header = HeaderValue::from_str(&auth).map_err(|_| Outcome::Retry(0))?;
-    header.set_sensitive(true);
+    if sub.unified_push == Some(false) && job.kind == "completed" {
+        return Err(Outcome::Done);
+    }
+    let url = sub.target().map_err(|_| Outcome::Done)?;
     let ciphertext = crypto::seal(&sub.keys, &message(&service.environment, job, device.zh))
         .map_err(|_| Outcome::Retry(0))?;
     // A read or resolved prompt may have overtaken this batch.
@@ -195,7 +194,7 @@ fn prepare(
         .map_err(|_| Outcome::Retry(0))?;
     if !queued
         || service.permit.check().is_err()
-        || !push_client_active(app, &device.client)
+        || !device.active(app)
         || !service
             .data
             .lock()
@@ -205,6 +204,20 @@ fn prepare(
     {
         return Err(Outcome::Done);
     }
+    if let Some(owner) = &sub.route_owner {
+        let gateway = app
+            .try_state::<Arc<super::RemoteWebGateway>>()
+            .ok_or(Outcome::Done)?;
+        return gateway
+            .kivio_link()
+            .connector()
+            .mobile_notification(&sub.endpoint, owner, &job.id, &job.kind, ttl, &ciphertext)
+            .ok_or(Outcome::Done);
+    }
+    let auth = crypto::vapid(&secret, &url.origin().ascii_serialization(), now / 1000)
+        .map_err(|_| Outcome::Retry(0))?;
+    let mut header = HeaderValue::from_str(&auth).map_err(|_| Outcome::Retry(0))?;
+    header.set_sensitive(true);
     Ok(client
         .post(url)
         .header(AUTHORIZATION, header)
@@ -271,7 +284,7 @@ pub(super) async fn worker(app: AppHandle, db: Database, client: Client) {
                 service.permit.check().ok()?;
                 if prune {
                     let _ = service.edit(|file| {
-                        file.prune(now, |client| push_client_active(&app, client));
+                        file.prune(now, |device| device.active(&app));
                         Ok(())
                     });
                 }

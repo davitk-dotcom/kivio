@@ -169,6 +169,30 @@ describe('RemoteAccessTab', () => {
     expect(api.chatWriteClipboardText).toHaveBeenCalledWith(sshCommand)
   })
 
+  it('uses a trusted mobile HTTPS address without enabling LAN or reusing another QR', async () => {
+    const user = userEvent.setup()
+    const address = 'https://host.example/kivio'
+    vi.mocked(remoteWebCreatePairing).mockResolvedValue({
+      code: 'one-time', pairingUrl: `${address}/#pair=one-time`, qrSvg: '<svg/>', expiresAt: Date.now() + 300_000,
+    })
+    showWebAccess('en')
+    await user.click(await screen.findByRole('button', { name: 'Pairing address' }))
+    await user.click(screen.getByRole('option', { name: 'Kivio Mobile · HTTPS' }))
+    const input = screen.getByLabelText('Mobile HTTPS address')
+    const generate = screen.getByRole('button', { name: 'Generate Pairing QR (5 min)' })
+    for (const value of ['', 'http://host.example', 'https://u:p@host.example', 'https://127.0.0.1', address + '?token=bad', address + '/#pair=bad']) {
+      fireEvent.change(input, { target: { value } })
+      expect(generate).toBeDisabled()
+    }
+    fireEvent.change(input, { target: { value: address + '/' } })
+    await user.click(generate)
+    expect(remoteWebCreatePairing).toHaveBeenCalledWith(address)
+    expect(remoteWebUpdateConfig).not.toHaveBeenCalled()
+    await screen.findByRole('img', { name: 'Pairing QR code' })
+    fireEvent.change(input, { target: { value: 'https://other.example' } })
+    expect(screen.queryByRole('img', { name: 'Pairing QR code' })).not.toBeInTheDocument()
+  })
+
   it('generates a pairing for the selected address and isolates the SVG in an image', async () => {
     const user = userEvent.setup()
     vi.mocked(remoteWebSnapshot).mockResolvedValue({ ...sample, config: { ...sample.config, bindMode: 'lan' } })

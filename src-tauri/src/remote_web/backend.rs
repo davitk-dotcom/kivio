@@ -255,7 +255,15 @@ impl RemoteBackend for HostBackend {
         let app = self.0.clone();
         if matches!(
             cmd.as_str(),
-            "device_notifications" | "device_notifications_read" | "bots_transfer_host"
+            "device_notifications"
+                | "device_notifications_read"
+                | "bots_transfer_host"
+                | "chat_stop_run"
+                | "chat_consent_run"
+                | "mobile_catalog"
+                | "bot_groups"
+                | "bot_group_post"
+                | "automation_cancel_run"
         ) && !session.has_full_environment_access()
         {
             return Err(ApiError::forbidden());
@@ -281,9 +289,18 @@ impl RemoteBackend for HostBackend {
             if !session.has_full_environment_access() || session.is_local_admin() {
                 return Err(ApiError::forbidden());
             }
+            if args["nativeUnifiedPush"].as_bool() == Some(true)
+                && (session.subject != crate::kivio_link::auth::SUBJECT_CLOUD_CONNECT
+                    || session.proof_key_thumbprint.is_none())
+            {
+                return Err(ApiError::forbidden());
+            }
             let caller = session.session_id.to_string();
-            return run_blocking(move || ok_result(super::push::rpc(&app, &caller, &cmd, args)))
-                .await;
+            let owner = session.proof_key_thumbprint.clone();
+            return run_blocking(move || {
+                ok_result(super::push::rpc(&app, &caller, owner, &cmd, args))
+            })
+            .await;
         }
         if cmd == "dock_capabilities" {
             return development::capabilities(app, session, args).await;
@@ -442,6 +459,44 @@ async fn dispatch_direct_rust_command(
 ) -> ApiResult<RpcBody> {
     match cmd {
         // ── Settings & Core System ──────────────────────────────────────────
+        "mobile_catalog" => {
+            let state = app.state::<crate::state::AppState>();
+            let settings = state.settings_read();
+            let mut models = Vec::new();
+            for provider in &settings.providers {
+                if provider.enabled && provider.authentication_ready() {
+                    for id in &provider.enabled_models {
+                        models.push(json!({"id": id, "name": id, "providerId": provider.id}));
+                    }
+                }
+            }
+            ok_body(json!({"models": models, "timeZone": iana_time_zone::get_timezone().ok()}))
+        }
+        "chat_stop_run" | "chat_consent_run" => {
+            let state = app.state::<crate::state::AppState>();
+            let conversation = req_arg::<String>(&args, "conversationId", "conversation_id")?;
+            let run = req_arg::<String>(&args, "expectedRunId", "expected_run_id")?;
+            if cmd == "chat_stop_run" {
+                let outcome =
+                    crate::chat::commands::interaction::stop_matching_run(&app, &conversation, run)
+                        .await
+                        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.into()))?
+                        .ok_or_else(|| {
+                            ApiError(StatusCode::CONFLICT, "Run already finished".into())
+                        })?;
+                if let Some(warning) = outcome.warning {
+                    return ok_body(json!({"success": true, "warning": warning}));
+                }
+            } else {
+                let granted = req_arg::<bool>(&args, "granted", "granted")?;
+                state
+                    .chat_interactions()
+                    .respond_matching_consent(&conversation, &run, granted)
+                    .map_err(|e| ApiError(StatusCode::CONFLICT, e.into()))?;
+                crate::chat::protocol::resolve_session_consent(&app, &run);
+            }
+            ok_body(json!({"success": true}))
+        }
         "get_settings" => {
             run_blocking(move || {
                 let state = app.state::<crate::state::AppState>();
@@ -2088,6 +2143,22 @@ async fn dispatch_direct_rust_command(
             crate::bots::commands::bots_run_tidy_up_now(app, req_arg(&args, "botId", "bot_id")?)
                 .await,
         ),
+        "bot_groups" | "bot_group_post" => {
+            let write = cmd == "bot_group_post";
+            let _lock = crate::bots::direct::admission_lock(&app).await;
+            {
+                use crate::bots::store::direct::groups;
+                if write {
+                    ok_result(groups::post(&app, req_arg(&args, "input", "input")?))
+                } else {
+                    ok_result(groups::list(
+                        &app,
+                        req_arg(&args, "botId", "bot_id")?,
+                        opt_arg(&args, "before", "before")?,
+                    ))
+                }
+            }
+        }
         "bot_dm_contacts" => {
             run_blocking(move || {
                 ok_result(crate::bots::commands::bot_dm_contacts(
@@ -2405,6 +2476,16 @@ async fn dispatch_direct_rust_command(
             let automation = req_arg(&args, "automation", "automation")?;
             ok_body(crate::automation::commands::automation_validate(automation))
         }
+        "automation_cancel_run" => {
+            run_blocking(move || {
+                ok_result(crate::automation::commands::automation_cancel_run(
+                    app,
+                    req_arg(&args, "id", "id")?,
+                    req_arg(&args, "expectedRunId", "expected_run_id")?,
+                ))
+            })
+            .await
+        }
         "automation_cancel" => {
             run_blocking(move || {
                 ok_result(crate::automation::commands::automation_cancel(
@@ -2496,6 +2577,16 @@ async fn dispatch_direct_rust_command(
             )
             .await,
         ),
+        "dock_fs_page" => {
+            run_blocking(move || {
+                ok_result(crate::dock::fs::mobile_page(
+                    &req_arg::<String>(&args, "workdir", "workdir")?,
+                    req_arg(&args, "path", "path")?,
+                    req_arg(&args, "offset", "offset")?,
+                ))
+            })
+            .await
+        }
         "dock_fs_read" => ok_result(
             crate::dock::fs::dock_fs_read(
                 req_arg(&args, "workdir", "workdir")?,
@@ -2627,6 +2718,25 @@ async fn dispatch_direct_rust_command(
             ok_result(crate::notes::notes_folder_delete(app, req_arg(&args, "name", "name")?).await)
         }
         "market_snapshot" => ok_result(crate::market::market_snapshot(app).await),
+        "market_refresh" => ok_result(crate::market::market_refresh(app).await),
+        "market_install" => {
+            ok_result(crate::market::market_install(app, req_arg(&args, "id", "id")?).await)
+        }
+        "market_uninstall" => {
+            ok_result(crate::market::market_uninstall(app, req_arg(&args, "id", "id")?).await)
+        }
+        "market_set_enabled" => {
+            let state = app.state::<crate::state::AppState>();
+            ok_result(
+                crate::market::market_set_enabled(
+                    app.clone(),
+                    state,
+                    req_arg(&args, "id", "id")?,
+                    req_arg(&args, "enabled", "enabled")?,
+                )
+                .await,
+            )
+        }
         "plugins_list" => ok_result(crate::plugins::plugins_list(app).await),
         "plugins_list_cached" => {
             let state = app.state::<crate::state::AppState>();
@@ -2832,6 +2942,9 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "chat_continue_goal"
             | "chat_send_message"
             | "chat_cancel_stream"
+            | "chat_stop_run"
+            | "chat_consent_run"
+            | "mobile_catalog"
             | "chat_confirm_tool_call"
             | "chat_respond_session_consent"
             | "chat_submit_user_choice"
@@ -2903,6 +3016,8 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "bots_list_memory_history"
             | "bots_undo_memory_change"
             | "bots_run_tidy_up_now"
+            | "bot_groups"
+            | "bot_group_post"
             | "bot_dm_contacts"
             | "bot_dm_receiving_topics"
             | "bot_dm_page"
@@ -2936,6 +3051,7 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "automation_run"
             | "automation_test_node"
             | "automation_validate"
+            | "automation_cancel_run"
             | "automation_cancel"
             | "automation_active_run"
             | "automation_runs_list"
@@ -2951,6 +3067,7 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "dock_project_icon"
             | "dock_fs_list"
             | "dock_fs_search"
+            | "dock_fs_page"
             | "dock_fs_read"
             | "dock_git_status"
             | "dock_git_snapshot"
@@ -2977,6 +3094,10 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "notes_folder_rename"
             | "notes_folder_delete"
             | "market_snapshot"
+            | "market_refresh"
+            | "market_install"
+            | "market_uninstall"
+            | "market_set_enabled"
             | "plugins_list"
             | "plugins_list_cached"
             | "plugin_packages_list"
@@ -3682,6 +3803,17 @@ mod tests {
         assert!(rpc_allowed("device_notifications"));
         assert!(rpc_allowed("device_notifications_read"));
         assert!(rpc_allowed("device_push_key"));
+        for cmd in [
+            "market_snapshot",
+            "market_refresh",
+            "market_install",
+            "market_uninstall",
+            "market_set_enabled",
+        ] {
+            assert!(rpc_allowed(cmd));
+        }
+        assert!(!rpc_allowed("plugin_packages_import"));
+        assert!(!rpc_allowed("plugin_marketplaces_add"));
         assert!(rpc_allowed("device_push_subscribe"));
         assert!(rpc_allowed("device_push_unsubscribe"));
         assert!(rpc_allowed("bots_transfer_host"));

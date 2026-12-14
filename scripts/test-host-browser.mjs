@@ -2,6 +2,17 @@
 import { chromium, expect } from '@playwright/test'
 import { probeClient } from './test-host-bots.mjs'
 
+async function signOutFromSettings(page) {
+  const expand = page.getByRole('button', { name: /Expand sidebar|展开侧栏/ }).first()
+  if (await expand.isVisible()) await expand.click()
+  const footer = page.locator('.chat-sidebar-shell .chat-sidebar-footer')
+  await expect(footer.locator('.remote-session-dot')).toBeVisible()
+  await expect(footer).toHaveCSS('margin-bottom', '0px')
+  await footer.getByRole('button', { name: /Settings|设置/ }).click()
+  await page.locator('.settings-nav-group').getByText(/^(Remote Access|远程访问)$/).filter({ visible: true }).first().click()
+  await page.getByRole('button', { name: /Sign out of Remote Web|退出远程会话/ }).click()
+}
+
 export async function verifyHostBrowser(primary, peer, check, phase, restartPeer, transfer) {
   const lanHost = 'kivio-device.local'
   const lan = primary.origin.replace('127.0.0.1', lanHost)
@@ -21,6 +32,7 @@ export async function verifyHostBrowser(primary, peer, check, phase, restartPeer
         ? route.continue() : route.abort())
       const page = await context.newPage()
       page.setDefaultTimeout(15000)
+      await page.addLocatorHandler(page.getByRole('button', { name: /^(Skip|跳过)$/ }), button => button.click())
       const address = insecure ? lan : target.origin
       let logins = 0
       let grants = 0
@@ -46,7 +58,7 @@ export async function verifyHostBrowser(primary, peer, check, phase, restartPeer
       })
       const code = page.locator('form input[type=password]').first()
       const submit = page.locator('form button[type=submit]').first()
-      const connected = page.locator('.remote-web-status [data-status=connected]')
+      const connected = page.locator('.chat-sidebar-shell .remote-session-dot[data-status=connected]')
       const error = page.locator('.remote-web-login [role=alert]')
       await page.goto(source, { waitUntil: 'domcontentloaded' })
       await code.waitFor()
@@ -97,7 +109,7 @@ export async function verifyHostBrowser(primary, peer, check, phase, restartPeer
         await connected.waitFor({ state: 'attached' })
         check(logins === 1, 'LAN reload repeated the login')
         phase(name + ' logout')
-        await page.locator('.remote-web-status button').click()
+        await signOutFromSettings(page)
         await code.waitFor()
       } else {
         phase(name + ' paired device reload')
@@ -137,7 +149,7 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
     for (const tab of [first, second]) tab.on('pageerror', () => { pageErrors++ })
     await first.addLocatorHandler(first.getByRole('button', { name: /^(Skip|跳过)$/ }), button => button.click())
     async function ready(page) {
-      await page.locator('.remote-web-status [data-status=connected]').waitFor({ state: 'attached' })
+      await page.locator('.chat-sidebar-shell .remote-session-dot[data-status=connected]').waitFor({ state: 'attached' })
       await page.locator('.remote-web-login').waitFor({ state: 'detached' })
     }
     async function setup(page, host, name) {
@@ -572,7 +584,7 @@ async function verifyWorkbench(browser, a, b, check, phase, restartPeer, transfe
         return write.call(this, key, value)
       }
     })
-    await first.locator('.remote-web-status button').click()
+    await signOutFromSettings(first)
     for (const page of [first, second]) {
       await page.locator('input[autocomplete=url]').waitFor()
       check(!new URL(page.url()).searchParams.has('env'), 'logged-out URL retained the device')

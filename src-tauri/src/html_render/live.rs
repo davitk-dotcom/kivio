@@ -321,7 +321,14 @@ pub(crate) async fn dock_project_preview(
 async fn capture_project_page(exe: &Path, url: &str) -> Result<Value, String> {
     let book = PreviewBook::default();
     let id = book
-        .open(exe, "<!doctype html><title>Preview</title>".into(), false)
+        .open_until(
+            exe,
+            "<!doctype html><title>Preview</title>".into(),
+            false,
+            // Startup can block before the request loop first polls its
+            // channel. Retire one-shot browsers within the RPC timeout.
+            Instant::now() + COMMAND_TIMEOUT + Duration::from_secs(1),
+        )
         .await?;
     // Dropping this private book also closes its channel on timeout/cancellation.
     let result = book
@@ -512,6 +519,22 @@ impl PreviewBook {
     }
 
     async fn open(&self, exe: &Path, html: String, visible: bool) -> Result<String, String> {
+        self.open_until(
+            exe,
+            html,
+            visible,
+            Instant::now() + Duration::from_secs(900),
+        )
+        .await
+    }
+
+    async fn open_until(
+        &self,
+        exe: &Path,
+        html: String,
+        visible: bool,
+        deadline: Instant,
+    ) -> Result<String, String> {
         let permit = LIVE_SLOTS
             .try_acquire()
             .map_err(|_| "Close another live preview before opening one")?;
@@ -541,7 +564,7 @@ impl PreviewBook {
                 super::COLUMN_WIDTH,
                 true,
                 &[],
-                Instant::now() + Duration::from_secs(900),
+                deadline,
                 Some(LiveSession {
                     requests: rx,
                     visible,

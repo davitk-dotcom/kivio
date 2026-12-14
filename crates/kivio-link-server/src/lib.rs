@@ -68,6 +68,7 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningLinkServer, Str
             let _ = reaper_state.db.prune_expired_proofs(now);
             let _ = reaper_state.db.prune_expired_webhooks(now);
             let _ = reaper_state.db.prune_expired_oauth_ephemerals(now);
+            reaper_state.prune_mobile_routes().await;
         }
     });
 

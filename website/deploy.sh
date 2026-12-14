@@ -7,6 +7,7 @@ KIVIO_DEPLOY_PORT="${KIVIO_DEPLOY_PORT:-22}"
 KIVIO_DEPLOY_KEY="${KIVIO_DEPLOY_KEY:-}"
 DEST="${KIVIO_DEPLOY_DEST:-/var/www/kivio-desktop}"
 SRC="$(cd "$(dirname "$0")" && pwd)"
+node "$SRC/../scripts/version-website-assets.mjs"
 
 SSH_OPTS=(-p "$KIVIO_DEPLOY_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 if [[ -n "$KIVIO_DEPLOY_KEY" ]]; then

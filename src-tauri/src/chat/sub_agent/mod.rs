@@ -178,6 +178,24 @@ impl SubAgentManager {
         })
     }
 
+    /// Conditional user stops must not interrupt a newer turn or wake its children.
+    pub(crate) fn interrupt_matching_turn<R>(
+        &self,
+        root: &str,
+        cancel: impl FnOnce() -> bool,
+        capture: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.with_interruption(root, |state| {
+            if !cancel() {
+                return None;
+            }
+            state.epoch = state.epoch.wrapping_add(1);
+            state.interrupted = true;
+            self.stop_conversation(root);
+            Some(capture())
+        })
+    }
+
     /// A Stop accepted while the new turn was being saved must win.
     pub fn resume_user_turn(&self, root: &str, epoch: u64) -> bool {
         self.with_interruption(root, |state| {

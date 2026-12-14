@@ -1074,6 +1074,8 @@ fn classify_rpc_command_for_shell(
         | "chat_delete_conversation"
         | "chat_send_message"
         | "chat_cancel_stream"
+        | "chat_stop_run"
+        | "chat_consent_run"
         | "chat_regenerate_title"
         | "chat_fork_conversation"
         | "chat_set_agent_plan_mode"
@@ -1120,6 +1122,15 @@ fn classify_rpc_command_for_shell(
             str_arg("setId", "set_id")
                 .or_else(|| resp_id(Some("set")))
                 .unwrap_or_else(|| "sets".into()),
+            true,
+        ),
+        "bot_group_post" => (
+            ShellAggregateKind::Bot,
+            args.get("input")
+                .and_then(|i| i.get("botId"))
+                .and_then(Value::as_str)
+                .unwrap_or("bots")
+                .to_owned(),
             true,
         ),
         "bots_create" | "bots_update" | "bots_delete" | "bots_reorder" => (

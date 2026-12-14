@@ -213,6 +213,7 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'scheduled_tasks_runs_dashboard',
   'scheduled_task_preview',
   'scheduled_task_webhook_status',
+  'market_snapshot',
   'host_resources_snapshot',
   'device_pending_interactions',
   'device_project_identities',

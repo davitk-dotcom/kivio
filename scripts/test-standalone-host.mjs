@@ -1,6 +1,6 @@
-// node scripts/test-standalone-host.mjs <desktop or standalone kivio binary> [--require-ui] [--browser]
+// node scripts/test-standalone-host.mjs <desktop or standalone kivio binary> [--require-ui] [--browser] [--market-online]
 // No model, relay or desktop session required. Keep credentials and child output in memory only.
-import { linkedBotProbe } from './test-host-bots.mjs'
+import { linkedBotProbe, probeClient } from './test-host-bots.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -13,9 +13,10 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const flags = process.argv.slice(3)
 const browser = flags.includes('--browser')
+const marketOnline = flags.includes('--market-online')
 const requireUI = browser || flags.includes('--require-ui')
-if (!process.argv[2] || flags.some(flag => !['--require-ui', '--browser'].includes(flag)) || !globalThis.WebSocket) {
-  console.error('Usage (Node 22+): node scripts/test-standalone-host.mjs <kivio binary> [--require-ui] [--browser]')
+if (!process.argv[2] || flags.some(flag => !['--require-ui', '--browser', '--market-online'].includes(flag)) || !globalThis.WebSocket) {
+  console.error('Usage (Node 22+): node scripts/test-standalone-host.mjs <kivio binary> [--require-ui] [--browser] [--market-online]')
   process.exit(2)
 }
 
@@ -31,6 +32,8 @@ const env = {
   // Block background HTTP fetches (e.g. model price updates) outside the test host.
   HTTP_PROXY: blocked, HTTPS_PROXY: blocked, ALL_PROXY: blocked, NO_PROXY: '127.0.0.1,localhost,::1',
 }
+// Opt-in only. Other background network requests remain blocked.
+if (marketOnline) env.NO_PROXY += ',kivio-desktop.xyz,raw.githubusercontent.com'
 let phase = 'initial status'
 let origin
 let host
@@ -260,7 +263,7 @@ async function request(path, body, expected = 200) {
   if (body) headers['Content-Type'] = 'application/json'
   const response = await fetch(origin + '/api/v1' + path, {
     headers, method: body ? 'POST' : 'GET', body: JSON.stringify(body),
-    redirect: 'error', signal: AbortSignal.timeout(body?.cmd === 'chat_send_message' ? 45000 : 10000),
+    redirect: 'error', signal: AbortSignal.timeout(body?.cmd === 'market_refresh' ? 120000 : body?.cmd === 'chat_send_message' ? 45000 : 10000),
   })
   check(response.status === expected, (body?.cmd ?? path) + ' returned HTTP ' + response.status)
   return response
@@ -277,6 +280,36 @@ async function rpc(cmd, args, commandId, replay = false) {
   const value = await command(cmd, args, commandId, replay)
   check(value.success === true, cmd + ' failed')
   return value.conversation
+}
+
+async function verifyMarket(environmentId) {
+  const peerRoot = join(home, 'market-peer')
+  const peerId = (await cli('status', peerRoot)).environmentId
+  check(peerId && peerId !== environmentId, 'market hosts must have different identities')
+  const peer = await start(peerId, peerRoot, await freePort())
+  try {
+    const remote = await probeClient(peer, check)
+    const id = 'pandoc'
+    const item = snapshot => snapshot.plugins.find(row => row.manifest.id === id)
+    const local = snapshot => item(snapshot)?.local
+    const snapshot = await command('market_refresh', {}, randomUUID())
+    check(snapshot.registry?.sequence > 0 && item(snapshot)?.manifest.channel === 'official', 'missing signed registry')
+    check(!local(snapshot) && !local(await remote('market_snapshot', {})), 'unexpected preinstalled package')
+    await request('/rpc', { cmd: 'market_install', args: { id } }, 400)
+    const install = randomUUID()
+    const installed = local(await command('market_install', { id }, install))
+    check(installed?.enabled && installed.status === 'ready', 'installation failed')
+    const disabled = local(await command('market_set_enabled', { id, enabled: false }, randomUUID()))
+    check(disabled?.enabled === false, 'plugin stayed enabled')
+    const replay = local(await command('market_install', { id }, install, true))
+    check(replay?.packageId === installed.packageId && !replay.enabled, 'retry repeated installation')
+    check(!local(await remote('market_snapshot', {})), 'installation crossed environments')
+    check(!local(await command('market_uninstall', { id }, randomUUID())), 'plugin still installed')
+    console.log('PASS signed registry', snapshot.registry.sequence, snapshot.plugins.length, 'plugins, isolated install, disable, retry and uninstall')
+  } finally {
+    peer.child.kill('SIGKILL')
+    await peer.done
+  }
 }
 
 async function verifyTask(id, runId, conversationId) {
@@ -410,6 +443,10 @@ try {
   cookie = login.headers.get('set-cookie')?.split(';')[0]
   check(cookie, 'missing session cookie')
   await request('/auth/me', undefined, 204)
+  if (marketOnline) {
+    phase = 'signed registry and isolated plugin installation'
+    await verifyMarket(environmentId)
+  }
   phase = 'conversation creation and write receipts'
   const creation = randomUUID()
   const selection = { providerId, model }

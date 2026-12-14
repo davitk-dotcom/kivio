@@ -12,7 +12,7 @@ export function matchesTarget(id: string, { prepared }: EnvironmentRpcSession): 
 
 const workbenchReads = new Set([
   'chat_search_conversations', 'chat_get_projects', 'chat_get_sets', 'chat_get_conversations', 'bots_get_snapshot', 'scheduled_tasks_snapshot',
-  'device_pending_interactions', 'chat_get_conversation_window', 'device_notifications', 'device_push_key',
+  'market_snapshot', 'device_pending_interactions', 'chat_get_conversation_window', 'device_notifications', 'device_push_key',
 ])
 
 // Explicit workbench requests never change the selected view or fall back to another host.
@@ -21,6 +21,9 @@ export async function invokeOnEnvironment<T>(
 ): Promise<T> {
   if (cmd === 'device_notifications_read' || cmd === 'device_push_subscribe' || cmd === 'device_push_unsubscribe') {
     return dispatch<T>(environmentId, cmd, args, generateRpcCommandId())
+  }
+  if (cmd === 'market_refresh' || cmd === 'market_install' || cmd === 'market_uninstall' || cmd === 'market_set_enabled') {
+    return dispatch<T>(environmentId, cmd, args, commandId ?? generateRpcCommandId())
   }
   if (cmd === 'bots_transfer_host') {
     const action = (args.input as { action?: string } | undefined)?.action

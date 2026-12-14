@@ -1443,6 +1443,10 @@ pub(super) async fn run_capture(
     if !live.as_ref().is_some_and(|session| session.visible) {
         args.push("--headless=new".into());
     }
+    // A temporary preview must never ask for the login keychain. With an
+    // isolated HOME, macOS Chrome can block before the first navigation.
+    #[cfg(target_os = "macos")]
+    args.push("--use-mock-keychain".into());
     // Edge's compatibility relaunch loses the inherited DevTools pipes.
     #[cfg(windows)]
     if exe

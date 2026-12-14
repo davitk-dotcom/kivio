@@ -201,9 +201,18 @@ pub async fn wait_all_finished(app: &AppHandle) {
 }
 
 pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
-    if !application::mark_run_cancelled(app, id) {
-        return Ok(());
-    }
+    cancel_matching(app, id, None)
+}
+
+pub(super) fn cancel_matching(
+    app: &AppHandle,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    application::cancel_matching_run(app, id, expected, || cancel_workspaces(app, id))
+}
+
+fn cancel_workspaces(app: &AppHandle, id: &str) {
     let nodes = storage::get(app, id)
         .ok()
         .map(|automation| automation.nodes)
@@ -235,7 +244,6 @@ pub fn cancel(app: &AppHandle, id: &str) -> Result<(), String> {
         .collect();
     application::cancel_agent_generations(app, id, agent_node_ids);
     application::cancel_bot_agent_generations(app, id, bot_ids);
-    Ok(())
 }
 
 fn is_cancelled(app: &AppHandle, run_id: &str) -> bool {
@@ -1285,7 +1293,7 @@ fn compose_agent_spec(automation: &Automation, node: &FlowNode) -> Value {
 }
 
 fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn clip(text: &str, max_bytes: usize) -> String {

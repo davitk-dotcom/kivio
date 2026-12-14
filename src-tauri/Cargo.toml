@@ -65,6 +65,7 @@ tauri-plugin-autostart = { optional = true, version = "2" }
 tauri-plugin-single-instance = { optional = true, version = "2" }
 tauri-plugin-dialog = { optional = true, version = "2" }
 chrono = "0.4"
+iana-time-zone = "0.1"
 parking_lot = "0.12"
 
 # MCP 官方 Rust SDK：唯一的 MCP wire 实现（stdio 子进程 + Streamable HTTP）。

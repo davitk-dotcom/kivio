@@ -30,7 +30,10 @@ use crate::tunnel_hub::{
     is_hop_by_hop_header, InboundStreamEvent, TunnelDispatchError, TunnelHub,
 };
 
+mod mobile_push;
+
 pub struct AppState {
+    mobile: Mutex<mobile_push::Registry>,
     pub config: ServerConfig,
     pub signer: CloudMintSigner,
     pub db: LinkDatabase,
@@ -47,11 +50,12 @@ fn build_oauth_http_client() -> reqwest::Client {
     let root_store = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("rustls safe default protocol versions")
         .with_root_certificates(root_store)
         .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls_config)
         .redirect(reqwest::redirect::Policy::none())
@@ -65,6 +69,7 @@ impl AppState {
     pub fn new(config: ServerConfig, signer: CloudMintSigner, db: LinkDatabase) -> Arc<Self> {
         Arc::new(Self {
             config,
+            mobile: Mutex::new(mobile_push::Registry::default()),
             signer,
             db,
             tunnel_hub: TunnelHub::new(),
@@ -221,6 +226,11 @@ fn core_routes(state: Arc<AppState>) -> Router {
             "/t/{environment_id}/{*path}",
             any(handle_tunnel_proxy_subpath),
         )
+        .route(
+            "/api/v1/environments/{environment_id}/mobile-push",
+            post(mobile_push::configure),
+        )
+        .route("/api/v1/mobile-push/publish", post(mobile_push::publish))
         // Redacted activity & webhooks
         .route("/api/v1/activity/publish", post(handle_activity_publish))
         .route("/api/v1/activity", get(handle_activity_list))
@@ -1924,6 +1934,7 @@ async fn handle_unlink_environment(
         .map_err(ApiError::internal)?;
     if removed {
         state.tunnel_hub.disconnect_environment(&environment_id);
+        state.prune_mobile_routes().await;
     }
     Ok(Json(OkResponse { ok: true }))
 }
@@ -1967,6 +1978,9 @@ async fn handle_environment_preferences(
             )
         })?;
 
+    if !notifications_enabled {
+        state.prune_mobile_routes().await;
+    }
     Ok(Json(EnvironmentPreferencesResponse {
         ok: true,
         hold_webhooks_while_offline,

@@ -49,10 +49,6 @@ pub(crate) fn full_session_active(app: &AppHandle, id: Uuid) -> bool {
         .full_session_is_valid(id, now.timestamp_millis())
 }
 
-fn push_client_active(app: &AppHandle, client_id: &str) -> bool {
-    Uuid::parse_str(client_id).is_ok_and(|id| full_session_active(app, id))
-}
-
 pub(crate) type BoxRpcFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 pub(crate) type ExtensionRpcHandler =
     Arc<dyn Fn(&AppHandle, &str, &Value) -> Option<BoxRpcFuture> + Send + Sync>;

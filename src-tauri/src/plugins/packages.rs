@@ -603,13 +603,44 @@ pub(crate) fn list() -> Result<Vec<Package>, String> {
     Ok(out)
 }
 fn copy_tree(source: &Path, target: &Path, budget: &mut u64, depth: usize) -> Result<(), String> {
+    copy_files(source, target, budget, depth, false)
+}
+
+/// Carry the plugin's writable data into a replacement without changing the previous
+/// installation. The host prepares CLI dependencies separately for the new version.
+pub(crate) fn preserve_catalog_data(old: &str, new: &str) -> Result<(), String> {
+    let source = package_dir(old)?.join("data");
+    let target = package_dir(new)?.join("data");
+    if !source.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    if source.is_symlink() || target.is_symlink() {
+        return Err("Cannot migrate linked plugin data".into());
+    }
+    copy_files(&source, &target, &mut (100 * 1024 * 1024), 0, true)
+}
+
+fn copy_files(
+    source: &Path,
+    target: &Path,
+    budget: &mut u64,
+    depth: usize,
+    data: bool,
+) -> Result<(), String> {
     if depth > 32 {
         return Err("Package nesting exceeds 32 directories".into());
     }
     fs::create_dir_all(target).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_name() == ".git" || entry.file_name() == "node_modules" {
+        if !data && (entry.file_name() == ".git" || entry.file_name() == "node_modules") {
+            continue;
+        }
+        if data
+            && depth == 0
+            && (entry.file_name() == "bin" || entry.file_name() == "cli")
+            && target.join(entry.file_name()).is_dir()
+        {
             continue;
         }
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
@@ -622,7 +653,7 @@ fn copy_tree(source: &Path, target: &Path, budget: &mut u64, depth: usize) -> Re
         }
         let dest = target.join(entry.file_name());
         if meta.is_dir() {
-            copy_tree(&entry.path(), &dest, budget, depth + 1)?;
+            copy_files(&entry.path(), &dest, budget, depth + 1, data)?;
         } else if meta.is_file() {
             *budget = budget
                 .checked_sub(meta.len().max(1))
@@ -900,6 +931,7 @@ pub(super) async fn import_package(
 ) -> Result<Package, String> {
     import_with(
         source,
+        None,
         subdirectory,
         git_revision,
         marketplace,
@@ -910,17 +942,27 @@ pub(super) async fn import_package(
 
 pub(crate) async fn import_catalog_package<F, Prepare>(
     source: &Path,
+    registry_source: Option<String>,
     prepare: Prepare,
 ) -> Result<Package, String>
 where
     F: std::future::Future<Output = Result<(), String>>,
     Prepare: FnOnce(PathBuf, PathBuf) -> F,
 {
-    import_with(source.display().to_string(), None, None, None, prepare).await
+    import_with(
+        source.display().to_string(),
+        registry_source,
+        None,
+        None,
+        None,
+        prepare,
+    )
+    .await
 }
 
 async fn import_with<F, Prepare>(
     source: String,
+    registry_source: Option<String>,
     subdirectory: Option<String>,
     git_revision: Option<String>,
     marketplace: Option<(Value, PackageMarketplace)>,
@@ -959,7 +1001,7 @@ where
             description: String::new(),
             version: None,
             format: String::new(),
-            source,
+            source: registry_source.unwrap_or(source),
             revision,
             enabled: false,
             components: BTreeMap::new(),

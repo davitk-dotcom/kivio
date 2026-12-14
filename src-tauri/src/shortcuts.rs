@@ -1236,6 +1236,17 @@ fn open_chat_route(app: &AppHandle, route: Option<&str>) -> Result<(), String> {
 
 /// 打开 AI 客户端内嵌设置页，替代旧版独立设置窗口。
 pub(crate) fn open_chat_settings_window(app: &AppHandle) -> Result<(), String> {
+    open_settings_route(app, "chat/settings")
+}
+
+pub(crate) fn open_plugin_details(
+    app: &AppHandle,
+    link: &crate::plugin_link::PluginLink,
+) -> Result<(), String> {
+    open_settings_route(app, &link.route())
+}
+
+fn open_settings_route(app: &AppHandle, route: &str) -> Result<(), String> {
     // 同 open_chat_window：打开内嵌设置也是"故意把 Chat 推到前台"，必须清掉浮窗快照，
     // 否则从翻译窗点设置后，翻译窗关闭会把前台又交还回旧 App，把刚打开的设置页压到后面。
     #[cfg(target_os = "macos")]
@@ -1245,18 +1256,22 @@ pub(crate) fn open_chat_settings_window(app: &AppHandle) -> Result<(), String> {
         forget_frontmost_app(st.frontmost_apps().translator());
     }
     let existing_window = app.get_webview_window("chat");
-    let window = ensure_chat_window_with_hash(app, "chat/settings")?;
+    let window = ensure_chat_window_with_hash(app, route)?;
     apply_chat_window_chrome(&window);
     crate::windows::apply_chat_window_min_size(&window, false);
     normalize_chat_window_behavior(&window);
 
     if existing_window.is_some() {
         let was_standby = chat_window_is_standby(&window);
-        let _ = window.eval(
-            "window.location.hash = '#chat/settings'; \
-             window.dispatchEvent(new HashChangeEvent('hashchange'));",
-        );
-        let _ = app.emit_to("chat", "open-settings", ());
+        let hash = serde_json::to_string(&format!("#{route}")).map_err(|err| err.to_string())?;
+        window
+            .eval(&format!("window.location.hash = {hash};"))
+            .map_err(|err| err.to_string())?;
+        // The generic event opens the default tab. A specific destination
+        // must go through the hash router alone, including editor leave guards.
+        if route == "chat/settings" {
+            let _ = app.emit_to("chat", "open-settings", ());
+        }
         if !was_standby {
             reveal_chat_window(app, &window);
         }

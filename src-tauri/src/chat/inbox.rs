@@ -41,6 +41,12 @@ struct Item {
     created_at: i64,
     read: bool,
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interaction_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
 }
 
 struct Store {
@@ -124,7 +130,7 @@ fn apply(db: &Connection, change: &Change) -> rusqlite::Result<bool> {
                 return Ok(cleared != 0);
             };
             let updated = db.execute(
-                "UPDATE notifications SET kind=?2, anchor=NULL, created=?3 WHERE run=?1 AND kind='running'",
+                "UPDATE notifications SET kind=?2, anchor=CASE WHEN run LIKE 'chat:%' THEN anchor END, created=?3 WHERE run=?1 AND kind='running'",
                 params![run,kind,at],
             )?;
             if updated > 0 {
@@ -420,7 +426,9 @@ pub(crate) fn task_changed(app: &AppHandle, run: &TaskRun) {
 
 fn page(db: &Connection, offset: usize) -> rusqlite::Result<Vec<Item>> {
     let mut query = db.prepare(
-        "SELECT id,conversation,kind,created,seen FROM notifications
+        "SELECT id,conversation,kind,created,seen,interaction,run,
+            (SELECT anchor FROM notifications n WHERE n.run=notifications.run AND n.interaction='' AND n.run LIKE 'chat:%')
+         FROM notifications
          WHERE kind<>'running' ORDER BY seen,created DESC,rowid DESC LIMIT ?1 OFFSET ?2",
     )?;
     let rows = query.query_map([LIMIT as i64, offset as i64], |r| {
@@ -431,6 +439,18 @@ fn page(db: &Connection, offset: usize) -> rusqlite::Result<Vec<Item>> {
             created_at: r.get(3)?,
             read: r.get(4)?,
             title: String::new(),
+            interaction_id: match r.get::<_, String>(5)?.as_str() {
+                "consent" => r
+                    .get::<_, String>(6)?
+                    .strip_prefix("chat:")
+                    .map(str::to_owned),
+                key => key.split_once(':').map(|(_, id)| id.to_owned()),
+            },
+            run_id: r
+                .get::<_, String>(6)?
+                .strip_prefix("chat:")
+                .map(str::to_owned),
+            message_id: r.get(7)?,
         })
     })?;
     rows.collect()
@@ -600,6 +620,9 @@ mod tests {
         let prompt = items();
         assert_eq!(prompt.len(), 1);
         assert_eq!(prompt[0].kind, "approval");
+        assert_eq!(prompt[0].message_id.as_deref(), Some("m1"));
+        assert_eq!(prompt[0].run_id.as_deref(), Some("r1"));
+        assert_eq!(prompt[0].interaction_id.as_deref(), Some("r1"));
         consent_resolved(&app, "r1");
         assert!(items().is_empty());
         let complete = event(

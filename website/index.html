@@ -2,6 +2,8 @@
 <html lang="zh-CN" data-lang="zh">
 <head>
 <meta charset="UTF-8" />
+<meta name="color-scheme" content="only light" />
+<meta name="theme-color" content="#faf9f6" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Kivio — 所有智能体，同台共振</title>
 <meta name="description" content="Kivio 是一个 33 MB 纯 Rust 原生智能体桌面：统一调度本机编程 CLI、常驻 13 渠道数字员工，并实现零信任跨设备无缝续接。" />
@@ -9,8 +11,8 @@
 <meta property="og:title" content="Kivio — 所有智能体，同台共振" />
 <meta property="og:description" content="33 MB 纯 Rust 原生桌面。统一驱动本机编程 CLI、常驻数字员工与跨设备接力。" />
 <meta property="og:url" content="https://kivio-desktop.xyz/" />
-<link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
-<link rel="icon" type="image/png" href="assets/favicon.png" sizes="64x64" />
+<link rel="icon" type="image/svg+xml" href="assets/favicon.svg?v=6a777f140529" />
+<link rel="icon" type="image/png" href="assets/favicon.png?v=cbec60c268aa" sizes="64x64" />
 <script>
 (function () {
   try {
@@ -29,7 +31,7 @@
   } catch (_) {}
 })();
 </script>
-<link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="styles.css?v=532801b31595" />
 </head>
 <body>
 
@@ -46,6 +48,7 @@
       <a href="#orchestra"><span data-zh>编排</span><span data-en>Orchestra</span></a>
       <a href="#continuity"><span data-zh>跨机续接</span><span data-en>Continuity</span></a>
       <a href="#principles"><span data-zh>原生哲学</span><span data-en>Craft</span></a>
+      <a href="/plugins/" class="market-link"><span data-zh>插件市场</span><span data-en>Plugins</span></a>
       <a href="docs/index.html"><span data-zh>文档</span><span data-en>Docs</span></a>
     </nav>
 
@@ -142,7 +145,7 @@
   </section>
 
   <!-- ==================== ACT II: SCULPTURAL KINETIC GALLERY ==================== -->
-  <section class="gallery-dark" id="orchestra">
+  <section class="gallery-orchestra" id="orchestra">
     <div class="wrap">
       <div class="poster-head reveal">
         <div>
@@ -185,12 +188,12 @@
           <svg class="dispatch-svg" id="dispatchSvg" viewBox="0 0 760 360" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Interactive multi-agent dispatch graph">
             <defs>
               <linearGradient id="hotBeam" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stop-color="#FF4D1C" stop-opacity="0.25" />
-                <stop offset="50%" stop-color="#FF4D1C" stop-opacity="1" />
-                <stop offset="100%" stop-color="#19C37D" stop-opacity="0.95" />
+                <stop offset="0%" stop-color="var(--signal)" stop-opacity="0.25" />
+                <stop offset="50%" stop-color="var(--signal)" stop-opacity="1" />
+                <stop offset="100%" stop-color="var(--jade)" stop-opacity="0.95" />
               </linearGradient>
               <filter id="glowRed" x="-40%" y="-40%" width="180%" height="180%">
-                <feGaussianBlur stdDeviation="5" result="blur" />
+                <feGaussianBlur stdDeviation="3" result="blur" />
                 <feMerge>
                   <feMergeNode in="blur" />
                   <feMergeNode in="SourceGraphic" />
@@ -199,77 +202,77 @@
             </defs>
 
             <!-- Subtle architectural grid dots -->
-            <g opacity="0.14" stroke="#F6F5F0" stroke-dasharray="2 12">
+            <g opacity="0.14" stroke="var(--text)" stroke-dasharray="2 12">
               <line x1="28" y1="60" x2="732" y2="60" />
               <line x1="28" y1="180" x2="732" y2="180" />
               <line x1="28" y1="300" x2="732" y2="300" />
             </g>
 
             <!-- 4 Source Agent Bezier Tracks into Kivio Worktree Core (380, 180) -->
-            <path id="track-0" d="M 142 66 C 245 66, 265 180, 360 180" stroke="rgba(246,245,240,0.16)" stroke-width="1.5" />
-            <path id="track-1" d="M 142 142 C 245 142, 265 180, 360 180" stroke="rgba(246,245,240,0.16)" stroke-width="1.5" />
-            <path id="track-2" d="M 142 218 C 245 218, 265 180, 360 180" stroke="rgba(246,245,240,0.16)" stroke-width="1.5" />
-            <path id="track-3" d="M 142 294 C 245 294, 265 180, 360 180" stroke="rgba(246,245,240,0.16)" stroke-width="1.5" />
+            <path id="track-0" d="M 142 66 C 245 66, 265 180, 360 180" stroke="var(--line-strong)" stroke-width="1.5" />
+            <path id="track-1" d="M 142 142 C 245 142, 265 180, 360 180" stroke="var(--line-strong)" stroke-width="1.5" />
+            <path id="track-2" d="M 142 218 C 245 218, 265 180, 360 180" stroke="var(--line-strong)" stroke-width="1.5" />
+            <path id="track-3" d="M 142 294 C 245 294, 265 180, 360 180" stroke="var(--line-strong)" stroke-width="1.5" />
 
             <!-- Active Illuminated Track (updated dynamically by app.js) -->
-            <path id="activeInTrack" d="M 142 66 C 245 66, 265 180, 360 180" stroke="#FF4D1C" stroke-width="2.6" filter="url(#glowRed)" />
+            <path id="activeInTrack" d="M 142 66 C 245 66, 265 180, 360 180" stroke="var(--signal)" stroke-width="2.6" filter="url(#glowRed)" />
 
             <!-- Outbound Tracks: Core -> Audit & Merge -->
             <path id="outAudit" d="M 420 180 C 495 180, 505 112, 598 112" stroke="url(#hotBeam)" stroke-width="2.2" />
-            <path id="outMerge" d="M 420 180 C 495 180, 505 248, 598 248" stroke="rgba(25,195,125,0.65)" stroke-width="2" />
+            <path id="outMerge" d="M 420 180 C 495 180, 505 248, 598 248" stroke="var(--jade)" stroke-opacity="0.7" stroke-width="2" />
 
             <!-- Traveling Energy Pulses -->
-            <circle r="4.5" fill="#FF6A3D" filter="url(#glowRed)">
+            <circle r="4.5" fill="var(--signal-hot)" filter="url(#glowRed)">
               <animateMotion id="inMotion" dur="2.1s" repeatCount="indefinite" path="M 142 66 C 245 66, 265 180, 360 180" />
             </circle>
-            <circle r="4" fill="#19C37D" filter="url(#glowRed)">
+            <circle r="4" fill="var(--jade)" filter="url(#glowRed)">
               <animateMotion dur="1.9s" repeatCount="indefinite" path="M 420 180 C 495 180, 505 112, 598 112" />
             </circle>
-            <circle r="3.5" fill="#F6F5F0">
+            <circle r="3.5" fill="var(--text)">
               <animateMotion dur="2.5s" repeatCount="indefinite" path="M 420 180 C 495 180, 505 248, 598 248" />
             </circle>
 
             <!-- Left Agent Nodes -->
             <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">
-              <g id="node-0" style="cursor:pointer" data-agent="0">
-                <rect x="20" y="46" width="122" height="40" rx="20" fill="#1A1A21" stroke="#FF4D1C" stroke-width="1.5" />
-                <circle cx="40" cy="66" r="4" fill="#FF4D1C" />
-                <text x="54" y="70" fill="#F6F5F0" font-weight="600">Codex CLI</text>
+              <g id="node-0" data-active style="cursor:pointer" data-agent="0">
+                <rect x="20" y="46" width="122" height="40" rx="20" fill="var(--surface)" stroke="var(--line-strong)" />
+                <circle cx="40" cy="66" r="4" fill="var(--subtle)" />
+                <text x="54" y="70" fill="var(--muted)">Codex CLI</text>
               </g>
               <g id="node-1" style="cursor:pointer" data-agent="1">
-                <rect x="20" y="122" width="122" height="40" rx="20" fill="#131318" stroke="rgba(246,245,240,0.18)" />
-                <circle cx="40" cy="142" r="4" fill="rgba(246,245,240,0.4)" />
-                <text x="54" y="146" fill="rgba(246,245,240,0.72)">Claude Code</text>
+                <rect x="20" y="122" width="122" height="40" rx="20" fill="var(--surface)" stroke="var(--line-strong)" />
+                <circle cx="40" cy="142" r="4" fill="var(--subtle)" />
+                <text x="54" y="146" fill="var(--muted)">Claude Code</text>
               </g>
               <g id="node-2" style="cursor:pointer" data-agent="2">
-                <rect x="20" y="198" width="122" height="40" rx="20" fill="#131318" stroke="rgba(246,245,240,0.18)" />
-                <circle cx="40" cy="218" r="4" fill="rgba(246,245,240,0.4)" />
-                <text x="54" y="222" fill="rgba(246,245,240,0.72)">Antigravity</text>
+                <rect x="20" y="198" width="122" height="40" rx="20" fill="var(--surface)" stroke="var(--line-strong)" />
+                <circle cx="40" cy="218" r="4" fill="var(--subtle)" />
+                <text x="54" y="222" fill="var(--muted)">Antigravity</text>
               </g>
               <g id="node-3" style="cursor:pointer" data-agent="3">
-                <rect x="20" y="274" width="122" height="40" rx="20" fill="#131318" stroke="rgba(246,245,240,0.18)" />
-                <circle cx="40" cy="294" r="4" fill="rgba(246,245,240,0.4)" />
-                <text x="54" y="298" fill="rgba(246,245,240,0.72)">Kivio Rust</text>
+                <rect x="20" y="274" width="122" height="40" rx="20" fill="var(--surface)" stroke="var(--line-strong)" />
+                <circle cx="40" cy="294" r="4" fill="var(--subtle)" />
+                <text x="54" y="298" fill="var(--muted)">Kivio Rust</text>
               </g>
             </g>
 
             <!-- Central Sculpted Kivio Worktree Core -->
             <g>
-              <circle cx="390" cy="180" r="56" fill="rgba(255,77,28,0.08)" stroke="rgba(255,77,28,0.38)" stroke-dasharray="4 6" />
-              <circle cx="390" cy="180" r="36" fill="#070709" stroke="#F6F5F0" stroke-width="1.6" />
-              <text x="390" y="177" text-anchor="middle" fill="#F6F5F0" font-family="ui-monospace, monospace" font-size="11" font-weight="700" letter-spacing="1.2">WORKTREE</text>
-              <text x="390" y="192" text-anchor="middle" fill="#FF4D1C" font-family="ui-monospace, monospace" font-size="9.5">MCP BUS</text>
+              <circle cx="390" cy="180" r="56" fill="var(--signal)" fill-opacity=".06" stroke="var(--signal)" stroke-opacity=".4" stroke-dasharray="4 6" />
+              <circle cx="390" cy="180" r="36" fill="var(--surface)" stroke="var(--text)" stroke-width="1.6" />
+              <text x="390" y="177" text-anchor="middle" fill="var(--text)" font-family="ui-monospace, monospace" font-size="11" font-weight="700" letter-spacing="1.2">WORKTREE</text>
+              <text x="390" y="192" text-anchor="middle" fill="var(--signal)" font-family="ui-monospace, monospace" font-size="9.5">MCP BUS</text>
             </g>
 
             <!-- Right Destination Nodes -->
             <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
-              <rect x="598" y="84" width="144" height="56" rx="14" fill="#16161C" stroke="rgba(255,77,28,0.45)" />
-              <text x="614" y="108" fill="#FF6A3D" font-size="10" letter-spacing="1">CROSS-AUDIT</text>
-              <text id="auditNodeLabel" x="614" y="126" fill="#F6F5F0" font-size="12.5" font-weight="600">Antigravity RO</text>
+              <rect x="598" y="84" width="144" height="56" rx="14" fill="var(--surface)" stroke="var(--signal)" stroke-opacity="0.45" />
+              <text x="614" y="108" fill="var(--signal-hot)" font-size="10" letter-spacing="1">CROSS-AUDIT</text>
+              <text id="auditNodeLabel" x="614" y="126" fill="var(--text)" font-size="12.5" font-weight="600">Antigravity RO</text>
 
-              <rect x="598" y="220" width="144" height="56" rx="14" fill="#131917" stroke="rgba(25,195,125,0.45)" />
-              <text x="614" y="244" fill="#19C37D" font-size="10" letter-spacing="1">ISOLATED DIFF</text>
-              <text x="614" y="262" fill="#F6F5F0" font-size="12.5" font-weight="600">Ready to Merge</text>
+              <rect x="598" y="220" width="144" height="56" rx="14" fill="var(--surface)" stroke="var(--jade)" stroke-opacity="0.45" />
+              <text x="614" y="244" fill="var(--jade)" font-size="10" letter-spacing="1">ISOLATED DIFF</text>
+              <text x="614" y="262" fill="var(--text)" font-size="12.5" font-weight="600">Ready to Merge</text>
             </g>
           </svg>
 
@@ -280,7 +283,7 @@
         </div>
       </div>
 
-      <!-- Sculptures 02 & 03: Blazing Signal Vermilion 8.8 MiB Poster + 13-Channel Orbital Radar -->
+      <!-- Sculptures 02 & 03: 8.8 MiB Poster + 13-Channel Orbital Radar -->
       <div class="statement-grid">
         <article class="vermilion-poster reveal">
           <div>
@@ -336,42 +339,42 @@
           <div class="orbit-stage">
             <svg class="orbit-svg" viewBox="0 0 560 284" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="13 outbound messaging channels orbiting Resident Bot Core">
               <!-- Concentric Radar Rings -->
-              <circle cx="280" cy="142" r="56" stroke="rgba(25,195,125,0.32)" stroke-dasharray="3 5" />
-              <circle cx="280" cy="142" r="96" stroke="rgba(246,245,240,0.13)" />
-              <circle cx="280" cy="142" r="130" stroke="rgba(246,245,240,0.08)" stroke-dasharray="2 8" />
+              <circle cx="280" cy="142" r="56" stroke="var(--jade)" stroke-opacity="0.4" stroke-dasharray="3 5" />
+              <circle cx="280" cy="142" r="96" stroke="var(--line-strong)" />
+              <circle cx="280" cy="142" r="130" stroke="var(--line)" stroke-dasharray="2 8" />
 
               <!-- Purely Geometric Rotating Signal Dots (labels stay upright & crisp!) -->
               <g class="orbit-spin-slow">
-                <circle cx="280" cy="12" r="3" fill="#FF4D1C" />
-                <circle cx="410" cy="142" r="2.5" fill="#19C37D" />
-                <circle cx="150" cy="142" r="2.5" fill="rgba(246,245,240,0.55)" />
+                <circle cx="280" cy="12" r="3" fill="var(--signal)" />
+                <circle cx="410" cy="142" r="2.5" fill="var(--jade)" />
+                <circle cx="150" cy="142" r="2.5" fill="var(--subtle)" />
               </g>
               <g class="orbit-spin-rev">
-                <circle cx="280" cy="46" r="2.5" fill="#19C37D" />
-                <circle cx="280" cy="238" r="2.5" fill="#FF4D1C" />
+                <circle cx="280" cy="46" r="2.5" fill="var(--jade)" />
+                <circle cx="280" cy="238" r="2.5" fill="var(--signal)" />
               </g>
 
               <!-- Crisp Horizontal Non-Overlapping Messenger Beacons -->
               <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
                 <!-- Left Hemisphere -->
-                <g transform="translate(152 62)"><circle r="4" fill="#19C37D" /><text x="-10" y="4" text-anchor="end" fill="#F6F5F0">Feishu</text></g>
-                <g transform="translate(116 122)"><circle r="3.5" fill="#19C37D" /><text x="-10" y="4" text-anchor="end" fill="rgba(246,245,240,0.82)">WeCom</text></g>
-                <g transform="translate(120 176)"><circle r="3.5" fill="#F6F5F0" /><text x="-10" y="4" text-anchor="end" fill="rgba(246,245,240,0.72)">WeChat</text></g>
-                <g transform="translate(166 232)"><circle r="3.5" fill="#F6F5F0" /><text x="-10" y="4" text-anchor="end" fill="rgba(246,245,240,0.72)">DingTalk</text></g>
-                <g transform="translate(216 98)"><circle r="3" fill="rgba(246,245,240,0.7)" /><text x="-9" y="4" text-anchor="end" fill="rgba(246,245,240,0.65)">QQ</text></g>
+                <g transform="translate(152 62)"><circle r="4" fill="var(--jade)" /><text x="-10" y="4" text-anchor="end" fill="var(--text)">Feishu</text></g>
+                <g transform="translate(116 122)"><circle r="3.5" fill="var(--jade)" /><text x="-10" y="4" text-anchor="end" fill="var(--muted)">WeCom</text></g>
+                <g transform="translate(120 176)"><circle r="3.5" fill="var(--text)" /><text x="-10" y="4" text-anchor="end" fill="var(--muted)">WeChat</text></g>
+                <g transform="translate(166 232)"><circle r="3.5" fill="var(--text)" /><text x="-10" y="4" text-anchor="end" fill="var(--muted)">DingTalk</text></g>
+                <g transform="translate(216 98)"><circle r="3" fill="var(--muted)" /><text x="-9" y="4" text-anchor="end" fill="var(--muted)">QQ</text></g>
 
                 <!-- Right Hemisphere -->
-                <g transform="translate(408 62)"><circle r="4" fill="#FF4D1C" /><text x="10" y="4" fill="#F6F5F0">Telegram</text></g>
-                <g transform="translate(444 122)"><circle r="3.5" fill="#F6F5F0" /><text x="10" y="4" fill="rgba(246,245,240,0.82)">Discord</text></g>
-                <g transform="translate(440 176)"><circle r="3.5" fill="#F6F5F0" /><text x="10" y="4" fill="rgba(246,245,240,0.76)">Slack</text></g>
-                <g transform="translate(394 232)"><circle r="4" fill="#FF4D1C" /><text x="10" y="4" fill="rgba(246,245,240,0.82)">iMessage</text></g>
-                <g transform="translate(344 186)"><circle r="3" fill="#19C37D" /><text x="9" y="4" fill="rgba(246,245,240,0.68)">Matrix</text></g>
+                <g transform="translate(408 62)"><circle r="4" fill="var(--signal)" /><text x="10" y="4" fill="var(--text)">Telegram</text></g>
+                <g transform="translate(444 122)"><circle r="3.5" fill="var(--text)" /><text x="10" y="4" fill="var(--muted)">Discord</text></g>
+                <g transform="translate(440 176)"><circle r="3.5" fill="var(--text)" /><text x="10" y="4" fill="var(--muted)">Slack</text></g>
+                <g transform="translate(394 232)"><circle r="4" fill="var(--signal)" /><text x="10" y="4" fill="var(--muted)">iMessage</text></g>
+                <g transform="translate(344 186)"><circle r="3" fill="var(--jade)" /><text x="9" y="4" fill="var(--muted)">Matrix</text></g>
               </g>
 
               <!-- Central Bot Home Core -->
-              <circle cx="280" cy="142" r="36" fill="#0B0B0F" stroke="#19C37D" stroke-width="1.8" />
-              <text x="280" y="139" text-anchor="middle" fill="#F6F5F0" font-family="ui-monospace, monospace" font-size="11" font-weight="700">BOT HOME</text>
-              <text x="280" y="153" text-anchor="middle" fill="#19C37D" font-family="ui-monospace, monospace" font-size="8.5">SOUL · RAG</text>
+              <circle cx="280" cy="142" r="36" fill="var(--surface)" stroke="var(--jade)" stroke-width="1.8" />
+              <text x="280" y="139" text-anchor="middle" fill="var(--text)" font-family="ui-monospace, monospace" font-size="11" font-weight="700">BOT HOME</text>
+              <text x="280" y="153" text-anchor="middle" fill="var(--jade)" font-family="ui-monospace, monospace" font-size="8.5">SOUL · RAG</text>
             </svg>
           </div>
 
@@ -426,38 +429,38 @@
           <svg class="spatial-svg" id="spatialSvg" viewBox="0 0 1120 220" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Multi-device spatial continuity diagram">
             <!-- Left Device: Workstation Host -->
             <g>
-              <rect x="24" y="42" width="248" height="136" rx="18" fill="#0B0B0D" />
-              <circle cx="52" cy="70" r="5" fill="#19C37D" />
-              <text x="68" y="74" fill="rgba(246,245,240,0.65)" font-family="ui-monospace, monospace" font-size="11" letter-spacing="1">HOST MACHINE</text>
-              <text x="52" y="114" fill="#F6F5F0" font-family="-apple-system, sans-serif" font-size="22" font-weight="700">MacStudio</text>
-              <text id="svgLeftSub" x="52" y="142" fill="rgba(246,245,240,0.58)" font-family="ui-monospace, monospace" font-size="11.5">kivio up · ShellStream</text>
+              <rect x="24" y="42" width="248" height="136" rx="18" fill="var(--surface)" stroke="var(--jade)" stroke-width="1.8" />
+              <circle cx="52" cy="70" r="5" fill="var(--jade)" />
+              <text x="68" y="74" fill="var(--muted)" font-family="ui-monospace, monospace" font-size="11" letter-spacing="1">HOST MACHINE</text>
+              <text x="52" y="114" fill="var(--text)" font-family="-apple-system, sans-serif" font-size="22" font-weight="700">MacStudio</text>
+              <text id="svgLeftSub" x="52" y="142" fill="var(--muted)" font-family="ui-monospace, monospace" font-size="11.5">kivio up · ShellStream</text>
             </g>
 
             <!-- Center Cloud Relay Node (dims out during LAN mode!) -->
-            <g id="svgCenterNode" style="transition:opacity 0.35s ease">
-              <rect x="444" y="24" width="232" height="84" rx="14" fill="#FAF8F4" stroke="#0B0B0D" stroke-width="1.5" stroke-dasharray="5 5" />
-              <text id="svgMidKicker" x="560" y="56" text-anchor="middle" fill="#FF4D1C" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" letter-spacing="1.2">OFFICIAL RELAY</text>
-              <text id="svgMidTitle" x="560" y="82" text-anchor="middle" fill="#0B0B0D" font-family="-apple-system, sans-serif" font-size="16" font-weight="700">Kivio Link</text>
+            <g>
+              <rect id="svgCenterNode" style="transition:opacity 0.35s ease" x="444" y="24" width="232" height="84" rx="14" fill="var(--surface)" stroke="var(--text)" stroke-width="1.5" stroke-dasharray="5 5" />
+              <text id="svgMidKicker" x="560" y="56" text-anchor="middle" fill="var(--signal)" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" letter-spacing="1.2">OFFICIAL RELAY</text>
+              <text id="svgMidTitle" x="560" y="82" text-anchor="middle" fill="var(--text)" font-family="-apple-system, sans-serif" font-size="16" font-weight="700">Kivio Link</text>
             </g>
 
             <!-- Arched Path via Relay -->
-            <path id="pathArched" d="M 272 110 C 350 110, 366 66, 444 66 M 676 66 C 754 66, 770 110, 848 110" stroke="#0B0B0D" stroke-width="2.4" />
+            <path id="pathArched" d="M 272 110 C 350 110, 366 66, 444 66 M 676 66 C 754 66, 770 110, 848 110" stroke="var(--text)" stroke-width="2.4" />
 
             <!-- Direct LAN Straight Beam (hidden unless LAN/Handoff mode) -->
-            <path id="pathDirect" d="M 272 134 L 848 134" stroke="#FF4D1C" stroke-width="3.2" opacity="0" />
+            <path id="pathDirect" d="M 272 134 L 848 134" stroke="var(--signal)" stroke-width="3.2" opacity="0" />
 
             <!-- Animated Signal Carrier Dot -->
-            <circle id="spatialDot" r="6" fill="#FF4D1C">
+            <circle id="spatialDot" r="6" fill="var(--signal)">
               <animateMotion id="spatialMotion" dur="2.2s" repeatCount="indefinite" path="M 272 110 C 350 110, 366 66, 444 66 L 676 66 C 754 66, 770 110, 848 110" />
             </circle>
 
             <!-- Right Device: Second Device -->
             <g>
-              <rect x="848" y="42" width="248" height="136" rx="18" fill="#FAF8F4" stroke="#0B0B0D" stroke-width="1.8" />
-              <circle cx="876" cy="70" r="5" fill="#FF4D1C" />
-              <text x="892" y="74" fill="#7D7970" font-family="ui-monospace, monospace" font-size="11" letter-spacing="1">SECOND DEVICE</text>
-              <text id="svgRightTitle" x="876" y="114" fill="#0B0B0D" font-family="-apple-system, sans-serif" font-size="22" font-weight="700">Laptop / Mobile</text>
-              <text id="svgRightSub" x="876" y="142" fill="#4A4843" font-family="ui-monospace, monospace" font-size="11.5">Hardware ES256 DPoP</text>
+              <rect x="848" y="42" width="248" height="136" rx="18" fill="var(--surface)" stroke="var(--text)" stroke-width="1.8" />
+              <circle cx="876" cy="70" r="5" fill="var(--signal)" />
+              <text x="892" y="74" fill="var(--muted)" font-family="ui-monospace, monospace" font-size="11" letter-spacing="1">SECOND DEVICE</text>
+              <text id="svgRightTitle" x="876" y="114" fill="var(--text)" font-family="-apple-system, sans-serif" font-size="22" font-weight="700">Laptop / Mobile</text>
+              <text id="svgRightSub" x="876" y="142" fill="var(--muted)" font-family="ui-monospace, monospace" font-size="11.5">Hardware ES256 DPoP</text>
             </g>
           </svg>
         </div>
@@ -581,6 +584,7 @@
         <div class="footer-links">
           <a href="https://github.com/kivio-app/kivio" target="_blank" rel="noopener">GitHub</a>
           <a href="https://github.com/kivio-app/kivio/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="/plugins/"><span data-zh>插件市场</span><span data-en>Plugins</span></a>
           <a href="docs/index.html"><span data-zh>文档</span><span data-en>Docs</span></a>
           <a href="privacy.html"><span data-zh>隐私与条款</span><span data-en>Privacy</span></a>
           <button type="button" id="openQqModal">QQ 群 1104450740</button>
@@ -611,6 +615,6 @@
   </div>
 </div>
 
-<script src="app.js" defer></script>
+<script src="app.js?v=57553a3ed74e" defer></script>
 </body>
 </html>

@@ -569,12 +569,25 @@ pub fn default_capabilities(agent_activity_publishing: bool) -> BTreeMap<String,
     caps.insert("shellOlderSettled".into(), json!(true));
     caps.insert("commandReceipts".into(), json!(true));
     caps.insert("commandStatusLookup".into(), json!(true));
+    caps.insert("conditionalChatStop".into(), json!(true));
+    caps.insert("conditionalChatConsent".into(), json!(true));
+    caps.insert("conditionalAutomationCancel".into(), json!(true));
+    caps.insert("botGroups".into(), json!(true));
+    caps.insert("mobileCatalog".into(), json!(true));
     caps.insert("hostResources".into(), json!(true));
     caps.insert("previewTunnel".into(), json!(true));
     caps.insert("previewTunnelSetting".into(), json!(true));
     caps.insert("kivioLink".into(), json!(true));
     caps.insert("deviceApproval".into(), json!(true));
     caps.insert("wsAckWindow".into(), json!(DEFAULT_WS_ACK_WINDOW));
+    caps.insert("nativePushRelay".into(), json!(1));
+    caps.insert(
+        "mobilePushLeaseSeconds".into(),
+        json!(super::auth::MAX_NOTIFICATION_LEASE_SECONDS),
+    );
+    if crate::remote_web::push::unified_available() {
+        caps.insert("unifiedPush".into(), json!(true));
+    }
     // Peer Links & Thread Handoff capabilities aligned with @peer-handoff (#9)
     caps.insert("peerLinks".into(), json!(true));
     caps.insert("mcpModeLimitHeader".into(), json!(true));

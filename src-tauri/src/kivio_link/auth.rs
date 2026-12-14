@@ -38,6 +38,7 @@ pub const TOKEN_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:acce
 pub const TOKEN_TYPE_BOOTSTRAP: &str = "urn:kivio:params:oauth:token-type:environment-bootstrap";
 
 pub const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
+pub(crate) const MAX_NOTIFICATION_LEASE_SECONDS: i64 = 86400;
 pub const RENEWABLE_WINDOW_DAYS: i64 = 30;
 pub const PAIRING_CODE_TTL_SECS: i64 = 300;
 pub const CLOUD_BOOTSTRAP_TTL_SECS: i64 = 3600;
@@ -123,6 +124,10 @@ struct StoredDpopSession {
     last_seen_at: i64,
     token_expires_at: i64,
     renewable_until: Option<i64>,
+    // A mobile route may outlive the interactive token. Never include this
+    // field in session_alive, renewal_token_matches or RPC authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_until: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -566,6 +571,46 @@ impl EnvironmentAuthStore {
         })
     }
 
+    /// Persist a bounded, notification-only grant alongside the original
+    /// session, so either session revocation or device revocation removes it.
+    pub(crate) fn grant_notifications(
+        &self,
+        id: Uuid,
+        device: &str,
+        until: i64,
+        now: i64,
+    ) -> Result<(), String> {
+        let _io = self.persist_lock.lock();
+        let mut stored = self.stored.lock();
+        let mut next = stored.clone();
+        let session = next
+            .sessions
+            .iter_mut()
+            .find(|s| {
+                s.session_id == id
+                    && s.token_expires_at > now
+                    && s.subject == SUBJECT_CLOUD_CONNECT
+                    && s.proof_key_thumbprint.as_deref() == Some(device)
+                    && s.scopes.iter().any(|scope| scope == "environment:full")
+            })
+            .ok_or("A current Link session is required")?;
+        if until <= now || until > now.saturating_add(MAX_NOTIFICATION_LEASE_SECONDS * 1000) {
+            return Err("Invalid notification lease".into());
+        }
+        session.notification_until = Some(until);
+        self.persist_state(&next)?;
+        *stored = next;
+        Ok(())
+    }
+
+    pub(crate) fn notification_active(&self, id: Uuid, now: i64) -> bool {
+        self.stored.lock().sessions.iter().any(|s| {
+            s.session_id == id
+                && s.subject == SUBJECT_CLOUD_CONNECT
+                && s.notification_until.is_some_and(|t| t > now)
+        })
+    }
+
     pub fn single_active_thumbprint(
         &self,
         now_ms: i64,
@@ -804,10 +849,10 @@ impl EnvironmentAuthStore {
             // Locate session by current token hash BEFORE consuming DPoP so we know expected thumbprint.
             let (session_id, subject, expected_jkt, scopes) = {
                 let stored = self.stored.lock();
-                let found = stored.sessions.iter().find(|s| {
-                    session_token_matches(s, current_token, now_ms)
-                        && s.renewable_until.is_none_or(|until| until > now_ms)
-                });
+                let found = stored
+                    .sessions
+                    .iter()
+                    .find(|s| renewal_token_matches(s, current_token, now_ms));
                 let Some(sess) = found else {
                     return Err(OAuthExchangeError::InvalidGrant {
                         reason: "session_expired_or_revoked",
@@ -859,11 +904,9 @@ impl EnvironmentAuthStore {
             let _io = self.persist_lock.lock();
             let next = {
                 let mut stored = self.stored.lock();
-                let Some(sess) = stored
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.session_id == session_id)
-                else {
+                let Some(sess) = stored.sessions.iter_mut().find(|s| {
+                    s.session_id == session_id && renewal_token_matches(s, current_token, now_ms)
+                }) else {
                     return Err(OAuthExchangeError::InvalidGrant {
                         reason: "session_revoked",
                         message: "Session was revoked during renewal".into(),
@@ -1048,12 +1091,15 @@ impl EnvironmentAuthStore {
             last_seen_at: now_ms,
             token_expires_at,
             renewable_until,
+            notification_until: None,
         };
 
         let _io = self.persist_lock.lock();
         let next = {
             let mut stored = self.stored.lock();
-            stored.sessions.retain(|s| session_alive(s, now_ms));
+            stored.sessions.retain(|s| {
+                session_alive(s, now_ms) || s.notification_until.is_some_and(|t| t > now_ms)
+            });
             if stored.sessions.len() >= MAX_DPOP_SESSIONS {
                 stored.sessions.sort_by_key(|s| s.last_seen_at);
                 let drop_n = stored.sessions.len() + 1 - MAX_DPOP_SESSIONS;
@@ -1303,6 +1349,19 @@ fn session_alive(session: &StoredDpopSession, now_ms: i64) -> bool {
     session.token_expires_at > now_ms || session.renewable_until.is_some_and(|until| until > now_ms)
 }
 
+// Sleeping clients may miss the access-token lifetime. Only the signed renewal
+// endpoint may use this longer window. Never extend an old rotation's grace.
+fn renewal_token_matches(session: &StoredDpopSession, raw_token: &str, now_ms: i64) -> bool {
+    match session.renewable_until {
+        Some(until) if until <= now_ms => false,
+        Some(_) if session.token_expires_at <= now_ms => constant_time_eq(
+            &hash_token(&session.token_salt, raw_token),
+            &session.token_hash,
+        ),
+        _ => session_token_matches(session, raw_token, now_ms),
+    }
+}
+
 fn session_token_matches(session: &StoredDpopSession, raw_token: &str, now_ms: i64) -> bool {
     let candidate = hash_token(&session.token_salt, raw_token);
     if session.token_expires_at > now_ms && constant_time_eq(&candidate, &session.token_hash) {
@@ -1333,6 +1392,122 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 mod tests {
     use super::*;
     use crate::kivio_link::crypto::DpopClientKeyPair;
+
+    #[test]
+    fn a_push_lease_never_extends_rpc_and_dies_with_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EnvironmentAuthStore::load_or_init(dir.path()).unwrap();
+        let id = Uuid::new_v4();
+        let now = 1_780_000_000_000;
+        let later = now + 7_200_000;
+        let until = now + MAX_NOTIFICATION_LEASE_SECONDS * 1000;
+        store.stored.lock().sessions.push(StoredDpopSession {
+            session_id: id,
+            subject: SUBJECT_CLOUD_CONNECT.into(),
+            scopes: vec!["environment:full".into()],
+            token_salt: [0; 16],
+            token_hash: [0; 32],
+            prev_token_hash: None,
+            prev_token_grace_until_ms: 0,
+            proof_key_thumbprint: Some("phone".into()),
+            device_label: "phone".into(),
+            client_os: None,
+            remote_addr: None,
+            created_at: now,
+            last_seen_at: now,
+            token_expires_at: now + 3600000,
+            renewable_until: None,
+            notification_until: None,
+        });
+        assert!(store.grant_notifications(id, "other", until, now).is_err());
+        assert!(store
+            .grant_notifications(id, "phone", until + 1, now)
+            .is_err());
+        store.grant_notifications(id, "phone", until, now).unwrap();
+        let reopened = EnvironmentAuthStore::load_or_init(dir.path()).unwrap();
+        assert!(!reopened.full_session_is_valid(id, later));
+        assert!(!reopened.session_is_valid(id, later));
+        assert!(reopened.notification_active(id, later));
+        assert!(!reopened.notification_active(id, until));
+        assert!(reopened
+            .grant_notifications(id, "phone", until, later)
+            .is_err());
+        reopened.revoke_connect_device("phone").unwrap();
+        assert!(!reopened.notification_active(id, later));
+    }
+
+    #[test]
+    fn direct_renewal_after_sleep_requires_bound_proof_and_live_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EnvironmentAuthStore::load_or_init(dir.path()).unwrap();
+        let now = DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+        let url = "https://host.example/oauth/token";
+        let key = DpopClientKeyPair::generate().unwrap();
+        let other = DpopClientKeyPair::generate().unwrap();
+        let code = store
+            .issue_pairing_credential("https://host.example", None, None, now)
+            .unwrap()
+            .code;
+        let request =
+            |grant: &str, credential: &str, signer: &DpopClientKeyPair, at: DateTime<Utc>| {
+                let token = (grant == GRANT_TYPE_DPOP_RENEWAL).then_some(credential);
+                let proof = signer
+                    .sign_proof("POST", url, at.timestamp(), None, token)
+                    .unwrap();
+                store.exchange_or_renew_oauth_token(
+                    &OAuthTokenRequest {
+                        grant_type: grant.into(),
+                        subject_token: Some(credential.into()),
+                        subject_token_type: None,
+                        requested_token_type: None,
+                        client_label: None,
+                        client_device_type: None,
+                        client_os: None,
+                        scope: None,
+                    },
+                    Some(&proof),
+                    None,
+                    url,
+                    None,
+                    |_, _| false,
+                    at,
+                )
+            };
+        let token = request(GRANT_TYPE_TOKEN_EXCHANGE, &code, &key, now).unwrap();
+        let tomorrow = now + TimeDelta::days(1);
+        let rpc = "https://host.example/api/v1/rpc";
+        let proof = key
+            .sign_proof(
+                "POST",
+                rpc,
+                tomorrow.timestamp(),
+                None,
+                Some(&token.access_token),
+            )
+            .unwrap();
+        assert!(store
+            .authenticate_header_request(
+                &format!("DPoP {}", token.access_token),
+                Some(&proof),
+                "POST",
+                rpc,
+                None,
+                tomorrow.timestamp_millis()
+            )
+            .is_err());
+        let renew = |credential: &str, signer: &DpopClientKeyPair, at| {
+            request(GRANT_TYPE_DPOP_RENEWAL, credential, signer, at)
+        };
+        assert!(renew(&token.access_token, &other, tomorrow).is_err());
+        let rotated = renew(&token.access_token, &key, tomorrow).unwrap();
+        assert_eq!(rotated.session_id, token.session_id);
+        let next = tomorrow + TimeDelta::days(1);
+        assert!(renew(&token.access_token, &key, next).is_err());
+        let expired = tomorrow + TimeDelta::days(RENEWABLE_WINDOW_DAYS);
+        assert!(renew(&rotated.access_token, &key, expired).is_err());
+        store.revoke_dpop_session(rotated.session_id).unwrap();
+        assert!(renew(&rotated.access_token, &key, next).is_err());
+    }
 
     #[test]
     fn dpop_pairing_renewal_session_bound_codes_cloud_connect_no_renewal_and_device_approval() {

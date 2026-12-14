@@ -112,6 +112,20 @@ impl TaskRunRef {
 // data. Successful chat results are reconstructed from the conversation owner.
 fn compact_response(cmd: &str, text: Option<&str>) -> Option<String> {
     let text = text?;
+    if cmd == "bot_group_post" {
+        // Retain only the identifiers needed for reconciliation. Never persist
+        // message text, membership, or the result of a full inbox query.
+        #[derive(Deserialize, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct GroupReceipt {
+            id: Uuid,
+            post_id: Uuid,
+            bot_id: String,
+            conversation_id: String,
+        }
+        let receipt: GroupReceipt = serde_json::from_str(text).ok()?;
+        return serde_json::to_string(&receipt).ok();
+    }
     if cmd == "scheduled_task_run_now" {
         return serde_json::to_string(&TaskRunRef::parse(text)?).ok();
     }
@@ -159,6 +173,15 @@ async fn replay(
                 StatusCode::BAD_REQUEST,
                 "Command previously rejected".into(),
             ));
+        }
+        // Re-read the original host after a lost reply. Never journal a full
+        // catalog or replay a package installation to reconstruct the result.
+        if market_write(cmd) && stored.status == CommandReceiptStatus::Accepted {
+            let app = app.cloned().ok_or_else(unavailable)?;
+            let current = crate::market::market_snapshot(app)
+                .await
+                .map_err(|_| unavailable())?;
+            return Ok((RpcBody::Json(current.to_string()), sequence, true));
         }
         if let Some(body) = &stored.response_json {
             if cmd == "scheduled_task_run_now" {
@@ -225,6 +248,13 @@ fn reconcile(
     Ok((RpcBody::Json(body.to_string()), sequence, true))
 }
 
+fn market_write(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "market_refresh" | "market_install" | "market_uninstall" | "market_set_enabled"
+    )
+}
+
 pub(super) async fn dispatch<B: RemoteBackend>(
     state: &ServerState<B>,
     session: &AuthenticatedEnvironmentSession,
@@ -255,6 +285,26 @@ pub(super) async fn dispatch<B: RemoteBackend>(
             .or_else(|| args.get("command_id"))
             .and_then(Value::as_str)
     });
+    if matches!(
+        cmd.as_str(),
+        "chat_stop_run" | "chat_consent_run" | "bot_group_post" | "automation_cancel_run"
+    ) {
+        if !session.has_full_environment_access() {
+            return Err(ApiError::forbidden());
+        }
+        if identifier.is_none() {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "Command ID required".into(),
+            ));
+        }
+    }
+    if market_write(&cmd) && identifier.is_none() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Market command ID required".into(),
+        ));
+    }
     // A development mutation must be recoverable by its ID. Live PTY input,
     // resize and output are never journaled and cannot be replayed.
     if let Some(command) = development {
@@ -375,6 +425,19 @@ pub(super) async fn dispatch<B: RemoteBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_receipt_recovers_identifiers_without_message_body() {
+        let id = Uuid::new_v4();
+        let post_id = Uuid::new_v4();
+        let raw = json!({"id":id,"postId":post_id,"botId":"bot","conversationId":"conv","body":"private","members":["other"]});
+        let receipt = compact_response("bot_group_post", Some(&raw.to_string())).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&receipt).unwrap(),
+            json!({"id":id,"postId":post_id,"botId":"bot","conversationId":"conv"})
+        );
+        assert!(compact_response("bot_group_post", Some("{}")).is_none());
+    }
 
     #[test]
     fn manual_task_receipt_recovers_only_the_admitted_run_without_storing_output() {

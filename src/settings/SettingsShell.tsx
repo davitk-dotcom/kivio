@@ -4,7 +4,9 @@ import { useModelDatabase } from '../data/useModelDatabase'
 import { forwardRef, useImperativeHandle, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore, type ReactNode, type SetStateAction } from 'react'
 import {
   X, RefreshCw,
-  ArrowLeft, Palette, CloudUpload, MessageSquareMore, Globe,
+  ArrowLeft, Settings, SwatchBook, Command, Server, Box, SquareTerminal,
+  MessagesSquare, MonitorSmartphone, Layers, Search, Workflow, Plug,
+  Languages, ScanEye, LibraryBig, ChartColumn, CloudUpload, Info,
 } from 'lucide-react'
 import { confirm, open, save } from '../api/environmentDialog'
 import {
@@ -32,10 +34,7 @@ import { useSettingsOcrDownloads } from './useSettingsOcrDownloads'
 import { useSettingsPermissions } from './useSettingsPermissions'
 import { applyProviderDraftIntent, type ProviderDraftIntent } from './providerDraftIntents'
 import { i18n, LangContext, type Lang } from '../components/i18n'
-import {
-  GeneralIcon, HotkeysIcon, TranslateIcon, LensIcon, ChatIcon, MemoryIcon, MixerIcon,
-  CliIcon, ComputerIcon, WebSearchIcon, SessionsIcon, UsageIcon, ProvidersIcon, AboutIcon, HooksIcon, PluginIcon,
-} from './NavIcons'
+import { KivioMarkIcon, ComputerIcon } from './NavIcons'
 import { formatHotkeyError, getPlatform } from './utils'
 import { type ProviderPreset } from './providerPresets'
 import { ProviderModelsPicker } from './ProviderModelsPicker'
@@ -874,48 +873,48 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       id: 'app',
       label: zh ? '通用' : 'General',
       items: [
-        { id: 'general' as const, label: t.tabGeneral, icon: GeneralIcon },
-        { id: 'themes' as const, label: zh ? '主题' : 'Themes', icon: Palette },
-        { id: 'hotkeys' as const, label: t.tabHotkeys, icon: HotkeysIcon },
+        { id: 'general' as const, label: t.tabGeneral, icon: Settings },
+        { id: 'themes' as const, label: zh ? '主题' : 'Themes', icon: SwatchBook },
+        { id: 'hotkeys' as const, label: t.tabHotkeys, icon: Command },
       ],
     },
     {
       id: 'models',
       label: zh ? '模型' : 'Models',
       items: [
-        { id: 'providers' as const, label: zh ? '供应商' : 'Providers', icon: ProvidersIcon },
-        { id: 'mixer' as const, label: t.tabMixer, icon: MixerIcon },
+        { id: 'providers' as const, label: zh ? '供应商' : 'Providers', icon: Server },
+        { id: 'mixer' as const, label: t.tabMixer, icon: Box },
       ],
     },
     {
       id: 'agent',
       label: 'Agent',
       items: [
-        { id: 'chat' as const, label: t.tabChatClient, icon: ChatIcon },
-        { id: 'externalAgents' as const, label: t.tabExternalAgents, icon: CliIcon },
-        { id: 'im' as const, label: t.chatNavIm, icon: MessageSquareMore },
-        { id: 'remote' as const, label: zh ? '远程访问' : 'Remote Access', icon: Globe },
-        { id: 'memory' as const, label: t.tabMemory, icon: MemoryIcon },
-        { id: 'webSearch' as const, label: t.tabWebSearch, icon: WebSearchIcon },
+        { id: 'chat' as const, label: t.tabChatClient, icon: KivioMarkIcon },
+        { id: 'externalAgents' as const, label: t.tabExternalAgents, icon: SquareTerminal },
+        { id: 'im' as const, label: t.chatNavIm, icon: MessagesSquare },
+        { id: 'remote' as const, label: zh ? '远程访问' : 'Remote Access', icon: MonitorSmartphone },
+        { id: 'memory' as const, label: t.tabMemory, icon: Layers },
+        { id: 'webSearch' as const, label: t.tabWebSearch, icon: Search },
         { id: 'computerControl' as const, label: zh ? '电脑操控' : 'Computer control', icon: ComputerIcon },
-        { id: 'hooks' as const, label: t.tabHooks, icon: HooksIcon },
-        { id: 'plugins' as const, label: t.chatNavPlugins, icon: PluginIcon },
+        { id: 'hooks' as const, label: t.tabHooks, icon: Workflow },
+        { id: 'plugins' as const, label: t.chatNavPlugins, icon: Plug },
       ],
     },
     {
       id: 'screen',
       label: zh ? '屏幕工具' : 'Screen tools',
       items: [
-        { id: 'translate' as const, label: t.tabTranslation, icon: TranslateIcon },
-        { id: 'lens' as const, label: t.lensTabLabel, icon: LensIcon },
+        { id: 'translate' as const, label: t.tabTranslation, icon: Languages },
+        { id: 'lens' as const, label: t.lensTabLabel, icon: ScanEye },
       ],
     },
     {
       id: 'data',
       label: zh ? '数据' : 'Data',
       items: [
-        { id: 'sessions' as const, label: t.tabSessions, icon: SessionsIcon },
-        { id: 'usage' as const, label: zh ? '使用统计' : 'Usage', icon: UsageIcon },
+        { id: 'sessions' as const, label: t.tabSessions, icon: LibraryBig },
+        { id: 'usage' as const, label: zh ? '使用统计' : 'Usage', icon: ChartColumn },
         { id: 'backup' as const, label: zh ? '备份与同步' : 'Backup & sync', icon: CloudUpload },
       ],
     },
@@ -923,7 +922,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       id: 'about',
       label: '',
       items: [
-        { id: 'about' as const, label: zh ? '关于' : 'About', icon: AboutIcon },
+        { id: 'about' as const, label: zh ? '关于' : 'About', icon: Info },
       ],
     },
   ]
@@ -1075,10 +1074,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                     key={item.id}
                     type="button"
                     onClick={() => selectTab(item.id)}
+                    title={item.label}
+                    aria-label={item.label}
                     className={`kv-nav-item ${displayTab === item.id ? 'active' : ''}`}
                     data-tauri-drag-region="false"
                   >
-                    <Icon strokeWidth={1.7} />
+                    <Icon size={16} strokeWidth={1.75} />
                     <span>{item.label}</span>
                   </button>
                 )

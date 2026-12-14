@@ -49,6 +49,8 @@ pub mod offline_models;
 mod opencode_free;
 pub mod path_env;
 pub mod peer_handoff;
+#[cfg(feature = "desktop")]
+mod plugin_link;
 pub mod plugins;
 pub mod proc;
 pub mod prompts;
@@ -97,6 +99,8 @@ use tauri::State;
 use tauri_plugin_autostart::MacosLauncher;
 #[cfg(feature = "desktop")]
 use tauri_plugin_single_instance::init as init_single_instance;
+#[cfg(feature = "desktop")]
+use plugin_link::PluginLink;
 
 #[cfg(feature = "desktop")]
 use commands::initialize_launch_at_startup;
@@ -224,6 +228,13 @@ pub fn run() {
         }
     };
 
+    // Installers register plugins.deep-link.desktop. Windows/Linux deliver an
+    // argv URL, while macOS can deliver Opened even before setup. Keep only the
+    // latest destination until the desktop is ready to create the chat window.
+    let (plugin_links, mut plugin_link_rx) =
+        tokio::sync::watch::channel(PluginLink::from_args(&std::env::args().collect::<Vec<_>>()));
+    let instance_links = plugin_links.clone();
+
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("kivio-preview", |context, request, responder| {
             let app = host::AppHandle::from(context.app_handle().clone());
@@ -231,8 +242,10 @@ pub fn run() {
                 responder.respond(html_preview::serve(&app, request));
             });
         })
-        .plugin(init_single_instance(|app, _args, _cwd| {
-            if let Err(err) = open_settings_window_for_activation(app) {
+        .plugin(init_single_instance(move |app, args, _cwd| {
+            if let Some(link) = PluginLink::from_args(&args) {
+                instance_links.send_replace(Some(link));
+            } else if let Err(err) = open_settings_window_for_activation(app) {
                 eprintln!("Single-instance activation failed: {err}");
             }
         }))
@@ -337,7 +350,7 @@ pub fn run() {
             }
             _ => {}
         })
-        .setup(|app| {
+        .setup(move |app| {
             let host = host::AppHandle::from(app.handle().clone());
             let app_data_dir = app.path().app_data_dir()?;
             let (desktop_ownership_guard, reused_daemon_bootstrap) =
@@ -481,17 +494,28 @@ pub fn run() {
             // MCP connects when generation discovers tools or the user explicitly
             // enables/tests a server. Tray startup must not launch tool processes.
 
-            // 手动启动默认打开聊天窗口；自启 / 「启动后最小化到托盘」则只留托盘常驻。
-            // Remote Web / Kivio Link 已彻底消除隐藏 WebView 依赖，无需预建 #remote-standby 窗口。
-            if !skip_chat_on_launch {
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    if let Err(err) = open_chat_window(&app_handle) {
-                        eprintln!("Failed to open chat on launch: {err}");
+            // An explicit plugin link supersedes launch-to-tray. Keep the
+            // normal delayed opener from resetting the plugin page to chat.
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut initial = true;
+                loop {
+                    let link = plugin_link_rx.borrow_and_update().clone();
+                    let opened = match link {
+                        Some(link) => shortcuts::open_plugin_details(&app_handle, &link),
+                        None if initial && !skip_chat_on_launch => open_chat_window(&app_handle),
+                        None => Ok(()),
+                    };
+                    if let Err(err) = opened {
+                        eprintln!("Failed to open desktop window: {err}");
                     }
-                });
-            }
+                    initial = false;
+                    if plugin_link_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
             #[cfg(target_os = "macos")]
             macos_hang_watchdog::start(app.handle());
             Ok(())
@@ -799,6 +823,7 @@ pub fn run() {
             connectors::connector_oauth_connect,
             connectors::connector_oauth_cancel,
             market::market_snapshot,
+            market::market_refresh,
             market::market_install,
             market::market_uninstall,
             market::market_set_enabled,
@@ -1015,7 +1040,15 @@ pub fn run() {
         })
         .build(context)
         .expect("error while building tauri application")
-        .run(|app_handle, event| match event {
+        .run(move |app_handle, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                if let [url] = urls.as_slice() {
+                    if let Some(link) = PluginLink::parse(url.as_str()) {
+                        plugin_links.send_replace(Some(link));
+                    }
+                }
+            }
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 if code.is_none() {
                     api.prevent_exit();

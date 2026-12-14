@@ -52,11 +52,15 @@ pub(crate) fn automation_runs_empty(app: &AppHandle) -> bool {
     app.state::<AppState>().automation_runs.is_empty()
 }
 
-pub(crate) fn mark_run_cancelled(app: &AppHandle, automation_id: &str) -> bool {
+pub(crate) fn cancel_matching_run(
+    app: &AppHandle,
+    automation_id: &str,
+    expected: Option<&str>,
+    effects: impl FnOnce(),
+) -> Result<(), String> {
     app.state::<AppState>()
         .automation_runs
-        .mark_cancelled(automation_id)
-        .is_some()
+        .cancel_matching(automation_id, expected, effects)
 }
 
 pub(crate) fn is_run_cancelled(app: &AppHandle, run_id: &str) -> bool {

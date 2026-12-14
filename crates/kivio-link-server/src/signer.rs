@@ -147,7 +147,7 @@ fn set_dir_0700(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn set_file_0600(file: &Path) -> Result<(), String> {
+pub(crate) fn set_file_0600(file: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

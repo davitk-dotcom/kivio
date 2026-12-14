@@ -90,6 +90,14 @@ pub fn automation_cancel(app: AppHandle, id: String) -> Result<(), String> {
     runner::cancel(&app, &id)
 }
 
+pub(crate) fn automation_cancel_run(
+    app: AppHandle,
+    id: String,
+    expected_run_id: String,
+) -> Result<(), String> {
+    runner::cancel_matching(&app, &id, Some(&expected_run_id))
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn automation_active_run(
     app: AppHandle,

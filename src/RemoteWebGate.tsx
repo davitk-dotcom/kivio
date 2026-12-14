@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Cloud, KeyRound, LogOut } from 'lucide-react'
+import { Cloud, KeyRound } from 'lucide-react'
 import { pruneBrowserPush } from './api/browserPush'
 import { ClientStorageError } from './api/environmentContracts'
 import {
@@ -12,7 +12,8 @@ import {
 } from './api/remoteBridge'
 import { deviceLabels } from './components/deviceLabels'
 import { DeviceGlyph } from './components/DeviceGlyph'
-import { Button, IconButton } from './components/Button'
+import { RemoteWebSessionContext } from './components/remoteWebSession'
+import { Button } from './components/Button'
 import {
   ConnectionBlockedError,
   ConnectionDiagnosisPanel,
@@ -57,9 +58,6 @@ const labels = {
     revoked: '此设备的授权已失效，请重新配对或选择其他设备。',
     offlineLogout: '已从此浏览器退出。部分设备未确认撤销，请在对应宿主的远程访问设置里检查已授权会话。',
     storageFailed: '浏览器无法保存或清除登录状态。请检查站点存储权限和可用空间。',
-    connecting: '正在连接',
-    connected: '已连接',
-    reconnecting: '正在重连',
     pickHost: '选择要连接的远程主机',
     noHosts: '这个账号还没有关联设备。请在目标设备上登录 Kivio Link，然后刷新列表。',
     refresh: '刷新设备',
@@ -93,9 +91,6 @@ const labels = {
     revoked: 'Access to this host has ended. Pair again or choose another host.',
     offlineLogout: 'Signed out locally. Some sessions could not be confirmed revoked. Check remote access on those hosts.',
     storageFailed: 'Could not save or clear sign-in data. Check browser storage permissions and available space.',
-    connecting: 'Connecting',
-    connected: 'Connected',
-    reconnecting: 'Reconnecting',
     pickHost: 'Choose an environment',
     noHosts: 'No devices are linked to this account yet. Sign in to Kivio Link on the host, then refresh this list.',
     refresh: 'Refresh devices',
@@ -367,7 +362,9 @@ export function RemoteWebGate({
   return (
     <>
       {stage === 'ready' ? (
-        children
+        <RemoteWebSessionContext.Provider value={{ status, busy, error, signOut }}>
+          {children}
+        </RemoteWebSessionContext.Provider>
       ) : (
         <div className="remote-web-login custom-scrollbar" lang={lang}>
           <main className="remote-web-login-card">
@@ -537,19 +534,20 @@ export function RemoteWebGate({
               </div>
             ) : stage === 'failed' ? (
               <div className="remote-web-login-retry">
-                <p role="alert">{t.failed}</p>
+                <p role="alert">{error || t.failed}</p>
                 <div className="flex flex-wrap gap-2">
                   <Button onClick={() => window.location.reload()}>{t.retry}</Button>
-                  {useRegistryTransport && (
-                    <Button variant="ghost" onClick={() => void signOut()}>
-                      {t.signOut}
-                    </Button>
-                  )}
+                  <Button variant="ghost" disabled={busy} onClick={() => void signOut()}>
+                    {t.signOut}
+                  </Button>
                 </div>
               </div>
             ) : (
               <div className="space-y-3">
                 <p role="status">{stage === 'loading' ? t.loading : t.verify}</p>
+                {stage === 'loading' && (
+                  <Button variant="ghost" disabled={busy} onClick={() => void signOut()}>{t.signOut}</Button>
+                )}
                 {stage === 'loading' && useRegistryTransport && (() => {
                   const activeEntry = runtimeSnap.entries.find(
                     (e) => e.target.environmentId === routeOwner,
@@ -588,30 +586,6 @@ export function RemoteWebGate({
             )}
           </main>
         </div>
-      )}
-      {authenticated && (
-        <aside className="remote-web-status" aria-label={t.heading} lang={lang}>
-          {error && (
-            <span role="alert" className="remote-web-error">
-              {error}
-            </span>
-          )}
-          <span role="status">
-            <i data-status={status} aria-hidden="true" />
-            <span className="remote-web-status-label">{t[status]}</span>
-          </span>
-          <IconButton
-            label={t.signOut}
-            variant="ghost"
-            size="sm"
-            disabled={busy}
-            onClick={() => {
-              void signOut()
-            }}
-          >
-            <LogOut size={14} aria-hidden="true" />
-          </IconButton>
-        </aside>
       )}
     </>
   )

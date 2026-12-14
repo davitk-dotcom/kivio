@@ -18,6 +18,9 @@
     var ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    var palette = getComputedStyle(canvas);
+    var ink = palette.getPropertyValue('--text').trim();
+    var signal = palette.getPropertyValue('--signal').trim();
     var w = 0;
     var h = 0;
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -32,9 +35,6 @@
       canvas.height = Math.floor(h * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
-
-    resize();
-    window.addEventListener('resize', resize, { passive: true });
 
     window.addEventListener('pointermove', function (ev) {
       var rect = canvas.getBoundingClientRect();
@@ -83,7 +83,8 @@
       ctx.clearRect(0, 0, w, h);
 
       // Subtle architectural vertical coordinate lines on right stage
-      ctx.strokeStyle = 'rgba(246, 245, 240, 0.035)';
+      ctx.strokeStyle = ink;
+      ctx.globalAlpha = 0.05;
       ctx.lineWidth = 1;
       for (var gx = Math.floor(w * 0.45); gx < w; gx += 120) {
         ctx.beginPath();
@@ -107,16 +108,9 @@
           else ctx.lineTo(pt.x, pt.y);
         }
 
-        if (isSignal) {
-          ctx.strokeStyle = 'rgba(255, 77, 28, 0.72)';
-          ctx.lineWidth = 1.65;
-        } else if (isCore) {
-          ctx.strokeStyle = 'rgba(246, 245, 240, 0.22)';
-          ctx.lineWidth = 1.1;
-        } else {
-          ctx.strokeStyle = 'rgba(246, 245, 240, 0.075)';
-          ctx.lineWidth = 0.85;
-        }
+        ctx.strokeStyle = isSignal ? signal : ink;
+        ctx.globalAlpha = isSignal ? 0.80 : isCore ? 0.26 : 0.12;
+        ctx.lineWidth = isSignal ? 1.65 : isCore ? 1.1 : 0.85;
         ctx.stroke();
       }
 
@@ -124,8 +118,9 @@
       var hubX = mouse.x * w;
       var hubY = h * (0.50 + (mouse.y - 0.5) * 0.24);
       var grad = ctx.createRadialGradient(hubX, hubY, 4, hubX, hubY, 175);
-      grad.addColorStop(0, 'rgba(255, 77, 28, 0.30)');
-      grad.addColorStop(0.45, 'rgba(255, 77, 28, 0.07)');
+      ctx.globalAlpha = 1;
+      grad.addColorStop(0, 'rgba(255, 77, 28, 0.16)');
+      grad.addColorStop(0.45, 'rgba(255, 77, 28, 0.045)');
       grad.addColorStop(1, 'rgba(255, 77, 28, 0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
@@ -141,7 +136,7 @@
         var p = ribbonPoint(sp.ribbon, sp.t, time);
         ctx.beginPath();
         ctx.arc(p.x, p.y, sp.hot ? 2.6 : 1.9, 0, Math.PI * 2);
-        ctx.fillStyle = sp.hot ? '#FF6A3D' : '#F6F5F0';
+        ctx.fillStyle = sp.hot ? signal : ink;
         ctx.fill();
       }
 
@@ -150,7 +145,12 @@
       }
     }
 
+    resize();
     drawFrame(startTime);
+    window.addEventListener('resize', function () {
+      resize();
+      if (reducedMotion) drawFrame(startTime);
+    }, { passive: true });
   }
 
   /* ---------- 2. Sculpture 01: Interactive Multi-Agent Dispatch Graph ---------- */
@@ -196,24 +196,9 @@
       btn.setAttribute('aria-selected', Number(btn.getAttribute('data-agent')) === idx ? 'true' : 'false');
     });
 
-    for (var i = 0; i < 4; i++) {
-      var node = document.getElementById('node-' + i);
-      if (!node) continue;
-      var rect = node.querySelector('rect');
-      var dot = node.querySelector('circle');
-      var txt = node.querySelector('text');
-      var on = i === idx;
-      if (rect) {
-        rect.setAttribute('fill', on ? '#1A1A21' : '#131318');
-        rect.setAttribute('stroke', on ? '#FF4D1C' : 'rgba(246,245,240,0.18)');
-        rect.setAttribute('stroke-width', on ? '1.6' : '1');
-      }
-      if (dot) dot.setAttribute('fill', on ? '#FF4D1C' : 'rgba(246,245,240,0.4)');
-      if (txt) {
-        txt.setAttribute('fill', on ? '#F6F5F0' : 'rgba(246,245,240,0.70)');
-        txt.setAttribute('font-weight', on ? '600' : '400');
-      }
-    }
+    document.querySelectorAll('.dispatch-svg [data-agent]').forEach(function (node) {
+      node.toggleAttribute('data-active', Number(node.getAttribute('data-agent')) === idx);
+    });
 
     var activePath = document.getElementById('activeInTrack');
     if (activePath) activePath.setAttribute('d', cfg.path);
