@@ -2,6 +2,7 @@ import { Profiler } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { api } from '../api/tauri'
+import { ConnectionTransientError } from '../environment-runtime/public/index'
 import type { ChatContextPayload, ChatStreamPayload } from '../api/tauri'
 import { CHAT_PROTOCOL_VERSION, type ChatHistoryCursor } from '../generated/chatProtocol'
 import { chatApi } from './api'
@@ -142,6 +143,62 @@ it('opens the retained draft and its controls immediately, then enables changes 
   expect(replay).toHaveBeenCalledTimes(1)
   expect(windowReads).not.toHaveBeenCalled()
   view.unmount()
+})
+
+it.each([false, true])('keeps the retained conversation and draft until retry (empty: %s)', async empty => {
+  const { windowReads, conversations } = mockConversationPair()
+  if (empty) Object.assign(conversations[0], { messages: [], history_total: 0 })
+  updateComposerDraft(draftKey('switch-a'), (draft) => ({ ...draft, input: '' }))
+  const send = vi.spyOn(chatApi, 'sendMessage')
+  window.history.replaceState(null, '', '#chat/switch-a')
+  const view = render(<Chat onSettingsChange={() => {}} />)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    if (empty) await screen.findByRole('textbox')
+    else await screen.findByText('switch-a question')
+    fireEvent.click(await screen.findByRole('button', { name: 'switch-b' }))
+    await screen.findByText('switch-b question')
+    vi.mocked(chatApi.syncConversation).mockResolvedValueOnce(undefined)
+    const failure = new ConnectionTransientError({ reason: 'transport', detail: 'offline' })
+    windowReads.mockClear().mockRejectedValueOnce(failure).mockRejectedValueOnce(failure)
+    fireEvent.click(screen.getByRole('button', { name: 'switch-a' }))
+    const retry = await screen.findByRole('button', { name: /^(重试|Retry)$/ })
+    expect(windowReads).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText('switch-b question')).toBeNull()
+    expect(empty ? screen.getByRole('textbox') : screen.getByText('switch-a question')).toBeVisible()
+    expect(window.location.hash).toBe('#chat/switch-a')
+    const editor = screen.getByRole('textbox')
+    fireEvent.paste(editor, { clipboardData: { files: [], getData: (type: string) => type === 'text/plain' ? 'offline draft' : '' } })
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(send).not.toHaveBeenCalled()
+    fireEvent.click(retry)
+    await waitFor(() => expect(screen.getByRole('button', { name: /^(Send|发送)$/ })).toBeEnabled())
+    expect(screen.getByRole('textbox').textContent).toBe('offline draft')
+    if (!empty) expect(screen.getByText('switch-a question')).toBeVisible()
+    expect(windowReads).toHaveBeenCalledTimes(3)
+    expect(send).not.toHaveBeenCalled()
+  } finally {
+    view.unmount()
+    updateComposerDraft(draftKey('switch-a'), (draft) => ({ ...draft, input: '' }))
+  }
+})
+
+it('recovers a cold route when connectivity returns without opening a blank new chat', async () => {
+  const { windowReads } = mockConversationPair()
+  const failure = new ConnectionTransientError({ reason: 'transport', detail: 'offline' })
+  windowReads.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure)
+  window.history.replaceState(null, '', '#chat/switch-b')
+  const view = render(<Chat onSettingsChange={() => {}} />)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    await screen.findByRole('button', { name: /^(重试|Retry)$/ })
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(window.location.hash).toBe('#chat/switch-b')
+    fireEvent(window, new Event('online'))
+    await screen.findByText('switch-b question')
+    expect(windowReads).toHaveBeenCalledTimes(3)
+    expect(screen.queryByRole('button', { name: /^(重试|Retry)$/ })).toBeNull()
+  } finally { view.unmount() }
 })
 
 it('releases an unverified preview after stale reads and restores its draft on a fresh selection', async () => {

@@ -100,9 +100,10 @@ import {
 } from './messageNavigationStore'
 import { createLiveRowModel } from './liveRowModel'
 import { useLiveRowMeasurement } from './hooks/useLiveRowMeasurement'
+import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
 import { useChatWidthLayout } from './hooks/useChatWidthLayout'
 import {
-  captureLiveReadingPosition, readingGroupRowKey, resolveChatReadingBlock,
+  captureLiveReadingPosition, readingGroupRowKey, readingPositionKey, resolveChatReadingBlock,
   recallChatReadingPosition, rememberChatReadingPosition, type ChatReadingBlock, type ChatReadingPosition,
 } from './chatReadingPosition'
 import { EMPTY_HISTORY_ARTIFACTS, EMPTY_HISTORY_DIRECTORY } from './conversationHistoryWindow'
@@ -1920,10 +1921,12 @@ function MessageListBase({
     [historyItems, settledTimeline],
   )
   const hasWideGroups = multiAnswerViewMode === 'columns' && (Boolean(liveGroup) || hasHistoryGroup)
-  const layoutKey = `${conversationId ?? 'empty'}:${contentWidth}:${multiAnswerViewMode}`
+  const readingScope = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const readingKey = conversationId ? readingPositionKey(conversationId, readingScope) : null
+  const layoutKey = `${readingKey ?? 'empty'}:${contentWidth}:${multiAnswerViewMode}`
   const rememberedReadingPosition = useMemo(
-    () => conversationId ? recallChatReadingPosition(conversationId) : null,
-    [conversationId],
+    () => conversationId ? recallChatReadingPosition(conversationId, readingScope) : null,
+    [conversationId, readingScope],
   )
   const animateLiveEntrance = !liveItem || rememberedReadingPosition?.following !== false
     || rememberedReadingPosition.rowKey !== readingRowKey(liveItem)
@@ -2031,8 +2034,8 @@ function MessageListBase({
     }
   }, [])
   const initialMeasurementsCache = useMemo(
-    () => restoreMeasurementSnapshot(conversationId, layoutKey, measurementRevision),
-    [conversationId, layoutKey, measurementRevision],
+    () => restoreMeasurementSnapshot(readingKey, layoutKey, measurementRevision),
+    [readingKey, layoutKey, measurementRevision],
   )
   // Start the first virtual range at the reading position. Mounting the top
   // of a long history just to unmount it when the viewport attaches parses
@@ -2375,10 +2378,10 @@ function MessageListBase({
           rowOffset: anchor ? scrollTop - anchor.start : 0,
           scrollTop,
           layoutKey,
-        })
+        }, readingScope)
       }
       saveMeasurementSnapshot(
-        conversationId,
+        readingKey,
         layoutKey,
         measurementRevision,
         virtualizer.takeSnapshot(),

@@ -1,3 +1,4 @@
+import { Button } from '../components/Button'
 import { providerModelLabel } from '../data/modelCatalog'
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
@@ -246,7 +247,13 @@ export function BuiltinModelList({
         ))}
         {sections.length === 0 && (
           <div className="px-4 py-6 text-center text-[12px] text-neutral-500">
-            {visibleProviders.length === 0 ? t.chatNoModels : t.chatNoMatchingModels}
+            {catalog.status === 'failed' ? (
+              <div className="flex flex-col items-center gap-2">
+                {t.chatModelSettingsFailed}
+                <Button size="sm" onClick={catalog.retry}>{t.chatRetry}</Button>
+              </div>
+            ) : catalog.status === 'loading' ? t.chatRuntimeFetching
+              : visibleProviders.length === 0 ? t.chatNoModels : t.chatNoMatchingModels}
           </div>
         )}
       </div>
@@ -292,7 +299,7 @@ function ModelSelectorBase({
     return () => { window.removeEventListener('resize', measure); window.removeEventListener('scroll', onScroll, true) }
   }, [open, portal])
 
-  const catalog = useBuiltinModelCatalog(currentProviderId, currentModel)
+  const catalog = useBuiltinModelCatalog(currentProviderId)
   const { currentProvider } = catalog
   const displayName = providerModelLabel(currentModel || currentProvider?.enabledModels[0] || t.chatSelectModel, currentProvider)
   // Tooltip 用模型原始元数据（服务商名 + 完整模型 ID），不截取 UI 上被省略的文本。

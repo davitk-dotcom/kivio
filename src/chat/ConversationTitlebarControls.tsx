@@ -1,3 +1,6 @@
+import { environmentView } from '../api/environmentView'
+import { deviceLabels } from '../components/deviceLabels'
+import { useEnvironmentRuntimeSnapshot } from '../environment-runtime/public/index'
 import type { ExternalModelChange } from './externalModelEffort'
 import { memo, useContext } from 'react'
 import { ArrowRightLeft, Bot, ExternalLink } from 'lucide-react'
@@ -98,6 +101,10 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
 }: ConversationTitlebarControlsProps) {
   // 工作区面板对所有 agent 对话可用；无项目对话里不含 Git。
   const conversationId = conversation?.id ?? null
+  const { entries } = useEnvironmentRuntimeSnapshot()
+  const view = environmentView()
+  const remote = !view.primaryLocal && entries.find(entry => entry.target.environmentId === view.environmentId)
+  const deviceLabel = remote ? deviceLabels(entries)(remote) : undefined
   const botId = conversation?.bot_id ?? conversation?.botId ?? null
   const showDockTab = useContext(ChatDockTabContext)
   const { bots } = useBotsSnapshot()
@@ -173,6 +180,8 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
               <AgentModelPicker
                 agentRuntime={activeAgentRuntime}
                 conversationId={conversationId}
+                draftProjectId={draftProjectId}
+                deviceLabel={deviceLabel}
                 locked={runtimeLocked}
                 busy={busy}
                 readOnly={readOnly}
@@ -197,7 +206,12 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
             </div>
             {usesExternalRuntime && (
               <div className="shrink-0" data-tauri-drag-region="false">
-                <ExternalCliAccount agent={externalAgent} conversation={conversation} draftProjectId={draftProjectId} />
+                <ExternalCliAccount
+                  agent={externalAgent}
+                  selectedAgentId={activeAgentRuntime.externalAgentId}
+                  conversation={conversation}
+                  draftProjectId={draftProjectId}
+                />
               </div>
             )}
           </>

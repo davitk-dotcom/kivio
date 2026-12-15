@@ -1,4 +1,4 @@
-import { readRpcResult, UnconfirmedCommandError, type ReportedDirectEndpoint } from '../api/environmentContracts'
+import { InvalidRpcResultError, readRpcResult, UnconfirmedCommandError, type ReportedDirectEndpoint } from '../api/environmentContracts'
 import type { EnvironmentAuthorizationService } from './authorization'
 import { recordServerClock } from './clock'
 import { joinBaseUrlPath } from './hostClassification'
@@ -34,6 +34,7 @@ export interface SessionHelloPayload {
   readonly serverTimeMs?: number
   readonly directEndpoints?: ReadonlyArray<ReportedDirectEndpoint>
   readonly ackWindow?: number
+  readonly workspaceWatch?: boolean
 }
 
 /**
@@ -434,6 +435,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         environmentId: reportedEnvId ?? prepared.environmentId,
         serverTimeMs,
         directEndpoints,
+        ...(frame.workspaceWatch === true ? { workspaceWatch: true } : {}),
         ackWindow: typeof frame.ackWindow === 'number' ? frame.ackWindow : undefined,
       })
     }
@@ -564,12 +566,28 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     for (const [k, v] of Object.entries(authHeaders)) {
       headers.set(k, v)
     }
-    return fetchFn(url, {
-      ...init,
-      method,
-      headers,
-      redirect: 'error',
-      ...(authorization.kind === 'SameOriginCookie' ? { credentials: 'same-origin' } : {}),
+    try {
+      return await fetchFn(url, {
+        ...init,
+        method,
+        headers,
+        redirect: 'error',
+        ...(authorization.kind === 'SameOriginCookie' ? { credentials: 'same-origin' } : {}),
+      })
+    } catch (error) {
+      if (!init.signal?.aborted && isNetworkFailure(error)) throw transportFailure()
+      throw error
+    }
+  }
+
+  function isNetworkFailure(error: unknown) {
+    return (error instanceof TypeError && !(error instanceof InvalidRpcResultError))
+      || (error instanceof DOMException && (error.name === 'NetworkError' || error.name === 'TimeoutError'))
+  }
+
+  function transportFailure(httpStatus?: number) {
+    return new ConnectionTransientError({
+      reason: 'transport', detail: '暂时无法连接到目标设备。', hop: 'server', via, httpStatus,
     })
   }
 
@@ -588,6 +606,8 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       if (res.ok) return (await readRpcResult(res)) as T
     } catch (error) {
       if (checkingReceipt && !signal?.aborted) throw new UnconfirmedCommandError()
+      // A response stream can also disconnect after successful headers.
+      if (!commandId && res?.ok && !signal?.aborted && isNetworkFailure(error)) throw transportFailure()
       if (!commandId || signal?.aborted || (error instanceof DOMException && error.name === 'AbortError' && !res)) throw error
       // A dropped body is just as ambiguous as a dropped response header.
       res = undefined
@@ -602,6 +622,9 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       return requestRpc<T>(lookup, signal, undefined, true)
     }
     if (!res) throw new Error('无法连接到目标设备')
+    if (!commandId && !checkingReceipt && !signal?.aborted && [408, 502, 503, 504].includes(res.status)) {
+      throw transportFailure(res.status)
+    }
     const errData: unknown = await res.json().catch(() => null)
     const detail = isRecord(errData) && 'error' in errData ? errData.error : `RPC HTTP ${res.status}`
     // An earlier token may have expired during in-place renewal. Its delayed

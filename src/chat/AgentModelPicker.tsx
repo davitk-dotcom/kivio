@@ -1,6 +1,7 @@
+import { environmentReadScope, environmentView, subscribeReadScope } from '../api/environmentView'
 import type { ExternalModelChange } from './externalModelEffort'
 import { providerModelLabel } from '../data/modelCatalog'
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Loader2, Lock, Zap } from 'lucide-react'
 import { AgentIcon } from '../components/AgentIcon'
@@ -120,6 +121,8 @@ function pickerPosition(trigger: HTMLButtonElement) {
 export interface AgentModelPickerProps {
   agentRuntime: AgentRuntimeConfig
   conversationId?: string | null
+  draftProjectId?: string | null
+  deviceLabel?: string
   /** Imported native sessions remain bound to their original CLI. */
   locked?: boolean
   busy?: boolean
@@ -143,6 +146,8 @@ export interface AgentModelPickerProps {
 function AgentModelPickerBase({
   agentRuntime,
   conversationId,
+  draftProjectId,
+  deviceLabel,
   locked = false,
   busy = false,
   readOnly = false,
@@ -191,10 +196,11 @@ function AgentModelPickerBase({
   const usesBuiltinAgent = !usesExternal && !usesChat
 
   const { agents, availableAgents } = useExternalAgents(conversationId, !readOnly)
-  const builtinCatalog = useBuiltinModelCatalog(providerId, model)
+  const builtinCatalog = useBuiltinModelCatalog(providerId)
   const external = useExternalModelCatalog({
     agentRuntime,
     conversationId,
+    projectId: conversationId ? null : draftProjectId,
     readOnly,
     onModelChange: onExternalModelChange,
   })
@@ -216,7 +222,8 @@ function AgentModelPickerBase({
     : providerModelLabel(model || builtinCatalog.currentProvider?.enabledModels[0] || t.chatSelectModel, builtinCatalog.currentProvider)
   const liveEffortLabel = usesExternal
     ? external.reasoningLabel
-    : !thinking.loaded && thinkingLevel ? formatEffortLabel(thinkingLevel, thinkingLevel)
+    : !thinking.loaded
+      ? thinkingLevel ? formatEffortLabel(thinkingLevel, thinkingLevel) : null
       : thinking.hidden ? null : thinking.effectiveLabel
   const liveServiceTierId = usesExternal && external.activeServiceTier ? external.activeServiceTier.id : null
   const liveServiceTierLabel = usesExternal && external.activeServiceTier
@@ -225,10 +232,11 @@ function AgentModelPickerBase({
   const liveModelId = usesExternal
     ? external.activeModelId
     : model || null
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
   const presentationKey = conversationId ? JSON.stringify(usesExternal
-    ? [conversationId, 'external', agentRuntime.externalAgentId, agentRuntime.externalAgentPreset ?? null,
+    ? [session, environmentView().environmentId, conversationId, 'external', agentRuntime.externalAgentId, agentRuntime.externalAgentPreset ?? null,
         agentRuntime.externalModel ?? null, agentRuntime.externalReasoning ?? null, agentRuntime.externalServiceTier ?? null]
-    : [conversationId, agentRuntime.kind, providerId, model, thinkingLevel, lang]) : null
+    : [session, environmentView().environmentId, conversationId, agentRuntime.kind, providerId, model, thinkingLevel, lang]) : null
   const presentationReady = !readOnly && (usesExternal ? !external.loading : thinking.loaded)
   const remembered = presentationKey && !presentationReady ? recentModelPresentations.get(presentationKey) : undefined
   const { modelLabel, modelId, effortLabel, serviceTierId, serviceTierLabel } = remembered ?? {
@@ -263,6 +271,7 @@ function AgentModelPickerBase({
       : t.chatFastMode
     : null
   const summary = [
+    deviceLabel,
     agentLabel,
     providerName ? `${providerName}：${modelLabel}` : modelLabel,
     effortLabel ? t.chatThinkingLevel.replace('{level}', effortLabel) : null,
@@ -276,7 +285,7 @@ function AgentModelPickerBase({
   useLayoutEffect(() => {
     setPendingAgent(null)
     return () => { selectionRequest.current = null }
-  }, [conversationId, agentRuntime.kind, agentRuntime.externalAgentId, busy, locked, open])
+  }, [session, conversationId, draftProjectId, agentRuntime.kind, agentRuntime.externalAgentId, busy, locked, open])
 
   const switchRuntime = async (target: AgentRuntimeConfig | string, active: boolean) => {
     const request = Symbol()
@@ -288,8 +297,8 @@ function AgentModelPickerBase({
       return
     }
     setPendingAgent(target)
-    const next = await initialExternalRuntime(target, conversationId)
-    if (request !== selectionRequest.current) return
+    const next = await initialExternalRuntime(target, conversationId ?? (draftProjectId ? { projectId: draftProjectId } : conversationId))
+    if (request !== selectionRequest.current || session !== environmentReadScope()) return
     setPendingAgent(null)
     onRuntimeChange(next)
   }
@@ -339,6 +348,7 @@ function AgentModelPickerBase({
         title={summary}
         className={`${chatTitlebarPillButtonClass} max-w-full min-w-0`}
       >
+        {deviceLabel && <span title={deviceLabel} className="chat-execution-device max-w-[100px] truncate text-neutral-500">{deviceLabel}</span>}
         {/* 胶囊像面包屑：代理图标 / 模型图标 模型名 强度 速度图标。代理图标直接按 externalAgentId 取，不等检测结果；
             CLI 未定具体模型（Auto）时只留代理图标。 */}
         {usesExternal && agentRuntime.externalAgentId
@@ -415,6 +425,11 @@ function AgentModelPickerBase({
             </div>
 
             <div className="kv-agent-picker__pane">
+              {deviceLabel && (
+                <div className="truncate px-3 pt-2 text-xs text-neutral-500" title={deviceLabel}>
+                  {lang === 'zh' ? '执行设备 · ' : 'Run on · '}{deviceLabel}
+                </div>
+              )}
               {usesExternal ? (
                 <ExternalModelList
                   key={agentRuntime.externalAgentId ?? 'external'}

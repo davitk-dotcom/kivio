@@ -9,7 +9,7 @@ import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { scheduleIdleTask } from '../idleTask'
-import { FileTreePanel } from './FileTreePanel'
+import { FileTreePanel, type DirectoryStatus } from './FileTreePanel'
 import { GitPanel } from './GitPanel'
 import { ProjectToolbar } from './ProjectToolbar'
 import { useProjectDevelopment } from '../projectDevelopment'
@@ -103,6 +103,8 @@ type RightDockProps = {
   activeTab: DockTab
   openTabRequest: DockOpenTabRequest | null
   workdir: string
+  directoryStatus?: DirectoryStatus
+  retryDirectory?: () => void
   projectId?: string | null
   repositories?: ProjectRepositories
   lang: Lang
@@ -203,6 +205,8 @@ function WorkspaceDock({
   activeTab,
   openTabRequest,
   workdir,
+  directoryStatus,
+  retryDirectory,
   projectId,
   repositories,
   lang,
@@ -587,6 +591,8 @@ function WorkspaceDock({
         <FileTreePanel
           workdir={workdir}
           active={filesActive}
+          directoryStatus={directoryStatus}
+          retryDirectory={retryDirectory}
           lang={lang}
           conversationId={conversationId}
           conversationMessages={conversationMessages}

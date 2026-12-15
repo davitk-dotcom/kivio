@@ -1,3 +1,4 @@
+import { takeEditorPreload } from './editorPreload'
 import { editorOwner, subscribeEditorOwner } from './navigation'
 import { bindEmbeddedHost } from './embeddedHost'
 import { matchesTarget } from './targetedCommand'
@@ -5,9 +6,11 @@ import { convertFileSrc as nativeConvertFileSrc, invoke as nativeInvoke } from '
 import { listen as nativeListen, type EventCallback, type EventName, type Options } from '@tauri-apps/api/event'
 import { bindDesktopIpc, type DesktopIpc } from '../api/environmentIpc'
 import {
+  createEditorEventRelay,
   generateRpcCommandId,
   invokeEnvironmentRpc,
   isMutatingRpcCommand,
+  sidebarChangeScope,
   type BoundHostSession,
   type EditorSessionSource,
 } from '../api/remoteBridge'
@@ -218,7 +221,18 @@ function wrapRpcSession(
     environmentId,
     httpBaseUrl: session.prepared.httpBaseUrl,
     serverVersion: session.prepared.descriptor?.serverVersion,
-    invokeRpc: (cmd, args, options) => session.invokeRpc(cmd, args, options),
+    async invokeRpc(cmd, args, options) {
+      const preload = !options?.commandId && takeEditorPreload(registry, session, cmd, args)
+      if (preload) {
+        const result = await preload
+        if (options?.signal?.aborted || editorOwner(registry) !== environmentId ||
+          registry.getSupervisor(environmentId)?.getSession() !== session) {
+          throw new DOMException('Editor changed', 'AbortError')
+        }
+        if (result) return result
+      }
+      return session.invokeRpc(cmd, args, options)
+    },
     sendFrame: (frame) => session.sendFrame(frame),
     subscribeFrames(listener) {
       // Both bridges refresh their lists via RPC. A recovery snapshot or HTTP
@@ -492,6 +506,8 @@ const DESKTOP_LOCAL_ONLY_PREFIXES = [
 ]
 
 const DESKTOP_ALWAYS_LOCAL_EVENTS = new Set([
+  // Each remote notification feed owns its own subscription, even off screen.
+  'device-notifications-changed',
   'kivio-link-changed',
   'kivio-link-host-changed',
   'remote-web-changed',
@@ -526,6 +542,7 @@ export function installDesktopMultiEnvironmentBridge(
   const sessionSource = createRegistrySessionSource(registry)
   const lifetime = new AbortController()
   const eventSubscribers = new Map<string, Map<number, EventCallback<unknown>>>()
+  const eventRelay = createEditorEventRelay(eventSubscribers)
   // Native listener IDs are private to Tauri's unlisten closure.
   let nextSyntheticId = -1
   const remoteChannels = new Map<string | null, (payload: unknown) => void>()
@@ -546,9 +563,9 @@ export function installDesktopMultiEnvironmentBridge(
   function syncEditorSession() {
     const snap = registry.getSnapshot()
     const currentEnvId = editorOwner(registry)
-    selectEnvironmentView(currentEnvId, snap.primaryLocalEnvironmentId === currentEnvId)
     const isLocal = registry.isEmbeddedPrimaryLocal(currentEnvId)
     const nextSession = isLocal ? null : sessionSource.getEditorSession()
+    selectEnvironmentView(currentEnvId, snap.primaryLocalEnvironmentId === currentEnvId, isLocal ? registry : nextSession)
 
     const envChanged = lastEditorOwner !== null && lastEditorOwner !== currentEnvId
     const sessionReady = lastEditorOwner !== null && nextSession !== null && nextSession !== attachedSession
@@ -558,12 +575,8 @@ export function installDesktopMultiEnvironmentBridge(
       unsubFrames?.()
       unsubFrames = null
       attachedSession = nextSession
+      eventRelay.attach(nextSession)
       if (nextSession) {
-        for (const event of eventSubscribers.keys()) {
-          if (!isDesktopAlwaysLocalEvent(event)) {
-            nextSession.sendFrame({ type: 'listen', event })
-          }
-        }
         const target = environmentView()
         unsubFrames = nextSession.subscribeFrames((frame) => {
           if (target !== environmentView() || nextSession !== attachedSession || registry.isEmbeddedPrimaryLocal(editorOwner(registry)) || lifetime.signal.aborted) return
@@ -586,7 +599,7 @@ export function installDesktopMultiEnvironmentBridge(
               if (ev.aggregateKind === 'bot') {
                 dispatchSyntheticEvent('bots-changed', null)
               } else {
-                dispatchSyntheticEvent('chat-conversations-changed', null)
+                dispatchSyntheticEvent('chat-conversations-changed', sidebarChangeScope(ev))
               }
               break
             }
@@ -609,7 +622,7 @@ export function installDesktopMultiEnvironmentBridge(
 
   async function listen<T>(event: EventName, handler: EventCallback<T>, options?: Options) {
     if (isDesktopAlwaysLocalEvent(event)) return nativeListen(event, handler, options)
-    const stop = await nativeListen<T>(event, message => {
+    const native = nativeListen<T>(event, message => {
       if (lifetime.signal.aborted) return
       if (registry.isEmbeddedPrimaryLocal(editorOwner(registry))) handler(message)
       else if (event === 'kivio-settings-changed' && primaryId && registry.isEmbeddedPrimaryLocal(primaryId)) {
@@ -617,25 +630,29 @@ export function installDesktopMultiEnvironmentBridge(
         void refreshSettingsSnapshot().catch(() => {})
       }
     }, options)
-    if (lifetime.signal.aborted) {
-      stop()
-      return () => {}
-    }
+    let stop: (() => void) | undefined
     const id = nextSyntheticId--
     const subscribers = eventSubscribers.get(event) ?? new Map<number, EventCallback<unknown>>()
     subscribers.set(id, handler as EventCallback<unknown>)
     eventSubscribers.set(event, subscribers)
-    if (subscribers.size === 1) attachedSession?.sendFrame({ type: 'listen', event })
+    eventRelay.listen(event)
     const unlisten = () => {
       if (!subscribers.delete(id)) return
       lifetime.signal.removeEventListener('abort', unlisten)
       if (!subscribers.size) {
         eventSubscribers.delete(event)
-        attachedSession?.sendFrame({ type: 'unlisten', event })
+        eventRelay.remove(event)
       }
-      return stop()
+      stop?.()
     }
     lifetime.signal.addEventListener('abort', unlisten, { once: true })
+    try {
+      stop = await native
+    } catch (error) {
+      unlisten()
+      throw error
+    }
+    if (lifetime.signal.aborted) stop()
     return unlisten
   }
 
@@ -707,6 +724,7 @@ export function installDesktopMultiEnvironmentBridge(
   return () => {
     if (lifetime.signal.aborted) return
     lifetime.abort()
+    eventRelay.attach(null)
     unsubFrames?.()
     unsubSource()
     unsubRegistry()

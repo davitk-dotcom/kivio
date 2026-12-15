@@ -5,6 +5,7 @@ import { notifyError } from '../components/appNoticeStore'
 import { memo, useCallback, useEffect, useLayoutEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { save } from '../api/environmentDialog'
+import { api } from '../api/tauri'
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus, Layers, MoreHorizontal, Plus, Settings, SquarePen } from 'lucide-react'
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
@@ -683,6 +684,7 @@ export const Sidebar = memo(function Sidebar({
 
   const [collapsedGroups, setCollapsedGroups] = useSidebarDisclosure('collapsed')
   const [expandedLists, setExpandedLists] = useSidebarDisclosure('expandedLists')
+  const [rowsReady, setRowsReady] = useState(false)
   const [groupsReady, setGroupsReady] = useState(false)
   const [loading, setLoading] = useState(true)
   const [sectionMenuAnchor, setSectionMenuAnchor] = useState<ConversationMenuAnchor | null>(null)
@@ -727,6 +729,7 @@ export const Sidebar = memo(function Sidebar({
     setSetDialogSaving(false)
     setSectionMenuAnchor(null)
     setFlatScope(initialFlatScope(flatView))
+    setRowsReady(false)
     setGroupsReady(false)
     setLoading(true)
   }
@@ -757,56 +760,68 @@ export const Sidebar = memo(function Sidebar({
   useLayoutEffect(() => {
     sidebarInputsRef.current = { selectedProject, selectedSet, onSelectProject, onSelectSet, onConversationsLoaded }
   })
-  type LoadOptions = { silent?: boolean }
+  type LoadOptions = { silent?: boolean; rowsOnly?: boolean }
+  const rowRefreshTimer = useRef<ReturnType<typeof setTimeout>>()
+  const haveGroups = useRef(false)
   const sidebarRequestRef = useRef<{ promise: Promise<void>; queued?: LoadOptions } | null>(null)
   const sidebarMountedRef = useRef(false)
   useLayoutEffect(() => {
     sidebarMountedRef.current = true
     return () => {
       sidebarMountedRef.current = false
+      clearTimeout(rowRefreshTimer.current)
+      rowRefreshTimer.current = undefined
+      haveGroups.current = false
       sidebarRequestRef.current = null
     }
   }, [view])
 
   const loadSidebarData = useCallback((options: LoadOptions = {}): Promise<void> => {
     if (!sidebarMountedRef.current || view !== environmentView()) return Promise.resolve()
+    clearTimeout(rowRefreshTimer.current)
+    rowRefreshTimer.current = undefined
     const pending = sidebarRequestRef.current
     if (pending) {
       // Mutations arriving during a read need one fresh snapshot afterwards,
       // not an unbounded number of concurrent IPC requests.
-      pending.queued = options
+      // A row event must not downgrade a queued full refresh.
+      if (!pending.queued || !options.rowsOnly) pending.queued = options
       return pending.promise
     }
     const request: { promise: Promise<void>; queued?: LoadOptions } = { promise: Promise.resolve() }
     sidebarRequestRef.current = request
-    const isCurrent = () => sidebarRequestRef.current === request && sidebarMountedRef.current
+    const isCurrent = () => sidebarRequestRef.current === request && sidebarMountedRef.current && view === environmentView()
     request.promise = (async () => {
       let next: LoadOptions | undefined = options
       while (next && isCurrent()) {
         const silent = next.silent ?? false
+        const rowsOnly = next.rowsOnly && haveGroups.current
         request.queued = undefined
         if (!silent) setLoading(true)
         try {
           const results = await Promise.allSettled([
             chatApi.getSidebarConversations().then(catalog => {
-              if (!isCurrent() || request.queued) return
+              if (!isCurrent() || (request.queued && !request.queued.rowsOnly)) return
+              setRowsReady(true)
               setConversations(catalog.conversations)
               setDelegatedParents(catalog.delegatedParents)
-              // Keep optimistic-row handoff in the same React batch.
-              sidebarInputsRef.current.onConversationsLoaded?.()
+              // Show progress even when events arrive faster than the round trip.
+              // Only the final read can retire items created during an earlier one.
+              if (!request.queued) sidebarInputsRef.current.onConversationsLoaded?.()
               setLoading(false)
             }),
-            Promise.allSettled([
+            rowsOnly ? undefined : Promise.allSettled([
               chatApi.getProjects(), chatApi.getSets(),
               chatApi.getAssistants(), chatApi.getConversationPins(),
             ]).then(([projectResult, setResult, assistantResult, pinResult]) => {
-              if (!isCurrent() || request.queued) return
+              if (!isCurrent() || (request.queued && !request.queued.rowsOnly)) return
               // A failed read must not release the batch while its siblings
               // are still running, or retries can pile up behind them.
               if (projectResult.status === 'rejected') throw projectResult.reason
               if (setResult.status === 'rejected') throw setResult.reason
               if (assistantResult.status === 'rejected') throw assistantResult.reason
               if (pinResult.status === 'rejected') throw pinResult.reason
+              haveGroups.current = true
               setGroupsReady(true)
               setProjects(projectResult.value)
               setSets(setResult.value)
@@ -825,8 +840,8 @@ export const Sidebar = memo(function Sidebar({
           ])
           for (const result of results) if (result.status === 'rejected') throw result.reason
         } catch (err) {
-          console.error('Failed to load chat sidebar data:', err)
           if (isCurrent() && !request.queued) {
+            console.error('Failed to load chat sidebar data:', err)
             notifyError(`${t.chatSidebarLoadFailed}\n${err instanceof Error ? err.message : String(err)}`)
           }
         } finally {
@@ -839,6 +854,18 @@ export const Sidebar = memo(function Sidebar({
     })
     return request.promise
   }, [chatApi, t.chatSidebarLoadFailed, view])
+
+  // Keep bursts of remote run/title events local to the sidebar. A fixed
+  // window coalesces them without postponing updates during a long run.
+  useTauriEvent(api.onChatConversationsChanged, scope => {
+    if (scope !== 'rows') {
+      void loadSidebarData({ silent: true })
+    } else if (rowRefreshTimer.current === undefined) {
+      rowRefreshTimer.current = setTimeout(() => {
+        void loadSidebarData({ silent: true, rowsOnly: true })
+      }, 80)
+    }
+  }, [loadSidebarData])
 
   useEffect(() => {
     // Initial state already shows the skeleton. Subsequent invalidations keep
@@ -1421,7 +1448,7 @@ export const Sidebar = memo(function Sidebar({
       value: 'linked:' + scopedEntityKey(environmentId, kind + ':' + id),
       label: (kind === 'project' ? t.chatTabProjects : t.chatSetPrefix) + ' · ' + name,
       title: name + ' · ' + host.label,
-      trailingIcon: <ProjectEnvironmentBadge project={{ id, environmentId }} />,
+      trailingIcon: kind === 'project' ? <ProjectEnvironmentBadge project={{ id, environmentId }} /> : null,
       target: { kind, environmentId, id },
     })
     return [
@@ -1433,7 +1460,7 @@ export const Sidebar = memo(function Sidebar({
     { value: 'all', label: t.chatSidebarAll },
     { value: 'ungrouped', label: t.chatSidebarUngrouped },
     ...projects.map(project => ({ value: `project:${project.id}`, label: `${t.chatTabProjects} · ${project.name}`, trailingIcon: flatView ? <ProjectEnvironmentBadge project={project} /> : null })),
-    ...sets.map(set => ({ value: `set:${set.id}`, label: `${t.chatSetPrefix} · ${set.name}`, trailingIcon: flatView ? <ProjectEnvironmentBadge project={{ id: set.id }} /> : null })),
+    ...sets.map(set => ({ value: `set:${set.id}`, label: `${t.chatSetPrefix} · ${set.name}` })),
     ...linkedScopes,
   ]
   // A removed group falls back to the full list, without changing navigation.
@@ -1456,7 +1483,14 @@ export const Sidebar = memo(function Sidebar({
     : recentConversations.filter(conversation =>
       (!recentHidesProjects || !projects.some(project => conversationBelongsToProject(conversation, project)))
       && (!recentHidesSets || !(conversation.set_id ?? conversation.setId)))
-  const listedDeviceThreads = otherThreads.filter(({ thread }) => flatView
+  const activeDevice = directory.catalog.find(host => host.environmentId === directory.owner)
+  // Keep the authorized, navigation-only directory on screen until the editor owns its rows.
+  const recentThreads = useMemo(() => {
+    if (rowsReady || !activeDevice?.snapshot) return otherThreads
+    const owned = new Set(visibleConversations.map(item => item.id))
+    return [...otherThreads, ...otherDeviceThreads([activeDevice]).filter(row => !owned.has(row.thread.id))]
+  }, [rowsReady, activeDevice, otherThreads, visibleConversations])
+  const listedDeviceThreads = recentThreads.filter(({ thread }) => flatView
     ? effectiveFlatScope === 'all' || (effectiveFlatScope === 'ungrouped' && !thread.projectId && !thread.setId)
     : (!recentHidesProjects || !thread.projectId) && (!recentHidesSets || !thread.setId))
   const openFlatScope = (scope: string) => {
@@ -1487,6 +1521,7 @@ export const Sidebar = memo(function Sidebar({
     ? conversations.filter((conv) => !isBotConversation(conv) && conversationBelongsToProject(conv, selectedProject)).length
     : conversations.filter((conv) => !isBotConversation(conv)).length
 
+  const canShowRecent = (flatView || activeTab === 'conversations') && !!onNavigateDevice && listedDeviceThreads.length > 0
   const canShowGroups = !flatView && activeTab !== 'conversations' && directory.catalog.some(host => host.snapshot)
   const projectGroupIds = [...projectIds.map(id => groupKey('project', id)), ...groupHosts.flatMap(host =>
     host.snapshot?.projects.filter(project => project.archivedAt == null).map(project => scopedEntityKey(host.environmentId, 'project:' + project.id)) ?? [])]
@@ -1642,7 +1677,7 @@ export const Sidebar = memo(function Sidebar({
       />
 
       <div className="flex min-h-0 flex-1 flex-col" data-tauri-drag-region="false">
-        {loading && !canShowGroups ? (
+        {loading && !canShowGroups && !canShowRecent ? (
           <div className="space-y-1.5 px-1 py-3" aria-label={t.chatLoading} aria-busy="true">
             {[0, 1, 2, 3, 4, 5].map((i) => (
               <div key={i} className="kv-skeleton h-8 rounded-lg" />
@@ -2116,6 +2151,8 @@ export const Sidebar = memo(function Sidebar({
               {listedConversations.length > 0 || listedDeviceThreads.length > 0 ? (
                 <div className="mt-1.5">
                     <ConversationList
+                      key={directory.owner}
+                      activeDevice={activeDevice}
                       conversations={listedConversations}
                       deviceThreads={listedDeviceThreads}
                       onNavigateDevice={onNavigateDevice}

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   botCommands, buildCrossMachineProjectGroups, getSharedEnvironmentRegistry, invokeOnEnvironment, normalizeShellSnapshot,
-  type EnvironmentRegistry, type ShellSnapshot,
+  preloadEditor, type EnvironmentRegistry, type ShellSnapshot,
 } from '../environment-runtime/public/index'
 import { DeviceWorkbench } from './DeviceWorkbench'
 import { createDeviceInbox, DeviceInboxContext } from './deviceNotifications'
@@ -10,6 +10,7 @@ import { createDeviceInbox, DeviceInboxContext } from './deviceNotifications'
 vi.mock('../environment-runtime/public/index', async importOriginal => ({
   ...await importOriginal<typeof import('../environment-runtime/public/index')>(),
   botCommands: vi.fn(),
+  preloadEditor: vi.fn(),
   getSharedEnvironmentRegistry: vi.fn(),
   invokeOnEnvironment: vi.fn(),
 }))
@@ -108,6 +109,29 @@ describe('Device workbench', () => {
     fireEvent.click(button(/^Mark as read$/))
     await waitFor(() => expect(mark).toHaveBeenCalledTimes(1))
     expect(mark).toHaveBeenCalledWith('pc', ['event'])
+  })
+
+  it('preloads a likely destination on sustained hover and keyboard focus without navigating', async () => {
+    catalog()
+    const navigate = open()
+    const project = await screen.findByRole('button', { name: /^Mac project/ })
+    vi.useFakeTimers()
+    try {
+      fireEvent.pointerEnter(project)
+      vi.advanceTimersByTime(80)
+      fireEvent.pointerLeave(project)
+      vi.advanceTimersByTime(300)
+      expect(preloadEditor).not.toHaveBeenCalled()
+      fireEvent.pointerEnter(project)
+      vi.advanceTimersByTime(120)
+      expect(preloadEditor).toHaveBeenCalledWith('mac')
+      fireEvent.focus(project)
+      vi.advanceTimersByTime(120)
+      expect(preloadEditor).toHaveBeenCalledTimes(2)
+      expect(navigate).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('routes colliding IDs to their own host, keeps projects independent and subscribes to background changes', async () => {

@@ -157,8 +157,10 @@ describe('Freeze-Safe Idle Pings, Sliding-Window ACK, Server Clock & 3-Way Mobil
       protocolVersion: 1,
       environmentId: 'env-ws',
       ackWindow: 4,
+      workspaceWatch: true,
     })
     const hello = await session.ready
+    expect(hello.workspaceWatch).toBe(true)
     expect(hello.environmentId).toBe('env-ws')
     receivedFrames.length = 0
 
@@ -296,6 +298,30 @@ describe('mutation receipt recovery', () => {
     if (handshake) ws.receive({ type: 'hello', protocolVersion: 1, environmentId: 'env-receipts' })
     return session
   }
+
+  it.each(['offline', 'body', 408, 502, 503, 504] as const)('identifies interrupted window reads (%s)', async failure => {
+    const session = connect(async () => {
+      if (failure === 'offline') throw new TypeError('Load failed')
+      if (failure === 'body') {
+        const response = Response.json({})
+        response.json = async () => { throw new TypeError('Network connection lost') }
+        return response
+      }
+      return Response.json({}, { status: failure })
+    }, true)
+    try {
+      await expect(session.invokeRpc('chat_get_conversation_window', {}))
+        .rejects.toMatchObject({ _tag: 'ConnectionTransientError', reason: 'transport' })
+    } finally { session.close() }
+  })
+
+  it.each([200, 401, 403, 404])('does not retry invalid results or rejected reads (%i)', async status => {
+    const session = connect(async () => new Response('invalid', { status }), true)
+    try {
+      await expect(session.invokeRpc('chat_get_conversation_window', {}))
+        .rejects.toThrow(status === 200 ? '无法识别' : 'RPC HTTP ' + status)
+    } finally { session.close() }
+  })
 
   it.each([409, 502])('never reports a lost send with lookup HTTP %i as rejected', async status => {
     const requests: string[] = []

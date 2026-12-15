@@ -1,4 +1,4 @@
-import { createChatHistoryReader } from './chatHistoryReader'
+import { createChatHistoryReader, isInterruptedConversationRead } from './chatHistoryReader'
 import { conversationHash, getRouteConversationId, hashPath, setHash } from './chatRoutes'
 import {
   awaitCurrentConversationNavigation,
@@ -10,6 +10,7 @@ import {
   invalidateConversationTransition,
   isCurrentConversationNavigation,
   isCurrentConversationTransition,
+  offerConversationRetry,
   type ConversationLoadHint,
 } from './conversationTransitionStore'
 import { forgetRememberedChatRoute } from './persistence'
@@ -242,7 +243,7 @@ export function createChatNavigationController(ports: NavigationPorts) {
         if (renderRequestId > 0 && conversation.messages.length === 0) {
           window.requestAnimationFrame(() => completeConversationTransition(conversationId, renderRequestId))
         }
-      })
+      }, { retryInterrupted: transitionRequestId !== undefined && !options?.embedded })
       if (outcome === 'changed' && canCommitResult()) {
         finishStaleRead(conversationId, transitionRequestId, options?.embedded)
       }
@@ -252,6 +253,10 @@ export function createChatNavigationController(ports: NavigationPorts) {
       if (options?.embedded) {
         if (transitionRequestId !== undefined) cancelConversationTransition(transitionRequestId)
         throw asError(value)
+      }
+      if (isInterruptedConversationRead(value)) {
+        if (transitionRequestId !== undefined) offerConversationRetry(transitionRequestId, conversationId)
+        return
       }
       ports.discardConversation(conversationId, asError(value), false)
       forgetRememberedChatRoute()
@@ -333,16 +338,31 @@ export function createChatNavigationController(ports: NavigationPorts) {
             window.requestAnimationFrame(() => completeConversationTransition(conversationId, requestId))
           }
           syncConversationRoute(conversationId)
-        })
+        }, { retryInterrupted: true })
       if (outcome === 'changed' && isCurrent()) {
         finishStaleRead(conversationId, requestId)
       }
     } catch (value) {
       if (!isCurrent()) return
+      if (isInterruptedConversationRead(value)) {
+        offerConversationRetry(requestId, conversationId, hint)
+        return
+      }
       ports.discardConversation(conversationId, asError(value), true)
       forgetRememberedChatRoute()
       syncConversationRoute(null)
       cancelConversationTransition(requestId)
+    }
+  }
+
+  const retryConversation = (requestId: number) => {
+    const transition = getConversationTransitionSnapshot()
+    const id = transition.targetConversationId
+    if (transition.requestId !== requestId || !id || !transition.retryHint) return
+    if (ports.currentConversationId() === id && !ports.isResumingConversation?.(id) && !transition.retryHint.focusMessageId) {
+      void loadRouteConversation(id)
+    } else {
+      void selectConversation(id, transition.retryHint)
     }
   }
 
@@ -363,6 +383,7 @@ export function createChatNavigationController(ports: NavigationPorts) {
   }
 
   return {
+    retryConversation,
     loadHistoryPage,
     focusHistoryMessage,
     beginConversationCreation,

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { environmentView } from '../../api/environmentView'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { environmentReadScope, environmentView, subscribeReadScope } from '../../api/environmentView'
 import { isEmbeddedDock } from '../dock/useDockCapabilities'
 import { peekSettings, subscribeSettings } from '../../api/settingsCache'
 import { notifyError } from '../../components/appNoticeStore'
@@ -59,21 +59,25 @@ export function useRightDock({
   const [workingRoot, setWorkingRoot] = useState(() =>
     peekSettings()?.chatTools.nativeTools.workingDirectory,
   )
+  const [attempt, setAttempt] = useState(0)
+  const retryDirectory = useCallback(() => setAttempt(value => value + 1), [])
   const [directory, setDirectory] = useState<{
     conversationId: string | null
     scope: string
     path: string
+    failed: boolean
+    attempt: number
   } | null>(null)
   const owner = environmentView()
-  const scope = JSON.stringify([owner.environmentId, owner.revision, projectId, agentRuntimeKind, workingRoot])
-  const currentDirectory = directory?.scope === scope && directory.conversationId === conversationId
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const scope = JSON.stringify([owner.environmentId, owner.revision, session, projectId, agentRuntimeKind, workingRoot])
+  const currentDirectory = directory?.scope === scope && directory.conversationId === conversationId && directory.attempt === attempt
   const workdir = worktreePath || (currentDirectory ? directory.path : '')
   // 同项目切换时可以保留标题栏的画面；文件树和操作仍等待当前对话的目录。
   const retainedWorkdir = !worktreePath && !currentDirectory && projectId && directory?.scope === scope ? directory.path : ''
   useEffect(() => subscribeSettings((settings) => {
     setWorkingRoot(settings.chatTools.nativeTools.workingDirectory)
   }), [])
-  const [treeExpanded, setTreeExpandedState] = useState<string[]>([])
   const [reveal, setReveal] = useState<DockRevealRequest>(null)
   const [preview, setPreview] = useState<DockPreviewRequest>(null)
   const [sideAsk, setSideAsk] = useState<DockSideAskRequest>(null)
@@ -85,9 +89,13 @@ export function useRightDock({
 
   const treeKey = owner.environmentId && !owner.primaryLocal ? JSON.stringify([owner.environmentId, workdir]) : workdir
   // Tree paths are project data. Window width and tab preferences remain local.
-  useEffect(() => {
-    setTreeExpandedState(workdir ? getRememberedTreeExpanded(treeKey) : [])
-  }, [treeKey, workdir])
+  // Bind the first directory request to this root's expansion, not the paths
+  // from the previous render (which may belong to a different device).
+  const [expansion, setExpansion] = useState(() => ({ key: treeKey, paths: workdir ? getRememberedTreeExpanded(treeKey) : [] }))
+  if (expansion.key !== treeKey) {
+    setExpansion({ key: treeKey, paths: workdir ? getRememberedTreeExpanded(treeKey) : [] })
+  }
+  const treeExpanded = expansion.paths
 
   const showTab = useCallback((next: DockTab) => {
     setTabState(next)
@@ -146,7 +154,7 @@ export function useRightDock({
   }, [])
 
   const setTreeExpanded = useCallback((paths: string[]) => {
-    setTreeExpandedState(paths)
+    setExpansion({ key: treeKey, paths })
     if (workdir) rememberTreeExpanded(treeKey, paths)
   }, [treeKey, workdir])
 
@@ -166,11 +174,11 @@ export function useRightDock({
     setReveal(null)
     setSideAsk(null)
     if (resolving) {
-      void dockApi.resolveCwd(conversationId, projectId).catch(() => '').then((resolved) => {
+      void dockApi.resolveCwd(conversationId, projectId).catch(() => null).then((resolved) => {
         if (!active) return
         resolving = false
-        cwd = resolved
-        setDirectory({ conversationId, scope, path: cwd })
+        cwd = resolved ?? ''
+        setDirectory({ conversationId, scope, path: cwd, failed: resolved === null, attempt })
         pending?.()
       })
     } else {
@@ -197,7 +205,7 @@ export function useRightDock({
       return true
     })
     return () => { active = false; unsubscribe() }
-  }, [conversationId, projectId, scope, worktreePath, showTab, t.chatMsgOpenLinkFailed])
+  }, [conversationId, projectId, scope, worktreePath, attempt, showTab, t.chatMsgOpenLinkFailed])
 
   // 工具卡片点 +N -N 徽标或轮次更改卡点审查 → dock 侧栏渲染整份带色 diff。
   useEffect(() => onDockDiffPreviewRequest((payload) => {
@@ -242,6 +250,9 @@ export function useRightDock({
     showTab,
     onOpenTabRequestHandled,
     workdir,
+    directoryStatus: workdir ? 'ready' as const : !currentDirectory ? 'locating' as const
+      : directory.failed ? 'failed' as const : 'unassigned' as const,
+    retryDirectory,
     workspaceWorkdir: workdir || retainedWorkdir,
     workspaceReadOnly: Boolean(retainedWorkdir),
     treeExpanded,

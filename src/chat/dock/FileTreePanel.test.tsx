@@ -57,3 +57,21 @@ describe('file tree icons', () => {
     expect(virtualRow.style.height).toBe('')
   })
 })
+
+it('distinguishes directory resolution and retry from a confirmed empty folder', async () => {
+  const props = { workdir: '', active: true, lang: 'zh' as const, expandedPaths: [], onExpandedChange: vi.fn(), retryDirectory: vi.fn() }
+  const { rerender } = render(<FileTreePanel {...props} directoryStatus="locating" />)
+  expect(screen.getByText('正在定位工作目录…')).toBeVisible()
+  expect(screen.queryByText('此目录为空')).toBeNull()
+  expect(screen.getByRole('button', { name: '新建文件' })).toBeDisabled()
+  rerender(<FileTreePanel {...props} directoryStatus="failed" />)
+  fireEvent.click(screen.getByRole('button', { name: /无法定位工作目录/ }))
+  expect(props.retryDirectory).toHaveBeenCalledOnce()
+  const list = vi.spyOn(dockApi, 'fsList').mockResolvedValueOnce({ entries: [], hasMore: false })
+  try {
+    rerender(<FileTreePanel {...props} directoryStatus="ready" workdir="C:/test" />)
+    expect(await screen.findByText('此目录为空')).toBeVisible()
+  } finally {
+    list.mockRestore()
+  }
+})

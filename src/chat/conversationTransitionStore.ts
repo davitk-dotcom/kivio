@@ -5,6 +5,7 @@ export interface ConversationTransitionSnapshot {
   requestId: number
   targetConversationId: string | null
   loading: boolean
+  retryHint?: ConversationLoadHint
 }
 
 export interface ConversationLoadHint {
@@ -36,7 +37,7 @@ function emit() {
 export function beginConversationTransition(conversationId: string): number {
   const requestId = ++requestSequence
   snapshot = { requestId, targetConversationId: conversationId, loading: true }
-  finishSwitchSample = measureChatSurface('conversation-switch', null, conversationId)
+  finishSwitchSample = measureChatSurface('conversation-switch', null)
   emit()
   return requestId
 }
@@ -47,9 +48,15 @@ export function completeConversationTransition(conversationId: string, requestId
     || snapshot.targetConversationId !== conversationId
     || !snapshot.loading
   ) return
-  snapshot = { requestId, targetConversationId: conversationId, loading: false }
+  snapshot = { ...snapshot, loading: false }
   finishSwitchSample?.()
   finishSwitchSample = null
+  emit()
+}
+
+export function offerConversationRetry(requestId: number, conversationId: string, hint: ConversationLoadHint = {}) {
+  if (!isCurrentConversationTransition(requestId, conversationId)) return
+  snapshot = { ...snapshot, retryHint: hint }
   emit()
 }
 

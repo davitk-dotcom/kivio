@@ -1006,6 +1006,26 @@ impl Default for LensConfig {
     }
 }
 
+/// Only model fields travel with project preferences, never scripts or preview URLs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectModelChoice {
+    pub agent_runtime: crate::chat::AgentRuntimeConfig,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
+}
+
+/// Desktop picker choices are independent of Bot and scheduled task defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComposerDefaults {
+    pub projects: std::collections::HashMap<String, ProjectModelChoice>,
+    pub runtime: Option<crate::chat::AgentRuntimeConfig>,
+    pub by_agent: std::collections::HashMap<String, crate::chat::AgentRuntimeConfig>,
+    pub thinking_level: Option<String>,
+}
+
 /**
  * AI 客户端（Chat）行为配置：与 Lens 分离，避免截图问答与对话客户端共用开关。
  */
@@ -1040,6 +1060,8 @@ pub struct ChatConfig {
     /// 新建对话默认 Agent 运行时（内置 loop 或外部 CLI）。
     #[serde(default)]
     pub default_agent_runtime: crate::chat::AgentRuntimeConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composer_defaults: Option<ComposerDefaults>,
     /// 本地 CLI Agent 的用户覆盖，key = agent id（claude/codex/…）。缺省 = 全默认。
     #[serde(default)]
     pub external_cli_agents: std::collections::HashMap<String, ExternalCliAgentConfig>,
@@ -1093,6 +1115,7 @@ impl Default for ChatConfig {
             user_display_name: String::new(),
             user_avatar: String::new(),
             default_agent_runtime: crate::chat::AgentRuntimeConfig::default(),
+            composer_defaults: None,
             external_cli_agents: std::collections::HashMap::new(),
             antigravity_quota_enabled: true,
             chat_mode: ChatModeConfig::default(),
@@ -6172,6 +6195,30 @@ mod tests {
             persisted.screenshot_translation.ocr_mode,
             Some(OcrMode::RapidOcr)
         );
+    }
+
+    #[test]
+    fn composer_defaults_do_not_change_the_bot_runtime() {
+        let legacy = ChatConfig::default();
+        assert!(legacy.composer_defaults.is_none());
+        let json = serde_json::json!({
+            "composerDefaults": {
+                "projects": {
+                    "win": { "agentRuntime": { "kind": "builtin" }, "model": "project-model" }
+                },
+                "runtime": { "kind": "external", "externalAgentId": "codex" },
+                "byAgent": { "codex": { "externalModel": "win-model" } },
+                "thinkingLevel": "medium"
+            }
+        });
+        let chat: ChatConfig = serde_json::from_value(json).unwrap();
+        assert!(!chat.default_agent_runtime.is_external());
+        let saved = serde_json::to_value(chat).unwrap();
+        let prefs = &saved["composerDefaults"];
+        assert_eq!(prefs["projects"]["win"]["model"], "project-model");
+        assert_eq!(prefs["runtime"]["externalAgentId"], "codex");
+        assert_eq!(prefs["byAgent"]["codex"]["externalModel"], "win-model");
+        assert_eq!(prefs["thinkingLevel"], "medium");
     }
 
     #[test]

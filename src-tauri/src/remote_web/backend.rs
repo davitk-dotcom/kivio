@@ -2565,6 +2565,7 @@ async fn dispatch_direct_rust_command(
                 opt_arg(&args, "path", "path")?,
                 opt_arg(&args, "maxResults", "max_results")?,
                 opt_arg(&args, "showHidden", "show_hidden")?,
+                opt_arg(&args, "expandedPaths", "expanded_paths")?,
             )
             .await,
         ),

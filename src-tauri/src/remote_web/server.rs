@@ -1150,6 +1150,7 @@ fn classify_rpc_command_for_shell(
 }
 
 mod receipts;
+mod workspace;
 
 async fn execute_rpc_with_receipts<B: RemoteBackend>(
     state: &Arc<ServerState<B>>,
@@ -1842,6 +1843,7 @@ enum ServerFrame<'a> {
         server_time_ms: i64,
         environment_id: &'a str,
         ack_window: u32,
+        workspace_watch: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         direct_endpoints: Vec<ServerDirectEndpoint>,
     },
@@ -1979,10 +1981,11 @@ fn event_allowed(event: &str) -> bool {
                 | "device-notifications-changed"
                 | "usage-changed"
                 | "app-update-changed"
-                | "workspace:activity"
                 | "model-database-changed"
                 | "subagent-irc"
                 | "extensions-changed"
+                | "external-agents-updated"
+                | "external-cli-account-updated"
                 | "mcp-server-state"
         ) || PREFIXES.iter().any(|prefix| event.starts_with(prefix)))
 }
@@ -2095,6 +2098,7 @@ async fn relay<B: RemoteBackend>(
             server_time_ms: now_ms,
             environment_id: desc_svc.environment_id(),
             ack_window: DEFAULT_WS_ACK_WINDOW,
+            workspace_watch: state.app.is_some() && session.has_full_environment_access(),
             direct_endpoints,
         },
     )
@@ -2103,6 +2107,7 @@ async fn relay<B: RemoteBackend>(
     let (tx, mut host_events) = mpsc::channel(128);
     let overflow = CancellationToken::new();
     let mut listeners = EventSubscriptions::default();
+    let mut workspace_rx: Option<mpsc::Receiver<Value>> = None;
     let mut shell_sub: Option<ShellSubscriptionState> = None;
 
     loop {
@@ -2182,6 +2187,16 @@ async fn relay<B: RemoteBackend>(
                                 "serverTimeMs": ts_ms,
                             })).await?;
                         }
+                        "workspace_watch" => {
+                            // Replacing or dropping this receiver releases this socket's lease.
+                            workspace_rx = None;
+                            if let (Some(app), Ok(request)) = (&state.app, serde_json::from_value::<workspace::Request>(parsed.clone())) {
+                                if session.has_full_environment_access() {
+                                    workspace_rx = Some(workspace::subscribe(app.clone(), development::owner(session).is_some(), request));
+                                }
+                            }
+                        }
+                        "workspace_unwatch" => workspace_rx = None,
                         "listen" => {
                             let event = parsed.get("event").and_then(Value::as_str).ok_or(())?.to_owned();
                             if event == "device-notifications-changed" && !session.has_full_environment_access() {
@@ -2319,6 +2334,17 @@ async fn relay<B: RemoteBackend>(
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 _ => return Ok(()),
             },
+            update = async {
+                match workspace_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match update {
+                    Some(message) => send_json_value(socket, &message).await?,
+                    None => workspace_rx = None,
+                }
+            }
             Some((event, payload)) = host_events.recv() => {
                 if listeners.0.contains_key(&event) {
                     send_frame(socket, ServerFrame::HostEvent { event: &event, payload }).await?;
@@ -2752,6 +2778,10 @@ mod tests {
 
     impl Fixture {
         async fn start(static_root: Option<PathBuf>) -> Self {
+            Self::start_with_app(static_root, false).await
+        }
+
+        async fn start_with_app(static_root: Option<PathBuf>, with_app: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let gateway = Arc::new(RemoteWebGateway::load(dir.path().join("remote_web")).unwrap());
             let app = AppHandle::new(dir.path().to_owned());
@@ -2767,7 +2797,7 @@ mod tests {
                     app: app.clone(),
                 },
                 static_root,
-                None,
+                with_app.then(|| app.clone()),
                 shutdown.clone(),
             ));
             Self {
@@ -3230,6 +3260,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_watch_is_scoped_to_the_socket_and_rechecks_access() {
+        use crate::chat::{
+            storage,
+            types::{ChatProject, ChatProjectIndex},
+        };
+        let fixture = Fixture::start_with_app(None, true).await;
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let mut index = ChatProjectIndex {
+            projects: vec![ChatProject {
+                id: "p".into(),
+                name: "project".into(),
+                root_path: Some(root.to_string_lossy().into_owned()),
+                description: None,
+                color: None,
+                created_at: 0,
+                updated_at: 0,
+            }],
+        };
+        storage::save_project_index(&fixture.app, &index).unwrap();
+        let token = fixture.device().await;
+        async fn send(socket: &mut ClientSocket, data: Value) {
+            socket
+                .send(WsMessage::Text(data.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let mut one = fixture
+            .connect(&fixture.ticket(&token).await, None)
+            .await
+            .unwrap();
+        let mut two = fixture
+            .connect(&fixture.ticket(&token).await, None)
+            .await
+            .unwrap();
+        for (id, socket) in [(1, &mut one), (2, &mut two)] {
+            assert_eq!(frame(socket).await["workspaceWatch"], true);
+            send(
+                socket,
+                json!({"type":"workspace_watch","id":id,"workdir":root,"paths":["src"]}),
+            )
+            .await;
+            assert_eq!(
+                frame(socket).await,
+                json!({"type":"workspace_activity","id":id,"state":"ready"})
+            );
+        }
+        send(&mut one, json!({"type":"workspace_unwatch"})).await;
+        send(&mut one, json!({"type":"ping","ts":12})).await;
+        assert_eq!(frame(&mut one).await["ts"], 12);
+        std::fs::write(root.join("src/test.txt"), "changed").unwrap();
+        assert_eq!(
+            frame(&mut two).await,
+            json!({"type":"workspace_activity","id":2,"state":"changed"})
+        );
+        send(
+            &mut one,
+            json!({"type":"workspace_watch","id":3,"workdir":root,"paths":["../other"]}),
+        )
+        .await;
+        assert_eq!(
+            frame(&mut one).await,
+            json!({"type":"workspace_activity","id":3,"state":"unavailable"})
+        );
+        index.projects.clear();
+        storage::save_project_index(&fixture.app, &index).unwrap();
+        std::fs::write(root.join("src/next.txt"), "next").unwrap();
+        assert_eq!(
+            frame(&mut two).await,
+            json!({"type":"workspace_activity","id":2,"state":"unavailable"})
+        );
+    }
+
+    #[tokio::test]
     async fn websocket_ticket_is_single_use_and_relay_delivers_chat_and_subscribed_host_events() {
         let fixture = Fixture::start(None).await;
         let token = fixture.device().await;
@@ -3540,6 +3645,10 @@ mod tests {
     #[test]
     fn event_allowlist_accepts_mcp_server_state_and_rejects_typo() {
         assert!(event_allowed("mcp-server-state"));
+        assert!(!event_allowed("workspace:activity"));
+        assert!(event_allowed("external-agents-updated"));
+        assert!(event_allowed("external-cli-account-updated"));
+        assert!(!event_allowed("external-cli-install"));
         assert!(event_allowed("device-notifications-changed"));
         assert!(!event_allowed("device-notification-open"));
         assert!(!event_allowed("mcp-server-state-changed"));

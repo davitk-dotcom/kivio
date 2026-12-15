@@ -305,3 +305,13 @@ describe('useRightDock: preview channels', () => {
     expect(result.current.sideAsk).toBeNull()
   })
 })
+
+it('distinguishes locating, unavailable and unassigned directories and retries in place', async () => {
+  mockResolveCwd.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce('')
+  const { result } = setup()
+  expect(result.current.directoryStatus).toBe('locating')
+  await act(async () => {})
+  expect(result.current.directoryStatus).toBe('failed')
+  await act(async () => result.current.retryDirectory())
+  expect(result.current.directoryStatus).toBe('unassigned')
+})

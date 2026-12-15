@@ -36,7 +36,8 @@ function quotaColor(remaining: number): string {
 }
 
 /** One read-only account view shared by the main and independent chat titlebars. */
-export function ExternalCliAccount({ agent, conversation, draftProjectId }: {
+export function ExternalCliAccount({ agent, conversation, draftProjectId, selectedAgentId }: {
+  selectedAgentId?: string | null
   agent: Pick<DetectedExternalAgent, 'id' | 'name' | 'capabilities'> | undefined
   conversation?: CliAccountConversation | null
   draftProjectId?: string | null
@@ -48,7 +49,9 @@ export function ExternalCliAccount({ agent, conversation, draftProjectId }: {
   const [open, setOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   const target = useChatCliAccountScope(conversation, draftProjectId)
-  const { account: status, loading, error, refresh } = useCliAccount(agentId, target, conversation?.id)
+  const { account: status, loading, error, refresh } = useCliAccount(
+    agentId, target, conversation?.id, agent && !agentId ? null : selectedAgentId,
+  )
   const [anchor, setAnchor] = useState({ left: 0, top: 0 })
   const menu = useRef<HTMLDivElement>(null)
   const hasWindows = Boolean(status?.windows.length)

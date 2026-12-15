@@ -1277,7 +1277,7 @@ button.chat-composer-status-item:hover {
     display: none;
   }
 
-  /* 思考等级先收成纯图标；再窄（480）整块隐藏。tooltip 仍在。 */
+  /* 先收起档位，保留设备与模型。 */
   .chat-thinking-level-label {
     display: none;
   }
@@ -1296,8 +1296,14 @@ button.chat-composer-status-item:hover {
     font-size: 12px;
   }
 
-  /* 紧凑模式：模型选择器只留图标（名字截断成"d."很难看 + 下拉箭头一起藏）。仍可点开。 */
-  .chat-model-selector-label,
+  .chat-execution-device {
+    max-width: 4.5rem;
+  }
+
+  .chat-model-selector-label {
+    max-width: 6rem;
+  }
+
   .chat-model-selector-caret {
     display: none;
   }

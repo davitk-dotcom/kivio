@@ -54,6 +54,7 @@ async function embeddedSnapshot(id: string, includeSets: boolean) {
     invokeOnEnvironment<{ bots: unknown[] }>(id, 'bots_get_snapshot', {}),
     invokeOnEnvironment<{ conversations: {
       id: string; title: string; updated_at: number; created_at: number; archived: boolean
+      agent_runtime?: { kind?: string; externalAgentId?: string; external_agent_id?: string }
       bot_id?: string; project_id?: string; set_id?: string; pinned?: boolean; is_subagent?: boolean; triage?: { unread?: boolean }
     }[] }>(id, 'chat_get_conversations', { offset: 0, limit: 150 }),
     includeSets ? invokeOnEnvironment<{ sets: unknown[] }>(id, 'chat_get_sets', {}) : undefined,
@@ -64,6 +65,8 @@ async function embeddedSnapshot(id: string, includeSets: boolean) {
     bots: bots.bots,
     threads: chats.conversations.map(row => ({
       id: row.id, title: row.title, updatedAt: row.updated_at, createdAt: row.created_at, unread: row.triage?.unread,
+      externalAgentId: row.agent_runtime?.kind === 'external'
+        ? row.agent_runtime.externalAgentId ?? row.agent_runtime.external_agent_id : undefined,
       botId: row.bot_id, projectId: row.project_id, setId: row.set_id, pinned: row.pinned, archived: row.archived, isSubagent: row.is_subagent,
     })),
   })

@@ -1,3 +1,4 @@
+import { selectEnvironmentView } from '../api/environmentView'
 import { describe, expect, it, vi } from 'vitest'
 import { api, type ModelDatabaseSnapshot } from '../api/tauri'
 import { startModelDatabaseSync, updateModelDatabase } from './modelDatabaseSync'
@@ -45,4 +46,80 @@ describe('desktop model database synchronization', () => {
     expect(matchModel('sample-2.1')?.contextWindow).toBe(300)
     expect(getModelDatabaseSnapshot().version).toBe('2026-10-13.3')
   })
+})
+
+it('accepts a lower revision from a new device and ignores a late previous device catalog', async () => {
+  let finish!: (value: ModelDatabaseSnapshot) => void
+  vi.spyOn(api, 'onModelDatabaseChanged').mockResolvedValue(() => {})
+  vi.spyOn(api, 'getModelDatabase')
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(data(1, 450))
+  const start = startModelDatabaseSync()
+  await vi.waitFor(() => expect(finish).toBeDefined())
+  selectEnvironmentView('win')
+  finish(data(80, 100))
+  const dispose = await start
+  try {
+    expect(matchModel('sample-2.1')?.contextWindow).toBe(450)
+  } finally {
+    dispose()
+    selectEnvironmentView('', true)
+    vi.restoreAllMocks()
+  }
+})
+
+it('allows leaving an offline remote startup route for a working local device', async () => {
+  selectEnvironmentView('offline')
+  vi.spyOn(api, 'onModelDatabaseChanged').mockResolvedValue(() => {})
+  vi.spyOn(api, 'getModelDatabase').mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(data(2, 990))
+  const stop = await startModelDatabaseSync()
+  try {
+    selectEnvironmentView('', true)
+    await vi.waitFor(() => expect(matchModel('sample-2.1')?.contextWindow).toBe(990))
+  } finally {
+    stop()
+    vi.restoreAllMocks()
+  }
+})
+
+it('restores the connected host catalog on a warm return without re-downloading it', async () => {
+  const win = {}
+  const mac = {}
+  selectEnvironmentView('mac', true, mac)
+  vi.spyOn(api, 'onModelDatabaseChanged').mockResolvedValue(() => {})
+  const get = vi.spyOn(api, 'getModelDatabase')
+    .mockResolvedValueOnce(data(80, 123))
+    .mockResolvedValueOnce(data(1, 999))
+    .mockResolvedValueOnce(data(1, 456))
+  const dispose = await startModelDatabaseSync()
+  try {
+    selectEnvironmentView('win', false, win)
+    await vi.waitFor(() => expect(matchModel('sample-2.1')?.contextWindow).toBe(999))
+    selectEnvironmentView('mac', true, mac)
+    expect(matchModel('sample-2.1')?.contextWindow).toBe(123)
+    expect(get).toHaveBeenCalledTimes(2)
+    selectEnvironmentView('mac', true, {})
+    await vi.waitFor(() => expect(matchModel('sample-2.1')?.contextWindow).toBe(456))
+    expect(get).toHaveBeenCalledTimes(3)
+  } finally {
+    dispose()
+    selectEnvironmentView('', true)
+    vi.restoreAllMocks()
+  }
+})
+
+it('opens a remote editor before its model database arrives', async () => {
+  selectEnvironmentView('win', false, {})
+  vi.spyOn(api, 'onModelDatabaseChanged').mockResolvedValue(() => {})
+  let finish!: (snapshot: ModelDatabaseSnapshot) => void
+  vi.spyOn(api, 'getModelDatabase').mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const stop = await startModelDatabaseSync()
+  try {
+    finish(data(100, 321))
+    await vi.waitFor(() => expect(matchModel('sample-2.1')?.contextWindow).toBe(321))
+  } finally {
+    stop()
+    selectEnvironmentView('', true)
+    vi.restoreAllMocks()
+  }
 })

@@ -68,6 +68,7 @@ function Fixture() {
   return React.createElement(LangContext.Provider, { value: 'zh' },
     React.createElement('div', { className: 'chat-titlebar-strip-content fixture-titlebar' },
       React.createElement(AgentModelPicker, {
+        deviceLabel: params.get('device') || undefined,
         agentRuntime: runtime,
         conversationId: 'fixture',
         locked: params.get('locked') === '1',

@@ -14,7 +14,8 @@ import {
   Pin,
 } from 'lucide-react'
 import type { DeviceThread } from './useSidebarDevices'
-import { DeviceThreadLink, type NavigateDevice } from './SidebarDevices'
+import type { DeviceDirectory } from './DeviceWorkbenchData'
+import { DeviceThreadLink, SidebarDeviceGlyph, type NavigateDevice } from './SidebarDevices'
 import type { ChatProject, ChatSet, ConversationListItem } from './types'
 import { i18n, type I18n, type Lang } from '../components/i18n'
 import { AgentIcon } from '../components/AgentIcon'
@@ -142,6 +143,7 @@ type ExitingRow = {
 }
 
 interface ConversationListProps {
+  activeDevice?: Pick<DeviceDirectory, 'label' | 'machine'>
   deviceThreads?: readonly DeviceThread[]
   onNavigateDevice?: NavigateDevice
   conversations: ConversationListItem[]
@@ -186,6 +188,7 @@ interface ConversationListProps {
 }
 
 export const ConversationList = memo(function ConversationList({
+  activeDevice,
   deviceThreads,
   onNavigateDevice,
   conversations,
@@ -428,7 +431,7 @@ export const ConversationList = memo(function ConversationList({
             return onNavigateDevice ? (
               <Fragment key={conv.key}>
                 {groupMarker}
-                <DeviceThreadLink row={conv} navigate={onNavigateDevice} lang={lang} />
+                <DeviceThreadLink row={conv} navigate={onNavigateDevice} lang={lang} cardLayout={cardLayout} />
               </Fragment>
             ) : null
           }
@@ -503,6 +506,7 @@ export const ConversationList = memo(function ConversationList({
               : fullTitle,
             waitLabel,
             externalAgentLabel,
+            !cardLayout ? activeDevice?.label : undefined,
             !cardLayout ? folderLabel : '',
             worktreeBranch ? `${t.chatWorktreeBranch}${worktreeBranch}` : '',
             prTooltip,
@@ -552,6 +556,7 @@ export const ConversationList = memo(function ConversationList({
                     } text-neutral-900`}
                     placeholder={t.chatLibUntitled}
                   />
+                  {cardLayout && activeDevice && <SidebarDeviceGlyph host={activeDevice} className="mr-2 mt-2 self-start" />}
                 </div>
               </div>
             </Fragment>
@@ -661,7 +666,7 @@ export const ConversationList = memo(function ConversationList({
               <button
                 type="button"
                 aria-label={cardLayout ? visibleTitle : undefined}
-                aria-description={waitLabel ?? runMarkLabel}
+                aria-description={[waitLabel ?? runMarkLabel, !cardLayout && activeDevice?.label].filter(Boolean).join(' · ') || undefined}
                 onClick={() => onSelectConversation(conv.id, conv)}
                 onDoubleClick={(e) => {
                   e.preventDefault()
@@ -735,7 +740,7 @@ export const ConversationList = memo(function ConversationList({
               {/* 行尾状态（优化版 2 + 细节 B）：[临时等待微标][worktree 分支标][钉][triage][溢出时钟][本地 CLI 图标]。
                   悬停或键盘焦点时整体换成置顶 + 归档（槽宽由 CSS 撑开）。 */}
               <div
-                className={`kv-conv-trailing ${cardLayout ? 'absolute right-1 bottom-[7px]' : 'relative mr-1'} flex h-[22px] shrink-0 items-center justify-end`}
+                className={`kv-conv-trailing ${cardLayout ? activeDevice ? 'absolute right-8 bottom-[7px]' : 'absolute right-1 bottom-[7px]' : 'relative mr-1'} flex h-[22px] shrink-0 items-center justify-end`}
                 data-pinned={conv.pinned ? '' : undefined}
               >
                 <span className={`kv-conv-meta pointer-events-none flex items-center gap-1.5 pr-0.5 ${cardLayout ? 'text-neutral-500' : 'text-neutral-400 dark:text-neutral-500'}`}>
@@ -791,7 +796,8 @@ export const ConversationList = memo(function ConversationList({
                   </button>
                 </div>
               </div>
-
+              {/* Keep the device outside the hover actions so it never gives up its column. */}
+              {cardLayout && activeDevice && <SidebarDeviceGlyph host={activeDevice} className="mr-2 mt-2 self-start" />}
               </div>
             </div>
           </Fragment>

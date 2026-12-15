@@ -2,6 +2,8 @@ import { invoke, listen } from './environmentIpc'
 
 // The host encodes even a void RPC result as JSON null. An HTTP 200 from a
 // proxy or captive portal cannot establish that the requested action ran.
+export class InvalidRpcResultError extends TypeError {}
+
 export async function readRpcResult(response: Response): Promise<unknown> {
   const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
   if (type === 'application/octet-stream') return response.arrayBuffer()
@@ -12,7 +14,7 @@ export async function readRpcResult(response: Response): Promise<unknown> {
       if (!(error instanceof SyntaxError)) throw error
     }
   }
-  throw new TypeError('设备返回的操作结果无法识别。')
+  throw new InvalidRpcResultError('设备返回的操作结果无法识别。')
 }
 
 export function safeIsTauriRuntime(): boolean {

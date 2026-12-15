@@ -3,6 +3,7 @@ import {
   ArrowUpRight, CalendarClock, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Inbox, LayoutGrid,
   MessageSquare, MessagesSquare, RefreshCw, ShieldCheck, X, type LucideIcon,
 } from 'lucide-react'
+import { editorIntent } from './editorIntent'
 import './DeviceWorkbench.css'
 import { i18n } from '../components/i18n'
 import { formatRelativeTime } from './sessionLibrary/format'
@@ -343,6 +344,7 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
                 </h4>
                 {items.slice(0, limit).map(({ key, label: name, host, detail, icon: Icon, badge, target, available, bot, color, failed, muted, updatedAt, notice }) => (
                   <button key={key} type="button" disabled={!available} onClick={() => void openEntry(target)}
+                    {...(target.kind === 'conversation' || target.kind === 'project' || target.kind === 'set' ? editorIntent(target.environmentId) : {})}
                     className="dw-entry" data-kind={target.kind} data-notification={notice?.kind} data-failed={failed} data-muted={muted}>
                     <span className="dw-item-icon" aria-hidden="true">
                       {bot ? <DeviceBotAvatar bot={bot} /> : Icon ? <Icon size={17} strokeWidth={1.8} /> :
