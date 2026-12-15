@@ -99,6 +99,7 @@ async fn connect_simulated_host_tunnel(
         TunnelFrame::Hello {
             environment_id,
             generation,
+            response_flow_control: true,
             ..
         } => {
             assert_eq!(environment_id, ctx.env_id);
@@ -114,6 +115,7 @@ async fn connect_simulated_host_tunnel(
             std::collections::HashMap::new();
         let mut open_ws_streams: std::collections::HashSet<u32> =
             std::collections::HashSet::new();
+        let mut awaiting_credit = None;
 
         loop {
             tokio::select! {
@@ -142,6 +144,36 @@ async fn connect_simulated_host_tunnel(
                                 echoed_at_ms: chrono::Utc::now().timestamp_millis(),
                             };
                             let _ = ws.send(TungMessage::Binary(pong.encode_binary().into())).await;
+                        }
+                        TunnelFrame::HttpRequestStart { stream_id, path_and_query, .. }
+                            if path_and_query == "/api/v1/windowed" =>
+                        {
+                            // Fill one download window, then serve other streams while waiting
+                            // for the relay to return all of the consumed bytes.
+                            awaiting_credit = Some((stream_id, DEFAULT_INITIAL_STREAM_WINDOW));
+                            let start = TunnelFrame::HttpResponseStart {
+                                stream_id, status: 200, headers: vec![], end_stream: false,
+                            };
+                            ws.send(TungMessage::Binary(start.encode_binary().into())).await.unwrap();
+                            for _ in 0..DEFAULT_INITIAL_STREAM_WINDOW as usize / MAX_TUNNEL_CHUNK_BYTES {
+                                let chunk = TunnelFrame::HttpResponseBody {
+                                    stream_id, data: vec![42; MAX_TUNNEL_CHUNK_BYTES], end_stream: false,
+                                };
+                                ws.send(TungMessage::Binary(chunk.encode_binary().into())).await.unwrap();
+                            }
+                        }
+                        TunnelFrame::StreamWindowUpdate { stream_id, delta_bytes } => {
+                            if let Some((id, remaining)) = &mut awaiting_credit {
+                                if *id != stream_id { continue; }
+                                *remaining = remaining.checked_sub(delta_bytes).unwrap();
+                                if *remaining == 0 {
+                                    awaiting_credit = None;
+                                    let last = TunnelFrame::HttpResponseBody {
+                                        stream_id, data: vec![43], end_stream: true,
+                                    };
+                                    ws.send(TungMessage::Binary(last.encode_binary().into())).await.unwrap();
+                                }
+                            }
                         }
                         TunnelFrame::HttpRequestStart {
                             stream_id,
@@ -935,12 +967,25 @@ async fn full_e2e_auth_dpop_broker_subpath_tunnel_ws_reaper_host_requests_and_we
         "kivio.v1"
     );
 
+    let response = http
+        .get(format!(
+            "{}api/v1/windowed",
+            connect_res.endpoint.http_base_url
+        ))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
     client_ws
         .send(TungMessage::Text(r#"{"_tag":"Ping"}"#.into()))
         .await
         .unwrap();
     let pong_msg = client_ws.next().await.unwrap().unwrap();
     assert!(pong_msg.into_text().unwrap().contains("\"Pong\""));
+    let received = response.bytes().await.unwrap();
+    assert_eq!(received.len(), DEFAULT_INITIAL_STREAM_WINDOW as usize + 1);
+    assert!(received[..received.len() - 1].iter().all(|&b| b == 42));
+    assert_eq!(received.last(), Some(&43));
 
     let big_binary = vec![0xABu8; 90_000]; // larger than 64 KiB chunk size -> exercises flow control
     client_ws

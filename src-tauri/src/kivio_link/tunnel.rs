@@ -63,6 +63,8 @@ pub enum TunnelFrame {
         environment_id: String,
         generation: i64,
         initial_stream_window: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        response_flow_control: bool,
     },
     #[serde(rename_all = "camelCase")]
     Ping { seq: u64, sent_at_ms: i64 },
@@ -217,15 +219,22 @@ impl TunnelFrame {
                 environment_id,
                 generation,
                 initial_stream_window,
+                response_flow_control,
             } => (
                 1,
                 0,
-                json!({
-                    "protocolVersion": protocol_version,
-                    "environmentId": environment_id,
-                    "generation": generation,
-                    "initialStreamWindow": initial_stream_window,
-                }),
+                {
+                    let mut hello = json!({
+                        "protocolVersion": protocol_version,
+                        "environmentId": environment_id,
+                        "generation": generation,
+                        "initialStreamWindow": initial_stream_window,
+                    });
+                    if *response_flow_control {
+                        hello["responseFlowControl"] = json!(true);
+                    }
+                    hello
+                },
                 Vec::new(),
             ),
             Self::Ping { seq, sent_at_ms } => (
@@ -411,6 +420,7 @@ impl TunnelFrame {
                 protocol_version: meta["protocolVersion"].as_u64().unwrap_or(1) as u32,
                 environment_id: str_field("environmentId"),
                 generation: meta["generation"].as_i64().unwrap_or(0),
+                response_flow_control: meta["responseFlowControl"].as_bool().unwrap_or(false),
                 initial_stream_window: meta["initialStreamWindow"]
                     .as_u64()
                     .unwrap_or(INITIAL_TUNNEL_STREAM_WINDOW as u64)
@@ -2017,10 +2027,12 @@ impl KivioLinkHostConnector {
                 environment_id: env_id.clone(),
                 generation: 0,
                 initial_stream_window: INITIAL_TUNNEL_STREAM_WINDOW,
+                response_flow_control: true,
             },
         )
         .await?;
 
+        let mut responses = ResponseWindows::default();
         let mut http_streams: HashMap<u32, PendingInboundHttp> = HashMap::new();
         let mut ws_streams: HashMap<u32, mpsc::Sender<TunnelFrame>> = HashMap::new();
         let mut ping_seq = 0u64;
@@ -2042,6 +2054,12 @@ impl KivioLinkHostConnector {
                     }
                 }
                 Some(out_frame) = out_rx.recv() => {
+                    match &out_frame {
+                        TunnelFrame::HttpResponseStart { stream_id, end_stream: true, .. }
+                        | TunnelFrame::HttpResponseBody { stream_id, end_stream: true, .. }
+                        | TunnelFrame::StreamReset { stream_id, .. } => { responses.active.remove(stream_id); }
+                        _ => {}
+                    }
                     if send_tunnel_frame(&mut ws_sink, &out_frame).await.is_err() {
                         break Err("tunnel outbound frame write failed".into());
                     }
@@ -2055,7 +2073,8 @@ impl KivioLinkHostConnector {
                         continue;
                     };
                     match frame {
-                        TunnelFrame::Hello { generation, .. } => {
+                        TunnelFrame::Hello { generation, initial_stream_window, response_flow_control, .. } => {
+                            responses.initial = response_flow_control.then_some(initial_stream_window.max(1));
                             self.runtime.lock().tunnel_generation = Some(generation);
                         }
                         TunnelFrame::Ping { seq, sent_at_ms } => {
@@ -2065,7 +2084,10 @@ impl KivioLinkHostConnector {
                                 echoed_at_ms: Some(Utc::now().timestamp_millis()),
                             });
                         }
-                        TunnelFrame::Pong { .. } | TunnelFrame::StreamWindowUpdate { .. } => {}
+                        TunnelFrame::Pong { .. } => {}
+                        TunnelFrame::StreamWindowUpdate { stream_id, delta_bytes } => {
+                            responses.replenish(stream_id, delta_bytes);
+                        }
                         TunnelFrame::HttpRequestStart {
                             stream_id,
                             method,
@@ -2073,26 +2095,12 @@ impl KivioLinkHostConnector {
                             headers,
                             end_stream,
                         } => {
+                            let request = PendingInboundHttp { method, path_and_query, headers, body: Vec::new() };
                             if end_stream {
-                                spawn_local_http_forward(
-                                    router.clone(),
-                                    out_tx.clone(),
-                                    stream_id,
-                                    method,
-                                    path_and_query,
-                                    headers,
-                                    Vec::new(),
-                                );
+                                spawn_local_http_forward(router.clone(), out_tx.clone(), stream_id,
+                                    request, responses.open(stream_id));
                             } else {
-                                http_streams.insert(
-                                    stream_id,
-                                    PendingInboundHttp {
-                                        method,
-                                        path_and_query,
-                                        headers,
-                                        body: Vec::new(),
-                                    },
-                                );
+                                http_streams.insert(stream_id, request);
                             }
                         }
                         TunnelFrame::HttpRequestBody {
@@ -2110,15 +2118,8 @@ impl KivioLinkHostConnector {
                             if let Some(mut pending) = http_streams.remove(&stream_id) {
                                 pending.body.extend_from_slice(&chunk);
                                 if end_stream {
-                                    spawn_local_http_forward(
-                                        router.clone(),
-                                        out_tx.clone(),
-                                        stream_id,
-                                        pending.method,
-                                        pending.path_and_query,
-                                        pending.headers,
-                                        pending.body,
-                                    );
+                                    spawn_local_http_forward(router.clone(), out_tx.clone(), stream_id,
+                                        pending, responses.open(stream_id));
                                 } else {
                                     http_streams.insert(stream_id, pending);
                                 }
@@ -2162,6 +2163,7 @@ impl KivioLinkHostConnector {
                         }
                         TunnelFrame::StreamReset { stream_id, .. } => {
                             http_streams.remove(&stream_id);
+                            responses.active.remove(&stream_id);
                             ws_streams.remove(&stream_id);
                         }
                         _ => {}
@@ -2198,12 +2200,16 @@ fn spawn_local_http_forward(
     mut router: Router,
     out_tx: mpsc::Sender<TunnelFrame>,
     stream_id: u32,
-    method: String,
-    path_and_query: String,
-    headers: Vec<[String; 2]>,
-    body_bytes: Vec<u8>,
+    request: PendingInboundHttp,
+    credit: watch::Receiver<u64>,
 ) {
     tokio::spawn(async move {
+        let PendingInboundHttp {
+            method,
+            path_and_query,
+            headers,
+            body: body_bytes,
+        } = request;
         let path = if path_and_query.starts_with('/') {
             path_and_query
         } else {
@@ -2237,91 +2243,127 @@ fn spawn_local_http_forward(
             Err(infallible) => match infallible {},
         };
 
-        let status = resp.status().as_u16();
-        let resp_headers: Vec<[String; 2]> = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| Some([k.as_str().to_owned(), v.to_str().ok()?.to_owned()]))
-            .collect();
-
-        let mut body_stream = resp.into_body().into_data_stream();
-        let first_chunk = body_stream.next().await;
-        match first_chunk {
-            None => {
-                let _ = out_tx
-                    .send(TunnelFrame::HttpResponseStart {
-                        stream_id,
-                        status,
-                        headers: resp_headers,
-                        end_stream: true,
-                    })
-                    .await;
-            }
-            Some(Ok(first_bytes)) => {
-                let _ = out_tx
-                    .send(TunnelFrame::HttpResponseStart {
-                        stream_id,
-                        status,
-                        headers: resp_headers,
-                        end_stream: false,
-                    })
-                    .await;
-                let mut prev = first_bytes.to_vec();
-                while let Some(next_item) = body_stream.next().await {
-                    match next_item {
-                        Ok(next_bytes) => {
-                            if !prev.is_empty() {
-                                for piece in prev.chunks(64 * 1024) {
-                                    if out_tx
-                                        .send(TunnelFrame::http_response_body(
-                                            stream_id,
-                                            piece.to_vec(),
-                                            false,
-                                        ))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                            }
-                            prev = next_bytes.to_vec();
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let chunks: Vec<&[u8]> = if prev.is_empty() {
-                    vec![&[]]
-                } else {
-                    prev.chunks(64 * 1024).collect()
-                };
-                let last_idx = chunks.len() - 1;
-                for (idx, piece) in chunks.into_iter().enumerate() {
-                    if out_tx
-                        .send(TunnelFrame::http_response_body(
-                            stream_id,
-                            piece.to_vec(),
-                            idx == last_idx,
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            Some(Err(_)) => {
-                let _ = out_tx
-                    .send(TunnelFrame::HttpResponseStart {
-                        stream_id,
-                        status: 502,
-                        headers: vec![],
-                        end_stream: true,
-                    })
-                    .await;
-            }
+        // A reset cancels delivery, never the already-dispatched command.
+        // In particular, the host must finish recording write receipts.
+        let mut lifetime = credit.clone();
+        tokio::select! {
+            biased;
+            _ = lifetime.wait_for(|_| false) => {}
+            _ = forward_http_response(resp, out_tx, stream_id, credit) => {}
         }
     });
+}
+
+// Cumulative byte allowance. A dropped sender means a reset or tunnel loss.
+// Older relays can lose updates, so require an explicit opt-in from Hello.
+#[derive(Default)]
+struct ResponseWindows {
+    initial: Option<u32>,
+    active: HashMap<u32, watch::Sender<u64>>,
+}
+
+impl ResponseWindows {
+    fn open(&mut self, id: u32) -> watch::Receiver<u64> {
+        let (tx, rx) = watch::channel(self.initial.map_or(u64::MAX, u64::from));
+        self.active.insert(id, tx);
+        rx
+    }
+
+    fn replenish(&self, id: u32, bytes: u32) {
+        if let Some(tx) = self.active.get(&id) {
+            tx.send_modify(|total| *total = total.saturating_add(u64::from(bytes)));
+        }
+    }
+}
+
+async fn forward_http_response(
+    resp: axum::response::Response,
+    out: mpsc::Sender<TunnelFrame>,
+    stream_id: u32,
+    mut credit: watch::Receiver<u64>,
+) {
+    use axum::body::HttpBody;
+    use http_body_util::BodyExt;
+
+    let (parts, mut body) = resp.into_parts();
+    let headers = parts
+        .headers
+        .iter()
+        .filter_map(|(k, v)| Some([k.as_str().to_owned(), v.to_str().ok()?.to_owned()]))
+        .collect();
+    let empty = body.is_end_stream();
+    if out
+        .send(TunnelFrame::HttpResponseStart {
+            stream_id,
+            status: parts.status.as_u16(),
+            headers,
+            end_stream: empty,
+        })
+        .await
+        .is_err()
+        || empty
+    {
+        return;
+    }
+
+    let mut sent = 0u64;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            let _ = out
+                .send(TunnelFrame::StreamReset {
+                    stream_id,
+                    reason: "response_read_failed".into(),
+                })
+                .await;
+            return;
+        };
+        let Ok(mut data) = frame.into_data() else {
+            continue;
+        };
+        while !data.is_empty() {
+            let ready = tokio::time::timeout(
+                Duration::from_secs(60),
+                credit.wait_for(|total| *total > sent),
+            )
+            .await
+            .map(|result| result.map(|total| *total));
+            let allowance = match ready {
+                Ok(Ok(total)) => total - sent,
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    let _ = out
+                        .send(TunnelFrame::StreamReset {
+                            stream_id,
+                            reason: "response_window_timeout".into(),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            let len = data.len().min(allowance.min(64 * 1024) as usize);
+            let piece = data.split_to(len);
+            let end_stream = data.is_empty() && body.is_end_stream();
+            // The outbound socket always uses binary framing. Avoid making
+            // a second, base64-encoded copy of every response chunk.
+            if out
+                .send(TunnelFrame::HttpResponseBody {
+                    stream_id,
+                    raw_bytes: Some(piece.to_vec()),
+                    data_base64: String::new(),
+                    end_stream,
+                })
+                .await
+                .is_err()
+                || end_stream
+            {
+                return;
+            }
+            sent += len as u64;
+        }
+    }
+    let _ = out
+        .send(TunnelFrame::http_response_body(stream_id, Vec::new(), true))
+        .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2604,6 +2646,85 @@ fn _keep_descriptor_import(_: &ExecutionEnvironmentDescriptor) {}
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn slow_http_reader_does_not_block_another_stream_and_reset_releases_waiters() {
+        use axum::response::IntoResponse;
+        let mut windows = ResponseWindows {
+            initial: Some(4),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(12);
+        let slow = tokio::spawn(forward_http_response(
+            "abcdefghij".into_response(),
+            tx.clone(),
+            1,
+            windows.open(1),
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(TunnelFrame::HttpResponseStart { stream_id: 1, .. })
+        ));
+        assert_eq!(rx.recv().await.unwrap().payload_bytes().unwrap(), b"abcd");
+        forward_http_response("ok".into_response(), tx, 2, windows.open(2)).await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(TunnelFrame::HttpResponseStart { stream_id: 2, .. })
+        ));
+        assert_eq!(rx.recv().await.unwrap().payload_bytes().unwrap(), b"ok");
+        windows.replenish(1, 3);
+        assert_eq!(rx.recv().await.unwrap().payload_bytes().unwrap(), b"efg");
+        windows.active.remove(&1);
+        tokio::time::timeout(Duration::from_secs(1), slow)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn old_relay_can_finish_a_large_response_without_credit_updates() {
+        use axum::response::IntoResponse;
+        let mut windows = ResponseWindows::default();
+        let (tx, mut rx) = mpsc::channel(12);
+        let bytes = vec![8u8; INITIAL_TUNNEL_STREAM_WINDOW as usize + 1];
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            forward_http_response(bytes.clone().into_response(), tx, 5, windows.open(5)),
+        )
+        .await
+        .unwrap();
+        let mut delivered = Vec::new();
+        let mut ended = false;
+        while let Some(frame) = rx.recv().await {
+            assert!(!ended);
+            ended = matches!(
+                frame,
+                TunnelFrame::HttpResponseBody {
+                    end_stream: true,
+                    ..
+                }
+            );
+            delivered.extend(frame.payload_bytes().unwrap());
+        }
+        assert!(ended);
+        assert_eq!(delivered, bytes);
+    }
+
+    #[test]
+    fn hello_negotiates_http_response_credit_only_when_advertised() {
+        for enabled in [true, false] {
+            let mut json = json!({"type":"hello", "protocolVersion":1, "environmentId":"a",
+                "generation":1, "initialStreamWindow":262144});
+            if enabled {
+                json["responseFlowControl"] = json!(true);
+            }
+            let frame: TunnelFrame = serde_json::from_value(json).unwrap();
+            let decoded = TunnelFrame::decode_binary(&frame.encode_binary().unwrap()).unwrap();
+            let decoded = serde_json::to_value(decoded).unwrap();
+            assert_eq!(decoded["responseFlowControl"] == true, enabled);
+        }
+    }
+
     #[test]
     fn tunnel_frame_binary_v1_and_json_roundtrip_all_13_variants() {
         let frames = vec![
@@ -2612,6 +2733,7 @@ mod tests {
                 environment_id: "env-1".into(),
                 generation: 7,
                 initial_stream_window: 262_144,
+                response_flow_control: true,
             },
             TunnelFrame::Ping {
                 seq: 9,
