@@ -59,7 +59,7 @@ const labels = {
     offlineLogout: '已从此浏览器退出。部分设备未确认撤销，请在对应宿主的远程访问设置里检查已授权会话。',
     storageFailed: '浏览器无法保存或清除登录状态。请检查站点存储权限和可用空间。',
     pickHost: '选择要连接的远程主机',
-    noHosts: '这个账号还没有关联设备。请在目标设备上登录 Kivio Link，然后刷新列表。',
+    noHosts: '这个账号还没有关联设备。请在目标设备上登录 Kivio Link 并允许远程访问，设备会自动出现。',
     refresh: '刷新设备',
     leaveAccount: '退出 Kivio Link',
     connectHost: '进入工作台',
@@ -92,7 +92,7 @@ const labels = {
     offlineLogout: 'Signed out locally. Some sessions could not be confirmed revoked. Check remote access on those hosts.',
     storageFailed: 'Could not save or clear sign-in data. Check browser storage permissions and available space.',
     pickHost: 'Choose an environment',
-    noHosts: 'No devices are linked to this account yet. Sign in to Kivio Link on the host, then refresh this list.',
+    noHosts: 'No devices are linked to this account yet. Sign in on the host and allow remote access. Devices will appear automatically.',
     refresh: 'Refresh devices',
     leaveAccount: 'Sign out of Kivio Link',
     connectHost: 'Open workbench',
@@ -467,7 +467,14 @@ export function RemoteWebGate({
               </div>
             ) : stage === 'pick-env' ? (
               <div className="space-y-3">
-                <p>{runtimeSnap.entries.length ? t.pickHost : t.noHosts}</p>
+                {runtimeSnap.cloudStatus === 'expired' ? (
+                  <>
+                    <p>{zh ? 'Kivio Link 登录已过期，请重新登录。' : 'Kivio Link sign-in expired. Sign in again.'}</p>
+                    <KivioLinkSignIn zh={zh} initialRelayUrl={runtimeSnap.cloudRelayUrl} onSignedIn={() => setError('')} />
+                  </>
+                ) : (
+                  <p>{runtimeSnap.entries.length ? t.pickHost : t.noHosts}</p>
+                )}
                 {error && <p role="alert" className="remote-web-error">{error}</p>}
                 {runtimeSnap.entries.map((entry) => {
                   const envId = entry.target.environmentId
@@ -514,9 +521,11 @@ export function RemoteWebGate({
                 })}
                 {runtimeSnap.cloudUser && (
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" disabled={busy} onClick={() => void updateCloudAccount('refresh')}>
-                      {t.refresh}
-                    </Button>
+                    {runtimeSnap.cloudStatus !== 'expired' && (
+                      <Button size="sm" disabled={busy} onClick={() => void updateCloudAccount('refresh')}>
+                        {t.refresh}
+                      </Button>
+                    )}
                     <Button size="sm" variant="ghost" disabled={busy} onClick={() => void updateCloudAccount('sign-out')}>
                       {t.leaveAccount}
                     </Button>

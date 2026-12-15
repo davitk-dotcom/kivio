@@ -196,13 +196,13 @@ export function KivioLinkSignIn({
         continue
       }
       if (!outcome.accessToken) throw new Error('Invalid token response')
-      const { accessToken, expiresIn } = outcome
+      const { accessToken, expiresIn, refreshToken } = outcome
       const user = await kivioLinkCloudApi.me({ relayUrl, accessToken }, signal)
       if (signal.aborted) return
       if (!user.id) throw new Error('Invalid user response')
       setPendingDeviceAuth(null)
       await registry.setCloudSession({
-        user, accessToken, relayUrl, expiresAt: expiresIn > 0 ? Date.now() + expiresIn * 1000 : null,
+        user, accessToken, refreshToken, relayUrl, expiresAt: expiresIn > 0 ? Date.now() + expiresIn * 1000 : null,
       })
       return
     }

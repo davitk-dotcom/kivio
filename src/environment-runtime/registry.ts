@@ -14,6 +14,7 @@ import {
   type KivioLinkCloudUser,
 } from '../api/environmentContracts'
 import { normalizeSettingsSnapshot, type Settings, type SettingsSnapshot, type SettingsVersion } from '../api/tauri'
+import { LinkSession, parseLinkSession, sameLogin, withLinkLock, type LinkCredentials } from './cloudSession'
 import { invokeEmbedded } from './embeddedHost'
 import {
   EnvironmentAuthorizationService,
@@ -73,18 +74,12 @@ interface PersistedCatalogPayload {
   readonly removedRelayEnvironmentIds: string[]
 }
 
-interface PersistedCloudSessionPayload {
-  readonly user: KivioLinkCloudUser
-  readonly accessToken: string
-  readonly relayUrl: string
-  readonly expiresAt?: string | number | null
-}
-
 export interface EnvironmentRuntimeSnapshot {
   readonly defaultEnvironmentId: EnvironmentId
   readonly primaryLocalEnvironmentId: EnvironmentId | null
   readonly entries: ReadonlyArray<ConnectionCatalogEntry>
   readonly states: Readonly<Record<EnvironmentId, SupervisorConnectionState>>
+  readonly cloudStatus?: 'ready' | 'expired' | 'offline' | 'unavailable'
   readonly cloudUser: KivioLinkCloudUser | null
   readonly cloudRelayUrl: string
   readonly cloudEnvironments: ReadonlyArray<KivioLinkCloudEnvironment>
@@ -120,14 +115,24 @@ export class EnvironmentRegistry {
     { snapshot: HostResourcesSnapshot; receivedAt: number }
   >()
   private readonly writeCatalog = serializeWrites()
-  private readonly writeCloud = serializeWrites()
+  private readonly serializeCloud = serializeWrites()
+  private writeCloud(task: () => Promise<void>) {
+    return this.serializeCloud(() => withLinkLock(task))
+  }
   private readonly writeWeights = serializeWrites()
 
   private primaryLocalEnvironmentId: EnvironmentId | null = null
   private reusedPrimaryDaemon = false
   private autoBalanceDrafts = false
   private relayGeneration = 0
-  private cloudSession: PersistedCloudSessionPayload | null = null
+  private account: LinkSession | null = null
+  private discoveryTimer?: ReturnType<typeof setTimeout>
+  private discovering = false
+  private discoveryFailed = false
+
+  private get cloudSession() {
+    return this.account?.credentials ?? null
+  }
   private cloudEnvironments: KivioLinkCloudEnvironment[] = []
   private networkStatus: NetworkStatus =
     typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'online'
@@ -145,6 +150,7 @@ export class EnvironmentRegistry {
       new EnvironmentAuthorizationService({
         vault: this.vault,
         getCloudSession: () => this.getCloudSessionIdentity(),
+        authorizeCloud: operation => this.withCloudAccess(operation),
         clientLabel: safeIsTauriRuntime() ? 'Kivio Desktop' : 'Kivio Web',
         clientDeviceType: safeIsTauriRuntime() ? 'desktop' : 'unknown',
       })
@@ -220,6 +226,8 @@ export class EnvironmentRegistry {
       entries: Array.from(this.entries.values()),
       states: statesObj,
       cloudUser: this.cloudSession?.user ?? null,
+      cloudStatus: this.account?.expired ? 'expired' : this.networkStatus === 'offline' ? 'offline'
+        : this.discoveryFailed ? 'unavailable' : 'ready',
       cloudRelayUrl: this.cloudSession?.relayUrl ?? DEFAULT_KIVIO_LINK_PUBLIC_URL,
       cloudEnvironments: this.cloudEnvironments,
       weights: weightsObj,
@@ -321,20 +329,16 @@ export class EnvironmentRegistry {
     }
 
     if (rawCloud && generation === this.relayGeneration && !this.cloudSession) {
-      try {
-        const parsed = JSON.parse(rawCloud) as PersistedCloudSessionPayload
-        if (parsed?.accessToken && parsed?.user?.id) {
-          this.cloudSession = parsed
-          // Discovery is optional during local/offline startup.
-          void this.refreshCloudEnvironments().catch(() => {})
-        }
-      } catch {
-        // Ignore corrupt cloud session
+      const stored = parseLinkSession(rawCloud)
+      if (stored) {
+        this.replaceAccount(stored)
+        this.discover()
       }
     }
 
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this.onNetworkChange)
+      window.addEventListener('focus', this.discover)
       window.addEventListener('offline', this.onNetworkChange)
       if (!safeIsTauriRuntime()) window.addEventListener('storage', this.onBrowserStorage)
       document.addEventListener('visibilitychange', this.onVisibilityChange)
@@ -364,19 +368,17 @@ export class EnvironmentRegistry {
     }
     if (event.key !== account && event.key !== catalog) return
     if (event.key === account) {
-      this.relayGeneration++
-      this.cloudSession = null
-      this.cloudEnvironments = []
-      if (event.newValue) {
-        try {
-          const next = JSON.parse(event.newValue) as PersistedCloudSessionPayload
-          if (next?.user?.id && next.accessToken) this.cloudSession = next
-        } catch {
-          // An unreadable account cannot authorize a connection.
-        }
+      const next = parseLinkSession(event.newValue)
+      if (this.cloudSession && next && sameLogin(this.cloudSession, next)) {
+        // Token rotation in a sibling tab is not a change of account.
+        Object.assign(this.cloudSession, next)
+        return
       }
+      this.relayGeneration++
+      this.replaceAccount(next)
+      this.cloudEnvironments = []
       this.broadcastWakeup('credentials-changed')
-      if (this.cloudSession) void this.refreshCloudEnvironments().catch(() => {})
+      this.discover()
       this.notify()
       return
     }
@@ -406,11 +408,17 @@ export class EnvironmentRegistry {
   }
 
   private readonly onVisibilityChange = () => {
-    if (document.visibilityState === 'visible') this.broadcastWakeup('application-active-probe')
+    if (document.visibilityState === 'visible') {
+      this.discover()
+      this.broadcastWakeup('application-active-probe')
+    }
   }
 
   private handleBrowserNetwork(status: NetworkStatus): void {
     this.networkStatus = status
+    if (status === 'online') this.discover()
+    else clearTimeout(this.discoveryTimer)
+    this.notify()
     for (const sup of this.supervisors.values()) {
       sup.setNetworkStatus(status)
     }
@@ -880,9 +888,35 @@ export class EnvironmentRegistry {
 
   // ---- Kivio Link Cloud Account & Auto-Adoption ----
 
+  private replaceAccount(credentials: LinkCredentials | null) {
+    clearTimeout(this.discoveryTimer)
+    this.discovering = false
+    this.discoveryFailed = false
+    const generation = this.relayGeneration
+    this.account = credentials ? new LinkSession(credentials,
+      () => generation === this.relayGeneration && !this.disposed,
+      () => {
+        clearTimeout(this.discoveryTimer)
+        this.notify()
+      },
+    ) : null
+  }
+
+  withCloudAccess<T>(operation: (token: string) => Promise<T>): Promise<T> {
+    if (!this.account) return Promise.reject(new DOMException('Signed out', 'AbortError'))
+    return this.account.authorize(operation)
+  }
+
+  private readonly discover = () => {
+    if (!this.account || this.account.expired || this.disposed || this.discovering || this.networkStatus === 'offline') return
+    // Keep the last complete directory on transient errors, including offline startup.
+    void this.refreshCloudEnvironments().catch(() => {})
+  }
+
   async setCloudSession(input: {
     readonly user: KivioLinkCloudUser
     readonly accessToken: string
+    readonly refreshToken?: string
     readonly relayUrl?: string
     readonly expiresAt?: string | number | null
   }): Promise<KivioLinkCloudUser> {
@@ -895,7 +929,9 @@ export class EnvironmentRegistry {
       : []
     const next = {
       user: input.user,
+      loginId: crypto.randomUUID(),
       accessToken: input.accessToken,
+      refreshToken: input.refreshToken,
       relayUrl,
       expiresAt: input.expiresAt ?? null,
     }
@@ -904,7 +940,7 @@ export class EnvironmentRegistry {
       this.writeCloud(() => clientPrivateStoreWrite('cloud_session', JSON.stringify(next))),
     ])
     if (generation !== this.relayGeneration) throw new DOMException('Account changed', 'AbortError')
-    this.cloudSession = next
+    this.replaceAccount(next)
     this.notify()
     this.broadcastWakeup('credentials-changed')
     await this.refreshCloudEnvironments()
@@ -944,7 +980,7 @@ export class EnvironmentRegistry {
   }
 
   private detachCloud(): Promise<void>[] {
-    this.cloudSession = null
+    this.replaceAccount(null)
     this.cloudEnvironments = []
     this.removedRelayIds.clear()
     const cleanup: Promise<void>[] = []
@@ -1010,14 +1046,30 @@ export class EnvironmentRegistry {
     const generation = this.relayGeneration
     const current = () =>
       generation === this.relayGeneration && session === this.cloudSession && refresh === this.cloudRefresh
-    const listed = await kivioLinkCloudApi.listEnvironments({
-      relayUrl: session.relayUrl,
-      accessToken: session.accessToken,
-    }).catch(error => {
+    clearTimeout(this.discoveryTimer)
+    this.discovering = true
+    let listed
+    try {
+      listed = await this.withCloudAccess(accessToken => kivioLinkCloudApi.listEnvironments({
+        relayUrl: session.relayUrl, accessToken,
+      }, AbortSignal.timeout(15_000)))
+      if (current()) this.discoveryFailed = false
+    } catch (error) {
       if (!current()) return []
+      this.discoveryFailed = true
+      this.notify()
       throw error
-    })
+    } finally {
+      if (current()) {
+        this.discovering = false
+        if (this.networkStatus !== 'offline' && !this.account?.expired) {
+          const background = typeof document !== 'undefined' && document.hidden
+          this.discoveryTimer = setTimeout(this.discover, background ? 60_000 : 15_000)
+        }
+      }
+    }
     if (!current()) return []
+    const offlineHosts = new Set(this.cloudEnvironments.filter(env => env.status === 'offline').map(env => env.environmentId))
     this.cloudEnvironments = listed
 
     let changed = false
@@ -1038,6 +1090,11 @@ export class EnvironmentRegistry {
       if (this.removedRelayIds.has(cloudEnv.environmentId)) continue
       if (this.entries.has(cloudEnv.environmentId)) {
         const existing = this.entries.get(cloudEnv.environmentId)!
+        const supervisor = this.supervisors.get(cloudEnv.environmentId)
+        if (existing.enabled && cloudEnv.status === 'online' && offlineHosts.has(cloudEnv.environmentId) &&
+          supervisor?.getState().phase === 'backoff' && connectionRoutes(existing).some(r => r.target.kind === 'KivioLink')) {
+          supervisor.retryNow()
+        }
         const machine = cloudEnv.descriptor?.platform?.machine || existing.machine
         const alwaysOn = cloudEnv.descriptor?.alwaysOn === undefined
           ? existing.alwaysOn : cloudEnv.descriptor.alwaysOn ?? undefined
@@ -1093,7 +1150,7 @@ export class EnvironmentRegistry {
   }
 
   getCloudAccessToken(): string | null {
-    return this.cloudSession?.accessToken ?? null
+    return this.account?.expired ? null : this.cloudSession?.accessToken ?? null
   }
 
   // ---- Scoped Remote Environment Settings CAS (Strict No-Fallback Guarantee) ----
@@ -1159,13 +1216,14 @@ export class EnvironmentRegistry {
     if (this.disposed) return
     this.disposed = true
     this.relayGeneration++
-    this.cloudSession = null
+    this.replaceAccount(null)
     this.cloudEnvironments = []
     this.entries.clear()
     this.resources.clear()
     this.snapshotCache = null
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.onNetworkChange)
+      window.removeEventListener('focus', this.discover)
       window.removeEventListener('offline', this.onNetworkChange)
       window.removeEventListener('storage', this.onBrowserStorage)
       document.removeEventListener('visibilitychange', this.onVisibilityChange)

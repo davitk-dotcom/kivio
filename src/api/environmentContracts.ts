@@ -516,6 +516,43 @@ function normalizeHostRequest(raw: unknown): KivioLinkHostRequest {
   }
 }
 
+function parseIssuedTokens(raw: unknown): Extract<KivioLinkDeviceTokenPollResult, { status: 'approved' }> {
+  const record = isRecord(raw) ? raw : {}
+  const accessToken =
+    typeof record.access_token === 'string'
+      ? record.access_token
+      : typeof record.accessToken === 'string'
+        ? record.accessToken
+        : ''
+  const tokenType =
+    typeof record.token_type === 'string'
+      ? record.token_type
+      : typeof record.tokenType === 'string'
+        ? record.tokenType
+        : 'Bearer'
+  const expiresIn =
+    typeof record.expires_in === 'number'
+      ? record.expires_in
+      : typeof record.expiresIn === 'number'
+        ? record.expiresIn
+        : 3600
+  const refreshToken =
+    typeof record.refresh_token === 'string'
+      ? record.refresh_token
+      : typeof record.refreshToken === 'string'
+        ? record.refreshToken
+        : undefined
+  const scope = typeof record.scope === 'string' ? record.scope : undefined
+  return {
+    status: 'approved',
+    accessToken,
+    tokenType,
+    expiresIn,
+    ...(refreshToken ? { refreshToken } : {}),
+    ...(scope ? { scope } : {}),
+  }
+}
+
 export const kivioLinkCloudApi = {
   async health(relayUrl = DEFAULT_KIVIO_LINK_PUBLIC_URL, signal?: AbortSignal) {
     const res = await fetch(joinUrlPath(relayUrl, '/api/v1/health'), {
@@ -644,40 +681,7 @@ export const kivioLinkCloudApi = {
     })
     try {
       const raw = await parseKivioLinkResponse(res)
-      const record = isRecord(raw) ? raw : {}
-      const accessToken =
-        typeof record.access_token === 'string'
-          ? record.access_token
-          : typeof record.accessToken === 'string'
-            ? record.accessToken
-            : ''
-      const tokenType =
-        typeof record.token_type === 'string'
-          ? record.token_type
-          : typeof record.tokenType === 'string'
-            ? record.tokenType
-            : 'Bearer'
-      const expiresIn =
-        typeof record.expires_in === 'number'
-          ? record.expires_in
-          : typeof record.expiresIn === 'number'
-            ? record.expiresIn
-            : 3600
-      const refreshToken =
-        typeof record.refresh_token === 'string'
-          ? record.refresh_token
-          : typeof record.refreshToken === 'string'
-            ? record.refreshToken
-            : undefined
-      const scope = typeof record.scope === 'string' ? record.scope : undefined
-      return {
-        status: 'approved',
-        accessToken,
-        tokenType,
-        expiresIn,
-        ...(refreshToken ? { refreshToken } : {}),
-        ...(scope ? { scope } : {}),
-      }
+      return parseIssuedTokens(raw)
     } catch (err) {
       if (err instanceof KivioLinkHttpError && err.status === 400) {
         const oauthCode = err.code ?? err.reason
@@ -690,6 +694,21 @@ export const kivioLinkCloudApi = {
       }
       throw err
     }
+  },
+
+  async refreshSession(input: { relayUrl: string; refreshToken: string }, signal?: AbortSignal) {
+    const res = await fetch(joinUrlPath(input.relayUrl, '/oauth/token'), {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: input.refreshToken }),
+      signal,
+    })
+    const issued = parseIssuedTokens(await parseKivioLinkResponse(res))
+    if (!issued.accessToken || !issued.refreshToken || !Number.isFinite(issued.expiresIn) || issued.expiresIn <= 0) {
+      throw new Error('Invalid Kivio Link renewal response')
+    }
+    return { accessToken: issued.accessToken, refreshToken: issued.refreshToken, expiresIn: issued.expiresIn }
   },
 
   async register(

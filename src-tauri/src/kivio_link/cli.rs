@@ -558,6 +558,7 @@ struct CliDeviceLoginOutcome {
     launch_url: String,
     user_code: String,
     access_token: String,
+    refresh_token: Option<String>,
     expires_in: i64,
     user: Value,
 }
@@ -680,7 +681,7 @@ async fn perform_cli_device_login(
     };
     let deadline = Instant::now() + Duration::from_secs(expires_in.max(5) as u64);
 
-    let (access_token, token_expires_in) = loop {
+    let (access_token, refresh_token, token_expires_in) = loop {
         if Instant::now() >= deadline {
             return Err("Device authorization timed out before browser approval.".into());
         }
@@ -713,7 +714,13 @@ async fn perform_cli_device_login(
                 .or_else(|| tok_json.get("expiresIn"))
                 .and_then(Value::as_i64)
                 .unwrap_or(3600);
-            break (token, ttl);
+            let refresh = tok_json
+                .get("refresh_token")
+                .or_else(|| tok_json.get("refreshToken"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            break (token, refresh, ttl);
         }
 
         let status = poll_resp.status();
@@ -766,6 +773,7 @@ async fn perform_cli_device_login(
         launch_url,
         user_code,
         access_token,
+        refresh_token,
         expires_in: token_expires_in,
         user,
     })
@@ -789,6 +797,7 @@ async fn exec_link(mut opts: LinkOptions) -> Result<(), String> {
         let persisted_session = json!({
             "user": outcome.user,
             "accessToken": outcome.access_token,
+            "refreshToken": outcome.refresh_token,
             "relayUrl": outcome.relay_url,
             "expiresAt": expires_at_ms,
         });
@@ -1119,6 +1128,7 @@ mod tests {
                                 StatusCode::OK,
                                 Json(json!({
                                     "access_token": "oauth-tok-google-1",
+                                    "refresh_token": "oauth-refresh-1",
                                     "token_type": "Bearer",
                                     "expires_in": 3600,
                                     "scope": "environments:all"
@@ -1214,6 +1224,7 @@ mod tests {
             .unwrap()
             .expect("cloud_session stored");
         let stored_json: Value = serde_json::from_str(&stored_raw).unwrap();
+        assert_eq!(stored_json["refreshToken"], "oauth-refresh-1");
         assert_eq!(
             stored_json["accessToken"].as_str(),
             Some("oauth-tok-google-1")

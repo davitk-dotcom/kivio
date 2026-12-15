@@ -54,6 +54,103 @@ describe('Environment registry lifetime', () => {
     vi.restoreAllMocks()
   })
 
+  it('discovers later hosts on a timer, on returning online and on focus, then stops on logout', async () => {
+    vi.useFakeTimers()
+    try {
+      await registry.start()
+      const list = vi.mocked(contracts.kivioLinkCloudApi.listEnvironments)
+      list.mockResolvedValueOnce([])
+      await registry.setCloudSession(account('user'))
+      expect(registry.getSnapshot().entries).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(registry.getSupervisor('mac')).toBeDefined()
+      window.dispatchEvent(new Event('offline'))
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(list).toHaveBeenCalledTimes(2)
+      expect(registry.getSnapshot().cloudStatus).toBe('offline')
+      list.mockResolvedValue([host('mac'), host('win')])
+      window.dispatchEvent(new Event('online'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(registry.getSupervisor('win')).toBeDefined()
+      window.dispatchEvent(new Event('focus'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(list).toHaveBeenCalledTimes(4)
+      await registry.signOutKivioLink()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(list).toHaveBeenCalledTimes(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shares a pre-expiry renewal and persists the rotated pair outside the snapshot', async () => {
+    const refresh = vi.spyOn(contracts.kivioLinkCloudApi, 'refreshSession').mockResolvedValue({
+      accessToken: 'access-2', refreshToken: 'refresh-2', expiresIn: 3600,
+    })
+    await registry.setCloudSession({ ...account('u'), refreshToken: 'refresh-1', expiresAt: Date.now() + 180_000 })
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(Date.now() + 120_000)
+      const op = vi.fn(async (token: string) => token)
+      await Promise.all([registry.refreshCloudEnvironments(), registry.withCloudAccess(op)])
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(op).toHaveBeenCalledWith('access-2')
+      expect(JSON.parse(store.get('cloud_session')!)).toMatchObject({ accessToken: 'access-2', refreshToken: 'refresh-2' })
+      expect(JSON.stringify(registry.getSnapshot())).not.toMatch(/access-2|refresh-2/)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retries one rejected account token without treating a device refusal as an account failure', async () => {
+    const refresh = vi.spyOn(contracts.kivioLinkCloudApi, 'refreshSession').mockResolvedValue({
+      accessToken: 'next', refreshToken: 'rotated', expiresIn: 3600,
+    })
+    await registry.setCloudSession({ ...account('u'), refreshToken: 'old' })
+    const list = vi.mocked(contracts.kivioLinkCloudApi.listEnvironments)
+    list.mockRejectedValueOnce(new contracts.KivioLinkHttpError({ status: 401, reason: 'invalid_bearer', message: 'expired' }))
+    await registry.refreshCloudEnvironments()
+    expect(list.mock.calls.at(-1)?.[0].accessToken).toBe('next')
+    const denied = new contracts.KivioLinkHttpError({ status: 401, reason: 'invalid_dpop', message: 'bad proof' })
+    const command = vi.fn().mockRejectedValue(denied)
+    await expect(registry.withCloudAccess(command)).rejects.toBe(denied)
+    expect(command).toHaveBeenCalledTimes(1)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(registry.getSnapshot().cloudStatus).toBe('ready')
+  })
+
+  it('preserves the cached catalog on temporary failure and offers sign-in only for an expired grant', async () => {
+    await registry.setCloudSession({ ...account('u'), refreshToken: 'old' })
+    const rejected = new contracts.KivioLinkHttpError({ status: 401, reason: 'invalid_bearer', message: 'expired' })
+    vi.mocked(contracts.kivioLinkCloudApi.listEnvironments).mockRejectedValueOnce(rejected).mockRejectedValueOnce(rejected)
+    vi.spyOn(contracts.kivioLinkCloudApi, 'refreshSession')
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockRejectedValueOnce(new contracts.KivioLinkHttpError({ status: 400, reason: 'invalid_grant', message: 'expired' }))
+    await expect(registry.refreshCloudEnvironments()).rejects.toThrow('timeout')
+    expect(registry.getSnapshot().cloudStatus).toBe('unavailable')
+    expect(registry.getSupervisor('mac')).toBeDefined()
+    await expect(registry.refreshCloudEnvironments()).rejects.toMatchObject({ status: 401 })
+    expect(registry.getSnapshot().cloudStatus).toBe('expired')
+    expect(registry.getCloudAccessToken()).toBeNull()
+    await registry.setCloudSession(account('u'))
+    expect(registry.getSnapshot().cloudStatus).toBe('ready')
+  })
+
+  it('discards a late token rotation after sign-out', async () => {
+    await registry.setCloudSession({ ...account('u'), refreshToken: 'old' })
+    const pending = deferred<{ accessToken: string; refreshToken: string; expiresIn: number }>()
+    const renew = vi.spyOn(contracts.kivioLinkCloudApi, 'refreshSession').mockReturnValue(pending.promise)
+    vi.mocked(contracts.kivioLinkCloudApi.listEnvironments).mockRejectedValueOnce(
+      new contracts.KivioLinkHttpError({ status: 401, reason: 'invalid_bearer', message: 'expired' }))
+    const listing = registry.refreshCloudEnvironments()
+    await vi.waitFor(() => expect(renew).toHaveBeenCalledOnce())
+    const signingOut = registry.signOutKivioLink()
+    pending.resolve({ accessToken: 'late', refreshToken: 'late-refresh', expiresIn: 3600 })
+    await Promise.all([listing, signingOut])
+    expect(store.has('cloud_session')).toBe(false)
+    expect(registry.getSnapshot().cloudUser).toBeNull()
+  })
+
   it('keeps host machine kinds through bootstrap and an offline discovery refresh', async () => {
     const descriptor = (environmentId: string, machine: string) => ({
       environmentId, label: environmentId, serverVersion: '1', capabilities: {},

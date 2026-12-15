@@ -51,7 +51,7 @@ export interface CloudSessionIdentity {
 
 function sameCloudSession(a: CloudSessionIdentity, b: CloudSessionIdentity | null): boolean {
   return !!b && a.accountId === b.accountId && a.relayUrl === b.relayUrl &&
-    a.accessToken === b.accessToken && a.generation === b.generation
+    a.generation === b.generation && (a.generation !== undefined || a.accessToken === b.accessToken)
 }
 
 export interface AuthorizedEndpointResult {
@@ -401,6 +401,7 @@ function mapRelayCloudError(error: unknown): ConnectionAttemptError {
 export interface EnvironmentAuthorizationOptions {
   readonly vault: CredentialVault
   readonly getProofKey?: () => Promise<DpopProofKey>
+  readonly authorizeCloud?: <T>(operation: (token: string) => Promise<T>) => Promise<T>
   readonly getCloudSession?: () => CloudSessionIdentity | null
   readonly fetchImpl?: typeof fetch
   readonly now?: () => number
@@ -412,6 +413,7 @@ export interface EnvironmentAuthorizationOptions {
 export class EnvironmentAuthorizationService {
   private readonly vault: CredentialVault
   private readonly getProofKey: () => Promise<DpopProofKey>
+  private readonly authorizeCloud: EnvironmentAuthorizationOptions['authorizeCloud']
   private readonly getCloudSession: () => CloudSessionIdentity | null
   private readonly fetchImpl: typeof fetch
   private readonly now: () => number
@@ -432,6 +434,7 @@ export class EnvironmentAuthorizationService {
   constructor(options: EnvironmentAuthorizationOptions) {
     this.vault = options.vault
     this.getProofKey = options.getProofKey ?? loadOrCreateDpopProofKey
+    this.authorizeCloud = options.authorizeCloud
     this.getCloudSession = options.getCloudSession ?? (() => null)
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init))
     this.now = options.now ?? (() => Date.now())
@@ -1056,26 +1059,26 @@ export class EnvironmentAuthorizationService {
         relayBase,
         `/api/v1/environments/${encodeURIComponent(input.expectedEnvironmentId)}/connect`,
       )
-      const connectProof = await createDpopProof({
-        method: 'POST',
-        url: connectUrl,
-        key,
-        nowMs: this.now(),
-      })
-
-      checkSession()
+      const connect = async (accessToken: string) => {
+        checkSession()
+        const dpopProof = await createDpopProof({
+          method: 'POST', url: connectUrl, key, nowMs: this.now(),
+        })
+        checkSession()
+        return kivioLinkCloudApi.connectEnvironment({
+          relayUrl: relayBase,
+          accessToken,
+          environmentId: input.expectedEnvironmentId,
+          dpopProof,
+          clientProofKeyThumbprint: key.thumbprint,
+        }, input.signal)
+      }
       let bootstrap
       try {
-        bootstrap = await kivioLinkCloudApi.connectEnvironment(
-          {
-            relayUrl: relayBase,
-            accessToken: cloud.accessToken,
-            environmentId: input.expectedEnvironmentId,
-            dpopProof: connectProof,
-            clientProofKeyThumbprint: key.thumbprint,
-          },
-          input.signal,
-        )
+        checkSession()
+        bootstrap = this.authorizeCloud
+          ? await this.authorizeCloud(connect)
+          : await connect(cloud.accessToken)
       } catch (cloudErr) {
         throw mapRelayCloudError(cloudErr)
       }

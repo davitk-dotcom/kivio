@@ -82,6 +82,9 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const registry = getSharedEnvironmentRegistry()
   const runtime = useEnvironmentRuntimeSnapshot(registry)
   const displayName = deviceLabels(runtime.entries)
+  const expired = runtime.cloudStatus === 'expired'
+  const offline = runtime.cloudStatus === 'offline'
+  const unavailable = runtime.cloudStatus === 'unavailable'
 
   const [busy, setBusy] = useState(false)
   const [hostSnap, setHostSnap] = useState<KivioLinkHostSnapshot | null>(null)
@@ -139,14 +142,13 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   }, [isDesktop])
 
   useEffect(() => {
-    const token = registry.getCloudAccessToken()
-    if (!runtime.cloudUser || !token) {
+    if (!runtime.cloudUser || expired || offline) {
       setHostRequests([])
       return
     }
     let active = true
-    void kivioLinkCloudApi
-      .listHostRequests({ relayUrl: runtime.cloudRelayUrl, accessToken: token })
+    void registry.withCloudAccess(accessToken =>
+      kivioLinkCloudApi.listHostRequests({ relayUrl: runtime.cloudRelayUrl, accessToken }))
       .then((list) => {
         if (active) {
           setHostRequests(list.filter((item) => item.status === 'pending'))
@@ -156,7 +158,7 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
     return () => {
       active = false
     }
-  }, [registry, runtime.cloudRelayUrl, runtime.cloudUser])
+  }, [registry, runtime.cloudRelayUrl, runtime.cloudUser, expired, offline])
 
   async function runAction(task: () => Promise<void>) {
     if (busy) return
@@ -245,28 +247,31 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                 <span className="flex flex-wrap items-center gap-2">
                   <Cloud size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
                   <span className="break-all font-medium">{runtime.cloudUser.email}</span>
-                  <PillBadge active>{zh ? '已登录' : 'Signed in'}</PillBadge>
+                  <PillBadge active={!expired && !offline && !unavailable}>
+                    {expired ? (zh ? '登录已过期' : 'Sign-in expired')
+                      : offline ? (zh ? '本机离线' : 'Offline')
+                        : unavailable ? (zh ? '同步失败' : 'Sync failed')
+                          : (zh ? '已登录' : 'Signed in')}
+                  </PillBadge>
                 </span>
               }
               description={
-                runtime.cloudRelayUrl === DEFAULT_KIVIO_LINK_PUBLIC_URL
-                  ? linkedLabel
-                  : `${linkedLabel} · ${runtime.cloudRelayUrl}`
+                expired ? (zh ? '请重新登录以恢复设备连接。' : 'Sign in again to reconnect your devices.')
+                  : offline ? (zh ? '网络恢复后将自动同步设备。' : 'Devices will sync when you are back online.')
+                    : unavailable ? (zh ? '暂时无法更新设备列表，将自动重试。' : 'Could not sync devices. Retrying automatically.')
+                      : runtime.cloudRelayUrl === DEFAULT_KIVIO_LINK_PUBLIC_URL ? linkedLabel
+                        : `${linkedLabel} · ${runtime.cloudRelayUrl}`
               }
             >
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  disabled={busy}
-                  onClick={() =>
-                    void runAction(async () => {
-                      await registry.refreshCloudEnvironments()
-                    })
-                  }
-                >
-                  <RefreshCw size={13} aria-hidden="true" />
-                  {zh ? '刷新设备' : 'Refresh'}
-                </Button>
+                {!expired && (
+                  <Button size="sm" disabled={busy || offline} onClick={() => void runAction(async () => {
+                    await registry.refreshCloudEnvironments()
+                  })}>
+                    <RefreshCw size={13} aria-hidden="true" />
+                    {zh ? '刷新设备' : 'Refresh'}
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="ghost"
@@ -277,6 +282,12 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                 </Button>
               </div>
             </SettingRow>
+
+            {expired && (
+              <div className="pb-3">
+                <KivioLinkSignIn zh={zh} initialRelayUrl={runtime.cloudRelayUrl} disabled={busy} />
+              </div>
+            )}
 
             {/* Unattended `kivio link --for <email>` host requests */}
             {hostRequests.map((req) => (
@@ -308,14 +319,12 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                     disabled={busy}
                     onClick={() =>
                       void runAction(async () => {
-                        const token = registry.getCloudAccessToken()
-                        if (!token) return
-                        await kivioLinkCloudApi.approveHostRequest({
+                        await registry.withCloudAccess(accessToken => kivioLinkCloudApi.approveHostRequest({
                           relayUrl: runtime.cloudRelayUrl,
-                          accessToken: token,
+                          accessToken,
                           requestId: req.requestId,
                           hostKeyThumbprint: req.hostKeyThumbprint,
-                        })
+                        }))
                         setHostRequests((prev) =>
                           prev.filter((item) => item.requestId !== req.requestId),
                         )
@@ -330,13 +339,11 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                     disabled={busy}
                     onClick={() =>
                       void runAction(async () => {
-                        const token = registry.getCloudAccessToken()
-                        if (!token) return
-                        await kivioLinkCloudApi.rejectHostRequest({
+                        await registry.withCloudAccess(accessToken => kivioLinkCloudApi.rejectHostRequest({
                           relayUrl: runtime.cloudRelayUrl,
-                          accessToken: token,
+                          accessToken,
                           requestId: req.requestId,
-                        })
+                        }))
                         setHostRequests((prev) =>
                           prev.filter((item) => item.requestId !== req.requestId),
                         )
@@ -386,15 +393,17 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                 ariaLabel={
                   zh ? '允许远程访问本机' : 'Allow remote access to this device'
                 }
-                disabled={busy}
+                disabled={busy || (expired && !hostSnap.config.enabled)}
                 onChange={(enabled) =>
                   void runAction(async () => {
-                    const updated = await hostKivioLinkApi.update({
-                      enabled,
-                      relayUrl: runtime.cloudRelayUrl,
-                      cloudToken: registry.getCloudAccessToken(),
+                    const update = (cloudToken: string | null) => hostKivioLinkApi.update({
+                      enabled, relayUrl: runtime.cloudRelayUrl, cloudToken,
                     })
+                    const updated = enabled && runtime.cloudUser
+                      ? await registry.withCloudAccess(update)
+                      : await update(null)
                     setHostSnap(updated)
+                    if (enabled && runtime.cloudUser) await registry.refreshCloudEnvironments()
                   })
                 }
               />
@@ -615,7 +624,9 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                         <PillBadge active={envState?.phase === 'connected' || (isPrimary && !envState)}>
                           {envState?.phase === 'connected' || (isPrimary && !envState) ? (zh ? '已连接' : 'Connected')
                             : envState?.phase === 'connecting' ? (zh ? '连接中' : 'Connecting')
-                              : envState?.quietOffline ? (zh ? '休眠中' : 'Sleeping') : (zh ? '未连接' : 'Disconnected')}
+                              : envState?.network === 'offline' ? (zh ? '本机离线' : 'Offline')
+                                : cloudMeta?.status === 'offline' && !unavailable ? (zh ? '设备离线' : 'Device offline')
+                                  : envState?.quietOffline ? (zh ? '休眠中' : 'Sleeping') : (zh ? '未连接' : 'Disconnected')}
                         </PillBadge>
                       </span>
                     </div>
