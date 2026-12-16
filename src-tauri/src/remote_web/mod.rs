@@ -358,8 +358,8 @@ impl RemoteWebGateway {
             cfg.port = 3773;
         }
         let current_bound = self.runtime.lock().bound_addr;
-        let already_stable = cfg.enabled
-            && current_bound.is_some_and(|addr| addr.port() == cfg.port);
+        let already_stable =
+            cfg.enabled && current_bound.is_some_and(|addr| addr.port() == cfg.port);
         if !already_stable {
             cfg.enabled = true;
             cfg.auto_start = true;
@@ -367,17 +367,13 @@ impl RemoteWebGateway {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let bound = self
-            .runtime
-            .lock()
-            .bound_addr
-            .ok_or_else(|| {
-                self.runtime
-                    .lock()
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "Failed to start local Remote Web listener".to_owned())
-            })?;
+        let bound = self.runtime.lock().bound_addr.ok_or_else(|| {
+            self.runtime
+                .lock()
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Failed to start local Remote Web listener".to_owned())
+        })?;
         Ok(bound.port())
     }
 

@@ -657,7 +657,9 @@ mod tests {
                 Some("files:read".to_string()),
             ));
         assert!(classify_error("connect", &err).starts_with("OAUTH_REQUIRED: "));
-        assert!(!is_oauth_refreshable_error(&classify_error("connect", &err)));
+        assert!(!is_oauth_refreshable_error(&classify_error(
+            "connect", &err
+        )));
     }
 
     #[test]

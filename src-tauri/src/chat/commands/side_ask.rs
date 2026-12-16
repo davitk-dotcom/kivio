@@ -249,9 +249,7 @@ fn select_side_ask_context_messages<'a>(
     snapshot: &'a Conversation,
     source_message_id: Option<&str>,
 ) -> Vec<&'a ChatMessage> {
-    let explicit_source_id = source_message_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
+    let explicit_source_id = source_message_id.map(str::trim).filter(|id| !id.is_empty());
     let clear_start = snapshot.context_clear_start_index();
     snapshot
         .messages
@@ -259,10 +257,7 @@ fn select_side_ask_context_messages<'a>(
         .enumerate()
         .filter(|(idx, message)| {
             let readable = message.degraded.is_none()
-                && !matches!(
-                    message.stream_outcome.as_deref(),
-                    Some("error" | "failed")
-                )
+                && !matches!(message.stream_outcome.as_deref(), Some("error" | "failed"))
                 && !crate::bots::types::is_bot_kickoff_message(&message.content)
                 && !message.id.starts_with("subagent-result-")
                 && !message.content.trim_start().starts_with("<subagent-report")
@@ -304,7 +299,9 @@ fn build_conversation_context<'a>(
         .filter(|id| !id.is_empty())
         .and_then(|id| visible.iter().position(|(_, msg)| msg.id == id))
         .or_else(|| {
-            let needle = quoted_text.map(str::trim).filter(|s| s.chars().count() >= 4)?;
+            let needle = quoted_text
+                .map(str::trim)
+                .filter(|s| s.chars().count() >= 4)?;
             visible
                 .iter()
                 .rposition(|(_, msg)| msg.content.contains(needle))
@@ -1319,14 +1316,13 @@ mod tests {
         let latest = test_message("m-latest", "user", "Latest question");
 
         snapshot.messages = vec![old_msg, group_selected, group_other, latest];
-        snapshot
-            .context_state
-            .clear_boundaries
-            .push(crate::chat::types::ContextClearBoundaryRecord {
+        snapshot.context_state.clear_boundaries.push(
+            crate::chat::types::ContextClearBoundaryRecord {
                 id: "cb-1".to_string(),
                 source_until_message_id: "m-before-clear".to_string(),
                 created_at: 1,
-            });
+            },
+        );
         snapshot
             .group_selections
             .insert("g1".to_string(), "m-grp-a".to_string());
@@ -1395,8 +1391,7 @@ mod tests {
         settings.default_models.chat.provider_id = "mock-p".to_string();
         settings.default_models.chat.model = "mock-model".to_string();
 
-        let tmp =
-            std::env::temp_dir().join(format!("kivio-side-ask-len-{}", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("kivio-side-ask-len-{}", uuid::Uuid::new_v4()));
         let state = AppState::new_headless(settings.clone(), tmp.clone());
 
         let mut events: Vec<SideAskStreamEvent> = Vec::new();

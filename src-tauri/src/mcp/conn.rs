@@ -37,7 +37,8 @@ pub async fn inspect_server_once(
     ),
     String,
 > {
-    let client = McpClient::connect(client_config(server), crate::api::shared_mcp_http_client()).await?;
+    let client =
+        McpClient::connect(client_config(server), crate::api::shared_mcp_http_client()).await?;
     let result = client
         .list_tools()
         .await
@@ -60,7 +61,8 @@ pub async fn call_tool_once(
 ) -> Result<super::types::McpToolCallResult, String> {
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("MCP tool connecting");
-    let client = McpClient::connect(client_config(server), crate::api::shared_mcp_http_client()).await?;
+    let client =
+        McpClient::connect(client_config(server), crate::api::shared_mcp_http_client()).await?;
     let result = client
         .call_tool(name, arguments, timeout, std::future::pending())
         .await;

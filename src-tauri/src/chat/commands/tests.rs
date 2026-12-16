@@ -4631,7 +4631,10 @@ fn fork_conversation_with_new_worktree_supports_root_nested_and_external_cli() {
         assert!(wt1.branch.starts_with("kivio/"));
         assert_eq!(fork1.external_cwd.as_deref(), Some(wt1.path.as_str()));
         assert_eq!(
-            fork1.forked_from.as_ref().map(|f| f.conversation_id.as_str()),
+            fork1
+                .forked_from
+                .as_ref()
+                .map(|f| f.conversation_id.as_str()),
             Some(source.id.as_str())
         );
 

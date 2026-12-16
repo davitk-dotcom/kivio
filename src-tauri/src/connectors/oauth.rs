@@ -160,7 +160,9 @@ pub fn is_valid_http_url(raw: &str) -> bool {
 fn is_loopback_http(url: &url::Url) -> bool {
     url.scheme() == "http"
         && matches!(
-            url.host_str().map(|host| host.to_ascii_lowercase()).as_deref(),
+            url.host_str()
+                .map(|host| host.to_ascii_lowercase())
+                .as_deref(),
             Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
         )
 }
@@ -193,9 +195,7 @@ pub fn parse_www_authenticate(header: &str) -> Option<WwwAuthenticateChallenge> 
             i += 1;
         }
         let key_start = i;
-        while i < bytes.len()
-            && !matches!(bytes[i], b'=' | b',' | b' ' | b'\t')
-        {
+        while i < bytes.len() && !matches!(bytes[i], b'=' | b',' | b' ' | b'\t') {
             i += 1;
         }
         let key = after_bearer[key_start..i].trim();
@@ -542,7 +542,8 @@ pub fn apply_resolved_client_auth(
     registered_redirect: Option<&str>,
 ) {
     auth.client_secret = resolved.client_secret.clone();
-    auth.token_endpoint_auth_method = Some(resolved.token_endpoint_auth_method.as_str().to_string());
+    auth.token_endpoint_auth_method =
+        Some(resolved.token_endpoint_auth_method.as_str().to_string());
     auth.dynamic_client = resolved.dynamically_registered;
     auth.redirect_uri = registered_redirect.map(str::to_string);
 }
@@ -1159,7 +1160,10 @@ async fn probe_www_authenticate(
     let response = timeout(
         CHALLENGE_PROBE_TIMEOUT,
         http.post(resource_url)
-            .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
             .send(),
@@ -1170,7 +1174,10 @@ async fn probe_www_authenticate(
     if response.status() != reqwest::StatusCode::UNAUTHORIZED {
         return None;
     }
-    for value in response.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
+    for value in response
+        .headers()
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+    {
         if let Ok(text) = value.to_str() {
             if let Some(challenge) = parse_www_authenticate(text) {
                 return Some(challenge);
@@ -1463,7 +1470,8 @@ async fn exchange_code(
         // 见 `canonical_resource_indicator`：授权请求与 token 请求**两处都**要带。
         ("resource".to_string(), resource.to_string()),
     ];
-    let basic_auth = apply_token_client_auth(&mut form, Some(client_id), client_secret, auth_method);
+    let basic_auth =
+        apply_token_client_auth(&mut form, Some(client_id), client_secret, auth_method);
     let mut request = http
         .post(token_endpoint)
         .header(reqwest::header::ACCEPT, "application/json");
@@ -1791,10 +1799,9 @@ mod tests {
             r#"{"client_id":"basic:id","client_secret":"sec+ret/1","token_endpoint_auth_method":"client_secret_basic"}"#,
         )
         .await;
-        let (token_url, token_request) = oauth_endpoint(
-            r#"{"access_token":"basic-access","refresh_token":"basic-refresh"}"#,
-        )
-        .await;
+        let (token_url, token_request) =
+            oauth_endpoint(r#"{"access_token":"basic-access","refresh_token":"basic-refresh"}"#)
+                .await;
         let (refresh_url, refresh_request) =
             oauth_endpoint(r#"{"access_token":"basic-access-2"}"#).await;
         let metadata = parse_auth_server_metadata(&serde_json::json!({
@@ -1819,16 +1826,16 @@ mod tests {
         let dcr_raw = dcr_request.await.unwrap();
         let dcr_body: serde_json::Value =
             serde_json::from_str(dcr_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(dcr_body["token_endpoint_auth_method"], "client_secret_basic");
+        assert_eq!(
+            dcr_body["token_endpoint_auth_method"],
+            "client_secret_basic"
+        );
 
         let expected_auth = build_client_secret_basic_header("basic:id", "sec+ret/1");
         // RFC 6749 §2.3.1: `basic%3Aid:sec%2Bret%2F1` -> base64.
         assert_eq!(
             expected_auth,
-            format!(
-                "Basic {}",
-                STANDARD.encode("basic%3Aid:sec%2Bret%2F1")
-            )
+            format!("Basic {}", STANDARD.encode("basic%3Aid:sec%2Bret%2F1"))
         );
 
         let token = exchange_code(
@@ -1876,10 +1883,9 @@ mod tests {
 
     #[tokio::test]
     async fn dcr_preserves_secret_even_when_server_omits_supported_auth_methods() {
-        let (dcr_url, dcr_request) = oauth_endpoint(
-            r#"{"client_id":"opaque-client","client_secret":"opaque-secret"}"#,
-        )
-        .await;
+        let (dcr_url, dcr_request) =
+            oauth_endpoint(r#"{"client_id":"opaque-client","client_secret":"opaque-secret"}"#)
+                .await;
         let metadata = parse_auth_server_metadata(&serde_json::json!({
             "authorization_endpoint": "https://auth.example/authorize",
             "token_endpoint": "https://auth.example/token",
@@ -2432,9 +2438,7 @@ mod tests {
             "resource": "https://other.example/v1",
             "authorization_servers": ["https://auth.example"]
         });
-        assert!(
-            parse_protected_resource_metadata(&mismatched, "https://mcp.example/v1").is_none()
-        );
+        assert!(parse_protected_resource_metadata(&mismatched, "https://mcp.example/v1").is_none());
     }
 
     #[tokio::test]
@@ -2507,9 +2511,10 @@ mod tests {
         let (listener, bound) = bind_oauth_callback(None).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let callback_path = bound.path().to_string();
-        let callback = tokio::spawn(async move {
-            wait_for_callback(listener, &callback_path, "state-1").await
-        });
+        let callback =
+            tokio::spawn(
+                async move { wait_for_callback(listener, &callback_path, "state-1").await },
+            );
 
         // Open and immediately close an idle speculative preconnect socket.
         let idle = tokio::net::TcpStream::connect(addr).await.unwrap();

@@ -1620,9 +1620,9 @@ pub(crate) fn primary_repo_for_worktree(
     {
         return Ok(None);
     }
-    let head_branch = ensure_ready_state(worktree_path)
-        .ok()
-        .and_then(|state| (!state.head.is_empty() && state.head != "(detached)").then_some(state.head));
+    let head_branch = ensure_ready_state(worktree_path).ok().and_then(|state| {
+        (!state.head.is_empty() && state.head != "(detached)").then_some(state.head)
+    });
     let cleaned = crate::utils::strip_windows_verbatim_prefix(canonical_primary)
         .to_string_lossy()
         .into_owned();

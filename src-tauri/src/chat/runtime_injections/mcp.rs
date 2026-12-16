@@ -282,14 +282,14 @@ pub(crate) async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kivio_agent_sdk::agent::RuntimeMessage;
-    use kivio_agent_sdk::model::ModelRole;
     use kivio_agent_sdk::agent::provider_runtime::{
         ModelCall, ModelOutputSink, ModelRuntime, ProviderFuture,
     };
+    use kivio_agent_sdk::agent::RuntimeMessage;
     use kivio_agent_sdk::agent::{
         AgentSession, AgentSessionConfig, InjectionQueue, InjectionSources,
     };
+    use kivio_agent_sdk::model::ModelRole;
     use kivio_agent_sdk::model::{GenerateOutput, ModelError};
     use std::{sync::Mutex, time::Duration};
 

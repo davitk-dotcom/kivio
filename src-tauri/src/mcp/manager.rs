@@ -240,7 +240,10 @@ impl<'a> McpManager<'a> {
                     .await?;
                 if guard.config_fingerprint == fingerprint
                     && matches!(guard.state, McpServerState::Connected)
-                    && guard.client.as_ref().is_some_and(|client| !client.is_closed())
+                    && guard
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| !client.is_closed())
                 {
                     drop(guard);
                     return Ok(session);
@@ -279,7 +282,10 @@ impl<'a> McpManager<'a> {
                     .await?;
                 if guard.config_fingerprint == fingerprint
                     && matches!(guard.state, McpServerState::Connected)
-                    && guard.client.as_ref().is_some_and(|client| !client.is_closed())
+                    && guard
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| !client.is_closed())
                 {
                     drop(guard);
                     return Ok(session);
@@ -471,9 +477,8 @@ impl<'a> McpManager<'a> {
         session: &mut McpSession,
     ) -> Result<(), String> {
         self.close_transport(session.client.take()).await;
-        let client = Arc::new(
-            McpClient::connect(conn::client_config(server), self.http.clone()).await?,
-        );
+        let client =
+            Arc::new(McpClient::connect(conn::client_config(server), self.http.clone()).await?);
         if let Some(pid) = client.child_pid() {
             self.runtime.register_child_pid(pid);
         }
@@ -671,10 +676,7 @@ impl<'a> McpManager<'a> {
         let session = self.mcp_get_or_connect_inner(sink, server, true).await?;
         let (client, active_server) = {
             let guard = session.lock().await;
-            let client = guard
-                .client
-                .clone()
-                .ok_or("MCP transport unavailable")?;
+            let client = guard.client.clone().ok_or("MCP transport unavailable")?;
             let active_server = guard
                 .server_config
                 .clone()
@@ -689,7 +691,9 @@ impl<'a> McpManager<'a> {
                         .retry_client(sink, &refreshed, &session, &client)
                         .await
                         .map_err(|retry_err| {
-                            format!("{err} (reconnect after OAuth refresh also failed: {retry_err})")
+                            format!(
+                                "{err} (reconnect after OAuth refresh also failed: {retry_err})"
+                            )
                         })?;
                     let tools = retry.list_tools().await?;
                     (retry, refreshed, tools)
@@ -1470,8 +1474,12 @@ mod tests {
         let s2 = state.clone();
         let srv2 = server.clone();
         let (r1, r2) = tokio::join!(
-            tokio::spawn(async move { s1.mcp_manager().refresh_mcp_oauth(None, &srv1, false).await }),
-            tokio::spawn(async move { s2.mcp_manager().refresh_mcp_oauth(None, &srv2, false).await }),
+            tokio::spawn(
+                async move { s1.mcp_manager().refresh_mcp_oauth(None, &srv1, false).await }
+            ),
+            tokio::spawn(
+                async move { s2.mcp_manager().refresh_mcp_oauth(None, &srv2, false).await }
+            ),
         );
         let updated1 = r1.unwrap().expect("first refresh result");
         let updated2 = r2.unwrap().expect("second coalesced refresh result");

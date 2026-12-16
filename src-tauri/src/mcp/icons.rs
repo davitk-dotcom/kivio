@@ -97,17 +97,16 @@ async fn load_icon(
             return None;
         }
         let mime = header[..header.len() - suffix_len].trim();
-        let clean: std::borrow::Cow<'_, str> =
-            if encoded.bytes().any(|b| b.is_ascii_whitespace()) {
-                std::borrow::Cow::Owned(
-                    encoded
-                        .chars()
-                        .filter(|ch| !ch.is_ascii_whitespace())
-                        .collect(),
-                )
-            } else {
-                std::borrow::Cow::Borrowed(encoded)
-            };
+        let clean: std::borrow::Cow<'_, str> = if encoded.bytes().any(|b| b.is_ascii_whitespace()) {
+            std::borrow::Cow::Owned(
+                encoded
+                    .chars()
+                    .filter(|ch| !ch.is_ascii_whitespace())
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(encoded)
+        };
         let content_type = (!mime.is_empty()).then(|| mime.to_string());
         (STANDARD.decode(clean.as_bytes()).ok()?, content_type)
     } else {

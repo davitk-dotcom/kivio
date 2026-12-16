@@ -584,7 +584,11 @@ pub fn resolve_tailscale_cli() -> Option<PathBuf> {
             PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale.exe"),
         ];
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-            list.push(PathBuf::from(local_app).join("Tailscale").join("tailscale.exe"));
+            list.push(
+                PathBuf::from(local_app)
+                    .join("Tailscale")
+                    .join("tailscale.exe"),
+            );
         }
         list
     };
@@ -862,7 +866,8 @@ pub async fn inspect_tailscale_status(
             }
         }
         if https_url.is_none() {
-            if let (Some(dns_name), Some(env_id)) = (status.self_dns_name.as_deref(), environment_id)
+            if let (Some(dns_name), Some(env_id)) =
+                (status.self_dns_name.as_deref(), environment_id)
             {
                 if let Some(verified) = verify_tailscale_https_descriptor(dns_name, env_id).await {
                     https_url = Some(verified);
@@ -1774,22 +1779,14 @@ mod tests {
             false,
             &HashSet::new(),
         );
-        assert!(v6_eps
-            .iter()
-            .any(|e| e.kind == DirectEndpointKind::Tailnet
-                && e.http_base_url == "http://10.144.0.2:3773/"));
-        assert!(v6_eps
-            .iter()
-            .any(|e| e.kind == DirectEndpointKind::Tailnet
-                && e.http_base_url == "http://10.244.1.8:3773/"));
-        assert!(v6_eps
-            .iter()
-            .any(|e| e.kind == DirectEndpointKind::Tailnet
-                && e.http_base_url == "http://[fd7a:115c:a1e0::42]:3773/"));
-        assert!(v6_eps
-            .iter()
-            .any(|e| e.kind == DirectEndpointKind::Lan
-                && e.http_base_url == "http://[240e:3b4:1234::10]:3773/"));
+        assert!(v6_eps.iter().any(|e| e.kind == DirectEndpointKind::Tailnet
+            && e.http_base_url == "http://10.144.0.2:3773/"));
+        assert!(v6_eps.iter().any(|e| e.kind == DirectEndpointKind::Tailnet
+            && e.http_base_url == "http://10.244.1.8:3773/"));
+        assert!(v6_eps.iter().any(|e| e.kind == DirectEndpointKind::Tailnet
+            && e.http_base_url == "http://[fd7a:115c:a1e0::42]:3773/"));
+        assert!(v6_eps.iter().any(|e| e.kind == DirectEndpointKind::Lan
+            && e.http_base_url == "http://[240e:3b4:1234::10]:3773/"));
         assert!(!v6_eps.iter().any(|e| e.http_base_url.contains("fe80::1")));
         assert!(!v6_eps.iter().any(|e| e.http_base_url.contains("2001:db8")));
     }
@@ -1825,7 +1822,10 @@ mod tests {
             parsed.self_dns_name.as_deref(),
             Some("zmair-mac.tail1a2b.ts.net")
         );
-        assert_eq!(parsed.tailscale_ips, vec!["100.64.0.10", "fd7a:115c:a1e0::10"]);
+        assert_eq!(
+            parsed.tailscale_ips,
+            vec!["100.64.0.10", "fd7a:115c:a1e0::10"]
+        );
         assert_eq!(parsed.peers.len(), 2);
         let online: Vec<_> = parsed.peers.iter().filter(|p| p.online).collect();
         assert_eq!(online.len(), 1);

@@ -212,8 +212,7 @@ pub fn shared_mcp_http_client() -> Client {
         .get_or_init(|| {
             crate::network_proxy::SharedHttp::live(|| {
                 build_client(
-                    crate::network_proxy::client_builder()
-                        .redirect(same_origin_redirect_policy()),
+                    crate::network_proxy::client_builder().redirect(same_origin_redirect_policy()),
                 )
                 .unwrap_or_else(|err| {
                     eprintln!("Failed to build MCP HTTP client: {err}");

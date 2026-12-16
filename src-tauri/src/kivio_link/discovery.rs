@@ -76,7 +76,10 @@ impl LanMdnsAdvertiser {
         if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
             props.push(("machine", m.to_owned()));
         }
-        if let Some(ts) = tailscale_https.map(str::trim).filter(|s| s.starts_with("https://")) {
+        if let Some(ts) = tailscale_https
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://"))
+        {
             props.push(("ts_https", ts.trim_end_matches('/').to_owned()));
         }
 
@@ -135,7 +138,14 @@ fn sanitize_dns_label(label: &str, environment_id: &str) -> String {
         .collect::<String>()
         .to_ascii_lowercase();
     if cleaned.is_empty() {
-        format!("kivio-{}", if short_id.is_empty() { "host" } else { &short_id })
+        format!(
+            "kivio-{}",
+            if short_id.is_empty() {
+                "host"
+            } else {
+                &short_id
+            }
+        )
     } else if short_id.is_empty() {
         cleaned
     } else {
@@ -288,7 +298,13 @@ async fn browse_mdns_lan(timeout: Duration) -> Vec<DiscoveredDevice> {
 async fn probe_descriptor(
     client: &reqwest::Client,
     base_url: &str,
-) -> Option<(String, String, Option<String>, Option<String>, Option<String>)> {
+) -> Option<(
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
     let trimmed = base_url.trim_end_matches('/');
     let resp = client
         .get(format!("{trimmed}/api/v1/descriptor"))
@@ -366,7 +382,8 @@ async fn probe_single_tailscale_peer(
         .iter()
         .find(|ip| ip.parse::<Ipv4Addr>().is_ok())?;
     let http_url = format!("http://{ipv4}:{DEFAULT_KIVIO_PORT}");
-    let (environment_id, label, os, machine, version) = probe_descriptor(&client, &http_url).await?;
+    let (environment_id, label, os, machine, version) =
+        probe_descriptor(&client, &http_url).await?;
     Some(DiscoveredDevice {
         environment_id,
         label,
@@ -463,7 +480,8 @@ pub fn merge_discovered_devices(
             // Prefer verified Tailscale HTTPS as primary URL if available, keeping LAN URL as alternate.
             if let Some(ref ts_https) = existing.tailscale_https_url {
                 if existing.http_base_url != *ts_https {
-                    let prev_primary = std::mem::replace(&mut existing.http_base_url, ts_https.clone());
+                    let prev_primary =
+                        std::mem::replace(&mut existing.http_base_url, ts_https.clone());
                     if !existing.alternate_urls.contains(&prev_primary) {
                         existing.alternate_urls.insert(0, prev_primary);
                     }
@@ -471,7 +489,9 @@ pub fn merge_discovered_devices(
                 }
             }
             for candidate in std::iter::once(ts.http_base_url).chain(ts.alternate_urls) {
-                if candidate != existing.http_base_url && !existing.alternate_urls.contains(&candidate) {
+                if candidate != existing.http_base_url
+                    && !existing.alternate_urls.contains(&candidate)
+                {
                     existing.alternate_urls.push(candidate);
                 }
             }

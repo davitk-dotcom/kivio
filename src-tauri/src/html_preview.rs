@@ -264,10 +264,7 @@ fn sanitize_csp_domains(values: Option<&serde_json::Value>) -> Vec<String> {
             // Wildcards must have a concrete parent domain with at least one dot (e.g. `https://*.example.com`)
             // and no additional wildcard characters.
             let after = &raw["https://*.".len()..];
-            let host_only = after
-                .split(['/', ':', '?', '#'])
-                .next()
-                .unwrap_or_default();
+            let host_only = after.split(['/', ':', '?', '#']).next().unwrap_or_default();
             if host_only.is_empty()
                 || !host_only.contains('.')
                 || host_only.starts_with('.')
@@ -738,8 +735,14 @@ mod tests {
                 "https://*.*.example.com"
             ]
         })));
-        assert!(filtered.contains("connect-src https://ok.example.com;"), "{filtered}");
-        assert!(filtered.contains("script-src 'unsafe-inline' https://*.cdn.example.com;"), "{filtered}");
+        assert!(
+            filtered.contains("connect-src https://ok.example.com;"),
+            "{filtered}"
+        );
+        assert!(
+            filtered.contains("script-src 'unsafe-inline' https://*.cdn.example.com;"),
+            "{filtered}"
+        );
         assert!(!filtered.contains("https://* "));
         assert!(!filtered.contains("https://*.com"));
         assert!(!filtered.contains("user:pass"));

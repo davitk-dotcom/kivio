@@ -639,7 +639,11 @@ fn parse_codex_mcp(home: &Path) -> CliMcpGroup {
     let servers = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-        .and_then(|root| root.get("mcp_servers").and_then(toml::Value::as_table).cloned())
+        .and_then(|root| {
+            root.get("mcp_servers")
+                .and_then(toml::Value::as_table)
+                .cloned()
+        })
         .map(|table| {
             let mut entries: Vec<(String, toml::Value)> = table.into_iter().collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1308,7 +1312,10 @@ async fn list_server_tools(
 }
 
 fn normalize_imported_transport(raw_transport: Option<&str>, url: &str) -> String {
-    let raw = raw_transport.unwrap_or_default().trim().to_ascii_lowercase();
+    let raw = raw_transport
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     if raw == "stdio" {
         "stdio".to_string()
     } else if matches!(
@@ -1710,7 +1717,7 @@ async fn call_native_tool(
             if non_empty.iter().any(|p| p.starts_with("mcp://")) {
                 if !non_empty.iter().all(|p| p.starts_with("mcp://")) {
                     return Err(
-                        "Read mcp:// resource URIs separately from local file paths".to_string(),
+                        "Read mcp:// resource URIs separately from local file paths".to_string()
                     );
                 }
                 let ctx = native_ctx
@@ -1718,9 +1725,9 @@ async fn call_native_tool(
                     .ok_or("read mcp:// requires an agent context")?;
                 let mut sections = Vec::with_capacity(non_empty.len());
                 for uri in non_empty {
-                    let content =
-                        crate::chat::runtime_injections::mcp::read(app, ctx, uri).await?;
-                    let formatted = crate::native_tools::read_text_content(uri, content, &arguments)?;
+                    let content = crate::chat::runtime_injections::mcp::read(app, ctx, uri).await?;
+                    let formatted =
+                        crate::native_tools::read_text_content(uri, content, &arguments)?;
                     sections.push(read_file_tool_result(formatted)?.content);
                 }
                 return Ok(text_tool_result(sections.join("\n\n")));
@@ -3034,18 +3041,30 @@ enabled = true
         // Sorted deterministically by name.
         assert_eq!(group.servers[0].name, "local_svc");
         assert_eq!(group.servers[0].transport, "stdio");
-        assert_eq!(group.servers[0].env.get("PORT").map(String::as_str), Some("8080"));
-        assert_eq!(group.servers[0].env.get("DEBUG").map(String::as_str), Some("true"));
+        assert_eq!(
+            group.servers[0].env.get("PORT").map(String::as_str),
+            Some("8080")
+        );
+        assert_eq!(
+            group.servers[0].env.get("DEBUG").map(String::as_str),
+            Some("true")
+        );
 
         assert_eq!(group.servers[1].name, "remote_api");
         assert_eq!(group.servers[1].transport, "streamable_http");
         assert_eq!(group.servers[1].url, "https://mcp.example.com/mcp");
         assert_eq!(
-            group.servers[1].headers.get("Authorization").map(String::as_str),
+            group.servers[1]
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
             Some("Bearer abc")
         );
         assert_eq!(
-            group.servers[1].headers.get("X-Version").map(String::as_str),
+            group.servers[1]
+                .headers
+                .get("X-Version")
+                .map(String::as_str),
             Some("2")
         );
 
@@ -3076,7 +3095,10 @@ enabled = true
         assert!(group.available);
         assert_eq!(group.servers.len(), 1);
         assert_eq!(group.servers[0].name, "good-local");
-        assert_eq!(group.servers[0].env.get("PORT").map(String::as_str), Some("3000"));
+        assert_eq!(
+            group.servers[0].env.get("PORT").map(String::as_str),
+            Some("3000")
+        );
         fs::remove_dir_all(&home).ok();
     }
 

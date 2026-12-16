@@ -989,15 +989,14 @@ pub(crate) async fn fork_conversation_snapshot(
             .ok_or_else(|| format!("项目 {} 没有配置目录。", project.name))?;
         let source_worktree = source.worktree.clone();
         let target_id = new_id.clone();
-        let (repo_root, wt_path, wt_branch) = crate::host::async_runtime::spawn_blocking(move || {
-            let (repo, base) = if worktree_repository.is_some() {
-                let repo = crate::dock::git::worktree_repository(
-                    &root,
-                    worktree_repository.as_deref(),
-                )?;
-                let base = source_worktree
-                    .as_ref()
-                    .and_then(|wt| {
+        let (repo_root, wt_path, wt_branch) =
+            crate::host::async_runtime::spawn_blocking(move || {
+                let (repo, base) = if worktree_repository.is_some() {
+                    let repo = crate::dock::git::worktree_repository(
+                        &root,
+                        worktree_repository.as_deref(),
+                    )?;
+                    let base = source_worktree.as_ref().and_then(|wt| {
                         crate::dock::git::primary_repo_for_worktree(&root, &wt.path)
                             .ok()
                             .flatten()
@@ -1006,24 +1005,27 @@ pub(crate) async fn fork_conversation_snapshot(
                                     .then(|| head.unwrap_or_else(|| wt.branch.clone()))
                             })
                     });
-                (repo, base)
-            } else if let Some(wt) = source_worktree.as_ref() {
-                if let Some((primary, head)) =
-                    crate::dock::git::primary_repo_for_worktree(&root, &wt.path)?
-                {
-                    (primary, head.or_else(|| Some(wt.branch.clone())))
+                    (repo, base)
+                } else if let Some(wt) = source_worktree.as_ref() {
+                    if let Some((primary, head)) =
+                        crate::dock::git::primary_repo_for_worktree(&root, &wt.path)?
+                    {
+                        (primary, head.or_else(|| Some(wt.branch.clone())))
+                    } else {
+                        (crate::dock::git::worktree_repository(&root, None)?, None)
+                    }
                 } else {
                     (crate::dock::git::worktree_repository(&root, None)?, None)
-                }
-            } else {
-                (crate::dock::git::worktree_repository(&root, None)?, None)
-            };
-            let (path, branch) =
-                crate::dock::git::create_conversation_worktree(&repo, &target_id, base.as_deref())?;
-            Ok::<_, String>((repo, path, branch))
-        })
-        .await
-        .map_err(|error| format!("create fork worktree join: {error}"))??;
+                };
+                let (path, branch) = crate::dock::git::create_conversation_worktree(
+                    &repo,
+                    &target_id,
+                    base.as_deref(),
+                )?;
+                Ok::<_, String>((repo, path, branch))
+            })
+            .await
+            .map_err(|error| format!("create fork worktree join: {error}"))??;
         Some((
             repo_root,
             ConversationWorktree {

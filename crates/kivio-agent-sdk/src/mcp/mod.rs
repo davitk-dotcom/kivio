@@ -648,9 +648,10 @@ fn redact(message: String, secrets: &[String]) -> String {
     let mut pos = 0;
     let mut last_copied = 0;
     while pos < bytes.len() {
-        if let Some(matched) = secrets.iter().find(|s| {
-            !s.is_empty() && bytes[pos..].starts_with(s.as_bytes())
-        }) {
+        if let Some(matched) = secrets
+            .iter()
+            .find(|s| !s.is_empty() && bytes[pos..].starts_with(s.as_bytes()))
+        {
             out.push_str(&message[last_copied..pos]);
             out.push_str("[redacted]");
             pos += matched.len();

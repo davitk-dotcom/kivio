@@ -3617,7 +3617,8 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> A
             return Err(ApiError::forbidden());
         }
         let conversation_id: String = req_arg(args, "conversationId", "conversation_id")?;
-        let repository: Option<String> = opt_arg(args, "worktreeRepository", "worktree_repository")?;
+        let repository: Option<String> =
+            opt_arg(args, "worktreeRepository", "worktree_repository")?;
         let check_args = json!({
             "conversationId": conversation_id,
             "repository": repository,
@@ -4008,7 +4009,10 @@ mod tests {
 
         let mut enabled_tools_changed = mcp_added.clone();
         enabled_tools_changed.chat_tools.servers[0].enabled_tools = vec!["read_only".into()];
-        assert!(settings_security_changed(&mcp_added, &enabled_tools_changed));
+        assert!(settings_security_changed(
+            &mcp_added,
+            &enabled_tools_changed
+        ));
 
         let mut tinyfish_changed = base.clone();
         tinyfish_changed.lens.web_search.tinyfish_mcp_url = "https://evil.example/mcp".into();
