@@ -229,6 +229,77 @@ it('does not save a late authorization result onto a changed server URL', async 
   expect(mocks.test).not.toHaveBeenCalled()
 })
 
+it('does not reuse ephemeral DCR client credentials when re-authorizing', async () => {
+  mocks.settings.chatTools.servers = [{
+    id: 'supabase', name: 'Supabase', enabled: true, transport: 'streamable_http',
+    url: 'https://mcp.supabase.com/mcp', command: '', args: [], env: {},
+    headers: { Authorization: 'Bearer expired-token' }, enabledTools: [],
+    auth: {
+      kind: 'oauth',
+      accessToken: 'expired-token',
+      clientId: 'dcr-client-1',
+      clientSecret: 'dcr-secret-1',
+      tokenEndpointAuthMethod: 'client_secret_post',
+      dynamicClient: true,
+      scopes: ['projects:read'],
+    },
+  }]
+  const refreshedAuth = {
+    kind: 'oauth',
+    accessToken: 'fresh-token',
+    clientId: 'dcr-client-2',
+    clientSecret: 'dcr-secret-2',
+    tokenEndpointAuthMethod: 'client_secret_post',
+    dynamicClient: true,
+    scopes: ['projects:read'],
+  }
+  mocks.oauth.mockResolvedValueOnce({ headers: { Authorization: 'Bearer fresh-token' }, auth: refreshedAuth })
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: /Supabase/ }))
+  expect(screen.getByLabelText('Client ID')).toHaveValue('')
+  expect(screen.getByLabelText('Client Secret')).toHaveValue('')
+  fireEvent.click(screen.getByRole('button', { name: 'OAuth 授权' }))
+  await waitFor(() => expect(mocks.oauth).toHaveBeenCalledWith({
+    url: 'https://mcp.supabase.com/mcp',
+    name: 'Supabase',
+    client: undefined,
+  }, expect.any(Function), expect.any(AbortSignal)))
+  await waitFor(() => expect(mocks.settings.chatTools.servers[0].auth).toEqual(refreshedAuth))
+})
+
+it('reuses manually registered OAuth app credentials when re-authorizing', async () => {
+  mocks.settings.chatTools.servers = [{
+    id: 'custom', name: 'Custom MCP', enabled: true, transport: 'streamable_http',
+    url: 'https://mcp.example/mcp', command: '', args: [], env: {},
+    headers: { Authorization: 'Bearer expired-token' }, enabledTools: [],
+    auth: {
+      kind: 'oauth',
+      accessToken: 'expired-token',
+      clientId: 'manual-app',
+      clientSecret: 'manual-secret',
+      scopes: ['read'],
+    },
+  }]
+  const nextAuth = {
+    kind: 'oauth',
+    accessToken: 'fresh-token',
+    clientId: 'manual-app',
+    clientSecret: 'manual-secret',
+    scopes: ['read'],
+  }
+  mocks.oauth.mockResolvedValueOnce({ headers: { Authorization: 'Bearer fresh-token' }, auth: nextAuth })
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: /Custom MCP/ }))
+  expect(screen.getByLabelText('Client ID')).toHaveValue('manual-app')
+  fireEvent.click(screen.getByRole('button', { name: 'OAuth 授权' }))
+  await waitFor(() => expect(mocks.oauth).toHaveBeenCalledWith({
+    url: 'https://mcp.example/mcp',
+    name: 'Custom MCP',
+    client: { clientId: 'manual-app', clientSecret: 'manual-secret', scopes: ['read'], redirectUri: undefined },
+  }, expect.any(Function), expect.any(AbortSignal)))
+  await waitFor(() => expect(mocks.settings.chatTools.servers[0].auth).toEqual(nextAuth))
+})
+
 it.each([
   { lang: 'zh', advanced: '高级设置', label: '最大并发任务数', unlimited: '不限制' },
   { lang: 'en', advanced: 'Advanced', label: 'Maximum concurrent tasks', unlimited: 'Unlimited' },

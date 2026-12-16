@@ -10,7 +10,10 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 #[cfg(feature = "desktop")]
@@ -43,6 +46,45 @@ pub struct AuthServerMetadata {
     pub scopes_supported: Vec<String>,
     /// OIDC userinfo 端点（若 metadata 提供）。token 响应缺账户信息时可用它兜底取 email/name。
     pub userinfo_endpoint: Option<String>,
+    /// 服务器声明的 token 端点客户端认证方式（RFC 8414 `token_endpoint_auth_methods_supported`）。
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+}
+
+/// OAuth token endpoint 客户端认证方式（RFC 7591 / RFC 8414 / OAuth 2.1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenEndpointAuthMethod {
+    None,
+    ClientSecretPost,
+    ClientSecretBasic,
+}
+
+impl TokenEndpointAuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ClientSecretPost => "client_secret_post",
+            Self::ClientSecretBasic => "client_secret_basic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "none" => Some(Self::None),
+            "client_secret_post" => Some(Self::ClientSecretPost),
+            "client_secret_basic" => Some(Self::ClientSecretBasic),
+            _ => None,
+        }
+    }
+}
+
+/// 解析后的 OAuth 客户端身份（来自预注册应用或 RFC 7591 动态注册）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOAuthClient {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub token_endpoint_auth_method: TokenEndpointAuthMethod,
+    /// `true` 表示来自本次 RFC 7591 动态注册，重新授权时不应作为静态应用复用。
+    pub dynamically_registered: bool,
 }
 
 /// Optional application registered with the authorization server out of band.
@@ -123,6 +165,16 @@ pub fn parse_auth_server_metadata(value: &serde_json::Value) -> Option<AuthServe
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let token_endpoint_auth_methods_supported = value
+        .get("token_endpoint_auth_methods_supported")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     Some(AuthServerMetadata {
         authorization_endpoint,
         token_endpoint,
@@ -136,7 +188,161 @@ pub fn parse_auth_server_metadata(value: &serde_json::Value) -> Option<AuthServe
             .get("userinfo_endpoint")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+        token_endpoint_auth_methods_supported,
     })
+}
+
+/// 按授权服务器元数据选择 DCR 请求里的 `token_endpoint_auth_method`。
+///
+/// 原生桌面客户端默认优先走公有客户端（`none` + PKCE）；当服务器显式声明
+/// `token_endpoint_auth_methods_supported` 且不包含 `none`（例如 Supabase / Figma 仅支持
+/// `client_secret_basic` / `client_secret_post`）时，改为请求受支持的机密客户端认证方式。
+pub fn choose_dcr_auth_method(supported_methods: &[String]) -> TokenEndpointAuthMethod {
+    if supported_methods.is_empty() || supported_methods.iter().any(|m| m == "none") {
+        return TokenEndpointAuthMethod::None;
+    }
+    if supported_methods.iter().any(|m| m == "client_secret_post") {
+        return TokenEndpointAuthMethod::ClientSecretPost;
+    }
+    if supported_methods.iter().any(|m| m == "client_secret_basic") {
+        return TokenEndpointAuthMethod::ClientSecretBasic;
+    }
+    TokenEndpointAuthMethod::None
+}
+
+/// 根据是否持有 `client_secret`、DCR 响应返回的认证方式及服务器支持列表，
+/// 决定向 token 端点交换 / 刷新令牌时采用的客户端认证方式。
+pub fn select_token_endpoint_auth_method(
+    has_client_secret: bool,
+    registered_method: Option<TokenEndpointAuthMethod>,
+    supported_methods: &[String],
+) -> TokenEndpointAuthMethod {
+    if !has_client_secret {
+        return TokenEndpointAuthMethod::None;
+    }
+    match registered_method {
+        Some(TokenEndpointAuthMethod::ClientSecretBasic) => {
+            TokenEndpointAuthMethod::ClientSecretBasic
+        }
+        Some(TokenEndpointAuthMethod::ClientSecretPost) => {
+            TokenEndpointAuthMethod::ClientSecretPost
+        }
+        Some(TokenEndpointAuthMethod::None) | None => {
+            if supported_methods.iter().any(|m| m == "client_secret_post") {
+                TokenEndpointAuthMethod::ClientSecretPost
+            } else if supported_methods.iter().any(|m| m == "client_secret_basic") {
+                TokenEndpointAuthMethod::ClientSecretBasic
+            } else {
+                TokenEndpointAuthMethod::ClientSecretPost
+            }
+        }
+    }
+}
+
+/// 刷新令牌时由持久化记录还原认证方式；旧配置未记录 `token_endpoint_auth_method` 时，
+/// 有 `client_secret` 默认沿用 `client_secret_post` 以保持向后兼容。
+pub fn resolve_stored_auth_method(
+    has_client_secret: bool,
+    stored_method: Option<&str>,
+) -> TokenEndpointAuthMethod {
+    if !has_client_secret {
+        return TokenEndpointAuthMethod::None;
+    }
+    match stored_method.and_then(TokenEndpointAuthMethod::parse) {
+        Some(TokenEndpointAuthMethod::ClientSecretBasic) => {
+            TokenEndpointAuthMethod::ClientSecretBasic
+        }
+        Some(TokenEndpointAuthMethod::ClientSecretPost)
+        | Some(TokenEndpointAuthMethod::None)
+        | None => TokenEndpointAuthMethod::ClientSecretPost,
+    }
+}
+
+/// 解析 RFC 7591 动态客户端注册响应，保留服务端下发的 `client_secret` 与
+/// `token_endpoint_auth_method`。
+pub fn parse_dcr_response(
+    value: &serde_json::Value,
+    supported_methods: &[String],
+) -> Result<ResolvedOAuthClient, String> {
+    let client_id = non_empty(str_field(value, "client_id"))
+        .ok_or_else(|| "DCR response missing client_id".to_string())?;
+    let client_secret = value
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let registered_method = value
+        .get("token_endpoint_auth_method")
+        .and_then(|v| v.as_str())
+        .and_then(TokenEndpointAuthMethod::parse);
+    let token_endpoint_auth_method = select_token_endpoint_auth_method(
+        client_secret.is_some(),
+        registered_method,
+        supported_methods,
+    );
+    Ok(ResolvedOAuthClient {
+        client_id,
+        client_secret,
+        token_endpoint_auth_method,
+        dynamically_registered: true,
+    })
+}
+
+/// 构造 RFC 6749 §2.3.1 的 HTTP Basic 认证头（先做 `application/x-www-form-urlencoded` 编码，
+/// 再以 `:` 拼接做标准 Base64 编码）。
+pub fn build_client_secret_basic_header(client_id: &str, client_secret: &str) -> String {
+    let encoded_id: String = form_urlencoded::byte_serialize(client_id.as_bytes()).collect();
+    let encoded_secret: String =
+        form_urlencoded::byte_serialize(client_secret.as_bytes()).collect();
+    let credentials = format!("{encoded_id}:{encoded_secret}");
+    format!("Basic {}", STANDARD.encode(credentials.as_bytes()))
+}
+
+/// 将客户端认证凭据写入 token 请求（表单字段与可选 `Authorization: Basic` 头）。
+/// 遵循 RFC 6749 §2.3：采用 `client_secret_basic` 时只在请求头传凭据，不在表单体重复写入。
+pub fn apply_token_client_auth(
+    form: &mut Vec<(String, String)>,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+    auth_method: TokenEndpointAuthMethod,
+) -> Option<String> {
+    let client_id = client_id.map(str::trim).filter(|v| !v.is_empty());
+    let client_secret = client_secret.filter(|v| !v.trim().is_empty());
+
+    match (auth_method, client_id, client_secret) {
+        (TokenEndpointAuthMethod::ClientSecretBasic, Some(id), Some(secret)) => {
+            Some(build_client_secret_basic_header(id, secret))
+        }
+        (
+            TokenEndpointAuthMethod::ClientSecretPost | TokenEndpointAuthMethod::ClientSecretBasic,
+            id,
+            Some(secret),
+        ) => {
+            if let Some(id) = id {
+                form.push(("client_id".to_string(), id.to_string()));
+            }
+            form.push(("client_secret".to_string(), secret.to_string()));
+            None
+        }
+        (_, id, _) => {
+            if let Some(id) = id {
+                form.push(("client_id".to_string(), id.to_string()));
+            }
+            None
+        }
+    }
+}
+
+/// 将解析出的客户端凭据与认证方式写入 `ConnectorAuth`，供后续 token 刷新与重新授权使用。
+pub fn apply_resolved_client_auth(
+    auth: &mut ConnectorAuth,
+    resolved: &ResolvedOAuthClient,
+    registered_redirect: Option<&str>,
+) {
+    auth.client_secret = resolved.client_secret.clone();
+    auth.token_endpoint_auth_method = Some(resolved.token_endpoint_auth_method.as_str().to_string());
+    auth.dynamic_client = resolved.dynamically_registered;
+    auth.redirect_uri = registered_redirect.map(str::to_string);
 }
 
 /// 由 resource URL 推导发现起点的 origin（scheme://host[:port]）与 path。
@@ -535,6 +741,8 @@ pub fn materialize_server(
         token_endpoint: Some(token_endpoint.to_string()),
         client_id: Some(client_id.to_string()),
         client_secret: None,
+        token_endpoint_auth_method: None,
+        dynamic_client: false,
         scopes,
         redirect_uri: None,
         account: token.account.clone(),
@@ -589,10 +797,7 @@ pub async fn run_oauth_connect(
             .filter(|scope| !scope.is_empty())
             .collect();
     }
-    let client_id = resolve_client_id(http, &metadata, redirect_uri, client).await?;
-    let client_secret = client
-        .and_then(|client| client.client_secret.as_deref())
-        .filter(|secret| !secret.is_empty());
+    let resolved = resolve_client(http, &metadata, redirect_uri, client).await?;
 
     // 4. PKCE + state + RFC 8707 resource。
     let pkce = generate_pkce();
@@ -600,7 +805,7 @@ pub async fn run_oauth_connect(
     let resource = canonical_resource_indicator(resource_url)?;
     let authorize_url = build_authorize_url(
         &metadata.authorization_endpoint,
-        &client_id,
+        &resolved.client_id,
         redirect_uri,
         &state,
         &pkce.challenge,
@@ -621,10 +826,11 @@ pub async fn run_oauth_connect(
         &metadata.token_endpoint,
         &code,
         redirect_uri,
-        &client_id,
+        &resolved.client_id,
         &pkce.verifier,
         &resource,
-        client_secret,
+        resolved.client_secret.as_deref(),
+        resolved.token_endpoint_auth_method,
     )
     .await?;
 
@@ -646,13 +852,12 @@ pub async fn run_oauth_connect(
         resource_url,
         &token,
         &metadata.token_endpoint,
-        &client_id,
+        &resolved.client_id,
         &metadata.scopes_supported,
         now_unix(),
     );
     if let Some(auth) = server.auth.as_mut() {
-        auth.client_secret = client_secret.map(str::to_string);
-        auth.redirect_uri = registered_redirect.map(str::to_string);
+        apply_resolved_client_auth(auth, &resolved, registered_redirect);
     }
     Ok(server)
 }
@@ -685,22 +890,33 @@ async fn bind_oauth_callback(registered: Option<&str>) -> Result<(TcpListener, u
     Ok((listener, redirect))
 }
 
-async fn resolve_client_id(
+async fn resolve_client(
     http: &reqwest::Client,
     metadata: &AuthServerMetadata,
     redirect_uri: &str,
     client: Option<&OAuthClientConfig>,
-) -> Result<String, String> {
+) -> Result<ResolvedOAuthClient, String> {
     if let Some(client) = client {
         let client_id = client.client_id.trim();
-        if !client_id.is_empty() {
-            return Ok(client_id.to_string());
-        }
-        if client
+        let client_secret = client
             .client_secret
-            .as_ref()
-            .is_some_and(|secret| !secret.is_empty())
-        {
+            .as_deref()
+            .filter(|secret| !secret.trim().is_empty())
+            .map(str::to_string);
+        if !client_id.is_empty() {
+            let token_endpoint_auth_method = select_token_endpoint_auth_method(
+                client_secret.is_some(),
+                None,
+                &metadata.token_endpoint_auth_methods_supported,
+            );
+            return Ok(ResolvedOAuthClient {
+                client_id: client_id.to_string(),
+                client_secret,
+                token_endpoint_auth_method,
+                dynamically_registered: false,
+            });
+        }
+        if client_secret.is_some() {
             return Err(
                 "OAUTH_CLIENT_REQUIRED: A Client ID is required when using a Client Secret.".into(),
             );
@@ -714,6 +930,7 @@ async fn resolve_client_id(
         registration_endpoint,
         redirect_uri,
         &metadata.scopes_supported,
+        &metadata.token_endpoint_auth_methods_supported,
     )
     .await
 }
@@ -769,19 +986,21 @@ async fn fetch_json(http: &reqwest::Client, url: &str) -> Option<serde_json::Val
     Some(value)
 }
 
-/// RFC 7591 动态客户端注册（公有客户端，无 secret）。
+/// RFC 7591 动态客户端注册（按服务器声明的支持方式协商认证方法，并保留服务端返回的 secret）。
 async fn register_client(
     http: &reqwest::Client,
     registration_endpoint: &str,
     redirect_uri: &str,
     scopes: &[String],
-) -> Result<String, String> {
+    supported_auth_methods: &[String],
+) -> Result<ResolvedOAuthClient, String> {
+    let requested_method = choose_dcr_auth_method(supported_auth_methods);
     let mut body = serde_json::json!({
         "client_name": "Kivio",
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_method": requested_method.as_str(),
     });
     if !scopes.is_empty() {
         body["scope"] = serde_json::Value::String(scopes.join(" "));
@@ -805,11 +1024,7 @@ async fn register_client(
             value
         ));
     }
-    value
-        .get("client_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| "DCR response missing client_id".to_string())
+    parse_dcr_response(&value, supported_auth_methods)
 }
 
 /// 等 loopback 回调请求，解析 code 并校验 state；给浏览器回简短 HTML。带整体超时。
@@ -916,29 +1131,27 @@ async fn exchange_code(
     code_verifier: &str,
     resource: &str,
     client_secret: Option<&str>,
+    auth_method: TokenEndpointAuthMethod,
 ) -> Result<TokenResponse, String> {
     let mut form = vec![
-        ("grant_type", "authorization_code"),
-        ("code", code),
-        ("redirect_uri", redirect_uri),
-        ("client_id", client_id),
-        ("code_verifier", code_verifier),
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("code".to_string(), code.to_string()),
+        ("redirect_uri".to_string(), redirect_uri.to_string()),
+        ("code_verifier".to_string(), code_verifier.to_string()),
         // 见 `canonical_resource_indicator`：授权请求与 token 请求**两处都**要带。
-        ("resource", resource),
+        ("resource".to_string(), resource.to_string()),
     ];
-    if let Some(secret) = client_secret.filter(|secret| !secret.is_empty()) {
-        form.push(("client_secret", secret));
+    let basic_auth = apply_token_client_auth(&mut form, Some(client_id), client_secret, auth_method);
+    let mut request = http
+        .post(token_endpoint)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(auth_header) = basic_auth {
+        request = request.header(reqwest::header::AUTHORIZATION, auth_header);
     }
-    let response = timeout(
-        DISCOVERY_TIMEOUT,
-        http.post(token_endpoint)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .form(&form)
-            .send(),
-    )
-    .await
-    .map_err(|_| "Token exchange timed out".to_string())?
-    .map_err(|err| format!("Token exchange failed: {err}"))?;
+    let response = timeout(DISCOVERY_TIMEOUT, request.form(&form).send())
+        .await
+        .map_err(|_| "Token exchange timed out".to_string())?
+        .map_err(|err| format!("Token exchange failed: {err}"))?;
     let status = response.status();
     let value = response
         .json::<serde_json::Value>()
@@ -977,6 +1190,7 @@ async fn fetch_userinfo_account(
         .ok()?;
     extract_account(&value)
 }
+#[allow(clippy::too_many_arguments)]
 pub async fn refresh_access_token(
     http: &reqwest::Client,
     token_endpoint: &str,
@@ -986,22 +1200,25 @@ pub async fn refresh_access_token(
     // 但正常路径上应该总是有 —— 见 `canonical_resource_indicator`。
     resource_url: Option<&str>,
     client_secret: Option<&str>,
+    token_endpoint_auth_method: Option<&str>,
 ) -> Result<TokenResponse, String> {
     let resource = resource_url.and_then(|url| canonical_resource_indicator(url).ok());
-    let mut form = build_refresh_form(refresh_token, client_id, resource.as_deref());
-    if let Some(secret) = client_secret.filter(|secret| !secret.is_empty()) {
-        form.push(("client_secret".into(), secret.into()));
+    let auth_method = resolve_stored_auth_method(
+        client_secret.is_some_and(|secret| !secret.trim().is_empty()),
+        token_endpoint_auth_method,
+    );
+    let mut form = build_refresh_form(refresh_token, None, resource.as_deref());
+    let basic_auth = apply_token_client_auth(&mut form, client_id, client_secret, auth_method);
+    let mut request = http
+        .post(token_endpoint)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(auth_header) = basic_auth {
+        request = request.header(reqwest::header::AUTHORIZATION, auth_header);
     }
-    let response = timeout(
-        DISCOVERY_TIMEOUT,
-        http.post(token_endpoint)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .form(&form)
-            .send(),
-    )
-    .await
-    .map_err(|_| "Token refresh timed out".to_string())?
-    .map_err(|err| format!("Token refresh failed: {err}"))?;
+    let response = timeout(DISCOVERY_TIMEOUT, request.form(&form).send())
+        .await
+        .map_err(|_| "Token refresh timed out".to_string())?
+        .map_err(|err| format!("Token refresh failed: {err}"))?;
     let status = response.status();
     let value = response
         .json::<serde_json::Value>()
@@ -1095,6 +1312,7 @@ mod tests {
             "test-verifier",
             "https://mcp.example/mcp",
             Some("test-secret"),
+            TokenEndpointAuthMethod::ClientSecretPost,
         )
         .await
         .unwrap();
@@ -1117,14 +1335,21 @@ mod tests {
             client_id: "kivio-app".into(),
             ..Default::default()
         };
-        let id = resolve_client_id(
+        let resolved = resolve_client(
             &reqwest::Client::new(),
             &metadata,
             "http://127.0.0.1:12345/callback",
             Some(&client),
         )
-        .await;
-        assert_eq!(id.unwrap(), "kivio-app");
+        .await
+        .unwrap();
+        assert_eq!(resolved.client_id, "kivio-app");
+        assert!(resolved.client_secret.is_none());
+        assert_eq!(
+            resolved.token_endpoint_auth_method,
+            TokenEndpointAuthMethod::None
+        );
+        assert!(!resolved.dynamically_registered);
     }
 
     #[tokio::test]
@@ -1137,7 +1362,7 @@ mod tests {
             "scopes_supported": ["read"]
         }))
         .unwrap();
-        let id = resolve_client_id(
+        let resolved = resolve_client(
             &reqwest::Client::new(),
             &metadata,
             "http://127.0.0.1:12345/callback",
@@ -1145,7 +1370,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(id, "registered-client");
+        assert_eq!(resolved.client_id, "registered-client");
+        assert!(resolved.client_secret.is_none());
+        assert_eq!(
+            resolved.token_endpoint_auth_method,
+            TokenEndpointAuthMethod::None
+        );
+        assert!(resolved.dynamically_registered);
         let raw = request.await.unwrap();
         let body: serde_json::Value =
             serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -1155,13 +1386,228 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn supabase_style_dcr_negotiates_supported_auth_method() {
+        let (dcr_url, dcr_request) = oauth_endpoint(
+            r#"{"client_id":"supa-client","client_secret":"supa-secret","token_endpoint_auth_method":"client_secret_post"}"#,
+        )
+        .await;
+        let (token_url, token_request) = oauth_endpoint(
+            r#"{"access_token":"supa-access","refresh_token":"supa-refresh","expires_in":3600}"#,
+        )
+        .await;
+        let (refresh_url, refresh_request) =
+            oauth_endpoint(r#"{"access_token":"supa-access-2","expires_in":3600}"#).await;
+        let metadata = parse_auth_server_metadata(&serde_json::json!({
+            "authorization_endpoint": "https://api.supabase.com/v1/oauth/authorize",
+            "token_endpoint": token_url,
+            "registration_endpoint": dcr_url,
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+            "scopes_supported": ["projects:read"]
+        }))
+        .unwrap();
+        let resolved = resolve_client(
+            &reqwest::Client::new(),
+            &metadata,
+            "http://127.0.0.1:12345/callback",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.client_id, "supa-client");
+        assert_eq!(resolved.client_secret.as_deref(), Some("supa-secret"));
+        assert_eq!(
+            resolved.token_endpoint_auth_method,
+            TokenEndpointAuthMethod::ClientSecretPost
+        );
+        assert!(resolved.dynamically_registered);
+        let dcr_raw = dcr_request.await.unwrap();
+        let dcr_body: serde_json::Value =
+            serde_json::from_str(dcr_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(dcr_body["token_endpoint_auth_method"], "client_secret_post");
+
+        let token = exchange_code(
+            &reqwest::Client::new(),
+            &metadata.token_endpoint,
+            "supa-code",
+            "http://127.0.0.1:12345/callback",
+            &resolved.client_id,
+            "supa-verifier",
+            "https://mcp.supabase.com/mcp",
+            resolved.client_secret.as_deref(),
+            resolved.token_endpoint_auth_method,
+        )
+        .await
+        .unwrap();
+        let token_raw = token_request.await.unwrap();
+        assert!(token_raw.contains("client_id=supa-client"));
+        assert!(token_raw.contains("client_secret=supa-secret"));
+        assert!(!token_raw.to_lowercase().contains("authorization: basic"));
+
+        let mut server = materialize_server(
+            "custom-supabase",
+            "Supabase",
+            "https://mcp.supabase.com/mcp",
+            &token,
+            &refresh_url,
+            &resolved.client_id,
+            &metadata.scopes_supported,
+            1000,
+        );
+        apply_resolved_client_auth(server.auth.as_mut().unwrap(), &resolved, None);
+        let auth = server.auth.as_ref().unwrap();
+        assert_eq!(auth.client_secret.as_deref(), Some("supa-secret"));
+        assert_eq!(
+            auth.token_endpoint_auth_method.as_deref(),
+            Some("client_secret_post")
+        );
+        assert!(auth.dynamic_client);
+
+        let refreshed = refresh_access_token(
+            &reqwest::Client::new(),
+            auth.token_endpoint.as_deref().unwrap(),
+            auth.refresh_token.as_deref().unwrap(),
+            auth.client_id.as_deref(),
+            Some(&server.url),
+            auth.client_secret.as_deref(),
+            auth.token_endpoint_auth_method.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed.access_token, "supa-access-2");
+        let refresh_raw = refresh_request.await.unwrap();
+        assert!(refresh_raw.contains("client_id=supa-client"));
+        assert!(refresh_raw.contains("client_secret=supa-secret"));
+    }
+
+    #[tokio::test]
+    async fn dcr_supports_client_secret_basic_for_exchange_and_refresh() {
+        let (dcr_url, dcr_request) = oauth_endpoint(
+            r#"{"client_id":"basic:id","client_secret":"sec+ret/1","token_endpoint_auth_method":"client_secret_basic"}"#,
+        )
+        .await;
+        let (token_url, token_request) = oauth_endpoint(
+            r#"{"access_token":"basic-access","refresh_token":"basic-refresh"}"#,
+        )
+        .await;
+        let (refresh_url, refresh_request) =
+            oauth_endpoint(r#"{"access_token":"basic-access-2"}"#).await;
+        let metadata = parse_auth_server_metadata(&serde_json::json!({
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": token_url,
+            "registration_endpoint": dcr_url,
+            "token_endpoint_auth_methods_supported": ["client_secret_basic"]
+        }))
+        .unwrap();
+        let resolved = resolve_client(
+            &reqwest::Client::new(),
+            &metadata,
+            "http://127.0.0.1:12345/callback",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.token_endpoint_auth_method,
+            TokenEndpointAuthMethod::ClientSecretBasic
+        );
+        let dcr_raw = dcr_request.await.unwrap();
+        let dcr_body: serde_json::Value =
+            serde_json::from_str(dcr_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(dcr_body["token_endpoint_auth_method"], "client_secret_basic");
+
+        let expected_auth = build_client_secret_basic_header("basic:id", "sec+ret/1");
+        // RFC 6749 §2.3.1: `basic%3Aid:sec%2Bret%2F1` -> base64.
+        assert_eq!(
+            expected_auth,
+            format!(
+                "Basic {}",
+                STANDARD.encode("basic%3Aid:sec%2Bret%2F1")
+            )
+        );
+
+        let token = exchange_code(
+            &reqwest::Client::new(),
+            &metadata.token_endpoint,
+            "code-1",
+            "http://127.0.0.1:12345/callback",
+            &resolved.client_id,
+            "verifier-1",
+            "https://mcp.example/mcp",
+            resolved.client_secret.as_deref(),
+            resolved.token_endpoint_auth_method,
+        )
+        .await
+        .unwrap();
+        assert_eq!(token.access_token, "basic-access");
+        let token_raw = token_request.await.unwrap();
+        let (token_headers, token_body) = token_raw.split_once("\r\n\r\n").unwrap();
+        assert!(token_headers
+            .to_lowercase()
+            .contains(&format!("authorization: {}", expected_auth.to_lowercase())));
+        assert!(!token_body.contains("client_id="));
+        assert!(!token_body.contains("client_secret="));
+
+        let refreshed = refresh_access_token(
+            &reqwest::Client::new(),
+            &refresh_url,
+            "basic-refresh",
+            Some(&resolved.client_id),
+            Some("https://mcp.example/mcp"),
+            resolved.client_secret.as_deref(),
+            Some(resolved.token_endpoint_auth_method.as_str()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed.access_token, "basic-access-2");
+        let refresh_raw = refresh_request.await.unwrap();
+        let (refresh_headers, refresh_body) = refresh_raw.split_once("\r\n\r\n").unwrap();
+        assert!(refresh_headers
+            .to_lowercase()
+            .contains(&format!("authorization: {}", expected_auth.to_lowercase())));
+        assert!(!refresh_body.contains("client_id="));
+        assert!(!refresh_body.contains("client_secret="));
+    }
+
+    #[tokio::test]
+    async fn dcr_preserves_secret_even_when_server_omits_supported_auth_methods() {
+        let (dcr_url, dcr_request) = oauth_endpoint(
+            r#"{"client_id":"opaque-client","client_secret":"opaque-secret"}"#,
+        )
+        .await;
+        let metadata = parse_auth_server_metadata(&serde_json::json!({
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "https://auth.example/token",
+            "registration_endpoint": dcr_url
+        }))
+        .unwrap();
+        let resolved = resolve_client(
+            &reqwest::Client::new(),
+            &metadata,
+            "http://127.0.0.1:12345/callback",
+            None,
+        )
+        .await
+        .unwrap();
+        let dcr_raw = dcr_request.await.unwrap();
+        let dcr_body: serde_json::Value =
+            serde_json::from_str(dcr_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(dcr_body["token_endpoint_auth_method"], "none");
+        assert_eq!(resolved.client_id, "opaque-client");
+        assert_eq!(resolved.client_secret.as_deref(), Some("opaque-secret"));
+        assert_eq!(
+            resolved.token_endpoint_auth_method,
+            TokenEndpointAuthMethod::ClientSecretPost
+        );
+    }
+
+    #[tokio::test]
     async fn missing_dcr_and_client_returns_actionable_error() {
         let metadata = parse_auth_server_metadata(&serde_json::json!({
             "authorization_endpoint": "https://github.com/login/oauth/authorize",
             "token_endpoint": "https://github.com/login/oauth/access_token"
         }))
         .unwrap();
-        let error = resolve_client_id(
+        let error = resolve_client(
             &reqwest::Client::new(),
             &metadata,
             "http://127.0.0.1:12345/callback",
@@ -1183,6 +1629,7 @@ mod tests {
             Some("test-client"),
             Some("https://mcp.example/mcp"),
             Some("test-secret"),
+            None,
         )
         .await
         .unwrap();
@@ -1201,10 +1648,19 @@ mod tests {
         }))
         .unwrap();
         assert!(auth.client_secret.is_none());
+        assert!(auth.token_endpoint_auth_method.is_none());
+        assert!(!auth.dynamic_client);
         auth.client_secret = Some("test-secret".into());
+        auth.token_endpoint_auth_method = Some("client_secret_basic".into());
+        auth.dynamic_client = true;
         let restored: ConnectorAuth =
             serde_json::from_value(serde_json::to_value(auth).unwrap()).unwrap();
         assert_eq!(restored.client_secret.as_deref(), Some("test-secret"));
+        assert_eq!(
+            restored.token_endpoint_auth_method.as_deref(),
+            Some("client_secret_basic")
+        );
+        assert!(restored.dynamic_client);
     }
 
     #[test]
@@ -1257,6 +1713,7 @@ mod tests {
             "token_endpoint": "https://auth.example.com/token",
             "registration_endpoint": "https://auth.example.com/register",
             "scopes_supported": ["read", "write"],
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         });
         let meta = parse_auth_server_metadata(&value).expect("metadata");
         assert_eq!(
@@ -1269,6 +1726,10 @@ mod tests {
             Some("https://auth.example.com/register")
         );
         assert_eq!(meta.scopes_supported, vec!["read", "write"]);
+        assert_eq!(
+            meta.token_endpoint_auth_methods_supported,
+            vec!["client_secret_basic", "client_secret_post"]
+        );
         // 缺 token_endpoint → None。
         assert!(parse_auth_server_metadata(&serde_json::json!({
             "authorization_endpoint": "https://x/authorize"
@@ -1356,10 +1817,7 @@ mod tests {
             expires_at,
             token_endpoint: Some("https://auth.example.com/token".to_string()),
             client_id: Some("client-1".to_string()),
-            client_secret: None,
-            scopes: Vec::new(),
-            redirect_uri: None,
-            account: None,
+            ..ConnectorAuth::default()
         }
     }
 

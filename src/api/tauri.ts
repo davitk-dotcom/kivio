@@ -513,6 +513,8 @@ export type ChatMcpServer = {
     tokenEndpoint?: string
     clientId?: string
     clientSecret?: string
+    tokenEndpointAuthMethod?: string
+    dynamicClient?: boolean
     scopes?: string[]
     redirectUri?: string
     /** 真实账户标识（邮箱 / 工作区名 / 用户名）。授权时尽力提取，拿不到则缺省。 */

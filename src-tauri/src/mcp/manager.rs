@@ -328,6 +328,7 @@ impl<'a> McpManager<'a> {
             // RFC 8707：刷新也要带 resource，否则新 token 又丢了 audience 绑定。
             Some(server.url.as_str()),
             auth.client_secret.as_deref(),
+            auth.token_endpoint_auth_method.as_deref(),
         )
         .await
         {
@@ -1136,10 +1137,7 @@ mod tests {
             expires_at: Some(1),
             token_endpoint: Some("https://auth.example/token".to_string()),
             client_id: Some("client".to_string()),
-            client_secret: None,
-            scopes: Vec::new(),
-            redirect_uri: None,
-            account: None,
+            ..ConnectorAuth::default()
         };
         let mut settings = Settings::default();
         settings.lens.web_search.tinyfish_mcp_url = "https://agent.tinyfish.ai/mcp".to_string();
@@ -1176,10 +1174,7 @@ mod tests {
             expires_at: Some(9_999),
             token_endpoint: Some("https://auth.example/token".to_string()),
             client_id: Some("client".to_string()),
-            client_secret: None,
-            scopes: Vec::new(),
-            redirect_uri: None,
-            account: None,
+            ..ConnectorAuth::default()
         });
 
         assert!(apply_refreshed_auth_to_settings(&mut settings, &refreshed));
@@ -1238,10 +1233,7 @@ mod tests {
             expires_at: Some(10),
             token_endpoint: Some("https://auth.example/token".to_string()),
             client_id: Some("c".to_string()),
-            client_secret: None,
-            scopes: Vec::new(),
-            redirect_uri: None,
-            account: None,
+            ..ConnectorAuth::default()
         });
         incoming.chat_tools.servers.push(server.clone());
         server.auth.as_mut().unwrap().access_token = "new".to_string();

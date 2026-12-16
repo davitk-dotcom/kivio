@@ -1421,9 +1421,16 @@ pub struct ConnectorAuth {
     pub expires_at: Option<i64>,
     pub token_endpoint: Option<String>,
     pub client_id: Option<String>,
-    /// Pre-registered applications may require a secret for exchange and refresh.
+    /// Pre-registered or dynamically registered client secret for token exchange and refresh.
     /// Uses the same local credential persistence as access_token.
     pub client_secret: Option<String>,
+    /// Token endpoint authentication method ("none" | "client_secret_post" | "client_secret_basic").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
+    /// True when `client_id` / `client_secret` were issued via RFC 7591 Dynamic Client Registration
+    /// rather than a user-configured static OAuth application.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dynamic_client: bool,
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
@@ -4085,6 +4092,10 @@ pub fn default_question_prompt(language: &str, has_image: bool) -> String {
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_true() -> bool {

@@ -405,13 +405,19 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     }
   }, [chatTools, t])
 
+  const isManualOauthAuth = (auth?: ChatMcpServer['auth']) => Boolean(auth && !auth.dynamicClient)
+
   // OAuth applications are scoped to this server URL, not just its editable row id.
   const oauthClientFor = (server: ChatMcpServer): OAuthClientDraft =>
-    oauthClients[`${server.id}:${server.url}`] ?? {
+    oauthClients[`${server.id}:${server.url}`] ?? (isManualOauthAuth(server.auth) ? {
       clientId: server.auth?.clientId ?? '',
       clientSecret: server.auth?.clientSecret,
       scopesText: server.auth?.scopes?.join(' '),
-    }
+    } : {
+      clientId: '',
+      clientSecret: undefined,
+      scopesText: undefined,
+    })
 
   // OAuth 授权复用连接器的已注册应用 / DCR + PKCE 流程。
   const handleOauth = useCallback(async (entry: McpInstalledEntry) => {
@@ -421,13 +427,17 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     setOauthId(server.id)
     try {
       const draft = oauthClients[`${server.id}:${server.url}`]
-      const client: McpOAuthClient | undefined = draft ? {
-        clientId: draft.clientId.trim(), clientSecret: draft.clientSecret,
-        scopes: draft.scopesText?.trim() ? draft.scopesText.trim().split(/\s+/) : undefined,
+      const hasDraft = Boolean(draft && (draft.clientId.trim() || draft.clientSecret?.trim() || draft.scopesText?.trim()))
+      const manualAuth = isManualOauthAuth(server.auth) ? server.auth : undefined
+      const client: McpOAuthClient | undefined = draft ? (
+        hasDraft || server.auth?.redirectUri ? {
+          clientId: draft.clientId.trim(), clientSecret: draft.clientSecret,
+          scopes: draft.scopesText?.trim() ? draft.scopesText.trim().split(/\s+/) : undefined,
+          redirectUri: server.auth?.redirectUri,
+        } : undefined
+      ) : (!isBuiltinGithubOAuth(url) && (manualAuth?.clientId || server.auth?.redirectUri || manualAuth?.scopes?.length) ? {
+        clientId: manualAuth?.clientId ?? '', clientSecret: manualAuth?.clientSecret, scopes: manualAuth?.scopes,
         redirectUri: server.auth?.redirectUri,
-      } : (!isBuiltinGithubOAuth(url) && (server.auth?.clientId || server.auth?.redirectUri || server.auth?.scopes?.length) ? {
-        clientId: server.auth.clientId ?? '', clientSecret: server.auth.clientSecret, scopes: server.auth.scopes,
-        redirectUri: server.auth.redirectUri,
       } : undefined)
       const authed = await connectOAuth({ url, name: server.name, client })
       if (!authed) return
