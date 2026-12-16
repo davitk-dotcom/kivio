@@ -8,7 +8,7 @@ import './DeviceWorkbench.css'
 import { i18n } from '../components/i18n'
 import { formatRelativeTime } from './sessionLibrary/format'
 import { scheduleSummary } from './scheduledTasks/scheduleSummary'
-import { DeviceGlyph, MachineGlyph } from '../components/DeviceGlyph'
+import { DeviceEmblem, DeviceGlyph } from '../components/DeviceGlyph'
 import { DeviceBotAvatar } from './bots/DeviceBotAvatar'
 import { Button, IconButton } from '../components/Button'
 import {
@@ -217,6 +217,7 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
   const { inbox: center, feeds } = useDeviceNotices()
   const [marking, setMarking] = useState(false)
   const rows = useMemo(() => buildRows(devices, zh, feeds), [devices, zh, feeds])
+  const allDeviceIds = useMemo(() => devices.map(device => device.environmentId), [devices])
   const availableBots = useMemo(() => workbenchBots(devices), [devices])
   const term = query.trim().toLowerCase()
   const visible = (row: DirectoryRow) =>
@@ -299,17 +300,36 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
         <div className="dw-devices custom-scrollbar" role="group" aria-label={zh ? '设备' : 'Devices'}>
           <h3>{zh ? '连接状态' : 'Connections'}</h3>
           {devices.map(host => {
-            const status = host.online ? (host.ready ? (zh ? '在线' : 'Online') : (zh ? '同步中' : 'Syncing')) : (zh ? '离线' : 'Offline')
+            const issue = host.syncFailed ? (zh ? '目录同步失败，点刷新重试' : 'Directory sync failed. Refresh to retry')
+              : host.probeFailed ? (zh ? '探测未响应' : 'Probe unanswered') : ''
+            const status = !host.online ? (zh ? '离线' : 'Offline')
+              : issue || (host.ready ? (zh ? '在线' : 'Online') : (zh ? '同步中' : 'Syncing'))
+            const route = host.route && {
+              PrimaryLocal: zh ? '本机' : 'Local', KivioLink: 'Link', Ssh: 'SSH', Direct: zh ? '直连' : 'Direct',
+            }[host.route]
+            const detail = [issue, route, host.serverVersion,
+              host.roundTripMs !== undefined ? host.roundTripMs + ' ms' : '',
+            ].filter(Boolean).join(' · ')
+            const files = host.workspaceWatch === undefined ? '' : host.workspaceWatch
+              ? (zh ? '支持文件实时更新' : 'Live file updates')
+              : (zh ? '当前连接未开放文件实时更新' : 'Live file updates unavailable on this connection')
             const content = <>
-              <MachineGlyph size={17} machine={host.machine} />
+              <DeviceEmblem
+                environmentId={host.environmentId}
+                allIds={allDeviceIds}
+                online={host.online}
+                size={22}
+              />
               <span className="min-w-0">
                 <span className="block truncate">{host.label}</span>
+                {detail && <span className="dw-connection block truncate">{detail}</span>}
               </span>
               <span className="dw-status" title={status}>
-                <i data-live={host.ready} /><span className="sr-only">{status}</span>
+                <i data-live={host.ready && !issue} /><span className="sr-only">{status}</span>
               </span>
             </>
-            const name = host.label + ' · ' + status + (host.snapshotAt ? ' · ' + new Date(host.snapshotAt).toLocaleString() : '')
+            const name = [host.label, !issue && status, detail, files, host.snapshotAt && new Date(host.snapshotAt).toLocaleString()]
+              .filter(Boolean).join(' · ')
             return <div className="dw-choice" key={host.environmentId} title={name}>{content}</div>
           })}
         </div>
@@ -361,8 +381,14 @@ export function DeviceWorkbench({ lang, onClose, onNavigate, initialBot, initial
                       <span className="dw-time">{formatRelativeTime(updatedAt, zh ? i18n.zh : i18n.en)}</span>
                     ) : null}
                     {devices.length > 1 && (
-                      <span className="dw-owner" role="img" aria-label={host.label} title={host.label}>
-                        <MachineGlyph machine={host.machine} />
+                      <span className="dw-owner">
+                        <DeviceEmblem
+                          environmentId={host.environmentId}
+                          allIds={allDeviceIds}
+                          label={host.label}
+                          online={host.online}
+                          size={18}
+                        />
                       </span>
                     )}
                     {available && (tab === 'inbox' ? <ArrowUpRight size={14} /> : <ChevronRight size={14} />)}

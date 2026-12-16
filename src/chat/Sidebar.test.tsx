@@ -921,6 +921,36 @@ describe('Sidebar view choice', () => {
     return { props, projectChat, setChat, looseChat, set }
   }
 
+  it('keeps manually positioned rows while switching from the device summary to editable groups', async () => {
+    const { props, projectChat } = setup()
+    const hosts = ['Local', 'Studio'].map(label => ({
+      target: { kind: 'KivioLink' as const, environmentId: label, label }, enabled: true, profile: null,
+    }))
+    const runtime = { ...getSharedEnvironmentRegistry().getSnapshot(), defaultEnvironmentId: 'Local', entries: hosts }
+    const latest = { ...projectChat, id: 'newer', title: '新消息', updated_at: 10 }
+    const pins = { [project1.id]: [{ id: latest.id, row: 1 }] }
+    const catalog = [{
+      environmentId: 'Local', label: 'Local', ready: true, online: true,
+      loading: false, partial: false, tasks: [], pending: [], conversationPins: pins,
+      snapshot: normalizeShellSnapshot({
+        projects: [{ id: project1.id, name: project1.name }],
+        threads: [latest, projectChat].map((c, i) => ({ id: c.id, projectId: project1.id, title: c.title, updatedAt: 10 - i })),
+      }),
+    }]
+    vi.spyOn(sidebarDevices, 'useSidebarDevices').mockReturnValue({ runtime, owner: 'Local', hosts, catalog, devices: [], refresh: vi.fn() })
+    let finish!: () => void
+    vi.mocked(chatApi.getConversationPins).mockResolvedValue(pins)
+    vi.mocked(chatApi.getConversations).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve([latest, projectChat])
+    }))
+    render(<Sidebar {...props} onNavigateDevice={vi.fn()} />)
+    await userEvent.click(await screen.findByRole('button', { name: '项目', current: false }))
+    const checkOrder = () => expect(screen.getAllByText(/^(修改导航|新消息)$/).map(e => e.textContent)).toEqual(['修改导航', '新消息'])
+    checkOrder()
+    await act(async () => finish())
+    checkOrder()
+  })
+
   it.each(['classic', 'flat'])('only shows device icons on two-line cards during %s host handoff', async sidebarView => {
     window.localStorage.setItem('kivio-chat-sidebar-view', sidebarView)
     const { props, looseChat } = setup()
@@ -989,9 +1019,9 @@ describe('Sidebar view choice', () => {
     await user.click(await screen.findByRole('button', { name: '项目', current: false }))
     await screen.findByText(projectChat.title)
     expect(screen.getAllByText(project1.name)).toHaveLength(2)
-    const studio = screen.getByRole('button', { name: /项目1 Studio/ })
+    const studio = screen.getByRole('button', { name: /项目1 · Studio/ })
     expect(studio).toContainElement(screen.getAllByText(project1.name)[index])
-    expect(within(studio).getByRole('img', { name: 'Studio' })).toBeVisible()
+    expect(within(studio.closest('.kv-sidebar-group-row')!).getByRole('img', { name: 'Studio' })).toBeVisible()
     expect(within(screen.getByText('远端对话').closest('button')!).queryByRole('img', { name: 'Studio' })).toBeNull()
     await user.click(studio)
     expect(navigate).toHaveBeenCalledWith(expect.objectContaining({ environmentId: 'Studio', kind: 'project', id: project1.id }))

@@ -92,6 +92,31 @@ beforeEach(() => {
 })
 
 describe('AgentModelPicker · external CLI models and effort', () => {
+  it('shows a known CLI display name even before its first scan on the device', () => {
+    const view = renderPicker({ readOnly: true, agentRuntime: { ...runtime, externalAgentId: 'antigravity' } })
+    expect(trigger()).toHaveAccessibleName(/Antigravity CLI/)
+    view.unmount()
+  })
+
+  it('keeps the device label and confirmed CLI name on return while a fresh scan is pending', async () => {
+    const win = {}
+    selectEnvironmentView('win', false, win)
+    const props = { conversationId: 'saved-cli', agentRuntime: { ...runtime, externalModel: 'custom-model' } }
+    detectAgents.mockResolvedValueOnce([{ id: 'cursor', name: 'Windows CLI', available: true }])
+    detectModels.mockResolvedValue({ models: [{ id: 'custom-model', label: 'Friendly Model' }], source: 'probed', reasoningOptions: [] })
+    const first = renderPicker(props)
+    try {
+      await waitFor(() => expect(trigger().getAttribute('aria-label') ?? trigger().title).toContain('Windows CLI'))
+      first.unmount()
+      selectEnvironmentView('mac', true, {})
+      selectEnvironmentView('win', false, win)
+      detectAgents.mockReturnValue(new Promise(() => {}))
+      const back = renderPicker(props)
+      expect(trigger().getAttribute('aria-label') ?? trigger().title).toContain('Windows CLI')
+      back.unmount()
+    } finally { selectEnvironmentView('', true) }
+  })
+
   it('shows only Windows providers and uses its CLI model even if the client remembered a different one', async () => {
     selectEnvironmentView('win')
     localStorage.setItem(LAST_AGENT_RUNTIME_KEY + ':win', JSON.stringify({
@@ -216,10 +241,11 @@ describe('AgentModelPicker · external CLI models and effort', () => {
       agentRuntime: { kind: 'external', externalAgentId: 'antigravity' },
       draftProjectId: 'project-win', deviceLabel: 'Windows PC',
     })
-    expect(trigger()).toHaveTextContent('Windows PC')
+    expect(trigger()).toHaveAccessibleName(/Windows PC/)
+    expect(trigger()).not.toHaveTextContent('Windows PC')
     await waitFor(() => expect(detectModels.mock.calls[0]?.[1]).toEqual({ projectId: 'project-win' }))
     openPicker()
-    expect(panel()).toHaveTextContent('Windows PC')
+    expect(within(panel()).getByTestId('agent-picker-device-emblem')).toHaveAccessibleName('Windows PC')
     view.rerenderWith({ conversationId: 'saved' })
     await waitFor(() => expect(detectModels.mock.calls.at(-1)?.[1]).toBe('saved'))
   })
@@ -891,6 +917,29 @@ describe('AgentModelPicker · 切换代理', () => {
 })
 
 describe('AgentModelPicker · built-in models and thinking level', () => {
+  it('previews a verified project label only on the same host session before settings arrive', async () => {
+    const win = {}
+    selectEnvironmentView('win', false, win)
+    const props = { agentRuntime: builtin, draftProjectId: 'repo', deviceLabel: 'Windows' }
+    const first = renderPicker(props)
+    try {
+      await waitFor(() => expect(trigger()).toHaveAccessibleName(/Provider One.*m1/))
+      first.unmount()
+      selectEnvironmentView('mac', true, {})
+      selectEnvironmentView('win', false, win)
+      vi.mocked(getSettingsCached).mockReturnValueOnce(new Promise(() => {}))
+      const back = renderPicker({ ...props, model: '', providerId: '' })
+      expect(trigger()).toHaveAccessibleName(/Provider One.*m1/)
+      openPicker()
+      expect(screen.queryByRole('button', { name: 'm1' })).toBeNull()
+      back.unmount()
+      selectEnvironmentView('win', false, {})
+      const other = renderPicker({ ...props, model: '', providerId: '' })
+      expect(trigger()).not.toHaveAccessibleName(/Provider One.*m1/)
+      other.unmount()
+    } finally { selectEnvironmentView('', true) }
+  })
+
   it('uses the current host settings on the first render without another async lookup', () => {
     const cached = {
       providers: [{ id: 'win', name: 'Windows', enabled: true, enabledModels: ['m1'], availableModels: [] }],

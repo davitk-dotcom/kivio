@@ -4,7 +4,9 @@ import { providerModelLabel } from '../data/modelCatalog'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Loader2, Lock, Zap } from 'lucide-react'
+import { externalAgentLabel } from './externalAgentLabels'
 import { AgentIcon } from '../components/AgentIcon'
+import { DeviceEmblem } from '../components/DeviceGlyph'
 import { ModelIcon, hasModelIcon } from '../components/ModelIcon'
 import { IconButton } from '../components/Button'
 import { useLang, useT } from '../components/i18n'
@@ -35,6 +37,8 @@ import './agentModelPicker.css'
 const KIVIO_LOGO_SRC = '/logo-mark.png'
 
 interface ModelPresentation {
+  agentName?: string
+  providerName?: string
   modelLabel: string
   modelId: string | null
   effortLabel: string | null
@@ -123,6 +127,9 @@ export interface AgentModelPickerProps {
   conversationId?: string | null
   draftProjectId?: string | null
   deviceLabel?: string
+  deviceEnvironmentId?: string
+  deviceAllIds?: readonly string[]
+  deviceOnline?: boolean
   /** Imported native sessions remain bound to their original CLI. */
   locked?: boolean
   busy?: boolean
@@ -148,6 +155,9 @@ function AgentModelPickerBase({
   conversationId,
   draftProjectId,
   deviceLabel,
+  deviceEnvironmentId,
+  deviceAllIds,
+  deviceOnline = true,
   locked = false,
   busy = false,
   readOnly = false,
@@ -195,7 +205,7 @@ function AgentModelPickerBase({
   const usesChat = agentRuntime.kind === 'chat'
   const usesBuiltinAgent = !usesExternal && !usesChat
 
-  const { agents, availableAgents } = useExternalAgents(conversationId, !readOnly)
+  const { agents, availableAgents, status: agentStatus } = useExternalAgents(conversationId, !readOnly)
   const builtinCatalog = useBuiltinModelCatalog(providerId)
   const external = useExternalModelCatalog({
     agentRuntime,
@@ -214,9 +224,6 @@ function AgentModelPickerBase({
   })
 
   const currentAgent = agents.find((item) => item.id === agentRuntime.externalAgentId)
-  const agentLabel = usesExternal
-    ? currentAgent?.name ?? agentRuntime.externalAgentId ?? t.chatRuntimeLocalCli
-    : usesChat ? 'Kivio Chat' : 'Kivio Agent'
   const liveModelLabel = usesExternal
     ? external.displayName
     : providerModelLabel(model || builtinCatalog.currentProvider?.enabledModels[0] || t.chatSelectModel, builtinCatalog.currentProvider)
@@ -233,12 +240,27 @@ function AgentModelPickerBase({
     ? external.activeModelId
     : model || null
   const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  // Project defaults arrive with the host settings. Preview the last
+  // confirmed label only, without seeding provider choices or draft state.
+  const draftKey = !conversationId && draftProjectId && session > 0 && !usesExternal
+    ? JSON.stringify([session, 'project', draftProjectId, agentRuntime.kind, lang]) : null
   const presentationKey = conversationId ? JSON.stringify(usesExternal
     ? [session, environmentView().environmentId, conversationId, 'external', agentRuntime.externalAgentId, agentRuntime.externalAgentPreset ?? null,
         agentRuntime.externalModel ?? null, agentRuntime.externalReasoning ?? null, agentRuntime.externalServiceTier ?? null]
-    : [session, environmentView().environmentId, conversationId, agentRuntime.kind, providerId, model, thinkingLevel, lang]) : null
+    : [session, environmentView().environmentId, conversationId, agentRuntime.kind, providerId, model, thinkingLevel, lang]) : draftKey
   const presentationReady = !readOnly && (usesExternal ? !external.loading : thinking.loaded)
-  const remembered = presentationKey && !presentationReady ? recentModelPresentations.get(presentationKey) : undefined
+    && (!draftKey || (!!model && !!builtinCatalog.currentProvider))
+  const saved = presentationKey ? recentModelPresentations.get(presentationKey) : undefined
+  const agentName = currentAgent?.name ?? (agentStatus === 'loading' ? saved?.agentName : undefined)
+  const agentLabel = usesExternal
+    ? agentName ?? externalAgentLabel(agentRuntime.externalAgentId ?? t.chatRuntimeLocalCli)
+    : usesChat ? 'Kivio Chat' : 'Kivio Agent'
+  const waitingForProvider = !usesExternal && builtinCatalog.status === 'loading'
+  const showPreview = draftKey
+    ? waitingForProvider && (!model || model === saved?.modelId)
+    : !presentationReady || waitingForProvider
+  const remembered = showPreview ? saved : undefined
+  const currentProviderName = !usesExternal && model ? builtinCatalog.currentProvider?.name : undefined
   const { modelLabel, modelId, effortLabel, serviceTierId, serviceTierLabel } = remembered ?? {
     modelLabel: liveModelLabel,
     modelId: liveModelId,
@@ -250,6 +272,8 @@ function AgentModelPickerBase({
     if (!presentationKey || !presentationReady) return
     recentModelPresentations.delete(presentationKey)
     recentModelPresentations.set(presentationKey, {
+      agentName,
+      providerName: currentProviderName,
       modelLabel: liveModelLabel,
       modelId: liveModelId,
       effortLabel: liveEffortLabel,
@@ -260,11 +284,11 @@ function AgentModelPickerBase({
     if (recentModelPresentations.size > MAX_MODEL_PRESENTATIONS && oldest !== undefined) {
       recentModelPresentations.delete(oldest)
     }
-  }, [presentationKey, presentationReady, liveModelLabel, liveModelId, liveEffortLabel, liveServiceTierId, liveServiceTierLabel])
+  }, [presentationKey, presentationReady, agentName, currentProviderName, liveModelLabel, liveModelId, liveEffortLabel, liveServiceTierId, liveServiceTierLabel])
 
   // 认不出品牌的模型不画首字母方块，也不带「/」。
   const pillModelId = modelId && hasModelIcon(modelId) ? modelId : null
-  const providerName = !usesExternal && model ? builtinCatalog.currentProvider?.name : undefined
+  const providerName = currentProviderName ?? remembered?.providerName
   const speedSummary = serviceTierId
     ? isUltrafastTier(serviceTierId)
       ? `${t.chatFastMode} · ${serviceTierLabel ?? formatServiceTierLabel(serviceTierId)}`
@@ -348,7 +372,6 @@ function AgentModelPickerBase({
         title={summary}
         className={`${chatTitlebarPillButtonClass} max-w-full min-w-0`}
       >
-        {deviceLabel && <span title={deviceLabel} className="chat-execution-device max-w-[100px] truncate text-neutral-500">{deviceLabel}</span>}
         {/* 胶囊像面包屑：代理图标 / 模型图标 模型名 强度 速度图标。代理图标直接按 externalAgentId 取，不等检测结果；
             CLI 未定具体模型（Auto）时只留代理图标。 */}
         {usesExternal && agentRuntime.externalAgentId
@@ -378,101 +401,126 @@ function AgentModelPickerBase({
       </button>
 
       {open && position && createPortal(
-        <>
-          <div className="fixed inset-0 z-[1000]" onClick={close} aria-hidden />
-          <div
-            ref={menuRef}
-            role="dialog"
-            aria-label={summary}
-            // 定高：换代理时列表长短、底栏有无都不该让弹层伸缩。
-            style={position}
-            className="kv-agent-picker__popover kv-menu chat-motion-popover"
-          >
-            {/* 左栏只放代理图标（名字在悬停提示和右侧搜索框里），把宽度留给模型列表。
-                本机 CLI 在挂载与换会话时自动检测，这里不再放手动刷新。 */}
-            <div className="kv-agent-picker__rail custom-scrollbar" role="radiogroup" aria-label={t.chatRuntimeAgent}>
-              <AgentOption
-                label="Kivio Agent"
-                icon={<KivioMark size={18} variant="agent" />}
-                active={usesBuiltinAgent}
-                disabled={(locked || busy) && !usesBuiltinAgent}
-                onSelect={() => switchRuntime(BUILTIN, usesBuiltinAgent)}
-              />
-              <AgentOption
-                label="Kivio Chat"
-                icon={<KivioMark size={18} variant="chat" />}
-                active={usesChat}
-                disabled={(locked || busy) && !usesChat}
-                onSelect={() => switchRuntime(CHAT, usesChat)}
-              />
-              {availableAgents.length > 0 && <span className="kv-agent-picker__rail-sep" aria-hidden="true" />}
-              {availableAgents.map((agent) => {
-                const active = usesExternal && agentRuntime.externalAgentId === agent.id
-                return (
+        (() => {
+          const effortPending = usesExternal && external.initialLoading
+          const hasEffortFooter = effortSteps.length > 0 || (usesExternal && external.serviceTiers.length > 0) || effortPending
+          const showDeviceFooter = Boolean(deviceEnvironmentId || deviceLabel)
+          return (
+            <>
+              <div className="fixed inset-0 z-[1000]" onClick={close} aria-hidden />
+              <div
+                ref={menuRef}
+                role="dialog"
+                aria-label={summary}
+                // 定高：换代理时列表长短、底栏有无都不该让弹层伸缩；2x2 CSS Grid 保证左底栏与右强度底栏的分隔线像素级齐平。
+                style={position}
+                className="kv-agent-picker__popover kv-menu chat-motion-popover"
+              >
+                {/* 左栏只放代理图标（名字在悬停提示和右侧搜索框里），把宽度留给模型列表。
+                    本机 CLI 在挂载与换会话时自动检测，这里不再放手动刷新。 */}
+                <div
+                  className={`kv-agent-picker__rail custom-scrollbar${!showDeviceFooter ? ' is-full-height' : ''}`}
+                  role="radiogroup"
+                  aria-label={t.chatRuntimeAgent}
+                >
                   <AgentOption
-                    key={agent.id}
-                    label={agent.name}
-                    title={agent.version ? `${agent.name} · ${agent.version}` : agent.name}
-                    icon={showPendingAgent && pendingAgent === agent.id
-                      ? <Loader2 size={18} role="status" aria-label={t.chatRuntimeFetching} className="animate-spin" />
-                      : <AgentIcon id={agent.id} size={18} />}
-                    active={active}
-                    disabled={(locked || busy) && !active}
-                    onSelect={() => switchRuntime(agent.id, active)}
+                    label="Kivio Agent"
+                    icon={<KivioMark size={18} variant="agent" />}
+                    active={usesBuiltinAgent}
+                    disabled={(locked || busy) && !usesBuiltinAgent}
+                    onSelect={() => switchRuntime(BUILTIN, usesBuiltinAgent)}
                   />
-                )
-              })}
-            </div>
-
-            <div className="kv-agent-picker__pane">
-              {deviceLabel && (
-                <div className="truncate px-3 pt-2 text-xs text-neutral-500" title={deviceLabel}>
-                  {lang === 'zh' ? '执行设备 · ' : 'Run on · '}{deviceLabel}
+                  <AgentOption
+                    label="Kivio Chat"
+                    icon={<KivioMark size={18} variant="chat" />}
+                    active={usesChat}
+                    disabled={(locked || busy) && !usesChat}
+                    onSelect={() => switchRuntime(CHAT, usesChat)}
+                  />
+                  {availableAgents.length > 0 && <span className="kv-agent-picker__rail-sep" aria-hidden="true" />}
+                  {availableAgents.map((agent) => {
+                    const active = usesExternal && agentRuntime.externalAgentId === agent.id
+                    return (
+                      <AgentOption
+                        key={agent.id}
+                        label={agent.name}
+                        title={agent.version ? `${agent.name} · ${agent.version}` : agent.name}
+                        icon={showPendingAgent && pendingAgent === agent.id
+                          ? <Loader2 size={18} role="status" aria-label={t.chatRuntimeFetching} className="animate-spin" />
+                          : <AgentIcon id={agent.id} size={18} />}
+                        active={active}
+                        disabled={(locked || busy) && !active}
+                        onSelect={() => switchRuntime(agent.id, active)}
+                      />
+                    )
+                  })}
                 </div>
-              )}
-              {usesExternal ? (
-                <ExternalModelList
-                  key={agentRuntime.externalAgentId ?? 'external'}
-                  catalog={external}
-                  autoFocusSearch
-                  searchPlaceholder={searchPlaceholder}
-                  searchTrailing={boundBadge}
-                  onSelected={close}
-                />
-              ) : (
-                <BuiltinModelList
-                  key={agentRuntime.kind}
-                  catalog={builtinCatalog}
-                  currentProviderId={providerId}
-                  providerLocked={locked || busy}
-                  currentModel={model}
-                  autoFocusSearch
-                  alwaysShowSearch
-                  searchPlaceholder={searchPlaceholder}
-                  searchTrailing={boundBadge}
-                  onSelect={(nextProviderId, nextModel) => {
-                    onModelChange(nextProviderId, nextModel)
-                    close()
-                  }}
-                />
-              )}
-              <EffortSlider
-                steps={effortSteps}
-                value={usesExternal ? external.reasoningDisplayId : thinking.effective}
-                title={liveEffortLabel ?? ''}
-                disabled={!usesExternal && !thinking.loaded}
-                onSelect={(value) => {
-                  if (usesExternal) external.selectReasoning(value)
-                  else onThinkingLevelChange(value as ThinkingLevel)
-                }}
-                pending={usesExternal && external.initialLoading}
-                serviceTiers={usesExternal ? external.serviceTiers : []}
-                activeServiceTier={usesExternal ? external.activeServiceTier : null}
-                onCycleServiceTier={external.cycleServiceTier}
-              />
-            </div>
-          </div>
-        </>,
+
+                <div className={`kv-agent-picker__pane${!hasEffortFooter ? ' is-full-height' : ''}`}>
+                  {usesExternal ? (
+                    <ExternalModelList
+                      key={agentRuntime.externalAgentId ?? 'external'}
+                      catalog={external}
+                      autoFocusSearch
+                      searchPlaceholder={searchPlaceholder}
+                      searchTrailing={boundBadge}
+                      onSelected={close}
+                    />
+                  ) : (
+                    <BuiltinModelList
+                      key={agentRuntime.kind}
+                      catalog={builtinCatalog}
+                      currentProviderId={providerId}
+                      providerLocked={locked || busy}
+                      currentModel={model}
+                      autoFocusSearch
+                      alwaysShowSearch
+                      searchPlaceholder={searchPlaceholder}
+                      searchTrailing={boundBadge}
+                      onSelect={(nextProviderId, nextModel) => {
+                        onModelChange(nextProviderId, nextModel)
+                        close()
+                      }}
+                    />
+                  )}
+                </div>
+
+                {showDeviceFooter && (
+                  <div className={`kv-agent-picker__rail-footer${hasEffortFooter ? ' has-divider' : ''}`}>
+                    <DeviceEmblem
+                      environmentId={deviceEnvironmentId || deviceLabel || 'local'}
+                      allIds={deviceAllIds}
+                      label={deviceLabel}
+                      online={deviceOnline}
+                      size={22}
+                      hitSize={30}
+                      showTooltip
+                      tooltipSide="right"
+                      testId="agent-picker-device-emblem"
+                    />
+                  </div>
+                )}
+
+                {hasEffortFooter && (
+                  <EffortSlider
+                    steps={effortSteps}
+                    value={usesExternal ? external.reasoningDisplayId : thinking.effective}
+                    title={liveEffortLabel ?? ''}
+                    disabled={!usesExternal && !thinking.loaded}
+                    onSelect={(value) => {
+                      if (usesExternal) external.selectReasoning(value)
+                      else onThinkingLevelChange(value as ThinkingLevel)
+                    }}
+                    pending={effortPending}
+                    serviceTiers={usesExternal ? external.serviceTiers : []}
+                    activeServiceTier={usesExternal ? external.activeServiceTier : null}
+                    onCycleServiceTier={external.cycleServiceTier}
+                  />
+                )}
+              </div>
+            </>
+          )
+        })(),
         document.body,
       )}
     </div>
