@@ -312,6 +312,30 @@ export interface DesktopPreviewTunnelInfo {
   createdAt: number
 }
 
+export interface TailscaleStatusInfo {
+  installed: boolean
+  running: boolean
+  backendState?: string | null
+  selfDnsName?: string | null
+  tailscaleIps: string[]
+  httpsUrl?: string | null
+  serveActive: boolean
+  serveCommand?: string | null
+  detail?: string | null
+}
+
+export interface DiscoveredNearbyDevice {
+  environmentId: string
+  label: string
+  source: 'lan' | 'tailscale' | 'lan+tailscale' | string
+  httpBaseUrl: string
+  alternateUrls?: string[]
+  tailscaleHttpsUrl?: string | null
+  os?: string | null
+  machine?: string | null
+  version?: string | null
+}
+
 export class KivioLinkHttpError extends Error {
   readonly status: number
   readonly code?: string
@@ -1359,6 +1383,28 @@ export const desktopPreviewTunnelApi = {
     return normalizeDesktopPreviewTunnelInfo(raw)
   },
   close: (tunnelId: string) => invoke<void>('kivio_preview_tunnel_close', { tunnelId }),
+}
+
+export const desktopDirectDiscoveryApi = {
+  tailscaleStatus: async (): Promise<TailscaleStatusInfo | null> => {
+    if (!safeIsTauriRuntime()) return null
+    try {
+      return await invoke<TailscaleStatusInfo>('kivio_tailscale_status')
+    } catch {
+      return null
+    }
+  },
+  setTailscaleServe: (enabled: boolean) =>
+    invoke<TailscaleStatusInfo>('kivio_tailscale_serve_set', { enabled }),
+  discoverNearby: async (): Promise<DiscoveredNearbyDevice[]> => {
+    if (!safeIsTauriRuntime()) return []
+    try {
+      const list = await invoke<DiscoveredNearbyDevice[]>('kivio_discover_nearby_devices')
+      return Array.isArray(list) ? list : []
+    } catch {
+      return []
+    }
+  },
 }
 
 export async function fetchHostResourcesViaRpc(
