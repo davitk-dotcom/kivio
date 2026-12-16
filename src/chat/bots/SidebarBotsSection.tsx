@@ -358,7 +358,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
   const topicDrag = useInsertionReorder({
     listRef,
-    rowSelector: '.kv-conv-row',
+    rowSelector: '[data-reorder-conv]',
     onDrop: (id, toIndex, groupId) => {
       if (!groupId) return
       const nextPins = withPinAt(conversationPins[groupId] ?? [], id, toIndex)
@@ -1006,6 +1006,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               sets={EMPTY_SETS}
                               lang={lang}
                               compact
+                              groupForks={false}
                               showAssistantName={false}
                               onSelectConversation={(id, conversation) => {
                                 onSelectConversation(id, conversation, { project: null, set: null })

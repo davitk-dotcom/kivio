@@ -125,23 +125,25 @@ function createEntry(agentId: string, target: CliAccountScope) {
     return task
   }
 
+  function prepare() {
+    if (!current() || !configuration.quotaEnabled || prepared || cacheInvalidated ||
+        listeners.size || pending || initialCacheRead || view !== EMPTY) return
+    // Never probe a CLI speculatively. Only a real subscriber may publish this result.
+    const read = externalCliSettingsApi.getExternalCliAccount(agentId, target, 'cached').catch(() => null)
+    const deadline = new Promise<null>(resolve => {
+      window.setTimeout(() => {
+        if (prepared === result) prepared = undefined
+        resolve(null)
+      }, 2_000)
+    })
+    const result = Promise.race([read, deadline])
+    prepared = result
+  }
+
   return {
     agentId,
     load,
-    prepare() {
-      if (!current() || !configuration.quotaEnabled || prepared || cacheInvalidated ||
-          listeners.size || pending || initialCacheRead || view !== EMPTY) return
-      // Never probe a CLI speculatively. Only a real subscriber may publish this result.
-      const read = externalCliSettingsApi.getExternalCliAccount(agentId, target, 'cached').catch(() => null)
-      const deadline = new Promise<null>(resolve => {
-        window.setTimeout(() => {
-          if (prepared === result) prepared = undefined
-          resolve(null)
-        }, 2_000)
-      })
-      const result = Promise.race([read, deadline])
-      prepared = result
-    },
+    prepare,
     accountUpdated() {
       prepared = undefined
       cacheInvalidated = true
@@ -188,7 +190,9 @@ function createEntry(agentId: string, target: CliAccountScope) {
       if (listeners.size) void load('automatic')
     },
     subscribe(listener: () => void) {
+      if (connectionId > 0 && !owner.primaryLocal) prepare()
       listeners.add(listener)
+      if (prepared && !view.loading) update({ loading: true })
       void connect().then(async () => {
         if (!listeners.has(listener)) return
         if (cacheInvalidated) {
@@ -201,6 +205,7 @@ function createEntry(agentId: string, target: CliAccountScope) {
           await initialCacheRead
         }
         if (listeners.has(listener)) void load('automatic')
+        if (!pending && view.loading && current()) update({ loading: false })
       })
       return () => { listeners.delete(listener) }
     },

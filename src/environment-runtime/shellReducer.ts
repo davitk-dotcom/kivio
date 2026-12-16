@@ -545,12 +545,11 @@ export function normalizeShellThreadRow(raw: unknown): ShellThreadRow {
   const runtime = source.agent_runtime ?? source.agentRuntime
   const agentId = isPlainRecord(runtime) && runtime.kind === 'external'
     ? runtime.externalAgentId ?? runtime.external_agent_id : undefined
-  const pinned =
-    typeof rec.pinned === 'boolean'
-      ? rec.pinned
-      : typeof rec.isPinned === 'boolean'
-        ? rec.isPinned
-        : undefined
+  // Rust also sets isPinned to keep manually positioned rows in a
+  // trimmed snapshot. Only the underlying list item knows actual pinning.
+  const pinned = typeof source.pinned === 'boolean' ? source.pinned
+    : typeof rec.pinned === 'boolean' ? rec.pinned
+      : typeof rec.isPinned === 'boolean' ? rec.isPinned : undefined
   const status =
     typeof rec.status === 'string'
       ? rec.status

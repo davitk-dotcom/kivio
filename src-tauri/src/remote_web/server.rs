@@ -1259,6 +1259,20 @@ async fn rpc<B: RemoteBackend>(
         }
     }
     let command_id = request.command_id.or(header_cid);
+    // Only compress large read responses. In particular, never mix settings
+    // or credentials with caller-supplied data in a compressed response.
+    let gzip = matches!(
+        request.cmd.as_str(),
+        "get_model_database"
+            | "chat_get_conversation_window"
+            | "chat_get_conversations"
+            | "mobile_catalog"
+    ) && headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|coding| coding.trim().eq_ignore_ascii_case("gzip"));
 
     let (body, seq, deduplicated) = execute_rpc_with_receipts(
         &state,
@@ -1271,6 +1285,27 @@ async fn rpc<B: RemoteBackend>(
     .await?;
 
     let mut resp = match body {
+        RpcBody::Json(json) if gzip && json.len() >= 32 * 1024 => {
+            let bytes = tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(json.as_bytes())?;
+                gzip.finish()
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(|_| ApiError::internal())?;
+            (
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CONTENT_ENCODING, "gzip"),
+                    (header::VARY, "Accept-Encoding"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         RpcBody::Json(json) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
         RpcBody::Raw(bytes) => {
             ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
@@ -2746,7 +2781,7 @@ mod tests {
             _reserved_creation_id: Option<String>,
         ) -> ApiResult<RpcBody> {
             let fail = cmd == "chat_get_conversation";
-            let raw = cmd == "get_model_database";
+            let raw = cmd == "get_model_database" && args.get("catalog").is_none();
             self.calls.lock().push((cmd, args.clone()));
             if fail {
                 return Err(ApiError(
@@ -3043,6 +3078,51 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(fixture.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rpc_compresses_only_large_reads_when_requested() {
+        use std::io::Read;
+        let fixture = Fixture::start(None).await;
+        let device = fixture.device().await;
+        for (cmd, encoding, count, compressed) in [
+            ("get_model_database", "br, gzip, deflate", 10_000, true),
+            ("get_model_database", "gzip;q=0, br", 10_000, false),
+            ("chat_get_conversation_window", "gzip", 10_000, true),
+            ("chat_get_conversations", "gzip", 10_000, true),
+            ("chat_get_conversations", "gzip", 1, false),
+            ("mobile_catalog", "gzip", 10_000, true),
+            ("mobile_catalog", "gzip", 50, false),
+            ("mobile_catalog", "gzip;q=0", 10_000, false),
+            ("get_settings", "gzip", 10_000, false),
+        ] {
+            let args = json!({ "catalog": "model-name".repeat(count) });
+            let response = fixture
+                .post("/api/v1/rpc", &device)
+                .header(header::ACCEPT_ENCODING, encoding)
+                .json(&json!({ "cmd": cmd, "args": args }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert_eq!(
+                response.headers().contains_key(header::CONTENT_ENCODING),
+                compressed
+            );
+            let body = response.bytes().await.unwrap();
+            let decoded = if compressed {
+                assert!(body.len() < 10_000);
+                let mut data = Vec::new();
+                flate2::read::GzDecoder::new(body.as_ref())
+                    .read_to_end(&mut data)
+                    .unwrap();
+                data
+            } else {
+                body.to_vec()
+            };
+            assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), args);
+        }
     }
 
     #[tokio::test]

@@ -154,6 +154,18 @@ export interface EditorSessionSource {
   ): Promise<void>
 }
 
+// Multiple components mount together (including when a connection comes
+// back). Only join identical reads from the same editor and caller lifetime.
+// Drop at settlement or on any command, so explicit refreshes still go live.
+const startupReads = new Set([
+  'get_settings', 'chat_get_conversation_window', 'chat_get_assistants', 'chat_get_conversation_pins',
+  'chat_get_conversations', 'chat_get_sets', 'chat_detect_external_agents', 'chat_skills_list',
+  'chat_thinking_capabilities_for_model', 'dock_resolve_cwd', 'dock_capabilities', 'bots_get_snapshot',
+])
+const bursts = new WeakMap<BoundHostSession, Map<string, {
+  signal: AbortSignal; until: number; promise: Promise<unknown>
+}>>()
+
 /** Capture the target before waiting for a connection. Neither route upgrades
  * nor opening a different entity may redirect an existing command. */
 export async function invokeEnvironmentRpc(
@@ -168,28 +180,45 @@ export async function invokeEnvironmentRpc(
   const session = source.getEditorSession() ?? await source.waitForEditorSession(signal)
   requireCurrentView(target, session.environmentId)
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
-  // Building a DPoP proof or a local IPC signature can yield before fetch.
-  // Invalidate the pending request even on an A → B → A round trip.
-  const request = new AbortController()
-  const abort = () => request.abort()
-  const unsubscribe = subscribeEnvironmentView(abort)
-  signal.addEventListener('abort', abort, { once: true })
-  try {
-    const result = await session.invokeRpc(cmd, args, {
-      ...(commandId ? { commandId } : {}),
-      signal: request.signal,
+  if (commandId) bursts.delete(session)
+  if (!commandId && startupReads.has(cmd)) {
+    let reads = bursts.get(session)
+    if (!reads) bursts.set(session, reads = new Map())
+    const key = JSON.stringify([target.revision, cmd, args])
+    const previous = reads.get(key)
+    if (previous?.signal === signal && previous.until > performance.now()) return previous.promise
+    const promise = dispatch().finally(() => {
+      if (reads.get(key)?.promise === promise) reads.delete(key)
     })
-    requireCurrentView(target)
-    if (source.prewarmRpcAssets) await source.prewarmRpcAssets(cmd, args, result, session)
-    requireCurrentView(target)
-    return result
-  } catch (error) {
-    // A late error can itself contain a complete conversation or settings snapshot.
-    requireCurrentView(target)
-    throw error
-  } finally {
-    unsubscribe()
-    signal.removeEventListener('abort', abort)
+    reads.set(key, { signal, until: performance.now() + 64, promise })
+    return promise
+  }
+  return dispatch()
+
+  async function dispatch() {
+    // Building a DPoP proof or a local IPC signature can yield before fetch.
+    // Invalidate the pending request even on an A → B → A round trip.
+    const request = new AbortController()
+    const abort = () => request.abort()
+    const unsubscribe = subscribeEnvironmentView(abort)
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      const result = await session.invokeRpc(cmd, args, {
+        ...(commandId ? { commandId } : {}),
+        signal: request.signal,
+      })
+      requireCurrentView(target)
+      if (source.prewarmRpcAssets) await source.prewarmRpcAssets(cmd, args, result, session)
+      requireCurrentView(target)
+      return result
+    } catch (error) {
+      // A late error can itself contain a complete conversation or settings snapshot.
+      requireCurrentView(target)
+      throw error
+    } finally {
+      unsubscribe()
+      signal.removeEventListener('abort', abort)
+    }
   }
 }
 

@@ -545,7 +545,16 @@ async fn dispatch_direct_rust_command(
             run_blocking(move || ok_body(crate::fonts::list_system_fonts())).await
         }
         "get_model_database" => {
-            run_blocking(move || ok_body(crate::chat::model_database::get_model_database())).await
+            run_blocking(move || {
+                let snapshot = crate::chat::model_database::snapshot();
+                if args.get("knownSnapshotId").and_then(Value::as_str)
+                    == Some(snapshot.snapshot_id.as_str())
+                {
+                    return ok_body(Value::Null);
+                }
+                ok_body(snapshot.as_ref())
+            })
+            .await
         }
         "update_model_database" => {
             ok_result(crate::chat::model_database::update_model_database(app).await)
@@ -1373,6 +1382,8 @@ async fn dispatch_direct_rust_command(
                 req_arg(&args, "conversationId", "conversation_id")?,
                 req_arg(&args, "messageId", "message_id")?,
                 opt_arg(&args, "excludeAnchor", "exclude_anchor")?,
+                opt_arg(&args, "createWorktree", "create_worktree")?,
+                opt_arg(&args, "worktreeRepository", "worktree_repository")?,
             )
             .await,
         ),
@@ -3597,6 +3608,21 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> A
 
     if cmd == "chat_create_project" && create_project_args_forbidden(args) {
         return Err(ApiError::forbidden());
+    }
+
+    if cmd == "chat_fork_conversation"
+        && opt_arg::<bool>(args, "createWorktree", "create_worktree")?.unwrap_or(false)
+    {
+        if !developer {
+            return Err(ApiError::forbidden());
+        }
+        let conversation_id: String = req_arg(args, "conversationId", "conversation_id")?;
+        let repository: Option<String> = opt_arg(args, "worktreeRepository", "worktree_repository")?;
+        let check_args = json!({
+            "conversationId": conversation_id,
+            "repository": repository,
+        });
+        development::checked_workdir(app, "chat_create_conversation_worktree", &check_args, true)?;
     }
 
     if cmd == "chat_update_project" {

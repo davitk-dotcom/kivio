@@ -103,6 +103,9 @@ class SignedEnvironmentAssetCache {
     if (cached && cached.expiresAt > now + SIGNED_ASSET_REFRESH_SKEW_MS) {
       return cached.url
     }
+    // Timeline pages request a signature on mount. Do not block text on a
+    // whole window of pages or mount an iframe with an unsigned fallback.
+    if (protocol === 'kivio-preview' && path.startsWith('render/')) return null
     void this.sign(session, path, { protocol }).catch(() => {})
     if (cached && cached.expiresAt > now) {
       return cached.url
@@ -129,65 +132,8 @@ class SignedEnvironmentAssetCache {
     }
     if (cmd === 'bots_open_page_preview' && isRecord(result) && typeof result.id === 'string') {
       await this.sign(session, result.id, { protocol: 'kivio-preview' }).catch(() => {})
-      return
-    }
-    if (
-      (cmd === 'chat_get_conversation' ||
-        cmd === 'chat_get_conversation_window' ||
-        cmd === 'chat_get_conversation_page') &&
-      isRecord(result)
-    ) {
-      const conv = isRecord(result.conversation) ? result.conversation : null
-      const convId =
-        typeof conv?.id === 'string'
-          ? conv.id
-          : typeof _args.conversationId === 'string'
-            ? _args.conversationId
-            : null
-      const messages = Array.isArray(conv?.messages)
-        ? conv.messages
-        : Array.isArray(result.messages)
-          ? result.messages
-          : []
-      if (!convId || messages.length === 0) return
-
-      const renderPaths = new Set<string>()
-      for (const msg of messages) {
-        if (!isRecord(msg)) continue
-        const toolCalls = Array.isArray(msg.toolCalls)
-          ? msg.toolCalls
-          : Array.isArray(msg.tool_calls)
-            ? msg.tool_calls
-            : []
-        for (const tc of toolCalls) {
-          if (!isRecord(tc)) continue
-          const sc = isRecord(tc.structuredContent)
-            ? tc.structuredContent
-            : isRecord(tc.structured_content)
-              ? tc.structured_content
-              : null
-          if (!sc || sc.type !== 'html_render') continue
-          const attId =
-            typeof sc.attachmentId === 'string'
-              ? sc.attachmentId
-              : typeof sc.attachment_id === 'string'
-                ? sc.attachment_id
-                : null
-          if (attId) {
-            renderPaths.add(`render/${convId}/${attId}`)
-          }
-        }
-      }
-      if (renderPaths.size > 0) {
-        await Promise.allSettled(
-          Array.from(renderPaths).map((rp) =>
-            this.sign(session, rp, { protocol: 'kivio-preview' }),
-          ),
-        )
-      }
     }
   }
-
 }
 
 // Signatures are bound to the connection which requested them. Reusing an
@@ -217,21 +163,48 @@ function wrapRpcSession(
   if (!matchesTarget(environmentId, session)) return null
   const existing = wrappers.get(session)
   if (existing) return existing
+  // Only reuse a complete response from this authenticated session on
+  // re-entry. A live, unchanged projects array is an invalidation token,
+  // never the source of workspace permissions or project settings.
+  let projects: { version: object; view: object; expires: number; result: unknown } | undefined
+  const projectVersion = () => {
+    const shell = registry.getShellController(environmentId)?.getState()
+    return shell?.status === 'live' ? shell.snapshot?.projects : undefined
+  }
+  let projectRead = 0
   const bound: BoundHostSession = {
     environmentId,
     httpBaseUrl: session.prepared.httpBaseUrl,
     serverVersion: session.prepared.descriptor?.serverVersion,
     async invokeRpc(cmd, args, options) {
+      const list = cmd === 'chat_get_projects' && !options?.commandId && !Object.keys(args).length
+      const view = environmentView()
+      const version = list && projectVersion()
+      if (options?.commandId) {
+        projects = undefined
+        projectRead++
+      }
       const preload = !options?.commandId && takeEditorPreload(registry, session, cmd, args)
+      if (!preload && version && projects?.version === version && projects.view !== view && projects.expires > Date.now()) {
+        projects.view = view
+        return projects.result
+      }
+      const ticket = list ? ++projectRead : 0
+      if (list) projects = undefined
+      let result: unknown
       if (preload) {
-        const result = await preload
+        result = await preload
         if (options?.signal?.aborted || editorOwner(registry) !== environmentId ||
           registry.getSupervisor(environmentId)?.getSession() !== session) {
           throw new DOMException('Editor changed', 'AbortError')
         }
-        if (result) return result
       }
-      return session.invokeRpc(cmd, args, options)
+      result ??= await session.invokeRpc(cmd, args, options)
+      if (version && ticket === projectRead && view === environmentView() && !options?.signal?.aborted
+        && projectVersion() === version && isRecord(result) && result.success && Array.isArray(result.projects)) {
+        projects = { version, view, result, expires: Date.now() + 30_000 }
+      }
+      return result
     },
     sendFrame: (frame) => session.sendFrame(frame),
     subscribeFrames(listener) {
@@ -455,6 +428,7 @@ const PRIMARY_HOST_COMMANDS = new Set([
 ])
 
 const DESKTOP_LOCAL_ONLY_EXACT = new Set([
+  'open_permission_settings',
   'remote_web_copy_master_token',
   'kivio_client_store_read',
   'kivio_client_store_write',

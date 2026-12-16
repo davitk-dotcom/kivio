@@ -233,6 +233,31 @@ describe.each(['desktop', 'web'] as const)('%s multi-environment bridge', (surfa
     expect(count()).toBe(4)
   })
 
+  it('reuses authoritative projects once on return only while the live project snapshot is unchanged', async () => {
+    const { registry, requests, connectA } = setup(surface)
+    connectA()
+    let projects = [{ id: 'same', name: 'B' }]
+    const shell = {
+      getState: () => ({ status: 'live', snapshot: { projects } }),
+      subscribe: () => () => {},
+    }
+    vi.spyOn(registry, 'getShellController').mockReturnValue(shell as unknown as NonNullable<ReturnType<typeof registry.getShellController>>)
+    const visit = async () => {
+      openEnvironmentRoute(registry, 'A', '#chat/shared')
+      openEnvironmentRoute(registry, 'B', '#chat?project=same')
+      expect((await chatApiFor(environmentView()).getProjects())[0].name).toBe('B')
+    }
+    const count = () => requests.filter(item => item.cmd === 'chat_get_projects').length
+    await visit()
+    await visit()
+    expect(count()).toBe(1)
+    await chatApiFor(environmentView()).getProjects()
+    expect(count()).toBe(2)
+    projects = [...projects]
+    await visit()
+    expect(count()).toBe(3)
+  })
+
   it('shares concurrent project reads between the sidebar and the target editor only', async () => {
     const { registry, requests, connectA } = setup(surface)
     connectA()
@@ -536,7 +561,7 @@ it('keeps native popout membership and window operations separate from a remote 
 })
 
 it('pins local management to the primary daemon while browsing another machine', async () => {
-  const { registry, connectA, requests } = setup()
+  const { registry, connectA, requests, native } = setup()
   const snapshot = registry.getSnapshot()
   vi.spyOn(registry, 'getSnapshot').mockImplementation(() => ({ ...snapshot, primaryLocalEnvironmentId: 'A' }))
   openEnvironmentRoute(registry, 'B', '#chat/shared')
@@ -549,6 +574,9 @@ it('pins local management to the primary daemon while browsing another machine',
     .toEqual([{ host: 'A', cmd: 'host_resources_snapshot', commandId: undefined }])
   await invoke('kivio_primary_local_proof')
   await invoke('remote_web_copy_master_token')
+  await api.openPermissionSettings('automation')
+  expect(native.mock.calls.some(([cmd]) => cmd === 'open_permission_settings')).toBe(true)
+  expect(requests.some(({ cmd }) => cmd === 'open_permission_settings')).toBe(false)
   expect(requests.filter(({ cmd }) => cmd.startsWith('remote_web_') || cmd.startsWith('kivio_')))
     .toEqual([
       { host: 'A', cmd: 'remote_web_update_config', commandId: expect.any(String) },
@@ -589,6 +617,17 @@ describe('connection replacement within one environment', () => {
     expect(release).toHaveBeenCalledOnce()
     expect(subscribe).toHaveBeenCalledOnce()
     expect(onChange).toHaveBeenCalledOnce()
+  })
+
+  it('returns conversation text without preparing signatures for offscreen HTML pages', async () => {
+    const { registry, first } = host()
+    const source = createRegistrySessionSource(registry)
+    const session = source.getEditorSession()!
+    const messages = [{ toolCalls: [{ structuredContent: {
+      type: 'html_render', attachmentId: 'htmlrender-12345678-1234-1234-1234-123456789abc',
+    } }] }]
+    await source.prewarmRpcAssets!('chat_get_conversation_window', {}, { conversation: { id: 'conv_1', messages } }, session)
+    expect(first.invokeRpc).not.toHaveBeenCalled()
   })
 
   it('does not share cached or pending signed assets across connections', async () => {
