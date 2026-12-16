@@ -2054,7 +2054,7 @@ export const api = {
     return { id, url: convertFileSrc(id, 'kivio-preview') }
   },
   loadMcpAppResource: async (origin: McpAppOrigin) => {
-    const result = await invoke<{ previewId: string; mimeType: string; prefersBorder: boolean }>('mcp_app_load_resource', { origin })
+    const result = await invokeEntity<{ previewId: string; mimeType: string; prefersBorder: boolean }>('mcp_app_load_resource', { origin })
     return {
       ...result,
       url: convertFileSrc(result.previewId, 'kivio-preview'),
@@ -2618,12 +2618,12 @@ export const api = {
   computerControlUpdate: (tool: 'cua' | 'playwright') =>
     invoke<SkillMeta>('computer_control_update', { tool }),
   chatMcpTestServer: (server: ChatMcpServer, timeoutMs?: number) =>
-    invoke<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; icons?: McpServerIcon[] }>(
+    invokeEntity<{ success: boolean; tools: ChatToolDefinition[]; error?: string | null; icons?: McpServerIcon[] }>(
       'chat_mcp_test_server',
       { server, timeoutMs },
     ),
   chatMcpImportJson: (path: string) =>
-    invoke<{ success: boolean; servers: ChatMcpServer[]; error?: string | null }>(
+    invokeEntity<{ success: boolean; servers: ChatMcpServer[]; error?: string | null }>(
       'chat_mcp_import_json',
       { path },
     ),

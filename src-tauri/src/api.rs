@@ -185,6 +185,48 @@ pub fn shared_http_client() -> crate::network_proxy::SharedHttp {
     crate::network_proxy::SharedHttp::live(build_http_client)
 }
 
+/// Same-origin redirect policy for MCP Streamable HTTP: allows redirects within the exact
+/// initial origin (`scheme + host + port`) and blocks cross-origin redirects so custom API-key
+/// headers and `Mcp-Session-Id` cannot leak to another host.
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let Some(first) = attempt.previous().first() else {
+            return attempt.stop();
+        };
+        if attempt.url().origin() == first.origin() {
+            attempt.follow()
+        } else {
+            attempt.error("MCP HTTP transport blocked cross-origin redirect")
+        }
+    })
+}
+
+/// 跟随全局代理的 MCP Streamable HTTP 专用客户端（同源重定向限制，防自定义凭据头跨源泄漏）。
+pub fn shared_mcp_http_client() -> Client {
+    static CLIENT: std::sync::OnceLock<crate::network_proxy::SharedHttp> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::network_proxy::SharedHttp::live(|| {
+                build_client(
+                    crate::network_proxy::client_builder()
+                        .redirect(same_origin_redirect_policy()),
+                )
+                .unwrap_or_else(|err| {
+                    eprintln!("Failed to build MCP HTTP client: {err}");
+                    Client::builder()
+                        .redirect(same_origin_redirect_policy())
+                        .build()
+                        .unwrap_or_else(|_| Client::new())
+                })
+            })
+        })
+        .get()
+}
+
 /// 回环专用客户端：同样的连接池调优，但不走任何代理。仅用于只访问本机的请求。
 pub fn build_loopback_http_client() -> Client {
     build_client(Client::builder().no_proxy()).expect("Direct TLS client initialization")

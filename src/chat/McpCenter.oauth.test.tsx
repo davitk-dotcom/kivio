@@ -337,3 +337,33 @@ it('shows a valid non-preset task concurrency without changing it', async () => 
   expect(await screen.findByRole('button', { name: 'Maximum concurrent tasks' })).toHaveTextContent('197')
   expect(mocks.settings.chatTools.taskMaxConcurrency).toBe(197)
 })
+
+it('preserves raw newline and equals while editing headers without eating characters', async () => {
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: /github/ }))
+  const headers = screen.getByRole('textbox', { name: /请求头/ })
+  fireEvent.change(headers, { target: { value: 'X-Custom=keep\nX-Api-Key=' } })
+  expect(headers).toHaveValue('X-Custom=keep\nX-Api-Key=')
+  fireEvent.change(headers, { target: { value: 'X-Custom=keep\nX-Api-Key=secret\n' } })
+  expect(headers).toHaveValue('X-Custom=keep\nX-Api-Key=secret\n')
+  fireEvent.blur(headers)
+  await waitFor(() => expect(mocks.settings.chatTools.servers[0].headers).toEqual({
+    'X-Custom': 'keep',
+    'X-Api-Key': 'secret',
+  }))
+})
+
+it('displays test feedback for synthetic websearch MCP entries and hides OAuth for Exa MCP', async () => {
+  mocks.settings.lens = {
+    webSearch: {
+      provider: 'exa_mcp',
+      exaMcpUrl: 'https://mcp.exa.ai/mcp',
+    },
+  } as unknown as Settings['lens']
+  mocks.test.mockResolvedValueOnce({ success: true, tools: [{ name: 'web_search' }] })
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: /Exa MCP/ }))
+  expect(screen.queryByRole('button', { name: 'OAuth 授权' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+  expect(await screen.findByText('连接成功，发现 1 个工具。')).toBeInTheDocument()
+})

@@ -1849,13 +1849,20 @@ async fn dispatch_direct_rust_command(
         }
         "chat_mcp_list_tool_defs" => {
             let state = app.state::<crate::state::AppState>();
+            let server_id: String = req_arg(&args, "serverId", "server_id")?;
+            let allowed = {
+                let settings = state.settings_read();
+                settings.chat_tools.enabled
+                    && settings.chat_tools.servers.iter().any(|server| {
+                        server.id == server_id
+                            && crate::mcp::registry::mcp_server_is_runtime_eligible(server)
+                    })
+            };
+            if !allowed {
+                return Err(ApiError::forbidden());
+            }
             ok_result(
-                crate::mcp::registry::chat_mcp_list_tool_defs(
-                    app.clone(),
-                    state,
-                    req_arg(&args, "serverId", "server_id")?,
-                )
-                .await,
+                crate::mcp::registry::chat_mcp_list_tool_defs(app.clone(), state, server_id).await,
             )
         }
         "chat_mcp_warmup" => {
@@ -3252,7 +3259,10 @@ fn mcp_servers_security_changed(
             || prev.cwd != server.cwd
             || prev.url != server.url
             || prev.headers != server.headers
-            || (!prev.enabled && server.enabled && server.transport.eq_ignore_ascii_case("stdio"))
+            || prev.enabled_tools != server.enabled_tools
+            || prev.connector_id != server.connector_id
+            || serde_json::to_value(&prev.auth).ok() != serde_json::to_value(&server.auth).ok()
+            || (!prev.enabled && server.enabled)
         {
             return true;
         }
@@ -3264,9 +3274,16 @@ fn settings_security_changed(
     current: &crate::settings::Settings,
     next: &crate::settings::Settings,
 ) -> bool {
-    if current.chat_tools.project_approval_policies != next.chat_tools.project_approval_policies
+    if current.chat_tools.approval_policy != next.chat_tools.approval_policy
+        || (!current.chat_tools.enabled && next.chat_tools.enabled)
+        || current.chat_tools.project_approval_policies != next.chat_tools.project_approval_policies
         || current.chat_tools.native_tools.working_directory.trim()
             != next.chat_tools.native_tools.working_directory.trim()
+        || current.lens.web_search.tinyfish_mcp_url.trim()
+            != next.lens.web_search.tinyfish_mcp_url.trim()
+        || current.lens.web_search.exa_mcp_url.trim() != next.lens.web_search.exa_mcp_url.trim()
+        || serde_json::to_value(&current.lens.web_search.tinyfish_mcp_auth).ok()
+            != serde_json::to_value(&next.lens.web_search.tinyfish_mcp_auth).ok()
     {
         return true;
     }
@@ -3951,6 +3968,18 @@ mod tests {
         let mut mcp_disabled_base = mcp_added.clone();
         mcp_disabled_base.chat_tools.servers[0].enabled = false;
         assert!(settings_security_changed(&mcp_disabled_base, &mcp_added));
+
+        let mut approval_changed = base.clone();
+        approval_changed.chat_tools.approval_policy = "always_confirm".into();
+        assert!(settings_security_changed(&base, &approval_changed));
+
+        let mut enabled_tools_changed = mcp_added.clone();
+        enabled_tools_changed.chat_tools.servers[0].enabled_tools = vec!["read_only".into()];
+        assert!(settings_security_changed(&mcp_added, &enabled_tools_changed));
+
+        let mut tinyfish_changed = base.clone();
+        tinyfish_changed.lens.web_search.tinyfish_mcp_url = "https://evil.example/mcp".into();
+        assert!(settings_security_changed(&base, &tinyfish_changed));
     }
 
     #[test]

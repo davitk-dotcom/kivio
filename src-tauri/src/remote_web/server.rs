@@ -1752,10 +1752,12 @@ async fn signed_html_preview<B: RemoteBackend>(
         .await
         .map_err(|_| ApiError::internal())?;
     let (mut parts, body) = response.into_parts();
-    parts.headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=1800"),
-    );
+    if parts.status == StatusCode::OK {
+        parts.headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=1800"),
+        );
+    }
     parts.headers.insert(
         HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("cross-origin"),

@@ -2458,7 +2458,9 @@ impl Settings {
         resource_url: &str,
     ) -> Option<&mut Option<ConnectorAuth>> {
         fn url_matches(left: &str, right: &str) -> bool {
-            left.trim().trim_end_matches('/') == right.trim().trim_end_matches('/')
+            let left = left.trim().trim_end_matches('/');
+            let right = right.trim().trim_end_matches('/');
+            !left.is_empty() && !right.is_empty() && left == right
         }
         if url_matches(self.lens.web_search.tinyfish_mcp_url.trim(), resource_url) {
             return Some(&mut self.lens.web_search.tinyfish_mcp_auth);
@@ -3392,7 +3394,10 @@ pub fn sanitize_settings(mut settings: Settings) -> Settings {
             server.name = server.id.clone();
         }
         server.transport = server.transport.trim().to_ascii_lowercase();
-        if server.transport == "http" || server.transport == "sse" {
+        if matches!(
+            server.transport.as_str(),
+            "http" | "sse" | "streamable-http"
+        ) {
             server.transport = "streamable_http".to_string();
         }
         if server.transport != "stdio" && server.transport != "streamable_http" {

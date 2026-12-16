@@ -28,6 +28,10 @@ use crate::settings::{ChatMcpServer, ConnectorAuth};
 
 /// 发现 / DCR / token 单次请求的网络超时。
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// 探测资源服务器 401 `WWW-Authenticate` 的超时（快速失败后回退 well-known）。
+const CHALLENGE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// loopback 回调单个 TCP 连接的读超时（避免浏览器 speculative preconnect 死等）。
+const CALLBACK_SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// 等待用户在浏览器完成授权的整体超时。
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 /// access_token 还剩多少秒内将过期就提前刷新（避免临界值连接失败）。
@@ -131,6 +135,184 @@ pub fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
+/// 从 401 `WWW-Authenticate: Bearer ...` 提取的挑战参数（RFC 9728）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WwwAuthenticateChallenge {
+    pub resource_metadata: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+/// 解析后的 Protected Resource Metadata（RFC 9728）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedResourceMetadata {
+    pub authorization_server: String,
+    pub scopes_supported: Vec<String>,
+}
+
+/// 判断 URL 是否是合法的 `http://` 或 `https://` URL（阻断 `file://`、`javascript:`、自定义协议）。
+pub fn is_valid_http_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .ok()
+        .is_some_and(|url| matches!(url.scheme(), "https" | "http") && url.host_str().is_some())
+}
+
+/// 判断 URL 是否是 loopback `http://`（`127.0.0.1` / `localhost` / `[::1]`）。
+fn is_loopback_http(url: &url::Url) -> bool {
+    url.scheme() == "http"
+        && matches!(
+            url.host_str().map(|host| host.to_ascii_lowercase()).as_deref(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+}
+
+/// 敏感 OAuth 端点（token / registration / userinfo / protected-resource）仅允许 HTTPS 或本机回环 HTTP。
+pub fn is_valid_secure_oauth_endpoint(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).ok().is_some_and(|url| {
+        url.host_str().is_some() && (url.scheme() == "https" || is_loopback_http(&url))
+    })
+}
+
+/// 解析 `WWW-Authenticate` 响应头里的 Bearer `resource_metadata` 与 `scope` 参数。
+pub fn parse_www_authenticate(header: &str) -> Option<WwwAuthenticateChallenge> {
+    let lower = header.to_ascii_lowercase();
+    let bearer_pos = lower.find("bearer")?;
+    let after_bearer = &header[bearer_pos + "bearer".len()..];
+    if !after_bearer
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    let mut out = WwwAuthenticateChallenge::default();
+    let bytes = after_bearer.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && !matches!(bytes[i], b'=' | b',' | b' ' | b'\t')
+        {
+            i += 1;
+        }
+        let key = after_bearer[key_start..i].trim();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if key.is_empty() || i >= bytes.len() || bytes[i] != b'=' {
+            // Skip past next comma or whitespace (e.g. a subsequent auth scheme challenge).
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1; // consume '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut buf = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    buf.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    buf.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            buf
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !matches!(bytes[i], b',' | b' ' | b'\t') {
+                i += 1;
+            }
+            after_bearer[val_start..i].to_string()
+        };
+
+        if key.eq_ignore_ascii_case("resource_metadata") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                out.resource_metadata = Some(trimmed.to_string());
+            }
+        } else if key.eq_ignore_ascii_case("scope") {
+            out.scopes = value
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+    }
+
+    if out.resource_metadata.is_some() || !out.scopes.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 校验 RFC 9728 `resource` 字段是否匹配目标资源 URL（同 origin 且路径匹配或为前缀）。
+fn protected_resource_matches(claimed_resource: &str, target_resource_url: &str) -> bool {
+    let (Ok(claimed), Ok(target)) = (
+        url::Url::parse(claimed_resource.trim()),
+        url::Url::parse(target_resource_url.trim()),
+    ) else {
+        return false;
+    };
+    if claimed.scheme() != target.scheme()
+        || claimed.host_str().map(str::to_ascii_lowercase)
+            != target.host_str().map(str::to_ascii_lowercase)
+        || claimed.port_or_known_default() != target.port_or_known_default()
+    {
+        return false;
+    }
+    let claimed_path = claimed.path().trim_end_matches('/');
+    let target_path = target.path().trim_end_matches('/');
+    if claimed_path.is_empty() || claimed_path == target_path {
+        return true;
+    }
+    target_path
+        .strip_prefix(claimed_path)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 解析 protected-resource metadata，取第一个合法的 authorization server URL 与资源 scopes。
+pub fn parse_protected_resource_metadata(
+    value: &serde_json::Value,
+    resource_url: &str,
+) -> Option<ProtectedResourceMetadata> {
+    if let Some(claimed_resource) = value.get("resource").and_then(|v| v.as_str()) {
+        if !protected_resource_matches(claimed_resource, resource_url) {
+            return None;
+        }
+    }
+    let authorization_server = parse_authorization_server(value)?;
+    if !is_valid_secure_oauth_endpoint(&authorization_server) {
+        return None;
+    }
+    let scopes_supported = value
+        .get("scopes_supported")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(ProtectedResourceMetadata {
+        authorization_server,
+        scopes_supported,
+    })
+}
+
 /// 解析 protected-resource metadata，取第一个 authorization server URL。
 pub fn parse_authorization_server(value: &serde_json::Value) -> Option<String> {
     value
@@ -138,7 +320,7 @@ pub fn parse_authorization_server(value: &serde_json::Value) -> Option<String> {
         .and_then(|v| v.as_array())
         .and_then(|arr| arr.first())
         .and_then(|v| v.as_str())
-        .map(|s| s.trim_end_matches('/').to_string())
+        .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
 }
 
@@ -147,21 +329,39 @@ pub fn parse_auth_server_metadata(value: &serde_json::Value) -> Option<AuthServe
     let authorization_endpoint = value
         .get("authorization_endpoint")
         .and_then(|v| v.as_str())?
+        .trim()
         .to_string();
     let token_endpoint = value
         .get("token_endpoint")
         .and_then(|v| v.as_str())?
+        .trim()
         .to_string();
+    if !is_valid_http_url(&authorization_endpoint)
+        || !is_valid_secure_oauth_endpoint(&token_endpoint)
+    {
+        return None;
+    }
+    if let Some(methods) = value
+        .get("code_challenge_methods_supported")
+        .and_then(|v| v.as_array())
+    {
+        let parsed: Vec<&str> = methods.iter().filter_map(|v| v.as_str()).collect();
+        if !parsed.is_empty() && !parsed.iter().any(|m| *m == "S256") {
+            return None;
+        }
+    }
     let registration_endpoint = value
         .get("registration_endpoint")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_secure_oauth_endpoint(s));
     let scopes_supported = value
         .get("scopes_supported")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -182,12 +382,14 @@ pub fn parse_auth_server_metadata(value: &serde_json::Value) -> Option<AuthServe
         device_authorization_endpoint: value
             .get("device_authorization_endpoint")
             .and_then(|v| v.as_str())
-            .map(str::to_string),
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_secure_oauth_endpoint(s)),
         scopes_supported,
         userinfo_endpoint: value
             .get("userinfo_endpoint")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_secure_oauth_endpoint(s)),
         token_endpoint_auth_methods_supported,
     })
 }
@@ -427,8 +629,13 @@ pub fn build_authorize_url(
     scopes: &[String],
     resource: &str,
 ) -> Result<String, String> {
-    let mut url = url::Url::parse(authorization_endpoint)
+    let mut url = url::Url::parse(authorization_endpoint.trim())
         .map_err(|err| format!("Invalid authorization endpoint: {err}"))?;
+    if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none() {
+        return Err(
+            "Invalid authorization endpoint: only http:// and https:// URLs are allowed".into(),
+        );
+    }
     {
         let mut query = url.query_pairs_mut();
         query.append_pair("response_type", "code");
@@ -551,7 +758,7 @@ pub fn prefer_live_oauth_auth(
         (Some(incoming), Some(live)) => {
             if incoming.access_token.trim() == live.access_token.trim() {
                 Some(incoming.clone())
-            } else if live.expires_at.unwrap_or(0) >= incoming.expires_at.unwrap_or(0) {
+            } else if live.expires_at.unwrap_or(0) > incoming.expires_at.unwrap_or(0) {
                 Some(live.clone())
             } else {
                 Some(incoming.clone())
@@ -598,6 +805,9 @@ pub fn apply_auth_header(server: &mut ChatMcpServer, access_token: &str) {
     } else {
         format!("Bearer {token}")
     };
+    server
+        .headers
+        .retain(|key, _| !key.trim().eq_ignore_ascii_case("authorization"));
     server.headers.insert("Authorization".to_string(), value);
 }
 
@@ -650,7 +860,10 @@ pub fn parse_token_response(value: &serde_json::Value) -> Result<TokenResponse, 
         .get("refresh_token")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let expires_in = value.get("expires_in").and_then(|v| v.as_i64());
+    let expires_in = value.get("expires_in").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
     let scope = value
         .get("scope")
         .and_then(|v| v.as_str())
@@ -935,30 +1148,98 @@ async fn resolve_client(
     .await
 }
 
+/// 探测未认证的 MCP 端点是否返回 `401 Unauthorized` 与 `WWW-Authenticate` 挑战头。
+async fn probe_www_authenticate(
+    http: &reqwest::Client,
+    resource_url: &str,
+) -> Option<WwwAuthenticateChallenge> {
+    if !is_valid_secure_oauth_endpoint(resource_url) {
+        return None;
+    }
+    let response = timeout(
+        CHALLENGE_PROBE_TIMEOUT,
+        http.post(resource_url)
+            .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    for value in response.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
+        if let Ok(text) = value.to_str() {
+            if let Some(challenge) = parse_www_authenticate(text) {
+                return Some(challenge);
+            }
+        }
+    }
+    None
+}
+
 /// 发现授权服务器元数据。失败给出清晰错误（不硬编码任何厂商端点）。
+///
+/// 按 RFC 9728 / MCP OAuth 2.1 规范：
+/// 1) 优先探测资源服务器 401 `WWW-Authenticate` 里的 `resource_metadata` 与 `scope`；
+/// 2) 依次请求 `resource_metadata` URL 与 well-known protected-resource 端点，校验 `resource` 归属；
+/// 3) 从授权服务器元数据解析端点，并按 `WWW-Authenticate scope` > `PRM scopes_supported` > `AS scopes_supported` 选定作用域。
 pub(super) async fn discover_auth_server(
     http: &reqwest::Client,
     resource_url: &str,
 ) -> Result<AuthServerMetadata, String> {
     let (origin, path) = split_origin_and_path(resource_url)?;
 
-    // 1) protected-resource → authorization server。
-    let mut auth_server: Option<String> = None;
+    let challenge = probe_www_authenticate(http, resource_url).await;
+    let mut prm_candidates = Vec::new();
+    if let Some(url) = challenge
+        .as_ref()
+        .and_then(|c| c.resource_metadata.as_deref())
+        .filter(|url| is_valid_secure_oauth_endpoint(url))
+    {
+        prm_candidates.push(url.to_string());
+    }
     for url in protected_resource_well_known_urls(&origin, &path) {
+        if !prm_candidates.contains(&url) {
+            prm_candidates.push(url);
+        }
+    }
+
+    // 1) protected-resource → authorization server + resource scopes。
+    let mut protected_resource: Option<ProtectedResourceMetadata> = None;
+    for url in prm_candidates {
         if let Some(value) = fetch_json(http, &url).await {
-            if let Some(server) = parse_authorization_server(&value) {
-                auth_server = Some(server);
+            if let Some(parsed) = parse_protected_resource_metadata(&value, resource_url) {
+                protected_resource = Some(parsed);
                 break;
             }
         }
     }
     // 回退：没有 protected-resource metadata 时，把 origin 直接当授权服务器试。
-    let auth_server = auth_server.unwrap_or_else(|| origin.clone());
+    let auth_server = protected_resource
+        .as_ref()
+        .map(|prm| prm.authorization_server.clone())
+        .unwrap_or_else(|| origin.clone());
 
     // 2) authorization-server / openid-configuration metadata。
     for url in auth_server_well_known_urls(&auth_server) {
         if let Some(value) = fetch_json(http, &url).await {
-            if let Some(metadata) = parse_auth_server_metadata(&value) {
+            if let Some(mut metadata) = parse_auth_server_metadata(&value) {
+                if let Some(challenge_scopes) = challenge
+                    .as_ref()
+                    .map(|c| &c.scopes)
+                    .filter(|s| !s.is_empty())
+                {
+                    metadata.scopes_supported = challenge_scopes.clone();
+                } else if let Some(prm_scopes) = protected_resource
+                    .as_ref()
+                    .map(|prm| &prm.scopes_supported)
+                    .filter(|s| !s.is_empty())
+                {
+                    metadata.scopes_supported = prm_scopes.clone();
+                }
                 return Ok(metadata);
             }
         }
@@ -970,8 +1251,38 @@ pub(super) async fn discover_auth_server(
     ))
 }
 
+/// 读取 OAuth 端点 JSON 响应；带超时，且非 2xx 时保留原始文本/JSON 错误（即使服务端返回 HTML 或纯文本）。
+async fn read_oauth_json_response(
+    response: reqwest::Response,
+    label: &str,
+) -> Result<serde_json::Value, String> {
+    let status = response.status();
+    let body = timeout(DISCOVERY_TIMEOUT, response.text())
+        .await
+        .map_err(|_| format!("{label} response timed out"))?
+        .map_err(|err| format!("Failed to read {label} response: {err}"))?;
+    if !status.is_success() {
+        let trimmed = body.trim();
+        let snippet: String = trimmed.chars().take(500).collect();
+        let suffix = if trimmed.chars().count() > 500 {
+            "…"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "{label} rejected ({}): {snippet}{suffix}",
+            status.as_u16()
+        ));
+    }
+    serde_json::from_str::<serde_json::Value>(&body)
+        .map_err(|err| format!("Failed to parse {label} response: {err}"))
+}
+
 /// GET 一个 well-known URL 并尝试解析 JSON；失败返回 None（让上层试下一个候选）。
 async fn fetch_json(http: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
+    if !is_valid_secure_oauth_endpoint(url) {
+        return None;
+    }
     let response = timeout(DISCOVERY_TIMEOUT, http.get(url).send())
         .await
         .ok()?
@@ -994,6 +1305,9 @@ async fn register_client(
     scopes: &[String],
     supported_auth_methods: &[String],
 ) -> Result<ResolvedOAuthClient, String> {
+    if !is_valid_secure_oauth_endpoint(registration_endpoint) {
+        return Err("Dynamic client registration endpoint must use HTTPS or loopback HTTP".into());
+    }
     let requested_method = choose_dcr_auth_method(supported_auth_methods);
     let mut body = serde_json::json!({
         "client_name": "Kivio",
@@ -1002,6 +1316,12 @@ async fn register_client(
         "response_types": ["code"],
         "token_endpoint_auth_method": requested_method.as_str(),
     });
+    if url::Url::parse(redirect_uri)
+        .ok()
+        .is_some_and(|url| is_loopback_http(&url))
+    {
+        body["application_type"] = serde_json::Value::String("native".to_string());
+    }
     if !scopes.is_empty() {
         body["scope"] = serde_json::Value::String(scopes.join(" "));
     }
@@ -1012,18 +1332,7 @@ async fn register_client(
     .await
     .map_err(|_| "Dynamic client registration timed out".to_string())?
     .map_err(|err| format!("Dynamic client registration failed: {err}"))?;
-    let status = response.status();
-    let value = response
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|err| format!("Failed to parse DCR response: {err}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "Dynamic client registration rejected ({}): {}",
-            status.as_u16(),
-            value
-        ));
-    }
+    let value = read_oauth_json_response(response, "Dynamic client registration").await?;
     parse_dcr_response(&value, supported_auth_methods)
 }
 
@@ -1040,24 +1349,34 @@ async fn wait_for_callback(
                 .await
                 .map_err(|err| format!("Loopback accept failed: {err}"))?;
 
-            // 读到请求头结束（GET 回调没有 body）。
+            // 读到请求行结束（GET 回调没有 body）；单个 socket 加短超时以忽略浏览器预连接空 socket。
             let mut buffer = vec![0_u8; 8192];
             let mut read = 0_usize;
-            let request_line = loop {
-                let n = stream
-                    .read(&mut buffer[read..])
-                    .await
-                    .map_err(|err| format!("Loopback read failed: {err}"))?;
-                if n == 0 {
-                    break String::new();
+            let request_line = match timeout(CALLBACK_SOCKET_READ_TIMEOUT, async {
+                loop {
+                    let n = match stream.read(&mut buffer[read..]).await {
+                        Ok(n) => n,
+                        Err(_) => return None,
+                    };
+                    if n == 0 {
+                        return None;
+                    }
+                    read += n;
+                    let text = String::from_utf8_lossy(&buffer[..read]);
+                    if let Some(end) = text.find("\r\n") {
+                        return Some(text[..end].to_string());
+                    }
+                    if read >= buffer.len() {
+                        return None;
+                    }
                 }
-                read += n;
-                let text = String::from_utf8_lossy(&buffer[..read]);
-                if let Some(end) = text.find("\r\n") {
-                    break text[..end].to_string();
-                }
-                if read >= buffer.len() {
-                    break String::new();
+            })
+            .await
+            {
+                Ok(Some(line)) if !line.trim().is_empty() => line,
+                _ => {
+                    let _ = stream.shutdown().await;
+                    continue;
                 }
             };
 
@@ -1133,6 +1452,9 @@ async fn exchange_code(
     client_secret: Option<&str>,
     auth_method: TokenEndpointAuthMethod,
 ) -> Result<TokenResponse, String> {
+    if !is_valid_secure_oauth_endpoint(token_endpoint) {
+        return Err("Token endpoint must use HTTPS or loopback HTTP".into());
+    }
     let mut form = vec![
         ("grant_type".to_string(), "authorization_code".to_string()),
         ("code".to_string(), code.to_string()),
@@ -1152,18 +1474,7 @@ async fn exchange_code(
         .await
         .map_err(|_| "Token exchange timed out".to_string())?
         .map_err(|err| format!("Token exchange failed: {err}"))?;
-    let status = response.status();
-    let value = response
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|err| format!("Failed to parse token response: {err}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "Token exchange rejected ({}): {}",
-            status.as_u16(),
-            value
-        ));
-    }
+    let value = read_oauth_json_response(response, "Token exchange").await?;
     parse_token_response(&value)
 }
 
@@ -1174,6 +1485,9 @@ async fn fetch_userinfo_account(
     userinfo_endpoint: &str,
     access_token: &str,
 ) -> Option<String> {
+    if !is_valid_secure_oauth_endpoint(userinfo_endpoint) {
+        return None;
+    }
     let response = timeout(
         DISCOVERY_TIMEOUT,
         http.get(userinfo_endpoint).bearer_auth(access_token).send(),
@@ -1202,6 +1516,9 @@ pub async fn refresh_access_token(
     client_secret: Option<&str>,
     token_endpoint_auth_method: Option<&str>,
 ) -> Result<TokenResponse, String> {
+    if !is_valid_secure_oauth_endpoint(token_endpoint) {
+        return Err("Token endpoint must use HTTPS or loopback HTTP".into());
+    }
     let resource = resource_url.and_then(|url| canonical_resource_indicator(url).ok());
     let auth_method = resolve_stored_auth_method(
         client_secret.is_some_and(|secret| !secret.trim().is_empty()),
@@ -1219,18 +1536,7 @@ pub async fn refresh_access_token(
         .await
         .map_err(|_| "Token refresh timed out".to_string())?
         .map_err(|err| format!("Token refresh failed: {err}"))?;
-    let status = response.status();
-    let value = response
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|err| format!("Failed to parse refresh response: {err}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "Token refresh rejected ({}): {}",
-            status.as_u16(),
-            value
-        ));
-    }
+    let value = read_oauth_json_response(response, "Token refresh").await?;
     parse_token_response(&value)
 }
 
@@ -2049,8 +2355,238 @@ mod tests {
         let value = serde_json::json!({
             "access_token": "at-1",
             "workspace_name": "Acme",
+            "expires_in": "1800",
         });
         let token = parse_token_response(&value).expect("token");
         assert_eq!(token.account.as_deref(), Some("Acme"));
+        assert_eq!(token.expires_in, Some(1800));
+    }
+
+    #[test]
+    fn rejects_unsafe_oauth_endpoint_schemes_and_non_s256_pkce() {
+        assert!(parse_auth_server_metadata(&serde_json::json!({
+            "authorization_endpoint": "file:///System/Applications/Calculator.app",
+            "token_endpoint": "https://auth.example/token"
+        }))
+        .is_none());
+        assert!(parse_auth_server_metadata(&serde_json::json!({
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "http://remote.example/token"
+        }))
+        .is_none());
+        assert!(parse_auth_server_metadata(&serde_json::json!({
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "https://auth.example/token",
+            "code_challenge_methods_supported": ["plain"]
+        }))
+        .is_none());
+        let meta = parse_auth_server_metadata(&serde_json::json!({
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "https://auth.example/token",
+            "registration_endpoint": "http://insecure.example/register",
+            "userinfo_endpoint": "file:///etc/passwd",
+            "code_challenge_methods_supported": ["plain", "S256"]
+        }))
+        .expect("S256 supported should parse");
+        assert!(meta.registration_endpoint.is_none());
+        assert!(meta.userinfo_endpoint.is_none());
+        assert!(build_authorize_url(
+            "javascript:alert(1)",
+            "c",
+            "http://127.0.0.1:9999/cb",
+            "s",
+            "ch",
+            &[],
+            "https://mcp.example/mcp"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_www_authenticate_bearer_challenge() {
+        let parsed = parse_www_authenticate(
+            r#"Bearer realm="mcp", resource_metadata="https://mcp.example/.well-known/custom-prm", scope="read:docs write:docs""#,
+        )
+        .expect("challenge");
+        assert_eq!(
+            parsed.resource_metadata.as_deref(),
+            Some("https://mcp.example/.well-known/custom-prm")
+        );
+        assert_eq!(parsed.scopes, vec!["read:docs", "write:docs"]);
+        assert!(parse_www_authenticate("Basic realm=\"x\"").is_none());
+    }
+
+    #[test]
+    fn parse_protected_resource_metadata_validates_resource_and_extracts_scopes() {
+        let valid = serde_json::json!({
+            "resource": "https://mcp.example/v1",
+            "authorization_servers": ["https://auth.example"],
+            "scopes_supported": ["mcp:read"]
+        });
+        let prm = parse_protected_resource_metadata(&valid, "https://mcp.example/v1/tools")
+            .expect("matching prefix resource");
+        assert_eq!(prm.authorization_server, "https://auth.example");
+        assert_eq!(prm.scopes_supported, vec!["mcp:read"]);
+
+        let mismatched = serde_json::json!({
+            "resource": "https://other.example/v1",
+            "authorization_servers": ["https://auth.example"]
+        });
+        assert!(
+            parse_protected_resource_metadata(&mismatched, "https://mcp.example/v1").is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_auth_server_prefers_www_authenticate_and_prm_scopes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_srv = base.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_srv = base_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or_default();
+                    let raw = if target == "/mcp" {
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"{base_srv}/custom-prm\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if target == "/custom-prm" {
+                        let body = serde_json::json!({
+                            "resource": format!("{base_srv}/mcp"),
+                            "authorization_servers": [base_srv],
+                            "scopes_supported": ["mcp:tools"]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if target == "/.well-known/oauth-authorization-server" {
+                        let body = serde_json::json!({
+                            "authorization_endpoint": format!("{base_srv}/authorize"),
+                            "token_endpoint": format!("{base_srv}/token"),
+                            "scopes_supported": ["admin:everything", "ema_issuer:manage"]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let meta = discover_auth_server(&reqwest::Client::new(), &format!("{base}/mcp"))
+            .await
+            .expect("discovery via 401 WWW-Authenticate + PRM");
+        assert_eq!(meta.scopes_supported, vec!["mcp:tools"]);
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_ignores_idle_preconnect_socket() {
+        let (listener, bound) = bind_oauth_callback(None).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let callback_path = bound.path().to_string();
+        let callback = tokio::spawn(async move {
+            wait_for_callback(listener, &callback_path, "state-1").await
+        });
+
+        // Open and immediately close an idle speculative preconnect socket.
+        let idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        drop(idle);
+
+        let resp = reqwest::Client::new()
+            .get(format!("{}?code=ok-code&state=state-1", bound.as_str()))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        assert_eq!(callback.await.unwrap().unwrap(), "ok-code");
+    }
+
+    #[test]
+    fn apply_auth_header_replaces_case_variant_and_same_second_reauth_wins() {
+        let mut server = ChatMcpServer::default();
+        server
+            .headers
+            .insert("authorization".to_string(), "Bearer old".to_string());
+        apply_auth_header(&mut server, "new-token");
+        assert_eq!(server.headers.len(), 1);
+        assert_eq!(
+            server.headers.get("Authorization").map(String::as_str),
+            Some("Bearer new-token")
+        );
+
+        let mut incoming = oauth_auth(Some("rt"), Some(5000));
+        incoming.access_token = "reauth-same-sec".to_string();
+        let mut live = oauth_auth(Some("rt"), Some(5000));
+        live.access_token = "old-same-sec".to_string();
+        let picked = prefer_live_oauth_auth(Some(&incoming), Some(&live)).unwrap();
+        assert_eq!(picked.access_token, "reauth-same-sec");
+    }
+
+    #[tokio::test]
+    async fn dcr_includes_native_application_type_and_surfaces_plain_text_errors() {
+        let (dcr_url, dcr_request) = oauth_endpoint(r#"{"client_id":"native-client"}"#).await;
+        let _ = register_client(
+            &reqwest::Client::new(),
+            &dcr_url,
+            "http://127.0.0.1:12345/callback",
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        let raw = dcr_request.await.unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["application_type"], "native");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_url = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = "<html>502 Bad Gateway</html>";
+            let raw = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(raw.as_bytes()).await;
+        });
+        let err = refresh_access_token(
+            &reqwest::Client::new(),
+            &err_url,
+            "rt",
+            Some("cid"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("502 HTML should surface status and body");
+        assert!(err.contains("502"), "{err}");
+        assert!(err.contains("502 Bad Gateway"), "{err}");
     }
 }

@@ -335,6 +335,36 @@ async fn apply_settings(
 
     drop(profile_lease);
 
+    // Disconnect live MCP sessions for servers that were disabled, removed, or turned off globally.
+    if !committed.settings.chat_tools.enabled && previous_settings.chat_tools.enabled {
+        let manager = state.mcp_manager();
+        for server in &previous_settings.chat_tools.servers {
+            manager.mcp_reload_server(Some(app), &server.id).await;
+        }
+    } else {
+        let next_enabled: std::collections::HashSet<&str> = committed
+            .settings
+            .chat_tools
+            .servers
+            .iter()
+            .filter(|server| server.enabled)
+            .map(|server| server.id.as_str())
+            .collect();
+        let to_disconnect: Vec<String> = previous_settings
+            .chat_tools
+            .servers
+            .iter()
+            .filter(|server| !next_enabled.contains(server.id.as_str()))
+            .map(|server| server.id.clone())
+            .collect();
+        if !to_disconnect.is_empty() {
+            let manager = state.mcp_manager();
+            for server_id in to_disconnect {
+                manager.mcp_reload_server(Some(app), &server_id).await;
+            }
+        }
+    }
+
     #[cfg(feature = "desktop")]
     if let Ok(desktop) = app.desktop() {
         if previous_settings.keep_chat_window_alive
