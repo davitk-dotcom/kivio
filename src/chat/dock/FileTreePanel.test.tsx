@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { FileTreePanel } from './FileTreePanel'
+import { selectEnvironmentView } from '../../api/environmentView'
 import { dockApi } from './api'
 
 vi.mock('./api', () => {
@@ -11,6 +12,48 @@ vi.mock('./api', () => {
   } }
 })
 vi.mock('./workspaceActivity', () => ({ workspaceActivity: { isAvailable: () => true, subscribe: () => () => {} } }))
+
+it('distinguishes denied access from an empty or temporarily unreachable remote directory', async () => {
+  selectEnvironmentView('win', false, {})
+  const read = vi.spyOn(dockApi, 'fsList').mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }))
+  const view = render(<FileTreePanel workdir="C:/private" active lang="zh" expandedPaths={[]} onExpandedChange={() => {}} />)
+  try {
+    expect(await screen.findByText(/当前设备未开放此目录/)).toBeVisible()
+    expect(screen.queryByText('此目录为空')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    expect(await screen.findByText('README.md')).toBeVisible()
+  } finally {
+    view.unmount()
+    read.mockRestore()
+    selectEnvironmentView('', true)
+  }
+})
+
+it('restores the file tree offset only for the same connection and directory', async () => {
+  const mac = {}
+  const open = async (session: object, workdir: string) => {
+    selectEnvironmentView('mac', true, session)
+    const view = render(<FileTreePanel workdir={workdir} active lang="zh" expandedPaths={[]} onExpandedChange={() => {}} />)
+    const scroller = (await screen.findByText('README.md')).closest('.overflow-y-auto')!
+    return { scroller, unmount: view.unmount }
+  }
+  try {
+    const first = await open(mac, '/one')
+    first.scroller.scrollTop = 48
+    first.unmount()
+    const second = await open(mac, '/two')
+    expect(second.scroller.scrollTop).toBe(0)
+    second.unmount()
+    const back = await open(mac, '/one')
+    expect(back.scroller.scrollTop).toBe(48)
+    back.unmount()
+    const replaced = await open({}, '/one')
+    expect(replaced.scroller.scrollTop).toBe(0)
+    replaced.unmount()
+  } finally {
+    selectEnvironmentView('', true)
+  }
+})
 
 describe('file tree icons', () => {
   it('updates folder artwork when the directory is expanded', async () => {

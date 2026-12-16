@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { isEmbeddedDock } from './useDockCapabilities'
 import { createPortal } from 'react-dom'
 import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, LayoutDashboard, ListTodo, MessageCircleQuestion, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
-import { environmentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { environmentReadScope, environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -200,6 +200,10 @@ export const RightDock = memo(function RightDock(props: RightDockProps) {
   return <WorkspaceDock key={owner.revision} {...props} />
 })
 
+// Only passive tab names survive editor teardown. Never restart a terminal or
+// restore document contents, search inputs or previews on another connection.
+const rememberedTabs = new Map<string, DockTab[]>()
+
 function WorkspaceDock({
   open,
   toolbarInTitlebar = false,
@@ -318,7 +322,18 @@ function WorkspaceDock({
   )
 
   // 启动页：没有已打开面板，或点了 + 时显示；此时所有面板都不算活动。
-  const [openTabs, setOpenTabs] = useState<DockTab[]>([])
+  const [device] = useState(() => environmentReadScope() > 0 ? environmentView().environmentId : '')
+  const [openTabs, setOpenTabs] = useState<DockTab[]>(() => {
+    const saved = rememberedTabs.get(device)
+    return saved?.includes(activeTab) ? saved : []
+  })
+  useLayoutEffect(() => {
+    if (!device) return
+    const tabs = openTabs.filter(tab => tab === 'files' || tab === 'git' || tab === 'pulls' || tab === 'tasks')
+    rememberedTabs.delete(device)
+    if (tabs.length) rememberedTabs.set(device, tabs)
+    if (rememberedTabs.size > 8) rememberedTabs.delete(rememberedTabs.keys().next().value!)
+  }, [openTabs, device])
   const [launcher, setLauncher] = useState(false)
   const lastSeededBotIdRef = useRef<string | null>(null)
   useEffect(() => {

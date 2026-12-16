@@ -7,8 +7,8 @@ import { ConversationLoadingState } from './ConversationLoadingState'
 import { DelegationOrigin } from './DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
-import { conversationHash, getRouteConversationId } from './chatRoutes'
-import { useConversationTransition } from './conversationTransitionStore'
+import { conversationHash } from './chatRoutes'
+import { awaitingConversationBody, useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
 import { useBackgroundTaskWait } from './useBackgroundTaskWait'
 import { InputBar, type InputBarProps } from './InputBar'
@@ -194,8 +194,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   const [heroComposerEntered, setHeroComposerEntered] = useState(false)
   // 目标会话的数据到达前才遮挡；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
   // On an editor remount the route is already known before the routing effect starts its read.
-  const openingHistory = !currentConversationId && !transition.targetConversationId && getRouteConversationId() !== null
-  const awaitingConversation = openingHistory || (transition.loading && transition.targetConversationId !== currentConversationId)
+  const awaitingConversation = awaitingConversationBody(transition, currentConversationId)
   const retry = transition.retryHint && onRetryConversation ? () => onRetryConversation(transition.requestId) : undefined
   useEffect(() => {
     if (!transition.retryHint || !onRetryConversation) return

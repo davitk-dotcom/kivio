@@ -30,6 +30,17 @@ beforeEach(() => {
   vi.mocked(peekSettings).mockReset().mockReturnValue(null)
 })
 
+it('reserves the quota slot during remote CLI detection without reading an unverified account', () => {
+  selectEnvironmentView('win', false, {})
+  try {
+    render(<ExternalCliAccount agent={undefined} selectedAgentId="antigravity" />)
+    expect(screen.getByRole('status', { name: '正在读取额度' })).toBeInTheDocument()
+    expect(get).not.toHaveBeenCalled()
+  } finally {
+    selectEnvironmentView('', true)
+  }
+})
+
 it.each(['fallback', 'unavailable'] as const)('skips the quota request when account support is %s', (account) => {
   render(<ExternalCliAccount agent={{ id: 'codex', name: 'Codex', capabilities: { ...capabilities, account } }} />)
   expect(screen.queryByRole('button', { name: 'CLI 账号与额度' })).not.toBeInTheDocument()
@@ -323,6 +334,23 @@ it('drops the previous device account immediately even for identical project and
     act(() => selectEnvironmentView('windows', false, {}))
     expect(screen.queryByTitle('剩余 12%')).toBeNull()
     await screen.findByTitle('剩余 34%')
+  } finally {
+    view.unmount()
+    selectEnvironmentView('', true)
+  }
+})
+
+it('reads the device cache first even when the target CLI was already verified', async () => {
+  selectEnvironmentView('win', false, {})
+  get.mockResolvedValueOnce({
+    agentId: 'codex', account: null, credits: null, unavailable: null, checkedAt: 123,
+    windows: [{ name: 'Weekly', usedPercent: 10, resetsAt: null, windowDurationMins: 10080 }],
+  })
+  const view = render(<ExternalCliAccount selectedAgentId="codex" agent={{ id: 'codex', name: 'Codex', capabilities }} draftProjectId="a" />)
+  try {
+    expect(screen.getByLabelText('正在读取额度')).toBeVisible()
+    await screen.findByTitle('剩余 90%')
+    expect(get.mock.calls).toEqual([['codex', { projectId: 'a' }, 'cached']])
   } finally {
     view.unmount()
     selectEnvironmentView('', true)

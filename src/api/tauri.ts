@@ -82,6 +82,7 @@ import type { WebDavConfig, WebDavConfigInput, WebDavBackup, WebDavDownload, Web
 // ========== 类型定义 ==========
 
 export interface ModelDatabaseSnapshot {
+  snapshotId?: string
   revision: number
   version: string
   database: Record<string, unknown>
@@ -2112,7 +2113,7 @@ export const api = {
 
   // 权限相关（macOS）
   getPermissionStatus: () => invoke<PermissionStatus>('get_permission_status'),
-  openPermissionSettings: (kind: 'accessibility' | 'screen-recording') =>
+  openPermissionSettings: (kind: 'accessibility' | 'screen-recording' | 'automation' | 'full-disk-access') =>
     invoke<void>('open_permission_settings', { kind }),
 
   // 应用信息
@@ -2834,7 +2835,9 @@ export const api = {
   // ========== 自动更新（仅检查 + 跳转，不做自动下载安装） ==========
 
   /** 调后端 GitHub Releases API 检查最新版本 */
-  getModelDatabase: () => invokeEntity<ModelDatabaseSnapshot>('get_model_database'),
+  getModelDatabase: (knownSnapshotId?: string) => invokeEntity<ModelDatabaseSnapshot | null>(
+    'get_model_database', knownSnapshotId ? { knownSnapshotId } : undefined,
+  ),
   updateModelDatabase: () => invokeEntity<ModelDatabaseSnapshot>('update_model_database'),
   onModelDatabaseChanged: (listener: (snapshot: ModelDatabaseSnapshot) => void) =>
     on<ModelDatabaseSnapshot>('model-database-changed', listener),

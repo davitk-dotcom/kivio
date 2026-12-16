@@ -1,10 +1,12 @@
-import { Profiler } from 'react'
+import { Profiler, StrictMode } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { api } from '../api/tauri'
 import { ConnectionTransientError } from '../environment-runtime/public/index'
 import type { ChatContextPayload, ChatStreamPayload } from '../api/tauri'
 import { CHAT_PROTOCOL_VERSION, type ChatHistoryCursor } from '../generated/chatProtocol'
+import * as chatModule from './api'
+import { selectEnvironmentView } from '../api/environmentView'
 import { chatApi } from './api'
 import { recordChatConversationRevision } from '../api/chatProtocol'
 import Chat from './Chat'
@@ -89,6 +91,125 @@ it.each(['sonnet', 'default'])('keeps the picked model for new chats after visit
     view.unmount()
     localStorage.removeItem(LAST_AGENT_RUNTIME_KEY)
   }
+})
+
+it('does not expose a default draft before a device project is resolved', async () => {
+  mockConversationPair()
+  let finish!: () => void
+  const projects = new Promise<Awaited<ReturnType<typeof chatApi.getProjects>>>(resolve => {
+    finish = () => resolve([{ id: 'win-folder', name: 'Windows workspace', created_at: 1, updated_at: 1 }])
+  })
+  vi.mocked(chatApi.getProjects).mockReturnValue(projects)
+  window.history.replaceState(null, '', '#chat?project=win-folder')
+  const view = render(<Chat onSettingsChange={() => {}} />)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    expect(screen.getByLabelText('正在加载会话模型')).toBeVisible()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    await act(async () => finish())
+    await waitFor(() => expect(window.location.hash).toBe('#chat'))
+    expect(await screen.findByRole('textbox')).toBeVisible()
+    expect(screen.queryByLabelText('正在加载会话模型')).toBeNull()
+  } finally { view.unmount() }
+})
+
+it('keeps a project route pending across disconnection and lets only the new session complete it', async () => {
+  mockConversationPair()
+  vi.spyOn(chatModule, 'chatApiFor').mockReturnValue(chatApi)
+  selectEnvironmentView('win', false, {})
+  const hash = '#chat?project=win-folder'
+  window.history.replaceState(null, '', hash)
+  const reads = vi.mocked(chatApi.getProjects)
+  let connected = false
+  let reject!: () => void
+  const lost = new Promise<never>((_, fail) => { reject = () => fail(new DOMException('closed', 'AbortError')) })
+  reads.mockImplementation(() => connected
+    ? Promise.resolve([{ id: 'win-folder', name: 'Windows workspace', created_at: 1, updated_at: 1 }]) : lost)
+  const view = render(<Chat onSettingsChange={() => {}} />)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    await act(async () => { selectEnvironmentView('win'); reject() })
+    expect(window.location.hash).toBe(hash)
+    expect(screen.queryByRole('textbox')).toBeNull()
+    connected = true
+    await act(async () => { selectEnvironmentView('win', false, {}) })
+    await waitFor(() => expect(window.location.hash).toBe('#chat'))
+    expect(await screen.findByRole('textbox')).toBeVisible()
+  } finally {
+    view.unmount()
+    selectEnvironmentView('', true)
+  }
+})
+
+it.each([false, true])('starts a selected cold Windows conversation once before the background catalog requests (strict: %s)', async strict => {
+  const { windowReads } = mockConversationPair()
+  vi.spyOn(chatModule, 'chatApiFor').mockReturnValue(chatApi)
+  selectEnvironmentView('win', false, {})
+  window.history.replaceState(null, '', '#chat/switch-b')
+  const chat = <Chat onSettingsChange={() => {}} />
+  const view = render(strict ? <StrictMode>{chat}</StrictMode> : chat)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    expect(await screen.findByText('switch-b question')).toBeVisible()
+    expect(windowReads).toHaveBeenCalledOnce()
+    expect(windowReads).toHaveBeenCalledWith('switch-b', undefined, { markViewed: true })
+    expect(windowReads.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(chatApi.getProjects).mock.invocationCallOrder[0])
+  } finally {
+    view.unmount()
+    selectEnvironmentView('', true)
+  }
+})
+
+it.each([false, true])('restores Mac → Windows → Mac across editor remounts before a slow replay completes (strict: %s)', async strict => {
+  const { windowReads, conversations } = mockConversationPair()
+  vi.spyOn(chatModule, 'chatApiFor').mockReturnValue(chatApi)
+  conversations[0].agent_runtime = { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-mac' }
+  const mac = {}
+  const select = (id: string, host: string, connection: object) => {
+    window.history.replaceState(null, '', '#chat/' + id)
+    selectEnvironmentView(host, host === 'mac', connection)
+  }
+  select('switch-a', 'mac', mac)
+  const chat = <Chat onSettingsChange={() => {}} />
+  const view = render(strict ? <StrictMode>{chat}</StrictMode> : chat)
+  try {
+    await act(async () => { await vi.dynamicImportSettled() })
+    await screen.findByText('switch-a question')
+    act(() => select('switch-b', 'win', {}))
+    await screen.findByText('switch-b question')
+    windowReads.mockClear()
+    let finish!: () => void
+    vi.mocked(chatApi.syncConversation).mockImplementationOnce((_id, after) =>
+      new Promise(resolve => { finish = () => resolve(checkpoint(after, 1)) }))
+    act(() => select('switch-a', 'mac', mac))
+    expect(await screen.findByText('switch-a question')).toBeVisible()
+    expect(screen.queryByText('switch-b question')).toBeNull()
+    expect(screen.getByRole('button', { name: /codex.*gpt-mac/i })).toBeDisabled()
+    expect(windowReads).not.toHaveBeenCalled()
+    await act(async () => finish())
+    expect(screen.getByRole('button', { name: /codex.*gpt-mac/i })).toBeEnabled()
+    expect(windowReads).not.toHaveBeenCalled()
+  } finally {
+    view.unmount()
+    selectEnvironmentView('', true)
+  }
+})
+
+it('keeps draft controls out of a cold conversation until the target runtime arrives', async () => {
+  const { windowReads, conversations } = mockConversationPair()
+  conversations[0].agent_runtime = { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-target' }
+  let finish!: () => void
+  windowReads.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(conversations[0]) }))
+  window.history.replaceState(null, '', '#chat/switch-a')
+  const view = render(<Chat onSettingsChange={() => {}} />)
+  try {
+    await waitFor(() => expect(windowReads).toHaveBeenCalled())
+    expect(screen.queryByRole('button', { name: /工具审批策略|Approval policy/i })).toBeNull()
+    expect(screen.getByLabelText('正在加载会话模型')).toBeVisible()
+    await act(async () => finish())
+    expect(await screen.findByRole('button', { name: /codex.*gpt-target/i })).toBeEnabled()
+    expect(screen.queryByLabelText('正在加载会话模型')).toBeNull()
+  } finally { view.unmount() }
 })
 
 it('opens the retained draft and its controls immediately, then enables changes after replay', async () => {

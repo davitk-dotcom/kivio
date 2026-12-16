@@ -25,6 +25,7 @@ interface NavigationPorts {
   currentConversation: () => Conversation | null
   currentConversationId: () => string | null
   isResumingConversation?: (id: string) => boolean
+  supportsPopouts?: boolean
   listPopouts: () => Promise<ReadonlySet<string>>
   readConversation: (conversationId: string) => Promise<Conversation>
   readConversationWindow?: (
@@ -213,18 +214,19 @@ export function createChatNavigationController(ports: NavigationPorts) {
         && ports.currentConversationId() === conversationId
         && startingConversationId === conversationId
     }
-    const ownership = await awaitCurrentConversationNavigation(
-      options?.loadPoppedOut ? Promise.resolve(new Set<string>()) : ports.listPopouts(),
-      canCommitResult,
-    )
-    if (ownership.status === 'stale') return
-    if (ownership.value.has(conversationId)) {
-      ports.occupyPopout(conversationId)
-      if (transitionRequestId !== undefined) {
-        completeConversationTransition(conversationId, transitionRequestId)
+    // Remote editors have no native popouts. Start their foreground read in
+    // the same turn, before the sidebar and background effects issue RPCs.
+    if (ports.supportsPopouts !== false && !options?.loadPoppedOut) {
+      const ownership = await awaitCurrentConversationNavigation(ports.listPopouts(), canCommitResult)
+      if (ownership.status === 'stale') return
+      if (ownership.value.has(conversationId)) {
+        ports.occupyPopout(conversationId)
+        if (transitionRequestId !== undefined) {
+          completeConversationTransition(conversationId, transitionRequestId)
+        }
+        return
       }
-      return
-    }
+    } else if (!canCommitResult()) return
     if (ports.isConversationInFlight(conversationId) && !options?.force) return
     try {
       // A run appends drafts to its own journal; the stored history a window
@@ -268,9 +270,16 @@ export function createChatNavigationController(ports: NavigationPorts) {
     }
   }
 
+  // Effect replay or an equivalent hash notification may repeat an intent.
+  // Share only this controller's outstanding navigation, never a later retry.
+  let routeRead: { requestId: number; promise: Promise<void> } | undefined
   const loadRouteConversation = (conversationId: string) => {
+    if (routeRead && isCurrentConversationTransition(routeRead.requestId, conversationId)) return routeRead.promise
     const requestId = beginConversationTransition(conversationId)
-    return reloadConversation(conversationId, { force: true, transitionRequestId: requestId, initialWindow: true })
+    const promise = reloadConversation(conversationId, { force: true, transitionRequestId: requestId, initialWindow: true })
+      .finally(() => { if (routeRead?.requestId === requestId) routeRead = undefined })
+    routeRead = { requestId, promise }
+    return promise
   }
 
   const loadEmbeddedConversation = (conversationId: string) => {

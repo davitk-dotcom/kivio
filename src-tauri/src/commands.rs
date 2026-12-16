@@ -1567,13 +1567,22 @@ pub(crate) fn open_permission_settings(kind: String) -> Result<(), String> {
             "screen-recording" => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
             }
+            "automation" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+            }
+            "full-disk-access" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+            }
             _ => return Err("Unsupported permission kind".to_string()),
         };
 
-        Command::new("open")
+        let status = Command::new("/usr/bin/open")
             .arg(target)
-            .output()
+            .status()
             .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("无法打开系统设置，请手动前往「隐私与安全性」。".into());
+        }
         return Ok(());
     }
 

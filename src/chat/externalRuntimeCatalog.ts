@@ -71,6 +71,7 @@ function createAgentScan(session: number) {
   const listeners = new Set<() => void>()
   let snapshot = emptyScan
   let checked = 0
+  let requestedAgent: string | null | undefined
   let revision = 0
   let stop: Promise<(() => void) | undefined> | undefined
   const current = () => listeners.size > 0 && session === environmentReadScope() && owner === environmentView()
@@ -103,10 +104,14 @@ function createAgentScan(session: number) {
         stop = undefined
       }
     },
-    refresh(force: boolean, conversationId?: string | null) {
+    refresh(force: boolean, conversationId?: string | null, expected?: string | null) {
       if (!current()) return
+      // A draft scan can predate installation of the CLI bound to a saved
+      // conversation. Recheck a missing agent once, not on every row switch.
+      const missing = expected && expected !== requestedAgent && !snapshot.agents.some(agent => agent.id === expected)
       if (!force && snapshot !== emptyScan && (snapshot.status === 'loading' ||
-        (snapshot.status === 'ready' && Date.now() - checked < 15_000))) return
+        (!missing && snapshot.status === 'ready' && Date.now() - checked < 15_000))) return
+      requestedAgent = expected
       const request = ++revision
       publish({ ...snapshot, status: 'loading' })
       void chatApi.detectExternalAgents(force, conversationId).then(agents => {
@@ -119,14 +124,14 @@ function createAgentScan(session: number) {
 }
 
 let activeScan: ReturnType<typeof createAgentScan> | undefined
-export function useExternalAgents(conversationId?: string | null, enabled = true) {
+export function useExternalAgents(conversationId?: string | null, enabled = true, expected?: string | null) {
   const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
   if (activeScan?.session !== session || activeScan.owner !== environmentView()) activeScan = createAgentScan(session)
   const scan = activeScan
   const { agents, status } = useSyncExternalStore(enabled ? scan.subscribe : noScan, enabled ? scan.getSnapshot : readEmptyScan)
   useEffect(() => {
-    if (enabled) scan.refresh(false, conversationId)
-  }, [conversationId, enabled, scan])
+    if (enabled) scan.refresh(false, conversationId, expected)
+  }, [conversationId, enabled, expected, scan])
   const availableAgents = useMemo(
     () => agents.filter(agent => agent.available && !agent.disabled),
     [agents],

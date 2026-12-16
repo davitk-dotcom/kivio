@@ -3,7 +3,7 @@
 // 按路径比较在途请求对象，丢弃乱序/过期响应（树重置后旧响应不会污染新树）。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { environmentReadScope, environmentView, subscribeEnvironmentView, subscribeReadScope } from '../../api/environmentView'
-import { watchRemoteDirectories } from '../../environment-runtime/public/index'
+import { ConnectionTransientError, watchRemoteDirectories } from '../../environment-runtime/public/index'
 import { measureChatSurface } from '../chatPerformanceProbe'
 import { dockApi } from './api'
 import {
@@ -20,6 +20,7 @@ import type { DockFsEntry, DockFsEntryKind } from '../../api/dockContracts'
 import { pollVisibleWorkspace } from './workspacePolling'
 import { workspaceActivity } from './workspaceActivity'
 
+const REMOTE_DENIED = 'remote-directory-denied'
 const SEARCH_DEBOUNCE_MS = 180
 /** 单事件变更路径达到该数量即放弃定向刷新，整树可见部分重载。 */
 const TARGETED_REFRESH_LIMIT = 64
@@ -132,7 +133,14 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
             try {
               const sequence = ++readSequence.current
               const batch = options.branches && reads.size === 1 ? visibleExpansion(options.branches) : []
-              const result = await dockApi.fsList(workdir, path, 1000, target.showHidden, batch.length ? batch : undefined)
+              const read = () => dockApi.fsList(workdir, path, 1000, target.showHidden, batch.length ? batch : undefined)
+              const result = await read().catch(async error => {
+                if (target.owner.primaryLocal || !(error instanceof ConnectionTransientError)
+                  || !['transport', 'timeout', 'network'].includes(error.reason)) throw error
+                await new Promise(resolve => setTimeout(resolve, 400))
+                if (!valid() || !activeRef.current) throw error
+                return read()
+              })
               if (!valid()) return
               // A manual expand or post-write read has priority over a slower batch.
               if (batch.length) supportsExpansion.current = result.expanded !== undefined
@@ -143,7 +151,9 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
                 merged => options.branches?.delete(merged)))
             } catch (err) {
               if (!valid()) return
-              const message = err instanceof Error ? err.message : String(err)
+              const denied = !target.owner.primaryLocal && err instanceof Error && 'status' in err && err.status === 403
+              const message = denied ? REMOTE_DENIED : err instanceof Error ? err.message : String(err)
+              if (denied) request.repeat = false
               // A cached listing cannot establish continued access.
               const cleared = applyListResponse(nodesRef.current, path, [])
               commitNodes(markNodeLoading(cleared, path, false, message))
@@ -277,8 +287,9 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
       : expandedPaths
     return JSON.stringify(visibleExpansion(visible, 17).sort())
   }, [active, expandedPaths, nodes, owner.primaryLocal])
+  const accessDenied = nodes[ROOT_PATH]?.error === REMOTE_DENIED
   useEffect(() => {
-    if (!active || !workdir || workspaceActivity.isAvailable()) return
+    if (!active || !workdir || accessDenied || workspaceActivity.isAvailable()) return
     const paths: string[] = JSON.parse(watchPaths)
     const poll = () => pollVisibleWorkspace(async () => {
       const before = nodesRef.current
@@ -338,7 +349,7 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
       document.removeEventListener('visibilitychange', sync)
       window.removeEventListener('focus', focus)
     }
-  }, [active, workdir, watchPaths, current, refreshVisible, owner.primaryLocal, session])
+  }, [active, workdir, watchPaths, current, refreshVisible, owner.primaryLocal, session, accessDenied])
 
   // 搜索（180ms 去抖）。空串退出搜索态。
   useEffect(() => {
@@ -424,6 +435,7 @@ export function useFileTree({ workdir, active, showHidden, expandedPaths }: UseF
   }, [requireWorkdir])
 
   return {
+    accessDenied,
     nodes,
     loadChildren,
     refreshVisible,

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { getRouteConversationId, getRouteGroup } from './chatRoutes'
 import { measureChatSurface } from './chatPerformanceProbe'
 
 export interface ConversationTransitionSnapshot {
@@ -6,6 +7,11 @@ export interface ConversationTransitionSnapshot {
   targetConversationId: string | null
   loading: boolean
   retryHint?: ConversationLoadHint
+}
+
+export function awaitingConversationBody(transition: ConversationTransitionSnapshot, id: string | null) {
+  if (!id && !transition.targetConversationId) return getRouteConversationId() !== null || getRouteGroup() !== null
+  return transition.loading && transition.targetConversationId !== id
 }
 
 export interface ConversationLoadHint {
@@ -113,6 +119,12 @@ export function getConversationTransitionSnapshot(): ConversationTransitionSnaps
 function subscribe(listener: () => void) {
   listeners.add(listener)
   return () => { listeners.delete(listener) }
+}
+
+// A cold editor has no authorized workspace yet. Subscribe only to this
+// boolean so normal row transitions do not re-render the entire editor.
+export function useAwaitingInitialTarget(id: string | null) {
+  return useSyncExternalStore(subscribe, () => !id && awaitingConversationBody(snapshot, id))
 }
 
 export function useConversationTransition(): ConversationTransitionSnapshot {

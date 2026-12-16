@@ -14,6 +14,11 @@ import { resolveCompactionBoundaries } from './compactionBoundary'
 import { externalCliSettingsApi } from '../api/externalCliSettings'
 import { notifyError } from '../components/appNoticeStore'
 import type { ConversationPin } from './conversationPins'
+
+export interface ForkConversationOptions {
+  createWorktree?: boolean
+  worktreeRepository?: string | null
+}
 import type {
   AgentIdentity,
   AgentRuntimeConfig,
@@ -2244,7 +2249,11 @@ export function chatApiFor(view?: EnvironmentView) {
   },
 
   // 对话分支（方案 B）：把源对话某消息及其之前的消息复制进一个新对话，返回新对话。不自动发送。
-  async forkConversation(conversationId: string, messageId: string): Promise<Conversation> {
+  async forkConversation(
+    conversationId: string,
+    messageId: string,
+    options?: ForkConversationOptions,
+  ): Promise<Conversation> {
     if (!isTauriRuntime()) {
       return mockChatApi.createConversation(undefined, undefined, undefined, null, null)
     }
@@ -2253,7 +2262,13 @@ export function chatApiFor(view?: EnvironmentView) {
       conversation?: Conversation
       warning?: string
       error?: string
-    }>('chat_fork_conversation', { conversationId, messageId, excludeAnchor: null })
+    }>('chat_fork_conversation', {
+      conversationId,
+      messageId,
+      excludeAnchor: null,
+      createWorktree: options?.createWorktree ?? false,
+      worktreeRepository: options?.worktreeRepository ?? null,
+    })
     if (!result.success || !result.conversation) {
       throw new Error(result.error || 'Failed to fork conversation')
     }

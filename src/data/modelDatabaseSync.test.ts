@@ -56,20 +56,23 @@ it('accepts a lower revision from a new device and ignores a late previous devic
     .mockResolvedValueOnce(data(1, 450))
   const start = startModelDatabaseSync()
   await vi.waitFor(() => expect(finish).toBeDefined())
-  selectEnvironmentView('win')
+  vi.useFakeTimers()
+  selectEnvironmentView('win', false, {})
   finish(data(80, 100))
   const dispose = await start
   try {
+    await vi.advanceTimersByTimeAsync(12_000)
     expect(matchModel('sample-2.1')?.contextWindow).toBe(450)
   } finally {
     dispose()
+    vi.useRealTimers()
     selectEnvironmentView('', true)
     vi.restoreAllMocks()
   }
 })
 
 it('allows leaving an offline remote startup route for a working local device', async () => {
-  selectEnvironmentView('offline')
+  selectEnvironmentView('offline', false, {})
   vi.spyOn(api, 'onModelDatabaseChanged').mockResolvedValue(() => {})
   vi.spyOn(api, 'getModelDatabase').mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(data(2, 990))
   const stop = await startModelDatabaseSync()
@@ -93,7 +96,14 @@ it('restores the connected host catalog on a warm return without re-downloading 
     .mockResolvedValueOnce(data(1, 456))
   const dispose = await startModelDatabaseSync()
   try {
+    vi.useFakeTimers()
     selectEnvironmentView('win', false, win)
+    expect(get).toHaveBeenCalledTimes(1)
+    selectEnvironmentView('mac', true, mac)
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(get).toHaveBeenCalledTimes(1)
+    selectEnvironmentView('win', false, win)
+    await vi.advanceTimersByTimeAsync(12_000)
     await vi.waitFor(() => expect(matchModel('sample-2.1')?.contextWindow).toBe(999))
     selectEnvironmentView('mac', true, mac)
     expect(matchModel('sample-2.1')?.contextWindow).toBe(123)
@@ -103,7 +113,27 @@ it('restores the connected host catalog on a warm return without re-downloading 
     expect(get).toHaveBeenCalledTimes(3)
   } finally {
     dispose()
+    vi.useRealTimers()
     selectEnvironmentView('', true)
+    vi.restoreAllMocks()
+  }
+})
+
+it('dispatches only one catalog when a restoring remote editor obtains its session', async () => {
+  vi.useFakeTimers()
+  selectEnvironmentView('reconnecting')
+  vi.spyOn(api, 'onModelDatabaseChanged').mockResolvedValue(() => {})
+  const get = vi.spyOn(api, 'getModelDatabase').mockResolvedValue(data(90, 333))
+  const stop = await startModelDatabaseSync()
+  try {
+    selectEnvironmentView('reconnecting', false, {})
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(get).toHaveBeenCalledOnce()
+    expect(matchModel('sample-2.1')?.contextWindow).toBe(333)
+  } finally {
+    stop()
+    selectEnvironmentView('', true)
+    vi.useRealTimers()
     vi.restoreAllMocks()
   }
 })
@@ -119,6 +149,41 @@ it('opens a remote editor before its model database arrives', async () => {
     await vi.waitFor(() => expect(matchModel('sample-2.1')?.contextWindow).toBe(321))
   } finally {
     stop()
+    selectEnvironmentView('', true)
+    vi.restoreAllMocks()
+  }
+})
+
+it('revalidates a parked catalog by snapshot id only on the same connection', async () => {
+  vi.useFakeTimers()
+  const win = {}
+  const mac = {}
+  const catalog = { ...data(0, 450), snapshotId: 'win-snapshot' }
+  selectEnvironmentView('mac', true, mac)
+  vi.spyOn(api, 'onModelDatabaseChanged').mockResolvedValue(() => {})
+  const get = vi.spyOn(api, 'getModelDatabase')
+    .mockResolvedValueOnce(data(9, 100))
+    .mockResolvedValueOnce(catalog)
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce(data(0, 800))
+  const stop = await startModelDatabaseSync()
+  try {
+    selectEnvironmentView('win', false, win)
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(getModelDatabaseSnapshot()).toBe(catalog)
+    selectEnvironmentView('mac', true, mac)
+    await vi.advanceTimersByTimeAsync(51_000)
+    selectEnvironmentView('win', false, win)
+    await vi.advanceTimersByTimeAsync(9_000)
+    expect(get).toHaveBeenLastCalledWith('win-snapshot')
+    expect(getModelDatabaseSnapshot()).toBe(catalog)
+    selectEnvironmentView('win', false, {})
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(get.mock.calls.at(-1)?.[0]).toBeUndefined()
+    expect(matchModel('sample-2.1')?.contextWindow).toBe(800)
+  } finally {
+    stop()
+    vi.useRealTimers()
     selectEnvironmentView('', true)
     vi.restoreAllMocks()
   }

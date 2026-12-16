@@ -55,6 +55,7 @@ import {
   conversationHash,
   scheduleHash,
   extensionsNavItemForView,
+  getRouteGroup,
   setHash,
 } from './chatRoutes'
 import { AsyncQuestionsContext } from './asyncQuestionsContext'
@@ -76,12 +77,14 @@ import {
   captureConversationNavigation,
   completeConversationTransition,
   getConversationTransitionSnapshot,
+  useAwaitingInitialTarget,
   invalidateConversationTransition,
   isCurrentConversationNavigation,
 } from './conversationTransitionStore'
 import type { AssistantStreamStats, MessageListProps } from './MessageList'
 import type { InputBarProps } from './InputBar'
-import { deriveDshPresetModes, derivePermissionModes, useDetectedExternalAgents, useDshCustomPresets } from './permissionModes'
+import { useExternalAgents } from './externalRuntimeCatalog'
+import { deriveDshPresetModes, derivePermissionModes, useDshCustomPresets } from './permissionModes'
 import { ContextIndicator } from './ContextIndicator'
 import {
   agentRuntimesEqual,
@@ -870,14 +873,16 @@ const ChatEditor = memo(function ChatEditor({
 
   useLayoutEffect(() => () => {
     if (view === environmentView()) {
-      warmConversationCache.clear()
+      // StrictMode replays setup on a new editor without changing its
+      // connection. The parent owns final disposal of the window store.
+      if (readScope !== environmentReadScope()) warmConversationCache.clear()
       return
     }
     const last = currentConversationRef.current
     const stable = last && last.id !== resumingIdRef.current && !popoutOwner.owns(last.id)
       && !executionOwner.snapshot(last.id).inFlight
     warmConversationCache.retire(stable ? last : null)
-  }, [view, warmConversationCache, executionOwner, popoutOwner])
+  }, [view, readScope, warmConversationCache, executionOwner, popoutOwner])
 
   const rememberDisplayedConversation = useCallback(() => {
     const leaving = currentConversationRef.current
@@ -1031,7 +1036,9 @@ const ChatEditor = memo(function ChatEditor({
   })
   // 底栏模式胶囊：内置 Agent = Act/Goal/Plan；Kivio Chat 无此胶囊；本地 CLI = 沙盒档位。
   // CLI 没有档位时返回空表 → 胶囊隐藏。
-  const detectedExternalAgents = useDetectedExternalAgents(currentConversation?.id ?? null)
+  const { agents: detectedExternalAgents, status: agentScanStatus } = useExternalAgents(
+    currentConversation?.id ?? null, true, usesExternalRuntime ? activeAgentRuntime.externalAgentId : null,
+  )
   const activeExternalAgent = detectedExternalAgents.find((agent) => agent.id === activeAgentRuntime.externalAgentId)
   const activeAgentPlanMode = currentConversation?.agent_plan_state?.mode
     ?? currentConversation?.agentPlanState?.mode
@@ -1167,10 +1174,12 @@ const ChatEditor = memo(function ChatEditor({
     currentConversationId: () => currentConversationIdRef.current,
     knownConversationRevision: knownChatConversationRevision,
     isResumingConversation: id => resumingIdRef.current === id,
+    supportsPopouts,
     listPopouts: popoutOwner.list,
     readConversation: readDisplayWindow,
     readConversationWindow: async (conversationId, preview, anchorMessageId) => {
       if (anchorMessageId) return chatApi.getConversationWindow(conversationId, anchorMessageId, { markViewed: true })
+      if (!warmConversationCache.has(conversationId)) return readDisplayWindow(conversationId)
       const lease = captureConversationNavigation()
       const cached = await warmConversationCache.get(conversationId, chatApi.syncConversation, preview)
       if (!isCurrentConversationNavigation(lease)) throw new Error('Conversation selection changed')
@@ -1280,7 +1289,7 @@ const ChatEditor = memo(function ChatEditor({
     applyConversation, clearDisplayedConversation, clearRunMark,
     dropConversationLocally, executionOwner, markConversationRead, occupyConversationInMain, popoutOwner,
     previewOwner, readDisplayWindow, rememberDisplayedConversation, refreshSidebar, resetComposerDraftContext, resetContext, restoreStreamingPreview,
-    setStreamErrorForConversation, warmConversationCache,
+    setStreamErrorForConversation, supportsPopouts, warmConversationCache,
   ])
 
   const {
@@ -2172,7 +2181,9 @@ const ChatEditor = memo(function ChatEditor({
   ])
 
   // ---------- Right Dock ----------
+  const awaitingTarget = useAwaitingInitialTarget(currentConversation?.id ?? null)
   const dock = useRightDock({
+    awaitingTarget,
     conversationId: currentConversation?.id ?? null,
     projectId: currentConversation ? conversationProject?.id ?? null : selectedProject?.id ?? null,
     agentRuntimeKind: activeAgentRuntime.kind,
@@ -2726,31 +2737,38 @@ const ChatEditor = memo(function ChatEditor({
 
   // Resolve project metadata only after switching to the owning host. The directory
   // contains a summary, which is never used as workspace authorization.
+  const groupActions = useRef({ handleSelectProject, handleSelectSet, syncConversationRoute })
+  useLayoutEffect(() => {
+    groupActions.current = { handleSelectProject, handleSelectSet, syncConversationRoute }
+  }, [handleSelectProject, handleSelectSet, syncConversationRoute])
   useEffect(() => {
+    if (!view.primaryLocal && readScope <= 0) return
     let generation = 0
     const resolveProject = () => {
       const ticket = ++generation
       const hash = window.location.hash
-      if (!hash.startsWith('#chat?')) return
-      const params = new URLSearchParams(hash.slice(6))
-      const projectId = params.get('project')
-      const setId = params.get('set')
-      if (!projectId && !setId) return
+      const group = getRouteGroup()
+      if (!group) return
+      const { projectId, setId } = group
       const target = environmentView()
+      const lease = captureConversationNavigation()
       const current = () => generation === ticket && location.hash === hash && environmentView() === target
+        && environmentReadScope() === readScope && isCurrentConversationNavigation(lease)
       const load = async () => {
         if (projectId) {
           const project = (await chatApi.getProjects()).find(item => item.id === projectId)
           if (!project) throw new Error('Project unavailable')
-          if (current()) handleSelectProject(project)
+          if (current()) groupActions.current.handleSelectProject(project)
         } else {
           const set = (await chatApi.getSets()).find(item => item.id === setId)
           if (!set) throw new Error('Set unavailable')
-          if (current()) handleSelectSet(set)
+          if (current()) groupActions.current.handleSelectSet(set)
         }
       }
       void load().catch(() => {
-        if (current()) notifyError(uiLangRef.current === 'zh' ? '无法打开目标设备上的分组。' : 'Group unavailable on the selected device.')
+        if (!current()) return
+        groupActions.current.syncConversationRoute(null)
+        notifyError(uiLangRef.current === 'zh' ? '无法打开目标设备上的分组。' : 'Group unavailable on the selected device.')
       })
     }
     resolveProject()
@@ -2759,7 +2777,7 @@ const ChatEditor = memo(function ChatEditor({
       generation++
       window.removeEventListener('hashchange', resolveProject)
     }
-  }, [chatApi, handleSelectProject, handleSelectSet])
+  }, [chatApi, readScope, view])
 
   const openDevices = useCallback((initialBot?: BotEndpoint, inbox?: boolean) => {
     closeMobileDrawer()
@@ -3043,6 +3061,7 @@ const ChatEditor = memo(function ChatEditor({
       readOnly={resuming}
       activeAgentRuntime={activeAgentRuntime}
       externalAgent={activeExternalAgent}
+      detectingAgent={agentScanStatus === 'loading'}
       draftProjectId={selectedProject?.id}
       conversation={currentConversation}
       runtimeLocked={Boolean(currentConversation?.runtime_locked) || conversationOccupied}
@@ -3104,6 +3123,7 @@ const ChatEditor = memo(function ChatEditor({
   ), [
     activeAgentRuntime,
     activeExternalAgent,
+    agentScanStatus,
     activeModel,
     activeProviderId,
     approvalPolicy,
@@ -3332,6 +3352,21 @@ const ChatEditor = memo(function ChatEditor({
           : handleReplyWithModel
       ),
       onForkMessage: handleForkMessage,
+      forkWorktreeWorkdir: (
+        conversationProject
+        && !activeBotId
+        && !(currentConversation?.set_id ?? currentConversation?.setId)
+          ? (currentConversation?.worktree?.path || repositories.selected || dockWorkdir || '')
+          : ''
+      ),
+      forkWorktreeRepository: (
+        conversationProject
+        && !activeBotId
+        && !(currentConversation?.set_id ?? currentConversation?.setId)
+        && !currentConversation?.worktree
+          ? (repositories.relative || null)
+          : null
+      ),
       onRewindMessage: handleRewindMessage,
       onDeleteMessage: handleDeleteMessage,
       messageDeleteLabel: usesExternalRuntime ? i18n[uiLang].dialogDelete : i18n[uiLang].chatMessageRemoveFromBranch,
@@ -3375,6 +3410,10 @@ const ChatEditor = memo(function ChatEditor({
     activeAgentRuntime.externalAgentId,
     activeAgentPlanMode,
     activeBotId,
+    conversationProject,
+    dockWorkdir,
+    repositories.selected,
+    repositories.relative,
   ])
 
   const cancellingInteractions = currentConversation ? executionOwner.isCancellationRequested(currentConversation.id) : false

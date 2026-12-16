@@ -11,6 +11,7 @@ export async function startModelDatabaseSync() {
   let revalidate: ReturnType<typeof setTimeout> | undefined
   const stop = await api.onModelDatabaseChanged(snapshot => {
     if (scope !== environmentReadScope()) return
+    clearTimeout(revalidate)
     applyModelDatabaseSnapshot(snapshot)
     checked = Date.now()
   })
@@ -23,9 +24,13 @@ export async function startModelDatabaseSync() {
     const owner = environmentView()
     const connection = scope
     try {
-      const next = await api.getModelDatabase()
+      // Only revalidate data restored on this exact session. A public version
+      // alone does not identify the user's local model overrides.
+      const known = checked && !owner.primaryLocal ? getModelDatabaseSnapshot().snapshotId : undefined
+      const next = await api.getModelDatabase(known)
       if (active && owner === environmentView() && connection === scope) {
-        applyModelDatabaseSnapshot(next)
+        if (next) applyModelDatabaseSnapshot(next)
+        else if (!known) throw new Error('Missing initial model database')
         checked = Date.now()
       }
     } catch (error) {
@@ -53,7 +58,11 @@ export async function startModelDatabaseSync() {
     // Events can be missed while this device isn't the visible editor. Bound
     // freshness from the last successful read, never from the last navigation.
     const remaining = checked + 60_000 - Date.now()
-    if (cached && remaining > 0) revalidate = setTimeout(() => void read(), remaining)
+    // A multi-MB catalog can block every other RPC on a shared relay.
+    // Let the interactive reads go first and cancel on a short visit.
+    if (next <= 0 && !environmentView().primaryLocal) return
+    const delay = Math.max(cached ? remaining : 0, environmentView().primaryLocal ? 0 : 8_000)
+    if (delay > 0) revalidate = setTimeout(() => void read(), delay)
     else void read()
   })
   const dispose = () => {
@@ -68,7 +77,7 @@ export async function startModelDatabaseSync() {
     // The local catalog is required at startup. Remote metadata is optional
     // while the editor opens and must not gate the window on a network round trip.
     if (environmentView().primaryLocal) await read(true)
-    else void read()
+    else if (scope > 0) void read()
     return dispose
   } catch (error) {
     dispose()

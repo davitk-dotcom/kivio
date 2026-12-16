@@ -665,6 +665,10 @@ where
                 return Ok(resp);
             }
             Err(err_msg) => {
+                // A different key cannot make a rejected prompt smaller.
+                if err_msg.kind == ModelErrorKind::ContextOverflow {
+                    return Err(err_msg);
+                }
                 if matches!(err_msg.status, Some(401 | 402 | 403 | 429)) && tried.len() < total {
                     runtime.mark_key_failed(provider_id, key);
                     eprintln!(
@@ -803,7 +807,8 @@ where
                     rate_limit_attempts += 1;
                 }
                 // Gate every status: relays may wrap deterministic upstream errors in 5xx.
-                let retryable = !crate::chat::model::is_permanent_provider_error(&text)
+                let retryable = error.kind != ModelErrorKind::ContextOverflow
+                    && !crate::chat::model::is_permanent_provider_error(&text)
                     && if is_rate_limit {
                         policy.should_retry_rate_limit(rate_limit_attempts)
                     } else {
@@ -2097,6 +2102,25 @@ mod tests {
             matches!(result, Err(err) if err.is_cancelled() && err.message == "Test cancelled")
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_context_overflow_bypasses_transport_retries_and_key_switches() {
+        let state = crate::state::test_app_state();
+        let keys = vec!["key0".to_string(), "key1".to_string()];
+        for status in [429u16, 503] {
+            let calls = AtomicUsize::new(0);
+            let result = send_model_with_failover(state.provider_runtime(), "Test", 5, "prov", &keys, |_| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                async move {
+                    Ok(reqwest::Response::from(http::Response::builder().status(status).body(
+                        r#"{"error":{"code":"context_length_exceeded","message":"insufficient room for input"}}"#
+                    ).unwrap()))
+                }
+            }).await;
+            assert_eq!(result.unwrap_err().kind, ModelErrorKind::ContextOverflow);
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]

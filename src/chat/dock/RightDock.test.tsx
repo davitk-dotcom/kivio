@@ -112,6 +112,32 @@ function dockProps(overrides: Partial<ComponentProps<typeof RightDock>> = {}): C
   }
 }
 
+it('restores the file tab only on its own device after a full editor remount', () => {
+  const mac = {}
+  const win = {}
+  selectEnvironmentView('mac', true, mac)
+  const first = render(<RightDock {...dockProps()} />)
+  fireEvent.click(screen.getByText('文件'))
+  fireEvent.change(screen.getByLabelText('File search'), { target: { value: 'local only' } })
+  first.unmount()
+  selectEnvironmentView('win', false, win)
+  const other = render(<RightDock {...dockProps()} />)
+  expect(screen.getByTestId('files-panel')).toHaveAttribute('data-active', 'false')
+  other.unmount()
+  selectEnvironmentView('mac', true)
+  const disconnected = render(<RightDock {...dockProps()} />)
+  disconnected.unmount()
+  selectEnvironmentView('mac', true, {})
+  const back = render(<RightDock {...dockProps()} />)
+  try {
+    expect(screen.getByTestId('files-panel')).toHaveAttribute('data-active', 'true')
+    expect(screen.getByLabelText('File search')).toHaveValue('')
+  } finally {
+    back.unmount()
+    selectEnvironmentView('', true)
+  }
+})
+
 it('clears transient panel state for the same project path and conversation on a different device', () => {
   selectEnvironmentView('first', true)
   const view = render(<RightDock {...dockProps()} />)

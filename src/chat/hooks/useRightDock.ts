@@ -33,6 +33,7 @@ import { useDockSubagent } from './useDockSubagent'
 import { useTauriEvent } from './useTauriEvent'
 
 export interface UseRightDockOptions {
+  awaitingTarget?: boolean
   conversationId: string | null
   projectId: string | null
   /** 外部 agent 与内置 runtime 的实际写入目录不同，runtime 切换必须重解析 workdir。 */
@@ -46,6 +47,7 @@ export interface UseRightDockOptions {
  * 工具卡片经 dockPreview 单监听信道到这里，再转成 RightDock 认得的请求对象。
  */
 export function useRightDock({
+  awaitingTarget = false,
   conversationId,
   projectId,
   agentRuntimeKind,
@@ -70,8 +72,12 @@ export function useRightDock({
   } | null>(null)
   const owner = environmentView()
   const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
-  const scope = JSON.stringify([owner.environmentId, owner.revision, session, projectId, agentRuntimeKind, workingRoot])
-  const currentDirectory = directory?.scope === scope && directory.conversationId === conversationId && directory.attempt === attempt
+  // A project draft always resolves to its host project root. Loading the
+  // default directory later must not tear down that tree and its watcher.
+  const projectDraft = projectId && !conversationId
+  const scope = JSON.stringify([owner.environmentId, owner.revision, session, projectId,
+    projectDraft ? null : agentRuntimeKind, projectDraft ? null : workingRoot])
+  const currentDirectory = !awaitingTarget && directory?.scope === scope && directory.conversationId === conversationId && directory.attempt === attempt
   const workdir = worktreePath || (currentDirectory ? directory.path : '')
   // 同项目切换时可以保留标题栏的画面；文件树和操作仍等待当前对话的目录。
   const retainedWorkdir = !worktreePath && !currentDirectory && projectId && directory?.scope === scope ? directory.path : ''
@@ -178,6 +184,7 @@ export function useRightDock({
     setPreview(null)
     setReveal(null)
     setSideAsk(null)
+    if (awaitingTarget) return
     if (resolving) {
       void dockApi.resolveCwd(conversationId, projectId).catch(() => null).then((resolved) => {
         if (!active) return
@@ -210,7 +217,7 @@ export function useRightDock({
       return true
     })
     return () => { active = false; unsubscribe() }
-  }, [conversationId, projectId, scope, worktreePath, attempt, showTab, t.chatMsgOpenLinkFailed])
+  }, [awaitingTarget, conversationId, projectId, scope, worktreePath, attempt, showTab, t.chatMsgOpenLinkFailed])
 
   // 工具卡片点 +N -N 徽标或轮次更改卡点审查 → dock 侧栏渲染整份带色 diff。
   useEffect(() => onDockDiffPreviewRequest((payload) => {

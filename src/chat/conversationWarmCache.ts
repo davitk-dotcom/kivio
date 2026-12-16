@@ -129,6 +129,7 @@ export function createConversationWindowStore() {
   function forEditor(scope: number, readWindow: ReadWindow) {
     const key = (id: string) => scope + ':' + id
     return {
+      has(id: string) { return entries.has(key(id)) },
       remember(conversation: Conversation, anchor?: string, stillCurrent?: () => boolean) {
         const id = key(conversation.id)
         forget(id)

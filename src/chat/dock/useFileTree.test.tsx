@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getSharedEnvironmentRegistry, type EnvironmentSupervisor } from '../../environment-runtime/public/index'
+import { ConnectionTransientError, getSharedEnvironmentRegistry, type EnvironmentSupervisor } from '../../environment-runtime/public/index'
 import { selectEnvironmentView } from '../../api/environmentView'
 import type { DockFsListResult } from '../../api/dockContracts'
 import { flattenTreeRows } from './fileTreeModel'
@@ -189,6 +189,20 @@ describe('remote directory traffic', () => {
     vi.useRealTimers()
     mocks.available = true
     selectEnvironmentView('', true)
+  })
+
+  it('retries an interrupted remote directory read once without showing a failed or empty listing', async () => {
+    selectEnvironmentView('win', false, {})
+    vi.useFakeTimers()
+    mocks.fsList.mockRejectedValueOnce(new ConnectionTransientError({ reason: 'transport', detail: 'reset' }))
+    const { result } = renderHook(() => useFileTree({
+      active: true, workdir: 'C:/Read', showHidden: false, expandedPaths: new Set<string>(),
+    }))
+    await act(async () => {})
+    expect(result.current.nodes[''].loading).toBe(true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(mocks.fsList).toHaveBeenCalledTimes(2)
+    expect(result.current.nodes.samples.kind).toBe('dir')
   })
 
   it.each([true, false])('backs off after unchanged listings and stops polling a hidden pane, batch = %s', async supported => {
