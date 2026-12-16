@@ -1787,26 +1787,62 @@ async fn status_and_web_console_routes_and_zero_pii_invariants() {
     }
 
     // Direct 127.0.0.1 loopback requests (no proxy headers, e.g. SSH tunnel) succeed with 200
-    let admin_html_res = http.get(format!("{root_base}/admin")).send().await.unwrap();
+    // and must NEVER emit wildcard CORS headers (`Access-Control-Allow-Origin`) even with an Origin header.
+    let admin_html_res = http
+        .get(format!("{root_base}/admin"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(admin_html_res.status(), 200);
+    assert!(
+        admin_html_res
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "/admin must never emit Access-Control-Allow-Origin"
+    );
     assert!(admin_html_res
         .text()
         .await
         .unwrap()
         .contains("Kivio Link 内部运维管理后台"));
 
-    let admin_overview: serde_json::Value = http
+    let admin_overview_res = http
         .get(format!("{root_base}/api/v1/admin/overview"))
+        .header("Origin", "https://evil.example")
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(admin_overview_res.status(), 200);
+    assert!(
+        admin_overview_res
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "/api/v1/admin/overview must never emit Access-Control-Allow-Origin"
+    );
+    let admin_overview: serde_json::Value = admin_overview_res.json().await.unwrap();
     assert_eq!(admin_overview["totalUsers"], 1);
     assert_eq!(admin_overview["totalLinkedEnvironments"], 1);
     assert_eq!(admin_overview["status"]["activeTunnels"], 1);
     assert_eq!(admin_overview["environments"][0]["online"], true);
+
+    // Public client API routes must still emit CORS headers for Desktop Tauri & Remote Web.
+    let status_cors_res = http
+        .get(format!("{sub_base}/api/v1/status"))
+        .header("Origin", "https://kivio.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_cors_res.status(), 200);
+    assert_eq!(
+        status_cors_res
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
 
     // 4. Disconnect simulated tunnel and confirm `activeTunnels` drops back to 0
     let _ = stop_tunnel.send(()).await;
@@ -1820,6 +1856,61 @@ async fn status_and_web_console_routes_and_zero_pii_invariants() {
         .await
         .unwrap();
     assert_eq!(after.active_tunnels, 0);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_auth_routes_enforce_per_ip_rate_limit_with_retry_after() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        dir.path().join("private/relay.sqlite"),
+        dir.path().join("private/signing.json"),
+        PublicUrlConfig::parse("http://127.0.0.1:0").unwrap(),
+    );
+    let server = start_server(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr);
+    let http = reqwest::Client::new();
+
+    for idx in 0..30 {
+        let res = http
+            .post(format!("{base}/oauth/device"))
+            .header("X-Real-IP", "198.51.100.77")
+            .json(&serde_json::json!({ "client_id": "kivio-mobile" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "request #{idx} within limit should succeed");
+    }
+
+    let throttled = http
+        .post(format!("{base}/oauth/device"))
+        .header("X-Real-IP", "198.51.100.77")
+        .json(&serde_json::json!({ "client_id": "kivio-mobile" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+    let retry_after: u64 = throttled
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .expect("429 response must include integer Retry-After header");
+    assert!((1..=60).contains(&retry_after));
+    let err_body: serde_json::Value = throttled.json().await.unwrap();
+    assert_eq!(err_body["code"], "auth_rate_limited");
+
+    // Different IP stays unaffected by the first IP's burst.
+    let other_ip = http
+        .post(format!("{base}/oauth/device"))
+        .header("X-Real-IP", "198.51.100.88")
+        .json(&serde_json::json!({ "client_id": "kivio-mobile" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_ip.status(), 200);
 
     server.shutdown().await;
 }
