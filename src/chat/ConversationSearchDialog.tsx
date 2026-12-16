@@ -1007,7 +1007,7 @@ export function ConversationSearchDialog({
           role="listbox"
           aria-label={t.chatSearchConversations}
           onPointerMove={handleListPointerMove}
-          className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-2 py-2"
+          className="custom-scrollbar min-h-0 flex-auto overflow-y-auto px-2 py-2"
         >
           {entries.length > 0 ? (
             entries.map((entry) => {
