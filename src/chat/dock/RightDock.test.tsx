@@ -148,6 +148,7 @@ function DockHarness({ mounted = true }: { mounted?: boolean }) {
             previewRequest: dock.preview,
             sideAskRequest: dock.sideAsk,
             onSideAskRequestHandled: dock.onSideAskRequestHandled,
+            onShownTabChange: dock.onShownTabChange,
             subagent: dock.subagent.selection,
             onBackFromSubagent: dock.subagent.close,
             onToggleTab: dock.setTab,
@@ -625,5 +626,33 @@ describe('RightDock external requests', () => {
     const remounted = await screen.findByRole('region', { name: '旁路提问' })
     expect(within(remounted).queryByRole('button', { name: '移除引用' })).toBeNull()
     expect(within(remounted).queryByText('临时引用片段')).toBeNull()
+  })
+
+  it('reopens Side Ask on toggleIfActive after the tab was closed to launcher instead of closing the dock', async () => {
+    render(<DockHarness />)
+    await act(async () => {})
+    act(() => requestDockSideAsk({ quote: '测试同步', sourceMessageId: 'm1' }))
+    expect(await screen.findByRole('region', { name: '旁路提问' })).toBeVisible()
+
+    // 点页签上的关闭按钮回到启动页：此时界面显示启动页而非旁路提问
+    const tabsBar = document.querySelector('[data-dock-tabs]') as HTMLElement
+    fireEvent.click(within(tabsBar).getByRole('button', { name: '关闭面板' }))
+    expect(screen.queryByRole('region', { name: '旁路提问' })).toBeNull()
+    expect(screen.getByRole('button', { name: '旁路提问 e' })).toBeVisible()
+
+    // 再按 Cmd/Ctrl+E (toggleIfActive)：应重新打开旁路提问，而不是误判 active 关掉整个 dock
+    act(() => requestDockSideAsk({ toggleIfActive: true }))
+    expect(await screen.findByRole('region', { name: '旁路提问' })).toBeVisible()
+  })
+
+  it('hides dev tool tabs and closes dock cleanly in chatOnly mode', async () => {
+    const onClose = vi.fn()
+    render(<RightDock {...dockProps({ chatOnly: true, activeTab: 'side_ask', openTabRequest: { tab: 'side_ask' }, onClose })} />)
+    expect(await screen.findByRole('region', { name: '旁路提问' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: '打开面板' })).toBeNull()
+
+    const tabsBar = document.querySelector('[data-dock-tabs]') as HTMLElement
+    fireEvent.click(within(tabsBar).getByRole('button', { name: '关闭面板' }))
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 })

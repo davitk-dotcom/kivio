@@ -86,6 +86,11 @@ export function useRightDock({
   openRef.current = open
   const tabRef = useRef(tab)
   tabRef.current = tab
+  /** RightDock 当前实际可见的面板；未挂载时为 undefined，避免关掉页签或切到启动页后与 tabRef 撕裂。 */
+  const shownTabRef = useRef<DockTab | null | undefined>(undefined)
+  const onShownTabChange = useCallback((shown: DockTab | null) => {
+    shownTabRef.current = shown
+  }, [])
 
   const treeKey = owner.environmentId && !owner.primaryLocal ? JSON.stringify([owner.environmentId, workdir]) : workdir
   // Tree paths are project data. Window width and tab preferences remain local.
@@ -223,7 +228,10 @@ export function useRightDock({
 
   // 消息区划词「旁路提问」或快捷键 Cmd/Ctrl+E → 打开右侧栏「旁路提问」页签。
   useEffect(() => onDockSideAskRequest((payload) => {
-    if (payload.toggleIfActive && !payload.quote && openRef.current && tabRef.current === 'side_ask') {
+    const sideAskCurrentlyShown = shownTabRef.current !== undefined
+      ? openRef.current && shownTabRef.current === 'side_ask'
+      : openRef.current && tabRef.current === 'side_ask'
+    if (payload.toggleIfActive && !payload.quote && sideAskCurrentlyShown) {
       close()
       return
     }
@@ -260,6 +268,7 @@ export function useRightDock({
     preview,
     sideAsk,
     onSideAskRequestHandled,
+    onShownTabChange,
     toggle,
     close,
     openGit,

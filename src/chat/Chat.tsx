@@ -162,6 +162,7 @@ import { useRightDock } from './hooks/useRightDock'
 import { insertTextIntoComposer } from './composerInsert'
 import { draftKey, updateComposerDraft, type BotDirectReplyQuote } from './composerDraft'
 import { ChatDockTabContext, requestDockMarkdownPreview, requestDockSideAsk } from './dock/dockPreview'
+import { clearSideAskSession, migrateSideAskSession, sideAskSessionKeyFor } from './dock/sideAskStore'
 import { isTauriRuntime } from './utils'
 import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
 import {
@@ -777,8 +778,9 @@ const ChatEditor = memo(function ChatEditor({
     interactionInbox.observe({ kind: 'drop', conversationId })
     previewOwner.drop(conversationId)
     executionOwner.observe({ kind: 'drop', conversationId })
-    // 排队消息也一起剔除：会话没了，队列里那几条再没有能落到的地方（`drain` 也拿不到会话对象）。
+    // 排队消息与旁路提问临时会话一并清理，避免删除对话后遗留内存记录或后台流。
     queueCommands.clearConversation(conversationId)
+    clearSideAskSession(sideAskSessionKeyFor(conversationId))
     setOptimisticSidebarConversations((items) => items.filter((item) => item.id !== conversationId))
     syncGeneratingConversationIds()
   }, [executionOwner, interactionInbox, previewOwner, queueCommands, readScope, syncGeneratingConversationIds, warmConversationCache])
@@ -2056,16 +2058,18 @@ const ChatEditor = memo(function ChatEditor({
         && !e.shiftKey
         && chatView === 'conversation'
         && !conversationOccupied
+        && !searchOpen
+        && !activeImageViewerItem
       ) {
         const target = e.target as HTMLElement | null
-        if (target?.closest('.xterm')) return
+        if (target?.closest('.xterm') || document.querySelector('dialog[open], [role="dialog"]')) return
         e.preventDefault()
         requestDockSideAsk({ toggleIfActive: true })
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [chatView, conversationOccupied, handleNewConversation])
+  }, [activeImageViewerItem, chatView, conversationOccupied, handleNewConversation, searchOpen])
 
   const applyAssistantStreamStats = useCallback((updatedConv: Conversation) => {
     const lastAssistant = [...updatedConv.messages]
@@ -2095,6 +2099,11 @@ const ChatEditor = memo(function ChatEditor({
 
   const presentSendEvent = useCallback((event: SendPresentationEvent) => {
     if (event.kind === 'created') {
+      const createdProjectId = event.conversation.project_id ?? event.conversation.projectId ?? ''
+      migrateSideAskSession(
+        sideAskSessionKeyFor(null, createdProjectId),
+        sideAskSessionKeyFor(event.conversation.id),
+      )
       event.creation?.commit(event.conversation)
       return
     }
@@ -3804,6 +3813,8 @@ const ChatEditor = memo(function ChatEditor({
               onBackFromSubagent={dock.subagent.close}
               onOpenConversation={handleSidebarSelectConversation}
               onSendPrompt={handleSendInteractivePrompt}
+              chatOnly={usesChatRuntime}
+              onShownTabChange={dock.onShownTabChange}
               onToggleTab={dock.setTab}
               onOpenTabRequestHandled={dock.onOpenTabRequestHandled}
               onWidthChange={dock.setWidth}

@@ -128,6 +128,9 @@ type RightDockProps = {
   onBackFromSubagent?: () => void
   onOpenConversation?: (id: string) => void
   onSendPrompt?: (prompt: string) => void
+  /** 纯聊天运行时（Kivio Chat）：不暴露 Git/终端/PR 等开发工具页签，避免切页导致侧栏闪退。 */
+  chatOnly?: boolean
+  onShownTabChange?: (shown: DockTab | null) => void
   onToggleTab: (tab: DockTab) => void
   onOpenTabRequestHandled: (request: DockOpenTabRequest) => void
   onWidthChange: (width: number) => void
@@ -228,6 +231,8 @@ function WorkspaceDock({
   onBackFromSubagent,
   onOpenConversation,
   onSendPrompt,
+  chatOnly = false,
+  onShownTabChange,
   onToggleTab,
   onOpenTabRequestHandled,
   onWidthChange,
@@ -308,8 +313,8 @@ function WorkspaceDock({
   const local = isEmbeddedDock()
   const dockEntries = useMemo(
     () => (botId ? [...BOT_DOCK_ENTRIES, ...BASE_DOCK_ENTRIES] : [...BASE_DOCK_ENTRIES])
-      .filter(entry => local || entry.tab !== 'devices'),
-    [botId, local],
+      .filter(entry => (local || entry.tab !== 'devices') && (!chatOnly || entry.tab === 'side_ask')),
+    [botId, chatOnly, local],
   )
 
   // 启动页：没有已打开面板，或点了 + 时显示；此时所有面板都不算活动。
@@ -339,7 +344,7 @@ function WorkspaceDock({
     }
   }, [activeTab, botId, onToggleTab])
 
-  const visibleOpenTabs = openTabs.filter(tab => (local || tab !== 'devices') && (botId || !tab.startsWith('bot_')))
+  const visibleOpenTabs = openTabs.filter(tab => (local || tab !== 'devices') && (botId || !tab.startsWith('bot_')) && (!chatOnly || tab === 'side_ask' || tab === 'files' || tab === 'tasks'))
   const effectiveActiveTab: DockTab =
     !botId && activeTab.startsWith('bot_')
       ? (visibleOpenTabs[visibleOpenTabs.length - 1] ?? 'files')
@@ -352,13 +357,27 @@ function WorkspaceDock({
   const gitActive = open && shown === 'git'
   const pullsActive = open && shown === 'pulls'
   const terminalActive = open && shown === 'terminal'
+  const sideAskActive = open && shown === 'side_ask'
   const selectedSubagent = open && shown === 'tasks' && subagent?.conversationId === conversationId ? subagent : null
+  // 将当前真实可见面板回传给 useRightDock，避免关页签/启动页与持久化 tab 撕裂。
+  useLayoutEffect(() => {
+    onShownTabChange?.(open ? shown : null)
+  }, [onShownTabChange, open, shown])
   // PTY 和画布只在首次真正打开终端时创建，之后切标签保留会话。
   // Dock 折叠时即使记住了终端标签，也不能提前启动 shell。
   const [terminalMounted, setTerminalMounted] = useState(() => terminalActive)
   useEffect(() => {
     if (terminalActive) setTerminalMounted(true)
   }, [terminalActive])
+  // 旁路提问首次打开后与文件/Git 页签一样保活，切标签对照看代码再切回时保留滚动位置和思考区展开态。
+  const [sideAskMounted, setSideAskMounted] = useState(() => sideAskActive)
+  useEffect(() => {
+    if (sideAskActive) setSideAskMounted(true)
+  }, [sideAskActive])
+  const hasConversationContext = useMemo(() => {
+    if (!conversationMessages) return undefined
+    return conversationMessages.some((msg) => (msg.role === 'user' || msg.role === 'assistant') && msg.content.trim().length > 0)
+  }, [conversationMessages])
   const TerminalPanel = useTerminalPanel(open, terminalActive, lang)
   // 折叠后仍挂载（用于滑出动画），卡片被负 margin 推到窗口外；不设 inert 的话 Tab 会聚焦到
   // 屏外按钮，浏览器为了露出焦点把 .chat-window-shell 横向滚走一个面板宽度。同 Sidebar 的做法。
@@ -377,8 +396,11 @@ function WorkspaceDock({
   const closeTab = (tab: DockTab) => {
     const next = openTabs.filter((x) => x !== tab)
     setOpenTabs(next)
-    const nextVisible = next.filter((x) => Boolean(botId) || !x.startsWith('bot_'))
-    if (effectiveActiveTab === tab && nextVisible.length) onToggleTab(nextVisible[nextVisible.length - 1])
+    const nextVisible = next.filter((x) => (Boolean(botId) || !x.startsWith('bot_')) && (!chatOnly || x === 'side_ask' || x === 'files' || x === 'tasks'))
+    if (effectiveActiveTab === tab) {
+      if (nextVisible.length) onToggleTab(nextVisible[nextVisible.length - 1])
+      else if (chatOnly) onClose()
+    }
   }
   useEffect(() => {
     if (!openTabRequest) return
@@ -454,9 +476,11 @@ function WorkspaceDock({
         className={`flex shrink-0 items-center gap-1 ${toolbarInTitlebar ? 'min-h-10 px-2 py-1' : 'h-[52px] pl-2 pr-3'}`}
         data-tauri-drag-region
       >
-        <IconButton label={t.dockNewTab} size="sm" variant="ghost" onClick={() => setLauncher(true)}>
-          <Plus size={14} />
-        </IconButton>
+        {!chatOnly && (
+          <IconButton label={t.dockNewTab} size="sm" variant="ghost" onClick={() => setLauncher(true)}>
+            <Plus size={14} />
+          </IconButton>
+        )}
         {/* data-dock-tabs：工具栏在 Windows/Linux 会 portal 到标题栏带，测试与自动化按这个钩子定位页签。 */}
         <div data-dock-tabs className="custom-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
         {visibleOpenTabs.map((tab) => {
@@ -628,19 +652,22 @@ function WorkspaceDock({
           onOpenConversation={onOpenConversation}
         />}
       </div>
-      {open && shown === 'side_ask' && (
-        <SideAskPanel
-          draftScope={JSON.stringify([projectId, workdir])}
-          active={open && shown === 'side_ask'}
-          lang={lang}
-          conversationId={conversationId}
-          defaultProviderId={sideAskProviderId}
-          defaultModel={sideAskModel}
-          request={sideAskRequest}
-          onRequestHandled={onSideAskRequestHandled}
-          onBack={botId ? () => chooseEntry('bot_items') : undefined}
-        />
-      )}
+      <div className="flex min-h-0 flex-1 flex-col" hidden={!sideAskActive}>
+        {sideAskMounted && (
+          <SideAskPanel
+            draftScope={projectId ?? ''}
+            active={sideAskActive}
+            lang={lang}
+            conversationId={conversationId}
+            hasConversationContext={hasConversationContext}
+            defaultProviderId={sideAskProviderId}
+            defaultModel={sideAskModel}
+            request={sideAskRequest}
+            onRequestHandled={onSideAskRequestHandled}
+            onBack={botId ? () => chooseEntry('bot_items') : undefined}
+          />
+        )}
+      </div>
       {open && shown === 'devices' && <DevicePanel conversationId={conversationId} lang={lang} />}
       {open && shown === 'preview' && <PreviewPanel conversationId={conversationId} lang={lang} workdir={repository} previewUrl={prefs?.previewUrl || suggestedUrl} />}
     </aside>

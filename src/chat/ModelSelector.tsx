@@ -25,6 +25,8 @@ interface ModelSelectorProps {
   onModelChange: (providerId: string, model: string) => void
   /** Escape clipping when hosted inside a scrollable tool panel. */
   portal?: boolean
+  /** Compact size for narrow toolbars (e.g. side-ask composer footer). */
+  size?: 'default' | 'sm'
 }
 
 /** 行尾的选中对勾：固定占位，名字不随选中跳动。 */
@@ -266,6 +268,7 @@ function ModelSelectorBase({
   currentModel,
   onModelChange,
   portal = false,
+  size = 'default',
 }: ModelSelectorProps) {
   const t = useT()
   const [open, setOpen] = useState(false)
@@ -342,11 +345,13 @@ function ModelSelectorBase({
         aria-haspopup="menu"
         aria-expanded={open}
         title={tooltipText || undefined}
-        className={`${chatTitlebarPillButtonClass} max-w-full min-w-0`}
+        className={size === 'sm'
+          ? 'chat-titlebar-pill chat-titlebar-pill--card inline-flex h-[26px] max-w-full min-w-0 shrink-0 items-center gap-1 rounded-[7px] border border-transparent bg-transparent px-1.5 text-[12px]'
+          : `${chatTitlebarPillButtonClass} max-w-full min-w-0`}
       >
-        {currentModel && <ModelIcon model={currentModel} size={16} />}
-        <span className="chat-model-selector-label max-w-[200px] truncate font-medium text-neutral-800">{displayName}</span>
-        <ChevronDown size={15} className={`chat-model-selector-caret shrink-0 text-neutral-400 transition-transform ease-kv-standard ${open ? 'rotate-180' : ''}`} />
+        {currentModel && <ModelIcon model={currentModel} size={size === 'sm' ? 14 : 16} />}
+        <span className={`chat-model-selector-label ${size === 'sm' ? 'max-w-[132px]' : 'max-w-[200px]'} truncate font-medium text-neutral-800`}>{displayName}</span>
+        <ChevronDown size={size === 'sm' ? 13 : 15} className={`chat-model-selector-caret shrink-0 text-neutral-400 transition-transform ease-kv-standard ${open ? 'rotate-180' : ''}`} />
       </button>
       {portal ? createPortal(menu, triggerRef.current?.closest('dialog[open]') ?? document.body) : menu}
     </div>
