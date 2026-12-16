@@ -3717,8 +3717,12 @@ pub(crate) fn update_settings(
     state: &crate::state::AppState,
     update: impl FnOnce(&mut Settings) -> Result<(), String>,
 ) -> Result<SettingsSnapshot, SettingsError> {
+    let before_proxy = crate::network_proxy::generation();
     let snapshot =
         update_settings_with(state, update, |canonical| persist_settings(app, canonical))?;
+    if crate::network_proxy::generation() != before_proxy {
+        crate::im::on_network_proxy_changed(app);
+    }
     emit_settings_changed(app, &snapshot.version);
     Ok(snapshot)
 }
@@ -3732,9 +3736,13 @@ pub(crate) fn commit_settings(
     expected_version: SettingsVersion,
     next: Settings,
 ) -> Result<SettingsSnapshot, SettingsError> {
+    let before_proxy = crate::network_proxy::generation();
     let snapshot = commit_settings_with(state, expected_version, next, |canonical| {
         persist_settings(app, canonical)
     })?;
+    if crate::network_proxy::generation() != before_proxy {
+        crate::im::on_network_proxy_changed(app);
+    }
     emit_settings_changed(app, &snapshot.version);
     Ok(snapshot)
 }

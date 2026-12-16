@@ -164,7 +164,7 @@ fn active() -> NetworkProxySettings {
         .unwrap_or_default()
 }
 
-fn generation() -> u64 {
+pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
@@ -274,7 +274,7 @@ impl From<reqwest::Client> for SharedHttp {
 pub type ProxiedWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Connects an outbound WebSocket following the app-wide `NetworkProxySettings`
-/// (`system` env proxy, `none` direct, or `custom` HTTP CONNECT / SOCKS5 proxy).
+/// (`system` env + OS proxy, `none` direct, or `custom` HTTP CONNECT / SOCKS5 proxy).
 /// Loopback hosts and bypass-list entries always connect directly.
 pub async fn connect_websocket(
     request: WsRequest<()>,
@@ -283,7 +283,7 @@ pub async fn connect_websocket(
     connect_websocket_with_settings(request, &settings).await
 }
 
-async fn connect_websocket_with_settings(
+pub(crate) async fn connect_websocket_with_settings(
     request: WsRequest<()>,
     settings: &NetworkProxySettings,
 ) -> Result<(ProxiedWsStream, WsResponse), WsError> {
@@ -301,7 +301,7 @@ async fn connect_websocket_with_settings(
         return tokio_tungstenite::connect_async(request).await;
     }
 
-    let Some(proxy_url) = resolve_ws_proxy_url(&target_host, is_wss, settings) else {
+    let Some(proxy_url) = resolve_ws_proxy_url(&target_host, is_wss, settings).await else {
         return tokio_tungstenite::connect_async(request).await;
     };
 
@@ -311,7 +311,7 @@ async fn connect_websocket_with_settings(
     tokio_tungstenite::client_async_tls(request, tcp).await
 }
 
-fn resolve_ws_proxy_url(
+async fn resolve_ws_proxy_url(
     target_host: &str,
     is_wss: bool,
     settings: &NetworkProxySettings,
@@ -363,16 +363,314 @@ fn resolve_ws_proxy_url(
                     }
                 }
             }
-            None
+            resolve_os_system_ws_proxy(target_host, is_wss).await
         }
     }
 }
 
+fn host_matches_os_bypass(raw_host: &str, rules: &[String]) -> bool {
+    let host = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host.is_empty() {
+        return false;
+    }
+    if rules
+        .iter()
+        .any(|rule| rule.eq_ignore_ascii_case("<local>"))
+        && !host.contains('.')
+        && !host.contains(':')
+    {
+        return true;
+    }
+    host_matches_bypass(host, rules)
+}
+
+fn build_proxy_url(scheme: &str, host: &str, port: &str) -> Option<reqwest::Url> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let port = port.trim().parse::<u16>().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let formatted_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    parse_url(&format!("{scheme}://{formatted_host}:{port}")).ok()
+}
+
+/// 解析 macOS `scutil --proxy` 输出，在 `mode = "system"` 且未设环境变量时复用系统代理（如 Clash/Surge）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_scutil_proxy(stdout: &str, target_host: &str, is_wss: bool) -> Option<reqwest::Url> {
+    let mut in_exceptions = false;
+    let mut exceptions: Vec<String> = Vec::new();
+    let mut exclude_simple_hostnames = false;
+    let mut https_enable = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut http_enable = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    let mut socks_enable = false;
+    let mut socks_host = String::new();
+    let mut socks_port = String::new();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if in_exceptions {
+            if line == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, val)) = line.split_once(':') {
+                let entry = val.trim();
+                if !entry.is_empty() {
+                    exceptions.push(entry.to_string());
+                }
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key == "ExceptionsList" && val.contains('{') {
+            in_exceptions = true;
+            continue;
+        }
+        match key {
+            "ExcludeSimpleHostnames" => exclude_simple_hostnames = val == "1",
+            "HTTPSEnable" => https_enable = val == "1",
+            "HTTPSProxy" => https_host = val.to_string(),
+            "HTTPSPort" => https_port = val.to_string(),
+            "HTTPEnable" => http_enable = val == "1",
+            "HTTPProxy" => http_host = val.to_string(),
+            "HTTPPort" => http_port = val.to_string(),
+            "SOCKSEnable" => socks_enable = val == "1",
+            "SOCKSProxy" => socks_host = val.to_string(),
+            "SOCKSPort" => socks_port = val.to_string(),
+            _ => {}
+        }
+    }
+
+    if exclude_simple_hostnames {
+        exceptions.push("<local>".to_string());
+    }
+    if host_matches_os_bypass(target_host, &exceptions) {
+        return None;
+    }
+
+    let https_url = https_enable
+        .then(|| build_proxy_url("http", &https_host, &https_port))
+        .flatten();
+    let http_url = http_enable
+        .then(|| build_proxy_url("http", &http_host, &http_port))
+        .flatten();
+    let socks_url = socks_enable
+        .then(|| build_proxy_url("socks5h", &socks_host, &socks_port))
+        .flatten();
+
+    if is_wss {
+        https_url.or(socks_url).or(http_url)
+    } else {
+        http_url.or(socks_url).or(https_url)
+    }
+}
+
+/// 解析 Windows 注册表 `Internet Settings` 的代理配置（`ProxyEnable` / `ProxyServer` / `ProxyOverride`）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_registry_proxy(
+    proxy_enable: u32,
+    proxy_server: &str,
+    proxy_override: &str,
+    target_host: &str,
+    is_wss: bool,
+) -> Option<reqwest::Url> {
+    if proxy_enable == 0 {
+        return None;
+    }
+    let server = proxy_server.trim();
+    if server.is_empty() {
+        return None;
+    }
+    let overrides: Vec<String> = proxy_override
+        .split([';', ',', ' ', '\t'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect();
+    if host_matches_os_bypass(target_host, &overrides) {
+        return None;
+    }
+
+    let parse_entry = |default_scheme: &str, raw: &str| -> Option<reqwest::Url> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.contains("://") {
+            return parse_url(trimmed).ok();
+        }
+        parse_url(&format!("{default_scheme}://{trimmed}")).ok()
+    };
+
+    if !server.contains('=') {
+        return parse_entry("http", server);
+    }
+
+    let mut https_url = None;
+    let mut http_url = None;
+    let mut socks_url = None;
+    for part in server.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((scheme, addr)) = part.split_once('=') else {
+            continue;
+        };
+        match scheme.trim().to_ascii_lowercase().as_str() {
+            "https" => https_url = parse_entry("http", addr),
+            "http" => http_url = parse_entry("http", addr),
+            "socks" | "socks5" | "socks5h" => socks_url = parse_entry("socks5h", addr),
+            _ => {}
+        }
+    }
+
+    if is_wss {
+        https_url.or(socks_url).or(http_url)
+    } else {
+        http_url.or(socks_url).or(https_url)
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn resolve_os_system_ws_proxy(target_host: &str, is_wss: bool) -> Option<reqwest::Url> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("scutil")
+            .arg("--proxy")
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_macos_scutil_proxy(&stdout, target_host, is_wss)
+}
+
+#[cfg(target_os = "windows")]
+async fn resolve_os_system_ws_proxy(target_host: &str, is_wss: bool) -> Option<reqwest::Url> {
+    let host = target_host.to_string();
+    tokio::task::spawn_blocking(move || read_windows_system_ws_proxy(&host, is_wss))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_system_ws_proxy(target_host: &str, is_wss: bool) -> Option<reqwest::Url> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_VALUE_TYPE,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    unsafe fn read_dword(hkey: HKEY, name: &str) -> Option<u32> {
+        let name_w = wide(name);
+        let mut value_type = REG_VALUE_TYPE(0);
+        let mut buf = [0u8; 4];
+        let mut size = buf.len() as u32;
+        let status = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        );
+        (status == ERROR_SUCCESS && size == 4).then(|| u32::from_le_bytes(buf))
+    }
+
+    unsafe fn read_sz(hkey: HKEY, name: &str) -> Option<String> {
+        let name_w = wide(name);
+        let mut value_type = REG_VALUE_TYPE(0);
+        let mut size: u32 = 0;
+        let status = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut size),
+        );
+        if status != ERROR_SUCCESS || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut sz = size;
+        let status2 = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut sz),
+        );
+        if status2 != ERROR_SUCCESS {
+            return None;
+        }
+        let u16s: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let mut s = String::from_utf16_lossy(&u16s);
+        while s.ends_with('\0') {
+            s.pop();
+        }
+        Some(s)
+    }
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey_w = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        );
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let enable = read_dword(hkey, "ProxyEnable").unwrap_or(0);
+        let server = read_sz(hkey, "ProxyServer").unwrap_or_default();
+        let overrides = read_sz(hkey, "ProxyOverride").unwrap_or_default();
+        let _ = RegCloseKey(hkey);
+        parse_windows_registry_proxy(enable, &server, &overrides, target_host, is_wss)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+async fn resolve_os_system_ws_proxy(_target_host: &str, _is_wss: bool) -> Option<reqwest::Url> {
+    None
+}
+
 fn is_loopback_host(raw: &str) -> bool {
     let host = raw.trim().trim_start_matches('[').trim_end_matches(']');
-    if host.eq_ignore_ascii_case("localhost")
-        || host.to_ascii_lowercase().ends_with(".localhost")
-    {
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         return true;
     }
     match host.parse::<IpAddr>() {
@@ -427,27 +725,48 @@ fn host_matches_bypass(raw_host: &str, rules: &[String]) -> bool {
             if !suffix.is_empty() && host.ends_with(&format!(".{suffix}")) {
                 return true;
             }
+        } else if let Some(prefix) = clean.strip_suffix(".*") {
+            // Windows WinINET ProxyOverride 常见写法：192.168.* / 10.* / 172.16.*
+            if !prefix.is_empty() && host.starts_with(&format!("{prefix}.")) {
+                return true;
+            }
         } else if let Some(bare) = clean.strip_prefix('.') {
             if !bare.is_empty() && (host == bare || host.ends_with(clean)) {
                 return true;
             }
-        } else if host == clean {
+        } else if host == clean || (host_ip.is_none() && host.ends_with(&format!(".{clean}"))) {
             return true;
         }
     }
     false
 }
 
+fn parse_cidr_base(base_str: &str) -> Option<IpAddr> {
+    if let Ok(ip) = base_str.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    // macOS 默认 ExceptionsList 包含简写 IPv4 CIDR（如 169.254/16、10/8）。
+    let parts: Vec<&str> = base_str.split('.').collect();
+    if !(1..4).contains(&parts.len()) {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (idx, part) in parts.iter().enumerate() {
+        octets[idx] = part.parse::<u8>().ok()?;
+    }
+    Some(IpAddr::V4(Ipv4Addr::from(octets)))
+}
+
 fn matches_cidr(ip: IpAddr, base_str: &str, prefix: u8) -> bool {
-    match (ip, base_str.parse::<IpAddr>()) {
-        (IpAddr::V4(v4), Ok(IpAddr::V4(base))) if prefix <= 32 => {
+    match (ip, parse_cidr_base(base_str)) {
+        (IpAddr::V4(v4), Some(IpAddr::V4(base))) if prefix <= 32 => {
             if prefix == 0 {
                 return true;
             }
             let mask = u32::MAX << (32 - prefix);
             (u32::from(v4) & mask) == (u32::from(base) & mask)
         }
-        (IpAddr::V6(v6), Ok(IpAddr::V6(base))) if prefix <= 128 => {
+        (IpAddr::V6(v6), Some(IpAddr::V6(base))) if prefix <= 128 => {
             if prefix == 0 {
                 return true;
             }
@@ -460,14 +779,14 @@ fn matches_cidr(ip: IpAddr, base_str: &str, prefix: u8) -> bool {
 
 fn decoded_proxy_credentials(proxy_url: &reqwest::Url) -> Option<(String, String)> {
     let raw_user = proxy_url.username();
-    if raw_user.is_empty() {
+    let raw_pass = proxy_url.password();
+    if raw_user.is_empty() && raw_pass.is_none() {
         return None;
     }
     let user = percent_encoding::percent_decode_str(raw_user)
         .decode_utf8_lossy()
         .into_owned();
-    let pass = proxy_url
-        .password()
+    let pass = raw_pass
         .map(|p| {
             percent_encoding::percent_decode_str(p)
                 .decode_utf8_lossy()
@@ -531,8 +850,8 @@ async fn http_connect_handshake(
     };
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some((user, pass)) = creds {
-        let encoded = base64::engine::general_purpose::STANDARD
-            .encode(format!("{user}:{pass}").as_bytes());
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}").as_bytes());
         req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
     }
     req.push_str("\r\n");
@@ -1051,14 +1370,26 @@ mod tests {
 
         let settings = custom(&format!("http://alice:p%40ss@{proxy_addr}"), "*.corp.local");
         assert!(host_matches_bypass("127.0.0.1", &full_bypass(&settings)));
-        assert!(host_matches_bypass("api.corp.local", &full_bypass(&settings)));
-        assert!(!host_matches_bypass("relay.example.invalid", &full_bypass(&settings)));
+        assert!(host_matches_bypass(
+            "api.corp.local",
+            &full_bypass(&settings)
+        ));
+        assert!(!host_matches_bypass(
+            "relay.example.invalid",
+            &full_bypass(&settings)
+        ));
 
-        let req = "ws://relay.example.invalid/ws".into_client_request().unwrap();
-        let (mut ws, _) = connect_websocket_with_settings(req, &settings).await.unwrap();
-        ws.send(tokio_tungstenite::tungstenite::Message::Text("hi-http-proxy".into()))
+        let req = "ws://relay.example.invalid/ws"
+            .into_client_request()
+            .unwrap();
+        let (mut ws, _) = connect_websocket_with_settings(req, &settings)
             .await
             .unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            "hi-http-proxy".into(),
+        ))
+        .await
+        .unwrap();
         let echoed = ws.next().await.unwrap().unwrap();
         assert_eq!(echoed.into_text().unwrap(), "hi-http-proxy");
         drop(ws);
@@ -1125,14 +1456,114 @@ mod tests {
 
         let settings = custom(&format!("socks5h://bob:s3cr3t@{socks_addr}"), "");
         let req = "ws://relay.socks.invalid/ws".into_client_request().unwrap();
-        let (mut ws, _) = connect_websocket_with_settings(req, &settings).await.unwrap();
-        ws.send(tokio_tungstenite::tungstenite::Message::Text("hi-socks5".into()))
+        let (mut ws, _) = connect_websocket_with_settings(req, &settings)
             .await
             .unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            "hi-socks5".into(),
+        ))
+        .await
+        .unwrap();
         let echoed = ws.next().await.unwrap().unwrap();
         assert_eq!(echoed.into_text().unwrap(), "hi-socks5");
         drop(ws);
         ws_server.await.unwrap();
         let _ = socks_task.await;
+    }
+
+    #[test]
+    fn parses_macos_scutil_proxy_and_respects_exceptions() {
+        let sample = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : 192.168.0.0/16
+    2 : *.local
+    3 : <local>
+  }
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7898
+  SOCKSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            parse_macos_scutil_proxy(sample, "openws.work.weixin.qq.com", true)
+                .map(|u| u.to_string()),
+            Some("http://127.0.0.1:7897/".to_string())
+        );
+        assert!(parse_macos_scutil_proxy(sample, "printer.local", true).is_none());
+        assert!(parse_macos_scutil_proxy(sample, "intranet", true).is_none());
+        assert!(parse_macos_scutil_proxy(sample, "192.168.1.10", true).is_none());
+
+        let socks_only =
+            "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}";
+        assert_eq!(
+            parse_macos_scutil_proxy(socks_only, "gateway.discord.gg", true).map(|u| u.to_string()),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_windows_registry_proxy_and_respects_overrides() {
+        assert!(
+            parse_windows_registry_proxy(0, "127.0.0.1:7897", "", "example.com", true).is_none()
+        );
+        assert_eq!(
+            parse_windows_registry_proxy(
+                1,
+                "127.0.0.1:7897",
+                "localhost;<local>;*.corp.lan",
+                "openws.work.weixin.qq.com",
+                true
+            )
+            .map(|u| u.to_string()),
+            Some("http://127.0.0.1:7897/".to_string())
+        );
+        assert!(parse_windows_registry_proxy(
+            1,
+            "127.0.0.1:7897",
+            "<local>;*.corp.lan",
+            "api.corp.lan",
+            true
+        )
+        .is_none());
+        assert!(
+            parse_windows_registry_proxy(1, "127.0.0.1:7897", "<local>", "fileserver", true)
+                .is_none()
+        );
+        assert_eq!(
+            parse_windows_registry_proxy(
+                1,
+                "http=127.0.0.1:7890;socks=127.0.0.1:7891",
+                "",
+                "gateway.discord.gg",
+                true
+            )
+            .map(|u| u.to_string()),
+            Some("socks5h://127.0.0.1:7891".to_string())
+        );
+        assert!(parse_windows_registry_proxy(
+            1,
+            "127.0.0.1:7897",
+            "192.168.*;10.*;corp.local",
+            "192.168.1.50",
+            true
+        )
+        .is_none());
+        assert!(parse_windows_registry_proxy(
+            1,
+            "127.0.0.1:7897",
+            "192.168.*;10.*;corp.local",
+            "api.corp.local",
+            true
+        )
+        .is_none());
+        let mac_short_cidr = "<dictionary> {\n  ExcludeSimpleHostnames : 1\n  ExceptionsList : <array> {\n    0 : 169.254/16\n  }\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7897\n}";
+        assert!(parse_macos_scutil_proxy(mac_short_cidr, "169.254.12.3", true).is_none());
+        assert!(parse_macos_scutil_proxy(mac_short_cidr, "intranet", true).is_none());
     }
 }

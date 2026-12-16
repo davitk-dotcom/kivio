@@ -2272,13 +2272,20 @@ async fn dispatch_direct_rust_command(
             .await
         }
         "im_test_channel" => {
+            let platform = req_arg(&args, "platform", "platform")?;
+            // Local admin RPC may reach this arm too. Only the desktop IPC
+            // action may bring up a macOS consent dialog.
+            #[cfg(target_os = "macos")]
+            if platform == crate::im::types::ImPlatform::Imessage {
+                return ok_body(crate::im::adapters::imessage::test_without_prompt().await);
+            }
             let gateway = app.state::<crate::im::ImGateway>();
             ok_result(
                 crate::im::commands::im_test_channel(
                     app.clone(),
                     gateway,
                     opt_arg(&args, "channelId", "channel_id")?,
-                    req_arg(&args, "platform", "platform")?,
+                    platform,
                     opt_arg(&args, "secrets", "secrets")?,
                     opt_arg(&args, "platformOptions", "platform_options")?,
                 )
