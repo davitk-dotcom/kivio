@@ -8,7 +8,7 @@ import {
   type SetStateAction,
 } from 'react'
 import { api } from '../../api/tauri'
-import { publishNotice } from '../../components/appNoticeStore'
+import { dismissNotice, publishNotice } from '../../components/appNoticeStore'
 import { chatApi } from '../api'
 import { latestClearBoundaryId } from '../contextClearBoundary'
 import { mergeContextMeasurement } from '../contextPanel'
@@ -75,6 +75,7 @@ export function useConversationContext({
   }, [setCurrentConversation])
   const [contextLoading, setContextLoading] = useState(false)
   const [contextError, setContextError] = useState('')
+  const compactionErrorsRef = useRef<Map<string, string>>(new Map())
   const [compactingConversationIds, setCompactingConversationIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   )
@@ -136,7 +137,11 @@ export function useConversationContext({
 
   useEffect(() => {
     setContextLoading(false)
-    setContextError('')
+    setContextError(
+      currentConversation?.id
+        ? (compactionErrorsRef.current.get(currentConversation.id) ?? '')
+        : '',
+    )
   }, [currentConversation?.id])
 
   const refreshCurrent = useCallback(() => {
@@ -156,6 +161,8 @@ export function useConversationContext({
         }
         return { status: 'skipped' }
       }
+      compactionErrorsRef.current.delete(conversationId)
+      dismissNotice(`context-compaction-error-${conversationId}`)
       if (currentConversationIdRef.current === conversationId) {
         patchContextState(result.contextState)
         refreshSidebar()
@@ -186,6 +193,8 @@ export function useConversationContext({
     setContextError('')
     try {
       const result = await chatApi.clearContext(conversationId)
+      compactionErrorsRef.current.delete(conversationId)
+      dismissNotice(`context-compaction-error-${conversationId}`)
       if (currentConversationIdRef.current === conversationId) {
         setCurrentConversation(result.conversation)
         const latestId = latestClearBoundaryId(result.contextState)
@@ -213,6 +222,8 @@ export function useConversationContext({
       return
     }
     if (!payload.contextState) return
+    compactionErrorsRef.current.delete(currentConversationId)
+    dismissNotice(`context-compaction-error-${currentConversationId}`)
     patchContextState(payload.contextState)
     setContextError('')
   }, [patchContextState, setContextState])
@@ -226,8 +237,27 @@ export function useConversationContext({
       markConversationCompacting(conversationId, payload.phase === 'started' || payload.phase === 'retrying')
     }
     if (payload.phase === 'started' || payload.phase === 'retrying') return
+    if (payload.phase === 'failed' && payload.error) {
+      compactionErrorsRef.current.set(conversationId, payload.error)
+      if (conversationId === currentConversationIdRef.current) {
+        setContextError(payload.error)
+        publishNotice({
+          id: `context-compaction-error-${conversationId}`,
+          message: payload.error,
+          tone: 'error',
+        })
+      }
+      return
+    }
+    if (payload.phase === 'completed') {
+      compactionErrorsRef.current.delete(conversationId)
+      dismissNotice(`context-compaction-error-${conversationId}`)
+    }
     // 下面这些改的是当前会话的展示状态，仍要按当前会话过滤。
     if (conversationId !== currentConversationIdRef.current) return
+    if (payload.phase === 'completed') {
+      setContextError('')
+    }
     const boundary = payload.boundary
     if (boundary && payload.phase === 'completed') {
       setCurrentConversation((conversation) => {

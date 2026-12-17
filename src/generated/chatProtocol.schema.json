@@ -1614,6 +1614,12 @@
             "conversationId": {
               "type": "string"
             },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "messageId": {
               "type": "string"
             },

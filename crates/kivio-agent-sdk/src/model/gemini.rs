@@ -261,8 +261,9 @@ pub fn request_body(request: &GenerateRequest, options: &GeminiOptions) -> Value
     }
     super::apply_body_options(&mut body, &request.options.provider_options, false);
     if request.options.tool_choice == super::ToolChoice::None {
-        body.as_object_mut().unwrap().remove("tools");
-        body["toolConfig"] = serde_json::json!({"functionCallingConfig":{"mode":"NONE"}});
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("tools");
+        fields.remove("toolConfig");
     } else if has_combined_tools(&body) {
         // Normalize final wire tools, including overrides. AUTO is unsupported
         // with tool context circulation; explicit ANY/NONE choices remain intact.
@@ -1511,7 +1512,7 @@ mod tests {
             },
         );
         assert!(body.get("tools").is_none());
-        assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+        assert!(body.get("toolConfig").is_none());
     }
 
     async fn streamed(

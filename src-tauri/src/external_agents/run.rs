@@ -5216,6 +5216,7 @@ fn emit_cli_compaction(
             phase: "completed".to_string(),
             trigger: Some(trigger.to_string()),
             boundary: Some((&boundary).into()),
+            error: None,
         },
     );
     boundary

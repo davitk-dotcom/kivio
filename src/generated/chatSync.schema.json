@@ -155,6 +155,12 @@
                 }
               ]
             },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "phase": {
               "type": "string"
             },
@@ -1677,6 +1683,12 @@
             },
             "conversationId": {
               "type": "string"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "messageId": {
               "type": "string"

@@ -8,7 +8,7 @@ use crate::chat::context_policy::{
     decay_warning_for, estimate_request_tokens, summarize_runtime_history, SUMMARY_OUTPUT_TOKENS,
 };
 use crate::chat::model::openai_messages_from_model_messages;
-use crate::chat::model_metadata::{chat_max_output_tokens_for_model, context_window_for_model};
+use crate::chat::model_metadata::context_window_for_model;
 use crate::chat::storage::load_conversation;
 use crate::chat::{
     ChatMessage, CompactionBoundaryRecord, ContextClearBoundaryRecord, ContextUsageSegment,
@@ -810,7 +810,13 @@ pub(super) async fn compress_conversation_context(
     let hard_limit = kivio_agent_sdk::context::hard_context_limit(window, max_output);
     let estimate = |input: &[Value]| estimate_request_tokens(input, main, &conversation.model);
     let measure = |messages: &[_]| estimate(&crate::chat::agent::history::export_history(messages));
-    let before = measure(&runtime_messages);
+    let local_before = measure(&runtime_messages);
+    let (anchor, trailing) = main
+        .map(|provider| resolve_usage_anchor(conversation, provider, &conversation.model))
+        .unwrap_or((None, 0));
+    let before =
+        crate::chat::model::context_usage::effective_context_tokens(anchor, trailing, local_before)
+            .0;
     if manual_compaction_already_current(&history, before, history_budget) {
         return Ok(false);
     }
@@ -840,7 +846,12 @@ pub(super) async fn compress_conversation_context(
             0,
             &estimate,
         )),
-        chat_max_output_tokens_for_model(Some(provider), &model).unwrap_or(SUMMARY_OUTPUT_TOKENS),
+        crate::chat::model_metadata::chat_max_output_tokens_on_wire(
+            Some(provider),
+            &model,
+            settings.chat.max_output_tokens,
+        )
+        .min(SUMMARY_OUTPUT_TOKENS),
         &conversation.id,
         &until,
         None,
@@ -852,13 +863,16 @@ pub(super) async fn compress_conversation_context(
         Ok(Some((plan, text))) => (plan, text),
         Ok(None) if before > hard_limit => return Err(too_large.into()),
         Ok(None) => return Ok(false),
-        Err(crate::chat::model::ModelErrorKind::Cancelled) => return Err("压缩已停止".into()),
-        Err(kind) => {
-            return Err(crate::chat::recovery_policy::summary_failure_card(
-                kind,
+        Err(error) if error.is_cancelled() => return Err("压缩已停止".into()),
+        Err(error) => {
+            let card = crate::chat::recovery_policy::summary_failure_card(
+                &error,
                 &crate::settings::resolve_chat_language(&settings),
-            )
-            .reason)
+            );
+            return Err(match card.detail {
+                Some(detail) => format!("{}\n{detail}", card.reason),
+                None => card.reason,
+            });
         }
     };
     let mut projected = runtime_messages;
@@ -985,6 +999,7 @@ pub(super) fn emit_chat_compaction_state(
     phase: &str,
     trigger: Option<&str>,
     boundary: Option<&CompactionBoundaryRecord>,
+    error: Option<&str>,
 ) {
     crate::chat::protocol::emit_run_event(
         app,
@@ -993,6 +1008,7 @@ pub(super) fn emit_chat_compaction_state(
             phase: phase.to_string(),
             trigger: trigger.map(str::to_string),
             boundary: boundary.map(Into::into),
+            error: error.map(str::to_string),
         },
     );
 }

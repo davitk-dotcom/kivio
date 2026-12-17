@@ -307,19 +307,19 @@ impl SessionPolicy for AppSessionPolicy<'_> {
         _run: RecoverySnapshot<'_>,
         failure: RecoveryFailure<'_>,
     ) -> String {
-        if let Some(kind) = self.context.summary_failure {
+        if let Some(error) = self.context.summary_failure.as_ref() {
             if matches!(failure, RecoveryFailure::Blocked)
                 || matches!(failure, RecoveryFailure::Error(error) if error.kind == crate::chat::model::ModelErrorKind::ContextOverflow)
             {
-                return self.recovery.summary_failed(kind);
+                return self.recovery.summary_failed(error);
             }
         }
         self.recovery.recovery_failed(failure)
     }
 
     fn context_blocked(&mut self, _run: RecoverySnapshot<'_>) -> String {
-        if let Some(kind) = self.context.summary_failure {
-            return self.recovery.summary_failed(kind);
+        if let Some(error) = self.context.summary_failure.as_ref() {
+            return self.recovery.summary_failed(error);
         }
         self.recovery.context_blocked()
     }
@@ -597,12 +597,13 @@ fn application_result(
             policy.recovery.take_degraded()
         }
         AgentRunStatus::Failed(kivio_agent_sdk::agent::AgentFailure::Model { stage, source }) => {
-            if let Some(kind) = policy
+            if let Some(error) = policy
                 .context
                 .summary_failure
+                .as_ref()
                 .filter(|_| source.kind == crate::chat::model::ModelErrorKind::ContextOverflow)
             {
-                policy.recovery.summary_failed(kind);
+                policy.recovery.summary_failed(error);
                 policy.recovery.take_degraded()
             } else {
                 let mut card = policy.recovery.model_failure_card(source);

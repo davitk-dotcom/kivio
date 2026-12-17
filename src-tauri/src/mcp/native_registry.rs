@@ -1649,6 +1649,17 @@ fn call_advisor(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             .and_then(|nc| nc.tool_call_id.clone())
             .unwrap_or_default();
 
+        let (thinking_enabled, thinking_level) =
+            crate::chat::commands::reasoning::resolve_thinking(
+                None,
+                ctx.settings.chat.thinking_enabled,
+                Some(&provider),
+                &model,
+            )
+            .unwrap_or_else(|_| {
+                crate::chat::model_metadata::lightweight_thinking_for_model(Some(&provider), &model)
+            });
+
         let output = crate::chat::model::generate_via_stream_collect(
             ctx.state,
             &provider,
@@ -1658,7 +1669,8 @@ fn call_advisor(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
                 messages,
                 None,
                 crate::chat::model::GenerateOptions {
-                    thinking_enabled: false,
+                    thinking_enabled,
+                    thinking_level,
                     max_tokens: max_output_tokens,
                     ..Default::default()
                 },

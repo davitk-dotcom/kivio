@@ -13,7 +13,7 @@ import {
 import { getSettingsCached, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import { isPluginManagedServer, preservePluginManagedServers } from '../../settings/public/connectors'
 import { i18n, type Lang } from '../../components/i18n'
-import { notifyError, publishNotice } from '../../components/appNoticeStore'
+import { dismissNotice, notifyError, publishNotice } from '../../components/appNoticeStore'
 import { hasEnabledNativeBuiltinTool, hasEnabledSkillRuntime } from '../../api/chatTools'
 import { botDirectMessageRef, isBotSyntheticUserMessage } from '../../api/botContracts'
 import { chatApi, type AgentRuntimeConfig } from '../api'
@@ -337,6 +337,17 @@ export function usePopoutComposer({
     if (payload.conversationId !== conversationIdRef.current) return
     if (payload.trigger !== 'manual') {
       setContextCompressing(payload.phase === 'started' || payload.phase === 'retrying')
+    }
+    if (payload.phase === 'failed' && payload.error) {
+      setContextError(payload.error)
+      publishNotice({
+        id: `context-compaction-error-${payload.conversationId}`,
+        message: payload.error,
+        tone: 'error',
+      })
+    } else if (payload.phase === 'completed') {
+      dismissNotice(`context-compaction-error-${payload.conversationId}`)
+      setContextError('')
     }
   }, [])
 

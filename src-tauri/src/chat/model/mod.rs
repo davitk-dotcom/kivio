@@ -771,11 +771,14 @@ mod anonymous_http_tests {
                         "{format} stream={stream}: {body}"
                     );
                     match format {
-                        "anthropic_messages" => assert_eq!(body["tool_choice"]["type"], "none"),
-                        "gemini" => {
-                            assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "NONE")
-                        }
-                        _ => assert_eq!(body["tool_choice"], "none"),
+                        "gemini" => assert!(
+                            body.get("toolConfig").is_none(),
+                            "{format} stream={stream}: {body}"
+                        ),
+                        _ => assert!(
+                            body.get("tool_choice").is_none(),
+                            "{format} stream={stream}: {body}"
+                        ),
                     }
                 }
             }

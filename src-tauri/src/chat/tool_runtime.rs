@@ -153,6 +153,19 @@ pub trait ApplicationHost: AgentHost {
 
     fn set_auto_compact_failures(&self, _conversation_id: &str, _failures: u32) {}
 
+    fn auto_compact_failures_for_target(&self, conversation_id: &str, _target: &str) -> u32 {
+        self.auto_compact_failures(conversation_id)
+    }
+
+    fn set_auto_compact_failures_for_target(
+        &self,
+        conversation_id: &str,
+        _target: &str,
+        failures: u32,
+    ) {
+        self.set_auto_compact_failures(conversation_id, failures);
+    }
+
     fn tool_execution_hooks_active(&self) -> bool {
         false
     }

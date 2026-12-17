@@ -281,6 +281,7 @@ export type ChatCompactionPayload = {
   phase: 'started' | 'completed' | 'microcompacted' | 'failed' | string
   trigger?: 'manual' | 'auto' | 'agent_loop' | string
   boundary?: CompactionBoundaryRecord | null
+  error?: string | null
 }
 
 export type ChatTodoStatus = 'pending' | 'in_progress' | 'completed'
@@ -2358,6 +2359,7 @@ export const api = {
         phase: event.phase,
         trigger: event.trigger ?? undefined,
         boundary: event.boundary as CompactionBoundaryRecord | null,
+        error: event.error ?? undefined,
       })
     })
   },

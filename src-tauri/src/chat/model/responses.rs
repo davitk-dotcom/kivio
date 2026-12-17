@@ -402,14 +402,30 @@ impl OpenAiResponsesProvider<'_> {
                 .runtime
                 .prompt_cache_retention_unsupported(self.config.base_url))
         .then(|| "24h".to_string());
-        let mut options = OpenAiResponsesOptions {
-            extra_body: self.config.source.model_extra_body(&request.model).clone(),
-            format,
-            temperature: crate::chat::model_metadata::temperature_for_request(
+        let active_reasoning_effort = request.options.thinking_enabled
+            && request
+                .options
+                .thinking_level
+                .as_deref()
+                .is_some_and(|level| !level.trim().is_empty())
+            && !crate::chat::model_metadata::reasoning_efforts_for_model(
+                Some(self.config.source),
+                &request.model,
+            )
+            .is_empty();
+        let temperature = if request.options.temperature.is_none() && active_reasoning_effort {
+            None
+        } else {
+            crate::chat::model_metadata::temperature_for_request(
                 request.options.temperature,
                 Some(self.config.source),
                 &request.model,
-            ),
+            )
+        };
+        let mut options = OpenAiResponsesOptions {
+            extra_body: self.config.source.model_extra_body(&request.model).clone(),
+            format,
+            temperature,
             replay_reasoning: !self
                 .transport
                 .runtime
@@ -434,6 +450,7 @@ impl OpenAiResponsesProvider<'_> {
                 options.extra_body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
             }
             if options.extra_body.get("parallel_tool_calls").is_none()
+                && request.options.tool_choice != crate::chat::model::ToolChoice::None
                 && (!request.tools.is_empty() || request.options.builtin_web_search)
             {
                 options.extra_body["parallel_tool_calls"] = Value::Bool(true);
@@ -1200,5 +1217,63 @@ mod tests {
 
         let explicit_body = responses_temperature_body(Some(0.4), Some(1.2));
         assert_eq!(explicit_body["temperature"], serde_json::json!(1.2));
+    }
+
+    #[test]
+    fn active_reasoning_effort_omits_model_temperature_override_on_relays() {
+        let state = crate::state::AppState::new_headless(
+            crate::settings::Settings::default(),
+            std::env::temp_dir(),
+        );
+        let mut model_overrides = std::collections::HashMap::new();
+        model_overrides.insert(
+            "gpt-6.3-astra".into(),
+            ModelInfo {
+                temperature: Some(0.4),
+                ..ModelInfo::default()
+            },
+        );
+        let provider = ModelProvider {
+            id: "relay".into(),
+            name: "Relay".into(),
+            api_keys: vec!["sk-test".into()],
+            api_key_legacy: None,
+            base_url: "https://relay.example.com/v1".into(),
+            available_models: vec!["gpt-6.3-astra".into()],
+            enabled_models: vec!["gpt-6.3-astra".into()],
+            enabled: true,
+            api_format: "openai_responses".into(),
+            model_overrides,
+            compress_request_body: false,
+            request: Default::default(),
+            active_key_index: 0,
+            disabled_key_indices: Vec::new(),
+        };
+        let request = GenerateRequest {
+            model: "gpt-6.3-astra".into(),
+            system: String::new(),
+            messages: vec![ModelMessage {
+                role: ModelRole::User,
+                content: vec![MessagePart::Text { text: "hi".into() }],
+            }],
+            tools: Vec::new(),
+            options: GenerateOptions {
+                thinking_enabled: true,
+                thinking_level: Some("low".into()),
+                ..Default::default()
+            },
+            metadata: Default::default(),
+        };
+        let body = OpenAiResponsesProvider::new(
+            ModelTransport::for_test(&state, &provider),
+            ProviderConfig::from_settings(&provider),
+        )
+        .request_body(&request, false)
+        .unwrap();
+        assert_eq!(body["reasoning"]["effort"], serde_json::json!("low"));
+        assert!(
+            body.get("temperature").is_none(),
+            "relay reasoning requests must not inject model temperature override: {body}"
+        );
     }
 }

@@ -857,6 +857,9 @@ pub enum ChatRunEvent {
         phase: String,
         trigger: Option<String>,
         boundary: Option<ChatCompactionBoundaryPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        error: Option<String>,
     },
     TodoUpdated {
         todo_state: ChatTodoStatePayload,
@@ -1574,6 +1577,9 @@ pub enum ChatCompactionSnapshot {
         phase: String,
         trigger: Option<String>,
         boundary: Option<ChatCompactionBoundaryPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        error: Option<String>,
     },
 }
 
@@ -2407,11 +2413,13 @@ pub(super) fn fold_snapshot(
             phase,
             trigger,
             boundary,
+            error,
         } => {
             snapshot.compaction = Some(ChatCompactionSnapshot::CompactionUpdated {
                 phase: phase.clone(),
                 trigger: trigger.clone(),
                 boundary: boundary.clone(),
+                error: error.clone(),
             })
         }
         ChatRunEvent::TodoUpdated { todo_state } => snapshot.todo_state = Some(todo_state.clone()),

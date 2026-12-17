@@ -715,6 +715,7 @@ mod tests {
                         phase: "completed".into(),
                         trigger: Some("auto".into()),
                         boundary: Some((&boundary).into()),
+                        error: None,
                     })
                     .unwrap();
             }

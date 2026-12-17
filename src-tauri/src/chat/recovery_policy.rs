@@ -132,9 +132,9 @@ impl RecoveryPolicy {
         self.degrade(FailureKind::ContextOverflow, None)
     }
 
-    pub(crate) fn summary_failed(&mut self, kind: ModelErrorKind) -> String {
+    pub(crate) fn summary_failed(&mut self, error: &ModelError) -> String {
         self.pending = None;
-        let card = summary_failure_card(kind, &self.language);
+        let card = summary_failure_card(error, &self.language);
         let text = card.text.clone();
         self.degraded = Some(card);
         text
@@ -277,8 +277,9 @@ pub struct DegradedAnswer {
 }
 
 /// Summarization has its own provider and can fail before the main model runs.
-/// Only the cause crosses the UI boundary, never summary input or provider payloads.
-pub(crate) fn summary_failure_card(kind: ModelErrorKind, language: &str) -> DegradedAnswer {
+/// Only the cause and sanitized error message cross the UI boundary, never summary input.
+pub(crate) fn summary_failure_card(error: &ModelError, language: &str) -> DegradedAnswer {
+    let kind = error.kind;
     let (zh, en) = match kind {
         ModelErrorKind::Auth => ("摘要模型认证失败，请检查压缩模型的账号或密钥。", "Authentication failed for the summary model. Check its account or API key."),
         ModelErrorKind::RateLimited => ("摘要模型触发限流，请稍后重试。", "The summary model is rate limited. Try again later."),
@@ -295,7 +296,7 @@ pub(crate) fn summary_failure_card(kind: ModelErrorKind, language: &str) -> Degr
         kind: failure_kind(kind).wire_kind().into(),
         text: reason.clone(),
         reason,
-        detail: None,
+        detail: extract_error_detail(&error.message),
     }
 }
 
@@ -671,6 +672,23 @@ mod tests {
         policy.recover(run, &failure);
         policy.recovery_failed(RecoveryFailure::Empty);
         assert_eq!(policy.take_degraded().unwrap().kind, "empty_response");
+
+        let summary_err = ModelError::from_provider_http(
+            400,
+            r#"{"error":{"message":"Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified."}}"#,
+            r#"Chat context compaction Error: 400 Bad Request - {"error":{"message":"Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified."}}"#.into(),
+        );
+        policy.summary_failed(&summary_err);
+        let summary_card = policy.take_degraded().unwrap();
+        assert_eq!(summary_card.kind, "invalid_request");
+        assert_eq!(
+            summary_card.detail.as_deref(),
+            Some("400 Bad Request - Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified.")
+        );
+        let synthetic_empty = ModelError::with_kind(String::new(), ModelErrorKind::EmptyResponse);
+        assert!(summary_failure_card(&synthetic_empty, "zh")
+            .detail
+            .is_none());
     }
 
     #[test]

@@ -444,7 +444,7 @@ export function ContextIndicator({
         )}
 
         {error && (
-          <p className="rounded-md bg-[var(--danger-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-danger">
+          <p className="whitespace-pre-line break-words rounded-md bg-[var(--danger-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-danger">
             {error}
           </p>
         )}

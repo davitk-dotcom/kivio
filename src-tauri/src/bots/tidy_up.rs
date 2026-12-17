@@ -512,13 +512,15 @@ pub async fn run_tidy_up_now(app: &AppHandle, bot_id: &str) -> Result<TidyUpOutc
         json!({ "role": "system", "content": system_prompt }),
         json!({ "role": "user", "content": user_prompt }),
     ];
+    let (thinking_enabled, thinking_level) =
+        crate::chat::model_metadata::lightweight_thinking_for_model(Some(&provider), &model);
     let request = generate_request_from_openai_messages(
         &model,
         messages,
         None,
         GenerateOptions {
-            thinking_enabled: false,
-            thinking_level: None,
+            thinking_enabled,
+            thinking_level,
             max_tokens: chat_max_output_tokens_on_wire(
                 Some(&provider),
                 &model,

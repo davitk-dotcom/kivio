@@ -315,6 +315,10 @@ pub(crate) fn thinking_capabilities_for_model(
         && crate::provider_oauth::antigravity::model_includes_effort(model)
     {
         ThinkingOffMode::Unsupported
+    } else if (id.starts_with("gpt-5.") || id.starts_with("gpt-6"))
+        && (id.contains("-codex") || id.ends_with("-pro") || id.contains("-pro-"))
+    {
+        ThinkingOffMode::Unsupported
     } else if let Some(mode) = model_database_entry(database_id)
         .as_ref()
         .and_then(|entry| entry.get("thinkingOff"))
@@ -351,10 +355,8 @@ pub(crate) fn thinking_capabilities_for_model(
         || id.starts_with("grok-")
         || id == "gpt-5"
         || id.starts_with("gpt-5-")
-        || id.starts_with("gpt-5.4-pro")
-        || id.starts_with("gpt-5.5-pro")
-        || id.starts_with("gpt-6-astra")
-        || id.starts_with("gpt-6.1-sol")
+        || ((id.starts_with("gpt-5.") || id.starts_with("gpt-6"))
+            && (id.contains("-astra") || id.contains("-sol")))
         || id.starts_with("o1")
         || id.starts_with("o3")
         || id.starts_with("o4")
@@ -371,6 +373,28 @@ pub(crate) fn thinking_capabilities_for_model(
         ThinkingOffMode::Unknown
     };
     ThinkingCapabilities { levels, off_mode }
+}
+
+/// Lowest-cost valid thinking parameters for background auxiliary calls
+/// (context compaction, title generation, subagent labels, memory tidy-up).
+/// Picks `"low"` (or the model's lowest supported effort) for reasoning models
+/// and omits reasoning fields for non-reasoning models, avoiding `"none"` 400s.
+pub(crate) fn lightweight_thinking_for_model(
+    provider: Option<&ModelProvider>,
+    model: &str,
+) -> (bool, Option<String>) {
+    let capabilities = thinking_capabilities_for_model(provider, model);
+    let thinking_level = (capabilities.off_mode != ThinkingOffMode::NotApplicable)
+        .then(|| {
+            capabilities
+                .levels
+                .iter()
+                .find(|level| *level == "low")
+                .or_else(|| capabilities.levels.first())
+                .cloned()
+        })
+        .flatten();
+    (true, thinking_level)
 }
 
 const REASONING_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -843,6 +867,10 @@ mod tests {
             ("claude-sonnet-5.99-synthetic", UpfrontOnly),
             ("claude-haiku-5.99-synthetic", Supported),
             ("kimi-k3.99-synthetic", Unsupported),
+            ("gpt-6.3-astra", Unsupported),
+            ("gpt-6.3-sol", Unsupported),
+            ("gpt-5.9-codex-synthetic", Unsupported),
+            ("gpt-5.9-pro-synthetic", Unsupported),
             ("totally-unknown-model-xyz-9999", Unknown),
         ] {
             assert!(model_database_entry(model).is_none(), "{model}");
@@ -852,6 +880,25 @@ mod tests {
                 "{model}"
             );
         }
+        // Prefix-matched `-codex` / `-pro` variants of `thinkingOff: true` base models
+        // (such as `gpt-5.6`) must still forbid `"none"`.
+        assert_eq!(
+            thinking_capabilities_for_model(None, "gpt-5.6-codex-synthetic").off_mode,
+            Unsupported
+        );
+        assert_eq!(
+            thinking_capabilities_for_model(None, "gpt-5.6-sol").off_mode,
+            Supported
+        );
+        assert_eq!(
+            lightweight_thinking_for_model(Some(&provider), "synthetic-thinking-model"),
+            (true, None)
+        );
+        assert_eq!(
+            lightweight_thinking_for_model(None, "gpt-6.3-astra"),
+            (true, Some("low".into()))
+        );
+        assert_eq!(lightweight_thinking_for_model(None, "gpt-4o"), (true, None));
         assert!(gemini_thinking_profile("gemini-2.5-flash")
             .unwrap()
             .supports_off());

@@ -355,8 +355,9 @@ pub fn request_body(
         body.as_object_mut().unwrap().remove("temperature");
     }
     if request.options.tool_choice == super::ToolChoice::None {
-        body.as_object_mut().unwrap().remove("tools");
-        body["tool_choice"] = serde_json::json!({ "type":"none" });
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("tools");
+        fields.remove("tool_choice");
     }
     if let Some(cache) = options.cache {
         let control = match cache {
@@ -2145,7 +2146,7 @@ mod tests {
         request.options.tool_choice = super::super::ToolChoice::None;
         let body = request_body(&request, false, &options);
         assert!(body.get("tools").is_none());
-        assert_eq!(body["tool_choice"], serde_json::json!({"type":"none"}));
+        assert!(body.get("tool_choice").is_none());
     }
     #[test]
     fn explicit_cache_breakpoints_keep_their_positions_and_ttls() {

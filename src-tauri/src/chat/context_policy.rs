@@ -10,7 +10,7 @@ use crate::chat::agent::{
 use crate::chat::agent_preparation::{estimate_tokens, estimate_value_tokens};
 #[cfg(test)]
 use crate::chat::model::{MessagePart, ModelMessage};
-use crate::chat::model_metadata::{chat_max_output_tokens_for_model, context_window_for_model};
+use crate::chat::model_metadata::{chat_max_output_tokens_on_wire, context_window_for_model};
 use crate::chat::types::{
     ChatMessage, CompactionBoundaryRecord, CompactionReplay, ConversationContextSummary,
 };
@@ -104,8 +104,10 @@ pub(crate) struct ContextPolicy<'a> {
     conversation_id: String,
     message_id: String,
     max_output_tokens: u32,
+    compression_target: String,
     budget_state: BudgetState,
-    pub(crate) summary_failure: Option<crate::chat::model::ModelErrorKind>,
+    pub(crate) summary_failure: Option<crate::chat::model::ModelError>,
+    last_prompt_tokens: Option<(usize, bool)>,
     tool_schema_tokens: usize,
     candidate: Option<CompactionCandidate>,
     boundaries: Vec<CompactionBoundaryRecord>,
@@ -132,6 +134,10 @@ impl<'a> ContextPolicy<'a> {
         config: &crate::chat::session_policy::ApplicationRunConfig<'_>,
         host: &'a dyn crate::chat::tool_runtime::ApplicationHost,
     ) -> Self {
+        let compression_target =
+            compression_target_fingerprint(&config.settings, &config.provider, &config.model);
+        let remembered_failures =
+            host.auto_compact_failures_for_target(&config.conversation_id, &compression_target);
         Self {
             state,
             host,
@@ -141,12 +147,14 @@ impl<'a> ContextPolicy<'a> {
             conversation_id: config.conversation_id.clone(),
             message_id: config.message_id.clone(),
             max_output_tokens: config.max_output_tokens,
+            compression_target,
             summary_failure: None,
             budget_state: BudgetState::new(
-                host.auto_compact_failures(&config.conversation_id),
+                remembered_failures,
                 config.initial_anchor_total_tokens,
                 config.initial_anchor_trailing_estimate,
             ),
+            last_prompt_tokens: None,
             tool_schema_tokens: 0,
             candidate: None,
             boundaries: Vec::new(),
@@ -155,11 +163,26 @@ impl<'a> ContextPolicy<'a> {
         }
     }
 
-    fn failed(&mut self, trigger: &str, progress: &dyn PolicyProgress) {
+    fn failed(&mut self, trigger: &str, persist_breaker: bool, progress: &dyn PolicyProgress) {
         self.budget_state.failed();
-        self.host
-            .set_auto_compact_failures(&self.conversation_id, self.budget_state.failures);
-        progress.compaction("failed", Some(trigger), None);
+        if persist_breaker {
+            self.host.set_auto_compact_failures_for_target(
+                &self.conversation_id,
+                &self.compression_target,
+                self.budget_state.failures,
+            );
+        }
+        let error_text = self.summary_failure.as_ref().map(|error| {
+            let card = crate::chat::recovery_policy::summary_failure_card(
+                error,
+                &crate::settings::resolve_chat_language(&self.settings),
+            );
+            match card.detail {
+                Some(detail) => format!("{}\n{detail}", card.reason),
+                None => card.reason,
+            }
+        });
+        progress.compaction_failed(Some(trigger), error_text.as_deref());
     }
 
     pub(crate) fn transform_context(
@@ -224,6 +247,7 @@ impl<'a> ContextPolicy<'a> {
             estimate_full,
             saved_bytes > 0,
         );
+        self.last_prompt_tokens = Some((decision.before, decision.anchored));
         let estimated = decision.before;
         let budget = decision.budget;
         let trigger = decision.trigger;
@@ -248,8 +272,11 @@ impl<'a> ContextPolicy<'a> {
             self.settings.get_provider(&provider_id)
         };
         let Some(provider) = provider else {
-            self.summary_failure = Some(crate::chat::model::ModelErrorKind::InvalidRequest);
-            self.failed(trigger, progress);
+            self.summary_failure = Some(crate::chat::model::ModelError::with_kind(
+                format!("Compression provider '{provider_id}' not found"),
+                crate::chat::model::ModelErrorKind::InvalidRequest,
+            ));
+            self.failed(trigger, true, progress);
             return Ok(result);
         };
         let outcome = summarize_runtime_history(
@@ -264,8 +291,12 @@ impl<'a> ContextPolicy<'a> {
                 schema_tokens,
                 &|input| estimate_request_tokens(input, Some(&self.provider), &self.model),
             )),
-            chat_max_output_tokens_for_model(Some(provider), &model)
-                .unwrap_or(SUMMARY_OUTPUT_TOKENS),
+            chat_max_output_tokens_on_wire(
+                Some(provider),
+                &model,
+                self.settings.chat.max_output_tokens,
+            )
+            .min(SUMMARY_OUTPUT_TOKENS),
             &self.conversation_id,
             &self.message_id,
             Some(Box::pin(control.wait_inactive())),
@@ -289,7 +320,7 @@ impl<'a> ContextPolicy<'a> {
                     estimate_runtime_request_tokens(&compacted, &self.provider, &self.model)
                         .saturating_add(schema_tokens);
                 if !self.budget_state.accepts(estimate_full, after, budget) {
-                    self.failed(trigger, progress);
+                    self.failed(trigger, true, progress);
                     return Ok(result);
                 }
                 self.candidate = Some(CompactionCandidate {
@@ -304,17 +335,25 @@ impl<'a> ContextPolicy<'a> {
                     completed_tool_rounds: run.completed_tool_rounds,
                     rapid_refills,
                 });
+                self.last_prompt_tokens = None;
                 result.update = Some(ContextUpdate::Compacted(plan));
                 result.blocked = false;
             }
             Ok(None) => progress.compaction("skipped", Some(trigger), None),
-            Err(crate::chat::model::ModelErrorKind::Cancelled) => {
+            Err(error) if error.is_cancelled() => {
                 progress.compaction("interrupted", Some(trigger), None);
                 result.blocked = false;
             }
-            Err(kind) => {
-                self.summary_failure = Some(kind);
-                self.failed(trigger, progress);
+            Err(error) => {
+                let persist_breaker = !matches!(
+                    error.kind,
+                    crate::chat::model::ModelErrorKind::RateLimited
+                        | crate::chat::model::ModelErrorKind::Timeout
+                        | crate::chat::model::ModelErrorKind::Transport
+                        | crate::chat::model::ModelErrorKind::ProviderUnavailable
+                );
+                self.summary_failure = Some(error);
+                self.failed(trigger, persist_breaker, progress);
             }
         }
         result.blocked &= control.active();
@@ -329,19 +368,23 @@ impl<'a> ContextPolicy<'a> {
     ) -> Result<(), String> {
         let window = context_window_for_model(Some(&self.provider), &self.model).0;
         let window = if window == 0 { 200_000 } else { window };
-        let mut messages = self.project(&call.history)?;
-        prune_runtime_images(&mut messages, IMAGE_BYTES_BUDGET);
-        let local = estimate_runtime_request_tokens(&messages, &self.provider, &self.model)
-            .saturating_add(
-                call.tools
-                    .iter()
-                    .map(|tool| estimate_value_tokens(&tool.to_openai_tool()))
-                    .sum::<usize>(),
-            );
-        // Character estimates can undercount the provider tokenizer; keep OMP's 10% margin.
-        let prompt = local
-            .saturating_add(local.div_ceil(10))
-            .saturating_add(OUTPUT_FIT_HEADWAY_TOKENS);
+        let prompt = if let Some((reported, true)) = self.last_prompt_tokens {
+            reported.saturating_add(OUTPUT_FIT_HEADWAY_TOKENS)
+        } else {
+            let mut messages = self.project(&call.history)?;
+            prune_runtime_images(&mut messages, IMAGE_BYTES_BUDGET);
+            let local = estimate_runtime_request_tokens(&messages, &self.provider, &self.model)
+                .saturating_add(
+                    call.tools
+                        .iter()
+                        .map(|tool| estimate_value_tokens(&tool.to_openai_tool()))
+                        .sum::<usize>(),
+                );
+            // Character estimates are only a fallback when no provider usage report exists.
+            local
+                .saturating_add(local.div_ceil(10))
+                .saturating_add(OUTPUT_FIT_HEADWAY_TOKENS)
+        };
         call.options.max_tokens =
             kivio_agent_sdk::context::fit_output_tokens(window, prompt, call.options.max_tokens);
         Ok(())
@@ -425,10 +468,14 @@ impl<'a> ContextPolicy<'a> {
         let Some(candidate) = self.candidate.take() else {
             return;
         };
+        self.last_prompt_tokens = None;
         self.budget_state
             .applied(candidate.completed_tool_rounds, candidate.rapid_refills);
-        self.host
-            .set_auto_compact_failures(&self.conversation_id, 0);
+        self.host.set_auto_compact_failures_for_target(
+            &self.conversation_id,
+            &self.compression_target,
+            0,
+        );
         progress.context_reset(Some(candidate.window as u64));
         if let Some(boundary) = self.boundaries.last() {
             progress.compaction(
@@ -656,29 +703,109 @@ pub(crate) async fn summarize_runtime_history(
     // summary planner alone handles overflow by changing the batch, never HTTP.
     let attempts = crate::api::effective_retry_attempts(&state.settings_read()).min(2);
     let runtime = crate::chat::model::agent_runtime::AppAgentModel::new(state, provider, attempts);
+    let (thinking_enabled, thinking_level) =
+        crate::chat::model_metadata::lightweight_thinking_for_model(Some(provider), model);
+    let off_mode =
+        crate::chat::model_metadata::thinking_capabilities_for_model(Some(provider), model)
+            .off_mode;
+    let reasoning_supported =
+        (off_mode == crate::chat::model_metadata::ThinkingOffMode::NotApplicable).then_some(false);
     let mut options = kivio_agent_sdk::context::SummaryOptions::new(
         &provider.id,
         model,
         context_window_for_model(Some(provider), model).0,
     );
     options.options.max_tokens = max_output;
+    options.options.thinking_enabled = thinking_enabled;
+    options.options.thinking_level = thinking_level;
     options.automatic = automatic;
     options.capabilities = Some(crate::chat::model::ModelCapabilities {
+        reasoning: reasoning_supported,
         vision: crate::chat::model_metadata::model_supports_vision(Some(provider), model),
         ..Default::default()
     });
     options.metadata.conversation_id = Some(conversation_id.into());
     options.metadata.message_id = Some(message_id.into());
-    kivio_agent_sdk::context::summarize_history_with_budget(
+    let projection = AppSummaryProjection { provider };
+    let can_fallback_without_effort = off_mode
+        == crate::chat::model_metadata::ThinkingOffMode::Unknown
+        && options.options.thinking_level.is_some();
+    let mut cancel = cancel;
+    let first_cancel = cancel
+        .as_mut()
+        .map(|fut| Box::pin(fut.as_mut()) as crate::chat::agent::session::PolicyFuture<'_, ()>);
+    let outcome = kivio_agent_sdk::context::summarize_history_with_budget(
         &runtime,
         &options,
         messages,
-        cancel,
+        first_cancel,
         progress,
-        Some(&AppSummaryProjection { provider }),
+        Some(&projection),
         history_budget,
     )
-    .await
+    .await;
+    if can_fallback_without_effort
+        && matches!(
+            outcome,
+            Err(ref error)
+                if error.kind == crate::chat::model::ModelErrorKind::InvalidRequest
+                    && is_reasoning_parameter_rejection(&error.message)
+        )
+    {
+        options.options.thinking_level = None;
+        return kivio_agent_sdk::context::summarize_history_with_budget(
+            &runtime,
+            &options,
+            messages,
+            cancel,
+            progress,
+            Some(&projection),
+            history_budget,
+        )
+        .await;
+    }
+    outcome
+}
+
+fn is_reasoning_parameter_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("reasoning") || lower.contains("thinking")
+}
+
+fn compression_target_fingerprint(
+    settings: &crate::settings::Settings,
+    session_provider: &crate::settings::ModelProvider,
+    session_model: &str,
+) -> String {
+    use std::hash::{Hash, Hasher};
+    let (provider_id, model) =
+        settings.effective_compression_model_for_session(Some(crate::settings::SessionModel {
+            provider_id: &session_provider.id,
+            model: session_model,
+        }));
+    let provider = if provider_id == session_provider.id {
+        Some(session_provider)
+    } else {
+        settings.get_provider(&provider_id)
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    provider_id.hash(&mut hasher);
+    model.hash(&mut hasher);
+    if let Some(provider) = provider {
+        provider.api_format.hash(&mut hasher);
+        provider.base_url.hash(&mut hasher);
+        provider.active_key_index.hash(&mut hasher);
+        provider.api_keys.hash(&mut hasher);
+        provider.api_key_legacy.hash(&mut hasher);
+        provider.disabled_key_indices.hash(&mut hasher);
+        if let Ok(request_bytes) = serde_json::to_vec(&provider.request) {
+            request_bytes.hash(&mut hasher);
+        }
+        if let Ok(override_bytes) = serde_json::to_vec(&provider.model_overrides.get(&model)) {
+            override_bytes.hash(&mut hasher);
+        }
+    }
+    format!("{:016x}", hasher.finish())
 }
 #[cfg(test)]
 pub(crate) enum CompactOutcome {
@@ -723,7 +850,7 @@ pub(crate) async fn summarize_history(
             CompactOutcome::Compacted(export_history(&runtime), text)
         }
         Ok(None) => CompactOutcome::Skipped,
-        Err(crate::chat::model::ModelErrorKind::Cancelled) => CompactOutcome::Cancelled,
+        Err(error) if error.is_cancelled() => CompactOutcome::Cancelled,
         Err(_) => CompactOutcome::Failed,
     }
 }
