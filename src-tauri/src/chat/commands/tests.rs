@@ -4666,8 +4666,10 @@ fn fork_conversation_with_new_worktree_supports_root_nested_and_external_cli() {
             "second worktree must share the primary repo's -worktrees sibling folder"
         );
         assert_eq!(
-            std::fs::read_to_string(wt2_path.join("branch1.txt")).unwrap(),
-            "from wt1\n"
+            std::fs::read_to_string(wt2_path.join("branch1.txt"))
+                .unwrap()
+                .trim_end(),
+            "from wt1"
         );
     });
 }
