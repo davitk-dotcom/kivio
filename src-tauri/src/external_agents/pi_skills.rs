@@ -5,7 +5,6 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-#[cfg(feature = "desktop")]
 use crate::external_agents::pi_extensions::open_path;
 use crate::external_agents::pi_extensions::{
     agent_dir, chat_pi_extensions_inventory, lock_settings_file,
@@ -639,12 +638,10 @@ async fn find_inventory_skill(
         .ok_or_else(|| "该 Pi Skill 已不存在".to_string())
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_pi_skills_inventory() -> Result<PiSkillInventory, String> {
     inventory_at(&agent_dir()?).await
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_pi_skill_set_enabled(
     path: String,
     package_source: Option<String>,
@@ -733,7 +730,6 @@ pub async fn chat_pi_skill_set_enabled(
     write_settings(&agent_dir, &settings)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_pi_skill_commands_set_enabled(enabled: bool) -> Result<(), String> {
     let _agent = super::session::live::ResourceLease::acquire(vec!["agent:pi".into()], true)?;
     let agent_dir = agent_dir()?;
@@ -743,7 +739,6 @@ pub fn chat_pi_skill_commands_set_enabled(enabled: bool) -> Result<(), String> {
     write_settings(&agent_dir, &settings)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_pi_skill_add_path(path: String) -> Result<(), String> {
     if path.trim().is_empty() || path.contains(['\r', '\n', '\0']) {
         return Err("Skill 扫描路径无效".to_string());
@@ -784,7 +779,6 @@ pub fn chat_pi_skill_add_path(path: String) -> Result<(), String> {
     write_settings(&agent_dir, &settings)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_pi_skill_remove_path(path: String) -> Result<(), String> {
     let _agent = super::session::live::ResourceLease::acquire(vec!["agent:pi".into()], true)?;
     let agent_dir = agent_dir()?;
@@ -825,7 +819,6 @@ fn ensure_under(path: &Path, root: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_pi_skill_remove(
     path: String,
     package_source: Option<String>,
@@ -861,8 +854,6 @@ pub async fn chat_pi_skill_remove(
     Ok(())
 }
 
-#[cfg(feature = "desktop")]
-#[tauri::command]
 pub async fn chat_pi_skill_open(
     path: String,
     package_source: Option<String>,
@@ -872,8 +863,6 @@ pub async fn chat_pi_skill_open(
     open_path(file.parent().unwrap_or(&file))
 }
 
-#[cfg(feature = "desktop")]
-#[tauri::command]
 pub fn chat_pi_skills_open_dir(kind: String) -> Result<(), String> {
     let dir = match kind.as_str() {
         "pi" => agent_dir()?.join("skills"),

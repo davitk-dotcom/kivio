@@ -15,6 +15,8 @@ use tokio::sync::watch;
 use tauri::{Emitter as _, Listener as _, Manager as _};
 #[cfg(feature = "desktop")]
 pub use tauri::{Runtime, Wry as DefaultRuntime};
+#[cfg(feature = "desktop")]
+use tauri_plugin_shell::ShellExt as _;
 #[cfg(not(feature = "desktop"))]
 pub trait Runtime: Send + Sync + 'static {}
 #[cfg(not(feature = "desktop"))]
@@ -34,6 +36,129 @@ enum Inner<R: Runtime> {
 impl<R: Runtime> From<tauri::AppHandle<R>> for AppHandle<R> {
     fn from(value: tauri::AppHandle<R>) -> Self {
         Self(Inner::Desktop(value))
+    }
+}
+
+pub struct HostAsset {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+}
+
+pub fn is_dev() -> bool {
+    #[cfg(feature = "desktop")]
+    {
+        tauri::is_dev()
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        cfg!(debug_assertions)
+    }
+}
+
+pub fn embedded_frontend_asset(relative: &str) -> Result<Option<Vec<u8>>, String> {
+    #[cfg(feature = "desktop")]
+    {
+        // The desktop binary already contains the frontend. Reuse the generated
+        // asset provider without creating a Tauri application or an event loop.
+        static ASSETS: std::sync::OnceLock<Box<dyn tauri::Assets<tauri::Wry>>> =
+            std::sync::OnceLock::new();
+        let assets = ASSETS.get_or_init(|| crate::app_context().assets);
+        Ok(assets.get(&relative.into()).map(|data| data.into_owned()))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        static INDEX: &[(&str, std::ops::Range<usize>, usize)] =
+            include!(concat!(env!("OUT_DIR"), "/remote_web_assets.rs"));
+        static PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remote_web_assets.bin"));
+        let Ok(index) = INDEX.binary_search_by_key(&relative, |(name, ..)| *name) else {
+            return Ok(None);
+        };
+        let (_, range, size) = &INDEX[index];
+        let bytes = zstd::bulk::decompress(&PACK[range.clone()], *size)
+            .map_err(|err| format!("decompress embedded asset {relative}: {err}"))?;
+        Ok(Some(bytes))
+    }
+}
+
+pub fn write_clipboard_text(text: String) -> Result<(), String> {
+    #[cfg(feature = "desktop")]
+    {
+        let mut clipboard =
+            arboard::Clipboard::new().map_err(|err| format!("Failed to open clipboard: {err}"))?;
+        clipboard
+            .set_text(text)
+            .map_err(|err| format!("Failed to write clipboard: {err}"))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = text;
+        Err("Clipboard is unavailable on headless host".into())
+    }
+}
+
+impl<R: Runtime> AppHandle<R> {
+    pub fn is_desktop(&self) -> bool {
+        match &self.0 {
+            Inner::Server(..) => false,
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(_) => true,
+        }
+    }
+
+    pub fn package_version(&self) -> String {
+        match &self.0 {
+            Inner::Server(..) => env!("CARGO_PKG_VERSION").to_owned(),
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(app) => app.package_info().version.to_string(),
+        }
+    }
+
+    pub fn desktop_asset(&self, relative: &str) -> Option<HostAsset> {
+        match &self.0 {
+            Inner::Server(..) => {
+                let _ = relative;
+                None
+            }
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(app) => {
+                app.asset_resolver()
+                    .get(relative.into())
+                    .map(|asset| HostAsset {
+                        bytes: asset.bytes,
+                        mime_type: asset.mime_type,
+                    })
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    pub fn open_local_path(&self, path: &std::path::Path) -> Result<(), String> {
+        match &self.0 {
+            Inner::Server(..) => {
+                let _ = path;
+                Err("This operation requires Kivio Desktop".into())
+            }
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(app) => app
+                .shell()
+                .open(path.display().to_string(), None)
+                .map_err(|err| err.to_string()),
+        }
+    }
+
+    #[allow(deprecated)]
+    pub fn open_external_url(&self, url: &str) -> Result<(), String> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err("Invalid URL".to_string());
+        }
+        match &self.0 {
+            Inner::Server(..) => Err("Opening a browser requires a desktop session".into()),
+            #[cfg(feature = "desktop")]
+            Inner::Desktop(app) => app
+                .shell()
+                .open(url.to_string(), None)
+                .map_err(|err| err.to_string()),
+        }
     }
 }
 

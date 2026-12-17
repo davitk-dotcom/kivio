@@ -1,22 +1,18 @@
 use std::sync::Arc;
 
-#[cfg(feature = "desktop")]
-use crate::host::Manager;
-use crate::host::{AppHandle, State};
+use crate::host::{AppHandle, Manager, State};
 use chrono::Utc;
 use uuid::Uuid;
 
 use super::types::{RemoteWebConfig, RemoteWebPairingInfo, RemoteWebSnapshot};
 use super::RemoteWebGateway;
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn remote_web_snapshot(
     gateway: State<'_, Arc<RemoteWebGateway>>,
 ) -> Result<RemoteWebSnapshot, String> {
     Ok(gateway.snapshot(Utc::now()))
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn remote_web_update_config(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
@@ -28,7 +24,6 @@ pub(crate) async fn remote_web_update_config(
         .map_err(|error| error.to_string())
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn remote_web_create_pairing(
     gateway: State<'_, Arc<RemoteWebGateway>>,
     preferred_base_url: Option<String>,
@@ -45,8 +40,6 @@ pub(crate) fn remote_web_create_pairing(
     gateway.create_pairing_with_binding(preferred_base_url.as_deref(), bind)
 }
 
-#[cfg(feature = "desktop")]
-#[tauri::command]
 pub(crate) fn remote_web_copy_master_token(app: AppHandle) -> Result<(), String> {
     let token = if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
         gateway.reveal_master_token()
@@ -63,10 +56,9 @@ pub(crate) fn remote_web_copy_master_token(app: AppHandle) -> Result<(), String>
     } else {
         return Err("Local host unavailable".into());
     };
-    crate::chat::commands::attachments::chat_write_clipboard_text(token)
+    crate::host::write_clipboard_text(token)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn remote_web_revoke_session(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
@@ -78,7 +70,6 @@ pub(crate) fn remote_web_revoke_session(
     Ok(gateway.publish_snapshot(&app))
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn remote_web_reset_master_token(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,

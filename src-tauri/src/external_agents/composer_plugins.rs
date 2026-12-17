@@ -1372,7 +1372,6 @@ pub async fn list_external_cli_composer_plugins(
     Ok(items)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_list_composer_plugins(
     app: AppHandle,
     state: State<'_, AppState>,

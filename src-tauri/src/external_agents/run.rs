@@ -3868,14 +3868,7 @@ impl ApprovalHost<'_> {
             // 表单卡装不下它：问一句「打开链接？」，同意就用系统浏览器打开并回 accept
             // （MCP 规范：accept 表示用户同意前往，完成与否由服务器自己的回调确认）。
             if let Some(url) = claude_elicitation_url(self.agent_id, &ask) {
-                #[cfg(not(feature = "desktop"))]
-                let opened = {
-                    // No local browser can fulfill URL elicitation on this host.
-                    let _ = url;
-                    false
-                };
-                #[cfg(feature = "desktop")]
-                let opened = if self.app.desktop().is_ok() {
+                let opened = if self.app.is_desktop() {
                     let mut record = record;
                     record.name = "open_url".to_string();
                     record.arguments = serde_json::json!({
@@ -3894,7 +3887,7 @@ impl ApprovalHost<'_> {
                         &ask.interaction_id,
                     )
                     .await;
-                    approved && crate::commands::open_external(self.app.clone(), url).is_ok()
+                    approved && self.app.open_external_url(&url).is_ok()
                 } else {
                     false
                 };

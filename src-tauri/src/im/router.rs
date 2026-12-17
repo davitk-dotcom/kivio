@@ -4063,9 +4063,9 @@ mod tests {
             .await;
             let mut target = reply_target(&wechat_message("message", "send"));
             target.is_group = group;
-            let app = tauri::test::mock_app();
+            let app = crate::host::AppHandle::new(std::env::temp_dir());
             let pump = TurnPump {
-                app: app.handle().clone().into(),
+                app: app.clone(),
                 outbound: Arc::new(outbound),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -4165,7 +4165,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn internal_image_placeholders_do_not_start_a_public_stream() {
         let channel = qq_channel();
-        let app = tauri::test::mock_app();
+        let app = crate::host::AppHandle::new(std::env::temp_dir());
         for content in [
             "[[KIVIO_DIRECT_IMAGE_GENERATION_PENDING]]",
             "![generated-image-1.png](artifact:art_example)",
@@ -4177,7 +4177,7 @@ mod tests {
                 attempts: AtomicU64::new(0),
             });
             let pump = TurnPump {
-                app: app.handle().clone().into(),
+                app: app.clone(),
                 outbound: outbound.clone(),
                 target: reply_target(&wechat_message("m", "send")),
                 conversation_id: "conversation".into(),
@@ -4203,7 +4203,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stream_start_preserves_slow_ack_and_only_attempts_once_before_final_delivery() {
-        let app = tauri::test::mock_app();
+        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let channel = qq_channel();
         let target = reply_target(&wechat_message("message", "hello"));
         for start in [
@@ -4219,7 +4219,7 @@ mod tests {
                 attempts: AtomicU64::new(0),
             });
             let pump = TurnPump {
-                app: app.handle().clone().into(),
+                app: app.clone(),
                 outbound: outbound.clone(),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -4276,10 +4276,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stopped_delivery_drops_queued_desktop_prompts_before_generation_ends() {
-        let app = tauri::test::mock_app();
+        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let outbound = Arc::new(RecordingOutbound::default());
         let pump = TurnPump {
-            app: app.handle().clone().into(),
+            app: app.clone(),
             outbound: outbound.clone(),
             target: reply_target(&wechat_message("message", "hello")),
             conversation_id: "conversation".into(),
@@ -4305,7 +4305,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_interrupts_a_pending_stream_start() {
-        let app = tauri::test::mock_app();
+        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let outbound = Arc::new(StreamTestOutbound {
             platform: ImPlatform::Slack,
             text: RecordingOutbound::default(),
@@ -4313,7 +4313,7 @@ mod tests {
             attempts: AtomicU64::new(0),
         });
         let pump = TurnPump {
-            app: app.handle().clone().into(),
+            app: app.clone(),
             outbound: outbound.clone(),
             target: reply_target(&wechat_message("message", "hello")),
             conversation_id: "conversation".into(),
@@ -4345,7 +4345,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn segmented_replies_do_not_replay_a_bubble_awaiting_ack_when_generation_finishes() {
-        let app = tauri::test::mock_app();
+        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let mut channel = qq_channel();
         channel.platform_options.segmented_reply = Some(true);
         for platform in [
@@ -4375,7 +4375,7 @@ mod tests {
             let finished = CancellationToken::new();
             let cancel = CancellationToken::new();
             let pump = TurnPump {
-                app: app.handle().clone().into(),
+                app: app.clone(),
                 outbound: outbound.clone(),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -4436,7 +4436,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn realtime_retry_cancels_queued_bubbles_and_only_flushes_the_new_tail() {
-        let app = tauri::test::mock_app();
+        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let channel = qq_channel();
         let target = reply_target(&wechat_message("message", "hello"));
         let first = "这条已经发送的消息在重试完成之后不会重复发送。";
@@ -4450,7 +4450,7 @@ mod tests {
                     Some(super::super::adapters::uncertain_delivery("timeout"));
             }
             let pump = TurnPump {
-                app: app.handle().clone().into(),
+                app: app.clone(),
                 outbound: outbound.clone(),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -4513,11 +4513,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn non_streaming_tool_status_waits_for_slow_work_and_sends_once() {
-        let app = tauri::test::mock_app();
+        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let target = reply_target(&wechat_message("message", "hello"));
         let outbound = Arc::new(RecordingOutbound::default());
         let pump = TurnPump {
-            app: app.handle().clone().into(),
+            app: app.clone(),
             outbound: outbound.clone(),
             target,
             conversation_id: "conversation".into(),

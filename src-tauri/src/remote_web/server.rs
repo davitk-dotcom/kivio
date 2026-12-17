@@ -99,14 +99,11 @@ struct ServerState<B> {
 }
 
 fn router<B: RemoteBackend>(state: Arc<ServerState<B>>) -> Router {
-    let version = env!("CARGO_PKG_VERSION");
-    #[cfg(feature = "desktop")]
     let version = state
         .app
         .as_ref()
-        .and_then(|app| app.desktop().ok())
-        .map(|app| app.package_info().version.to_string())
-        .unwrap_or_else(|| version.into());
+        .map(AppHandle::package_version)
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
     let api = Router::new()
         .route(
             "/health",
@@ -179,7 +176,9 @@ pub(super) async fn serve<B: RemoteBackend>(
     let sockets = TaskTracker::new();
     #[cfg(all(debug_assertions, feature = "desktop"))]
     let vite = app.as_ref().and_then(|app| {
-        app.desktop().ok()?;
+        if !app.is_desktop() {
+            return None;
+        }
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -2483,10 +2482,9 @@ async fn static_asset<B: RemoteBackend>(
     }
     let route = relative.is_empty() || Path::new(relative).extension().is_none();
     let relative = if route { "index.html" } else { relative };
-    #[cfg(feature = "desktop")]
-    if let Some(app) = state.app.as_ref().and_then(|app| app.desktop().ok()) {
-        if !tauri::is_dev() || dist_file(&state, relative).await?.is_some() {
-            if let Some(asset) = app.asset_resolver().get(relative.into()) {
+    if let Some(app) = state.app.as_ref().filter(|app| app.is_desktop()) {
+        if !crate::host::is_dev() || dist_file(&state, relative).await?.is_some() {
+            if let Some(asset) = app.desktop_asset(relative) {
                 let html = looks_like_html(&asset.bytes);
                 if !html || relative.ends_with(".html") {
                     return frontend_response(
@@ -2499,16 +2497,14 @@ async fn static_asset<B: RemoteBackend>(
             }
         }
     }
-    if let Some(_app) = &state.app {
-        #[cfg(feature = "desktop")]
-        let headless = _app.desktop().is_err();
-        #[cfg(not(feature = "desktop"))]
-        let headless = true;
-        if headless {
+    if let Some(app) = &state.app {
+        if !app.is_desktop() {
             let name = relative.to_owned();
-            let asset = tokio::task::spawn_blocking(move || embedded_asset(&name))
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            let asset =
+                tokio::task::spawn_blocking(move || crate::host::embedded_frontend_asset(&name))
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             if let Some(bytes) = asset {
                 let mime = mime_guess::from_path(relative).first_or_octet_stream();
                 return frontend_response(bytes, mime.as_ref(), false, relative == "index.html");
@@ -2526,30 +2522,6 @@ async fn static_asset<B: RemoteBackend>(
         return Ok((StatusCode::SERVICE_UNAVAILABLE, Html(FALLBACK_PAGE)).into_response());
     }
     Err(StatusCode::NOT_FOUND)
-}
-
-#[cfg(feature = "desktop")]
-fn embedded_asset(relative: &str) -> Result<Option<Vec<u8>>, StatusCode> {
-    // The desktop binary already contains the frontend. Reuse the generated
-    // asset provider without creating a Tauri application or an event loop.
-    static ASSETS: std::sync::OnceLock<Box<dyn tauri::Assets<tauri::Wry>>> =
-        std::sync::OnceLock::new();
-    let assets = ASSETS.get_or_init(|| crate::app_context().assets);
-    Ok(assets.get(&relative.into()).map(|data| data.into_owned()))
-}
-
-#[cfg(not(feature = "desktop"))]
-fn embedded_asset(relative: &str) -> Result<Option<Vec<u8>>, StatusCode> {
-    static INDEX: &[(&str, std::ops::Range<usize>, usize)] =
-        include!(concat!(env!("OUT_DIR"), "/remote_web_assets.rs"));
-    static PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/remote_web_assets.bin"));
-    let Ok(index) = INDEX.binary_search_by_key(&relative, |(name, ..)| *name) else {
-        return Ok(None);
-    };
-    let (_, range, size) = &INDEX[index];
-    let bytes = zstd::bulk::decompress(&PACK[range.clone()], *size)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Some(bytes))
 }
 
 async fn dist_file<B>(
@@ -2574,7 +2546,6 @@ async fn dist_file<B>(
         .then_some(path))
 }
 
-#[cfg(feature = "desktop")]
 fn looks_like_html(bytes: &[u8]) -> bool {
     let prefix = bytes.get(..bytes.len().min(16)).unwrap_or_default();
     let prefix = String::from_utf8_lossy(prefix)

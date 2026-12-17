@@ -1101,7 +1101,6 @@ fn existing_config_dir(spec: &AgentInstallSpec) -> Option<String> {
     dir.is_dir().then(|| dir.to_string_lossy().into_owned())
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_install_info(
     state: crate::host::State<'_, crate::state::AppState>,
     agent_id: String,
@@ -1320,7 +1319,6 @@ impl Drop for InstallJob {
     }
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_external_cli_cancel_install_wait(plan_id: String) {
     let jobs = INSTALL_JOBS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, cancel)) = jobs.values().find(|(plan, _)| plan == &plan_id) {
@@ -1442,7 +1440,6 @@ fn flush_progress_line(acc: &mut Vec<u8>) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_external_cli_install(
     app: AppHandle,
     state: crate::host::State<'_, crate::state::AppState>,
@@ -1573,15 +1570,12 @@ async fn execute_install_plan(
 }
 
 /// 在系统文件管理器里打开该 CLI 的配置目录。
-#[cfg(feature = "desktop")]
-#[tauri::command]
 pub fn chat_external_cli_open_config_dir(agent_id: String) -> Result<(), String> {
     let spec = install_spec(&agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
     let dir = existing_config_dir(spec).ok_or_else(|| "配置目录还不存在".to_string())?;
     open_path(Path::new(&dir))
 }
 
-#[cfg(feature = "desktop")]
 fn open_path(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let program = "open";

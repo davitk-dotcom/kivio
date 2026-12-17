@@ -36,13 +36,11 @@ fn resolve_app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("app_data_dir unavailable: {e}"))
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_client_store_read(app: AppHandle, key: String) -> Result<Option<String>, String> {
     let dir = resolve_app_data_dir(&app)?;
     client_store_read(&dir, &key)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_client_store_write(
     app: AppHandle,
     key: String,
@@ -52,7 +50,6 @@ pub fn kivio_client_store_write(
     client_store_write(&dir, &key, value.as_deref())
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_primary_local_info(app: AppHandle) -> Result<PrimaryLocalBootstrap, String> {
     if let Some(client) = app.try_state::<PrimaryLocalBootstrap>() {
         return Ok(client.inner().clone());
@@ -66,7 +63,6 @@ pub async fn kivio_primary_local_info(app: AppHandle) -> Result<PrimaryLocalBoot
     Ok(gateway.primary_local_info().await)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_primary_local_proof(
     app: AppHandle,
     client: State<'_, PrimaryLocalBootstrap>,
@@ -76,14 +72,12 @@ pub fn kivio_primary_local_proof(
     client.primary_local_proof(&resolve_app_data_dir(&app)?, &method, &url)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_link_host_snapshot(
     gateway: State<'_, Arc<RemoteWebGateway>>,
 ) -> Result<KivioLinkHostSnapshot, String> {
     Ok(gateway.kivio_link().connector().snapshot())
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_link_host_update(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
@@ -102,7 +96,6 @@ pub async fn kivio_link_host_update(
     Ok(snap)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_link_approve_device(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
@@ -117,7 +110,6 @@ pub fn kivio_link_approve_device(
     Ok(snap)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_link_revoke_device(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
@@ -136,14 +128,12 @@ pub fn kivio_link_revoke_device(
     Ok(snap)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_ssh_environments_list(
     client: State<'_, super::ClientTunnels>,
 ) -> Result<Vec<DesktopSshEnvironmentConnection>, String> {
     Ok(client.ssh.list().await)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_ssh_environment_connect(
     client: State<'_, super::ClientTunnels>,
     target: DesktopSshEnvironmentTarget,
@@ -151,7 +141,6 @@ pub async fn kivio_ssh_environment_connect(
     client.ssh.connect(target).await
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_ssh_environment_disconnect(
     client: State<'_, super::ClientTunnels>,
     connection_id: String,
@@ -159,7 +148,6 @@ pub async fn kivio_ssh_environment_disconnect(
     Ok(client.ssh.disconnect(&connection_id).await)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn kivio_preview_tunnels_list(
     client: State<'_, super::ClientTunnels>,
 ) -> Result<Vec<PreviewTunnelInfo>, String> {
@@ -167,7 +155,6 @@ pub fn kivio_preview_tunnels_list(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_preview_tunnel_open(
     client: State<'_, super::ClientTunnels>,
     environment_id: String,
@@ -223,7 +210,6 @@ pub async fn kivio_preview_tunnel_open(
     }
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_preview_tunnel_close(
     client: State<'_, super::ClientTunnels>,
     tunnel_id: String,
@@ -231,12 +217,10 @@ pub async fn kivio_preview_tunnel_close(
     Ok(client.preview.close(&tunnel_id).await)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn host_resources_snapshot() -> HostResourcesSnapshot {
     sample_host_resources()
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_tailscale_status(
     gateway: State<'_, Arc<RemoteWebGateway>>,
 ) -> Result<TailscaleStatusInfo, String> {
@@ -249,7 +233,6 @@ pub async fn kivio_tailscale_status(
     Ok(inspect_tailscale_status(Some(port), Some(&env_id)).await)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_tailscale_serve_set(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
@@ -274,7 +257,6 @@ pub async fn kivio_tailscale_serve_set(
     Ok(status)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn kivio_discover_nearby_devices(
     gateway: State<'_, Arc<RemoteWebGateway>>,
 ) -> Result<Vec<DiscoveredDevice>, String> {
@@ -286,7 +268,6 @@ pub async fn kivio_discover_nearby_devices(
     Ok(discover_nearby_devices(Some(&local_env_id), DEFAULT_DISCOVERY_TIMEOUT).await)
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn remote_sign_asset_url(
     app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
