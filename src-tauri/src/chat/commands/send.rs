@@ -1665,6 +1665,12 @@ async fn send_reserved(
     if !text_attachments.is_empty() {
         api_content = compose_text_attachments_for_api(&api_content, &text_attachments);
     }
+    api_content = crate::chat::conversation_mentions::compose_conversation_mentions_for_api(
+        &app,
+        &conversation_id,
+        &api_content,
+        &content,
+    );
     let title_source = title_source_for_user_message(&content, &message_attachments);
     let last_user_image_paths =
         stored_image_paths_for_attachments(&app, &conversation_id, &message_attachments)?;

@@ -10,6 +10,7 @@ import { findComposerCommands, findComposerFileMentions, type SlashCommandDefini
 import { createBotAvatarElement, isVeryLightHex } from './bots/botAvatarUtils'
 import { findBotMentions, resolveBotInkColor } from './bots/botsStore'
 import { createPluginIconElement, findPluginMentions, type ComposerPluginItem } from './composerPluginsStore'
+import { createConversationIconElement, findConversationMentions } from './composerConversationsStore'
 import { createCommandGlyphElement, createFileIconElement } from '../components/fileIconVisual'
 import { formatBytes } from '../utils/formatBytes'
 import type { BotSummary } from '../api/botContracts'
@@ -36,6 +37,12 @@ const schema = new Schema({ nodes: {
     attrs: { token: {}, id: {}, name: {}, kind: { default: 'plugin' }, iconUrl: { default: '' } },
     leafText: node => node.attrs.token,
     toDOM: node => ['span', { 'data-plugin-mention': node.attrs.id }, node.attrs.token],
+  },
+  conversationMention: {
+    inline: true, group: 'inline', atom: true, selectable: true,
+    attrs: { token: {}, id: {}, title: {} },
+    leafText: node => node.attrs.token,
+    toDOM: node => ['span', { 'data-conversation-mention': node.attrs.id }, node.attrs.token],
   },
   fileMention: {
     inline: true, group: 'inline', atom: true, selectable: true,
@@ -104,6 +111,7 @@ function documentFromText(
         node.type === schema.nodes.command
         || node.type === schema.nodes.botMention
         || node.type === schema.nodes.pluginMention
+        || node.type === schema.nodes.conversationMention
         || node.type === schema.nodes.fileMention
       ) {
         existingEnds.add(offset)
@@ -118,6 +126,21 @@ function documentFromText(
     slots.push({ start: match.start, end: match.end, node: schema.nodes.command.create({
       id: match.command.id, token, kind,
     }) })
+  }
+  if (source.includes('@[')) {
+    for (const match of findConversationMentions(source)) {
+      if (match.end === editingAt && !existingEnds.has(match.end)) continue
+      if (slots.some(slot => match.start < slot.end && match.end > slot.start)) continue
+      slots.push({
+        start: match.start,
+        end: match.end,
+        node: schema.nodes.conversationMention.create({
+          token: match.token,
+          id: match.conversationId,
+          title: match.title,
+        }),
+      })
+    }
   }
   if (bots.length > 0 && source.includes('@')) {
     for (const match of findBotMentions(source, bots)) {
@@ -570,6 +593,19 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
           dom.append(createPluginIconElement(plugin ?? { name: String(node.attrs.name), kind: node.attrs.kind, iconUrl: node.attrs.iconUrl }, 15))
           const label = document.createElement('span')
           label.textContent = plugin?.name ?? String(node.attrs.name)
+          dom.append(label)
+          return { dom }
+        },
+        conversationMention(node) {
+          const dom = document.createElement('span')
+          dom.className = 'chat-conversation-mention'
+          dom.contentEditable = 'false'
+          dom.dataset.conversationMention = node.attrs.id
+          const title = String(node.attrs.title)
+          dom.title = title
+          dom.append(createConversationIconElement(14))
+          const label = document.createElement('span')
+          label.textContent = title
           dom.append(label)
           return { dom }
         },

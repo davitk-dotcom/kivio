@@ -579,6 +579,12 @@ pub(crate) async fn chat_regenerate_message(
         if !text_attachments.is_empty() {
             api_content = compose_text_attachments_for_api(&api_content, &text_attachments);
         }
+        api_content = crate::chat::conversation_mentions::compose_conversation_mentions_for_api(
+            &app,
+            &conversation_id,
+            &api_content,
+            &message.content,
+        );
         api_content
     });
     let last_user_image_paths = last_turn_user(&conversation.messages)
@@ -2502,6 +2508,13 @@ pub(crate) async fn chat_reply_with_model(
         last_user_api_content =
             compose_text_attachments_for_api(&last_user_api_content, &text_attachments);
     }
+    last_user_api_content =
+        crate::chat::conversation_mentions::compose_conversation_mentions_for_api(
+            &app,
+            &conversation_id,
+            &last_user_api_content,
+            &user_message.content,
+        );
     let last_user_image_paths =
         stored_image_paths_for_attachments(&app, &conversation_id, &user_message.attachments)?;
     if !state

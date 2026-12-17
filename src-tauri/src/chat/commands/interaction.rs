@@ -730,6 +730,7 @@ pub(crate) async fn chat_steer_message(
 // Inspect only the user's draft, before attachments add quoted source material.
 fn defer_command_injection(content: &str) -> bool {
     !crate::chat::slash_commands::command_ranges(content).is_empty()
+        || crate::chat::conversation_mentions::has_conversation_mentions(content)
 }
 
 #[cfg(test)]

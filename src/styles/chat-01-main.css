@@ -589,6 +589,7 @@
 .chat-composer-command,
 .chat-bot-mention,
 .chat-plugin-mention,
+.chat-conversation-mention,
 .chat-file-mention,
 .chat-inline-entity {
   border-radius: 5px;
@@ -598,7 +599,9 @@
 }
 .chat-composer-command,
 .chat-plugin-mention,
+.chat-conversation-mention,
 .chat-inline-entity[data-entity-kind="plugin"],
+.chat-inline-entity[data-entity-kind="conversation"],
 .chat-inline-entity[data-entity-kind="skill"],
 .chat-inline-entity[data-entity-kind="command"] {
   color: var(--accent);
@@ -614,6 +617,7 @@
 .chat-composer-command > :first-child,
 .chat-bot-mention > :first-child,
 .chat-plugin-mention > :first-child,
+.chat-conversation-mention > :first-child,
 .chat-file-mention > :first-child,
 .chat-inline-entity > :first-child {
   vertical-align: -0.18em;
@@ -652,7 +656,8 @@ button.chat-inline-entity:focus-visible {
   outline: none;
 }
 .chat-file-mention.ProseMirror-selectednode,
-.chat-plugin-mention.ProseMirror-selectednode {
+.chat-plugin-mention.ProseMirror-selectednode,
+.chat-conversation-mention.ProseMirror-selectednode {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   outline: none;
 }

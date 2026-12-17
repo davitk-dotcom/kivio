@@ -51,6 +51,7 @@ import { UserAvatar } from './UserAvatar'
 import { i18n, useT, type I18n, type Lang } from '../components/i18n'
 import { conversationMarkdownFilename } from './conversationExport'
 import { displayConversationTitle, isPlaceholderTitle, isProvisionalTitle } from './conversationTitle'
+import { setComposerConversationsLocal } from './composerConversationsStore'
 import { ProjectIcon } from './ProjectIcon'
 import { ProjectEnvironmentBadge } from './MultiMachineEnvironmentBadge'
 import { useDeviceNotices } from './deviceNotifications'
@@ -801,6 +802,7 @@ export const Sidebar = memo(function Sidebar({
               rowScope.current = session
               setRowsReady(true)
               setConversations(catalog.conversations)
+              setComposerConversationsLocal(catalog.conversations)
               setDelegatedParents(catalog.delegatedParents)
               // Show progress even when events arrive faster than the round trip.
               // Only the final read can retire items created during an earlier one.

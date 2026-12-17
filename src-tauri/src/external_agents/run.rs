@@ -620,6 +620,20 @@ pub(crate) async fn execute_turn(
         base_user_message =
             std::borrow::Cow::Owned(format!("{plugin_note}\n\n{}", base_user_message.trim()));
     }
+    if !is_slash {
+        if let Some(referenced_conversations) =
+            crate::chat::conversation_mentions::build_referenced_conversations_context(
+                app,
+                &conversation.id,
+                latest_user_message,
+            )
+        {
+            base_user_message = std::borrow::Cow::Owned(format!(
+                "{}\n\n{referenced_conversations}",
+                base_user_message.trim()
+            ));
+        }
+    }
     let effective_user_message_cow = base_user_message;
     let composed = if is_slash {
         compose_external_prompt_passthrough(latest_user_message)
@@ -2531,7 +2545,11 @@ where
                     )
                     .map(
                         |catalog: Vec<super::composer_plugins::ComposerPluginItem>| {
-                            super::composer_plugins::find_mentioned_plugin_items(&prompt, &catalog)
+                            let own_prompt =
+                                crate::chat::conversation_mentions::strip_referenced_conversations_block(
+                                    &prompt,
+                                );
+                            super::composer_plugins::find_mentioned_plugin_items(own_prompt, &catalog)
                                 .into_iter()
                                 .filter(|item| item.status == "connected")
                                 .filter_map(|item| {

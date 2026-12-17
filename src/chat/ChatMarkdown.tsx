@@ -1,7 +1,7 @@
 import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 import { useT } from '../components/i18n'
 import { createPortal } from 'react-dom'
-import { Code2, ExternalLink, Eye, Loader2, Terminal } from 'lucide-react'
+import { Code2, ExternalLink, Eye, Loader2, MessageSquareText, Terminal } from 'lucide-react'
 import { SkillIcon } from '../settings/public/icons'
 import type { BlockProps, Components, UrlTransform } from 'streamdown'
 import { Block, defaultRehypePlugins, defaultRemarkPlugins, normalizeHtmlIndentation, parseMarkdownIntoBlocks } from 'streamdown'
@@ -35,6 +35,12 @@ import {
   useComposerPlugins,
   type ComposerPluginItem,
 } from './composerPluginsStore'
+import {
+  normalizeConversationMentionsForMarkdown,
+  parseConversationMentionRef,
+  resolveConversationMentionTitle,
+  useComposerConversationsSnapshot,
+} from './composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
 import { OpenDelegatedConversation } from './delegation'
 import { parseInlineCommandOrSkill, parseInlineFileReference, type ParsedInlineFileRef } from './slashCommands'
@@ -1789,6 +1795,43 @@ function InlinePluginEntity({ plugin }: { plugin: ComposerPluginItem }) {
   )
 }
 
+function InlineConversationEntity({ conversationId, fallbackTitle }: { conversationId: string; fallbackTitle: string }) {
+  const openConversation = useContext(OpenDelegatedConversation)
+  const conversations = useComposerConversationsSnapshot()
+  const title = resolveConversationMentionTitle(conversations, conversationId, fallbackTitle)
+  const inner = (
+    <>
+      <MessageSquareText size="0.95em" strokeWidth={1.85} className="inline-block shrink-0" aria-hidden="true" />
+      {'\u2060'}
+      <span>{title}</span>
+    </>
+  )
+  if (openConversation) {
+    return (
+      <button
+        type="button"
+        className="chat-inline-entity"
+        data-entity-kind="conversation"
+        data-conversation-mention={conversationId}
+        title={title}
+        onClick={() => openConversation(conversationId)}
+      >
+        {inner}
+      </button>
+    )
+  }
+  return (
+    <span
+      className="chat-inline-entity"
+      data-entity-kind="conversation"
+      data-conversation-mention={conversationId}
+      title={title}
+    >
+      {inner}
+    </span>
+  )
+}
+
 function MarkdownAtInlineCode({
   trimmed,
   conversationId,
@@ -1800,6 +1843,8 @@ function MarkdownAtInlineCode({
 }) {
   const { bots } = useBotsSnapshot()
   const plugins = useComposerPlugins()
+  const convRef = parseConversationMentionRef(trimmed)
+  if (convRef) return <InlineConversationEntity conversationId={convRef.conversationId} fallbackTitle={convRef.title} />
   const bot = resolveBotByRef(bots, { name: trimmed })
   if (bot) return <InlineBotEntity bot={bot} />
   const plugin = resolvePluginByRef(plugins, trimmed)
@@ -2378,7 +2423,10 @@ function ChatMarkdownComponent({
     () => (variant === 'reasoning'
       ? visibleContent
       : normalizePluginMentionsForMarkdown(
-          normalizeBotMentionsForMarkdown(visibleContent, bots),
+          normalizeBotMentionsForMarkdown(
+            normalizeConversationMentionsForMarkdown(visibleContent),
+            bots,
+          ),
           plugins,
         )),
     [bots, plugins, variant, visibleContent],

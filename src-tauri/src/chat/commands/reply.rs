@@ -1099,7 +1099,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         let prepared_bot_prompts = crate::bots::prepare_bot_turn_prompts(
             app,
             conversation,
-            last_user_api_content,
+            last_user_api_content
+                .map(crate::chat::conversation_mentions::strip_referenced_conversations_block),
             memory_prompt.as_deref(),
         );
         let effective_set_or_bot_prompt = match (&prepared_bot_prompts, &set_system_prompt) {
@@ -1173,9 +1174,12 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             .iter()
             .any(|tool| tool.source == "native" && tool.name == crate::bots::tools::BOT_SEND_TOOL)
         {
-            if let Some(bots_roster_ctx) =
-                crate::bots::ordinary_chat_bots_context(app, conversation, last_user_api_content)
-            {
+            if let Some(bots_roster_ctx) = crate::bots::ordinary_chat_bots_context(
+                app,
+                conversation,
+                last_user_api_content
+                    .map(crate::chat::conversation_mentions::strip_referenced_conversations_block),
+            ) {
                 conversation_context.push_str(&format!("\n\n{bots_roster_ctx}"));
             }
         }

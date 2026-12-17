@@ -10,6 +10,7 @@ import {
   Copy,
   GitBranch,
   ListChecks,
+  MessageSquareText,
   Play,
   RotateCcw,
   Terminal,
@@ -40,6 +41,13 @@ import { isVeryLightHex } from './bots/botAvatarUtils'
 import { BotDirectHistoryContext } from './bots/botDirectHistoryContext'
 import { findBotMentions, resolveBotByRef, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
 import { findPluginMentions, useComposerPlugins, type ComposerPluginItem } from './composerPluginsStore'
+import {
+  findConversationMentions,
+  prettifyConversationMentions,
+  resolveConversationMentionTitle,
+  useComposerConversationsSnapshot,
+  type ComposerConversationItem,
+} from './composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
@@ -1792,6 +1800,7 @@ function renderUserTextEntities(
   part: string,
   bots: ReturnType<typeof useBotsSnapshot>['bots'],
   plugins: readonly ComposerPluginItem[],
+  conversations: readonly ComposerConversationItem[],
   excludeBotId: string | null | undefined,
   openConversation: ((conversationId: string, messageId?: string) => void) | undefined,
   conversationId: string | null | undefined,
@@ -1801,7 +1810,46 @@ function renderUserTextEntities(
   const spans: Span[] = []
   const overlaps = (start: number, end: number) => spans.some((s) => start < s.end && end > s.start)
 
+  for (const [idx, match] of findConversationMentions(part).entries()) {
+    const title = resolveConversationMentionTitle(conversations, match.conversationId, match.title)
+    const inner = (
+      <>
+        <MessageSquareText size="0.95em" strokeWidth={1.85} className="inline-block shrink-0" aria-hidden="true" />
+        {'\u2060'}
+        <span>{title}</span>
+      </>
+    )
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: openConversation ? (
+        <button
+          key={`conv-${idx}-${match.start}`}
+          type="button"
+          className="chat-inline-entity"
+          data-entity-kind="conversation"
+          data-conversation-mention={match.conversationId}
+          title={title}
+          onClick={() => openConversation(match.conversationId)}
+        >
+          {inner}
+        </button>
+      ) : (
+        <span
+          key={`conv-${idx}-${match.start}`}
+          className="chat-inline-entity"
+          data-entity-kind="conversation"
+          data-conversation-mention={match.conversationId}
+          title={title}
+        >
+          {inner}
+        </span>
+      ),
+    })
+  }
+
   for (const [idx, match] of findBotMentions(part, bots, excludeBotId).entries()) {
+    if (overlaps(match.start, match.end)) continue
     const ink = resolveBotInkColor(match.bot.color, match.bot.avatar.kind === 'mascot' ? match.bot.avatar.id : null)
     const style = { ['--bot-mention-color' as string]: isVeryLightHex(ink) ? 'var(--text)' : ink }
     const title = match.bot.soulSummary ? `${match.bot.name} — ${match.bot.soulSummary}` : match.bot.name
@@ -1928,12 +1976,13 @@ function UserMessageText({ text, conversationId }: { text: string; conversationI
   const t = useT()
   const { bots } = useBotsSnapshot()
   const plugins = useComposerPlugins()
+  const conversations = useComposerConversationsSnapshot()
   const currentBotId = useContext(BotDirectHistoryContext)?.botId
   const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const [expanded, setExpanded] = useState(false)
   const bodyId = useId()
   const displayText = asyncReplyDisplayText(text) ?? text
-  const visibleText = displayText.replace(/\[([^\]\n]+)\]\(#[^\s)]+\)/g, '$1')
+  const visibleText = prettifyConversationMentions(displayText).replace(/\[([^\]\n]+)\]\(#[^\s)]+\)/g, '$1')
   const collapsible = visibleText.length > 600 || visibleText.split('\n').length > 8
   return (
     <div className="chat-user-bubble min-w-0 max-w-full rounded-[20px] px-4 py-2.5 text-neutral-900">
@@ -1942,7 +1991,7 @@ function UserMessageText({ text, conversationId }: { text: string; conversationI
           const link = /^\[([^\]]+)\]\((#[^\s)]+)\)$/.exec(part)
           return link
             ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a>
-            : <Fragment key={index}>{renderUserTextEntities(part, bots, plugins, currentBotId, openDelegatedConversation, conversationId, t.chatMsgOpenLinkFailed)}</Fragment>
+            : <Fragment key={index}>{renderUserTextEntities(part, bots, plugins, conversations, currentBotId, openDelegatedConversation, conversationId, t.chatMsgOpenLinkFailed)}</Fragment>
         })}
       </div>
       {collapsible && (

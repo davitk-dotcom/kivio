@@ -6,7 +6,7 @@ import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEf
 import { open } from '../api/environmentDialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ArrowUp, Check, ChevronDown, Layers, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Layers, MessageSquareText, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
 import { FileIcon } from '../components/FileIcon'
 import { SkillIcon } from '../settings/public/icons'
 import { ChatAttachments } from './ChatAttachments'
@@ -52,6 +52,12 @@ import {
   useComposerPlugins,
   type ComposerPluginItem,
 } from './composerPluginsStore'
+import {
+  formatComposerConversationMention,
+  isConversationCategoryQuery,
+  useComposerConversations,
+  type ComposerConversationItem,
+} from './composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
 
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'heic', 'heif']
@@ -737,6 +743,7 @@ export const InputBar = memo(function InputBar({
   })
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
   const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
+  const conversationResult = useComposerConversations(fileQuery, conversationId)
   const leadingSlash = trigger === '/' && !input.slice(0, activeToken?.start).trim()
   const suggestions = useMemo(() => {
     if (!suggestionsOpen) return []
@@ -754,7 +761,19 @@ export const InputBar = memo(function InputBar({
           argumentHint: '',
           bot: b,
           plugin: undefined as ComposerPluginItem | undefined,
+          conversation: undefined as ComposerConversationItem | undefined,
         }))
+      const conversationItems = (conversationResult?.items ?? []).map((conv) => ({
+        id: `conv:${conv.id}`,
+        label: conv.title,
+        insert: formatComposerConversationMention(conv.id, conv.title),
+        isSkill: false,
+        description: conv.folder || conv.preview || '',
+        argumentHint: '',
+        bot: undefined,
+        plugin: undefined as ComposerPluginItem | undefined,
+        conversation: conv,
+      }))
       const pluginItems = (usesChatRuntime ? [] : composerPlugins)
         .filter((p) => !q || p.name.toLowerCase().includes(q) || (p.slug ?? '').toLowerCase().includes(q))
         .slice(0, 80)
@@ -767,6 +786,7 @@ export const InputBar = memo(function InputBar({
           argumentHint: '',
           bot: undefined,
           plugin: p,
+          conversation: undefined as ComposerConversationItem | undefined,
         }))
       const fileItems = (fileResult?.paths ?? []).map(path => ({
         id: path,
@@ -777,16 +797,21 @@ export const InputBar = memo(function InputBar({
         argumentHint: '',
         bot: undefined,
         plugin: undefined as ComposerPluginItem | undefined,
+        conversation: undefined as ComposerConversationItem | undefined,
       }))
-      if (!q) return [...botItems, ...pluginItems, ...fileItems]
+      if (!q) return [...botItems, ...conversationItems, ...pluginItems, ...fileItems]
+      if (isConversationCategoryQuery(q)) {
+        return [...conversationItems, ...botItems, ...pluginItems, ...fileItems]
+      }
       const rankEntity = (label: string, slug?: string | null) => {
         const l = label.toLowerCase()
         const s = (slug ?? '').toLowerCase()
         if (l === q || s === q) return 0
         if (l.startsWith(q) || (s && s.startsWith(q))) return 1
-        return 2
+        if (l.includes(q) || (s && s.includes(q))) return 2
+        return 3
       }
-      const entities = [...botItems, ...pluginItems].sort((a, b) => {
+      const entities = [...botItems, ...conversationItems, ...pluginItems].sort((a, b) => {
         const ra = rankEntity(a.label, a.bot?.slug ?? a.plugin?.slug)
         const rb = rankEntity(b.label, b.bot?.slug ?? b.plugin?.slug)
         return ra - rb
@@ -822,8 +847,9 @@ export const InputBar = memo(function InputBar({
       argumentHint: command.argumentHint,
       bot: undefined,
       plugin: undefined as ComposerPluginItem | undefined,
+      conversation: undefined as ComposerConversationItem | undefined,
     }))
-  }, [suggestionsOpen, trigger, mentionableBots, composerPlugins, usesChatRuntime, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
+  }, [suggestionsOpen, trigger, mentionableBots, conversationResult, composerPlugins, usesChatRuntime, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
   const completeSuggestion = useCallback((insert: string) => {
     const token = activeToken
     const editor = editorRef.current
@@ -1291,7 +1317,8 @@ export const InputBar = memo(function InputBar({
         return
       }
       const keepSlashMenuOpen = trigger === '/' && (!usesExternalRuntime || externalCliSlashLoading || !activeToken?.query)
-      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || (trigger === '@' && !fileResult))) {
+      const atLoading = trigger === '@' && !fileResult && !conversationResult?.ready
+      if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || atLoading)) {
         e.preventDefault()
         if (selectedSuggestion) {
           selectSuggestion(selectedSuggestion)
@@ -1904,8 +1931,8 @@ export const InputBar = memo(function InputBar({
                 suggestions.map((item, index) => {
                   const selected = index === suggestionIndex
                   if (trigger === '@') {
-                    const isFolder = !item.bot && !item.plugin && /[\\/]$/.test(item.label)
-                    const tooltip = item.bot || item.plugin
+                    const isFolder = !item.bot && !item.plugin && !item.conversation && /[\\/]$/.test(item.label)
+                    const tooltip = item.bot || item.plugin || item.conversation
                       ? (item.description ? `${item.label} — ${item.description}` : item.label)
                       : item.label
                     const pluginStatusLabel = item.plugin
@@ -1917,11 +1944,13 @@ export const InputBar = memo(function InputBar({
                       : null
                     const kindLabel = item.bot
                       ? (item.bot.paused ? (zh ? '已暂停' : 'Paused') : 'Bot')
-                      : item.plugin
-                        ? (item.plugin.kind === 'mcp' ? 'MCP' : (zh ? '插件' : 'Plugin'))
-                        : isFolder
-                          ? (zh ? '文件夹' : 'Folder')
-                          : (zh ? '文件' : 'File')
+                      : item.conversation
+                        ? (zh ? '对话' : 'Chat')
+                        : item.plugin
+                          ? (item.plugin.kind === 'mcp' ? 'MCP' : (zh ? '插件' : 'Plugin'))
+                          : isFolder
+                            ? (zh ? '文件夹' : 'Folder')
+                            : (zh ? '文件' : 'File')
                     return (
                       <button
                         key={item.id}
@@ -1946,13 +1975,20 @@ export const InputBar = memo(function InputBar({
                             size={18}
                             roundedFull
                           />
+                        ) : item.conversation ? (
+                          <MessageSquareText
+                            size={16}
+                            strokeWidth={1.75}
+                            className="shrink-0 text-[var(--accent)]"
+                            aria-hidden="true"
+                          />
                         ) : item.plugin ? (
                           <PluginEntityIcon plugin={item.plugin} size={18} />
                         ) : (
                           <FileIcon name={item.label} folder={isFolder} size={16} />
                         )}
                         <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
-                          <span className={`truncate text-[13px] ${item.bot || item.plugin ? 'font-medium' : 'font-normal'}`}>
+                          <span className={`truncate text-[13px] ${item.bot || item.plugin || item.conversation ? 'font-medium' : 'font-normal'}`}>
                             {item.label}
                           </span>
                           {pluginStatusLabel && (
@@ -2008,7 +2044,7 @@ export const InputBar = memo(function InputBar({
               )}
               {(suggestions.length === 0 || (cliPickerOpen && externalCliSlashLoading)) && (
                 <div className="flex min-h-[26px] items-center px-2 py-1 text-[11px] font-medium text-neutral-400 [overflow-wrap:anywhere] dark:text-neutral-500">
-                  {trigger === '@' ? (fileResult ? fileResult.error || t.dockSearchEmpty : t.dockLoading)
+                  {trigger === '@' ? ((fileResult || conversationResult?.ready) ? fileResult?.error || t.dockSearchEmpty : t.dockLoading)
                     : trigger === '$' && !externalCliSlashLoading ? t.chatNoMatchingSkill
                     : usesExternalRuntime
                     ? (externalCliSlashLoading

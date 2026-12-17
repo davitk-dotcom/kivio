@@ -1588,7 +1588,9 @@ pub(crate) fn strip_inline_image_references(content: &str) -> String {
 }
 
 pub(crate) fn title_source_for_user_message(content: &str, attachments: &[Attachment]) -> String {
-    let cleaned = strip_inline_image_references(content);
+    let cleaned = crate::chat::conversation_mentions::prettify_conversation_mentions(
+        &strip_inline_image_references(content),
+    );
     if !cleaned.is_empty() {
         return cleaned;
     }

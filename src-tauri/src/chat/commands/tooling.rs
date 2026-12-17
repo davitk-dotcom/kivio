@@ -361,11 +361,10 @@ pub(super) fn should_answer_inline_without_file_write(last_user_api_content: Opt
     let Some(content) = last_user_api_content else {
         return false;
     };
-    let user_text = content
-        .split("[已添加附件]")
-        .next()
-        .unwrap_or(content)
-        .trim();
+    let user_text = crate::chat::conversation_mentions::strip_referenced_conversations_block(
+        content.split("[已添加附件]").next().unwrap_or(content),
+    )
+    .trim();
     if user_text.is_empty() {
         return false;
     }

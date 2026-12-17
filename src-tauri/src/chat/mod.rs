@@ -1,6 +1,7 @@
 pub(crate) mod agent_handoff;
 pub(crate) mod agent_presentation;
 pub(crate) mod context_notes;
+pub(crate) mod conversation_mentions;
 pub(crate) mod runtime_injections;
 // Chat 模块：AI 客户端核心功能
 pub mod agent;

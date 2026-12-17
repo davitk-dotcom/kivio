@@ -4,6 +4,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { InputBar } from './InputBar'
 import { setBotsSnapshotLocal } from './bots/botsStore'
 import { clearComposerPluginsLocal, type ComposerPluginItem } from './composerPluginsStore'
+import { clearComposerConversationsLocal, setComposerConversationsLocal } from './composerConversationsStore'
 import { getComposerDraft, setComposerDraft } from './composerDraft'
 import { dockApi } from './dock/api'
 import type { ExternalCliSlashCommandDto } from './externalCliSlashCommands'
@@ -19,19 +20,23 @@ const cli = vi.hoisted(() => ({
   plugins: [] as ComposerPluginItem[],
   list: vi.fn<(agent: string, conversationId?: string | null, projectId?: string | null) => Promise<{ commands: ExternalCliSlashCommandDto[] }>>(),
   listPlugins: vi.fn<(agent?: string | null, conversationId?: string | null, projectId?: string | null) => Promise<ComposerPluginItem[]>>(),
+  searchConversations: vi.fn<(query: string, limit?: number) => Promise<Array<{ id: string; title: string; preview?: string; updated_at?: number }>>>(),
 }))
 beforeEach(() => {
   setBotsSnapshotLocal({ bots: [] })
   clearComposerPluginsLocal()
+  clearComposerConversationsLocal()
   cli.commands = [{ name: 'compact', slash: '/compact' }]
   cli.plugins = []
   cli.list.mockReset().mockImplementation(async () => ({ commands: cli.commands }))
   cli.listPlugins.mockReset().mockImplementation(async () => cli.plugins)
+  cli.searchConversations.mockReset().mockResolvedValue([])
 })
 vi.mock('./api', () => ({ chatApi: {
   getProjects: () => Promise.resolve([]),
   listExternalCliSlashCommands: cli.list,
   listComposerPlugins: cli.listPlugins,
+  searchConversations: cli.searchConversations,
 } }))
 
 beforeAll(() => {
@@ -495,5 +500,46 @@ describe('InputBar with real command editor', () => {
     paste('@Git')
     fireEvent.click(await screen.findByRole('option', { name: 'GitHub' }))
     expect(window.location.hash).toBe('#chat/settings?tab=plugins&section=mcp')
+  })
+
+  it('lists conversations in @ menu, excludes current chat, supports remote search, inserts inline chips, and sends canonical tokens', async () => {
+    setComposerConversationsLocal([
+      { id: 'conv_current', title: '当前对话', updatedAt: 300 },
+      { id: 'conv_arch', title: '架构评审方案', preview: '讨论存储架构', updatedAt: 200 },
+      { id: 'conv_archived', title: '已归档对话', archived: true, updatedAt: 250 },
+    ])
+    cli.searchConversations.mockResolvedValue([
+      { id: 'conv_old', title: '支付幂等改造', preview: '历史深入讨论', updated_at: 50 },
+    ])
+
+    const send = vi.fn().mockResolvedValue(true)
+    render(<InputBar onSend={send} conversationId="conv_current" />)
+
+    paste('@')
+    const archOpt = await screen.findByRole('option', { name: '架构评审方案' })
+    expect(archOpt).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: '当前对话' })).toBeNull()
+    expect(screen.queryByRole('option', { name: '已归档对话' })).toBeNull()
+
+    fireEvent.click(archOpt)
+    const archChip = screen.getByRole('textbox').querySelector('[data-conversation-mention="conv_arch"]')
+    expect(archChip).not.toBeNull()
+    expect(archChip).toHaveTextContent('架构评审方案')
+    expect(archChip).not.toHaveTextContent('chat:conv_arch')
+
+    paste('并结合 @幂等')
+    const oldOpt = await screen.findByRole('option', { name: '支付幂等改造' })
+    fireEvent.click(oldOpt)
+    const oldChip = screen.getByRole('textbox').querySelector('[data-conversation-mention="conv_old"]')
+    expect(oldChip).not.toBeNull()
+    expect(oldChip).toHaveTextContent('支付幂等改造')
+
+    paste('输出总结')
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(send).toHaveBeenCalledWith(
+      '@[架构评审方案](chat:conv_arch) 并结合 @[支付幂等改造](chat:conv_old) 输出总结',
+      [],
+      expect.anything(),
+    ))
   })
 })
