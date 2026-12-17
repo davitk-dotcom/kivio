@@ -29,7 +29,7 @@ fn edge_evidence(edge: &Value) -> String {
     )
 }
 
-// Existing non-test native dependency component calibrated against current `main`.
+// Existing non-test native dependency component (45 modules; `settings` exited with 0 outgoing edges).
 // Shrink or split this baseline in the same commit whenever modules leave the cycle.
 const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "agents",
@@ -70,7 +70,6 @@ const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "scheduled_tasks",
     "screenshot",
     "self_config",
-    "settings",
     "shortcuts",
     "skills",
     "state",
@@ -234,4 +233,69 @@ fn rejects_new_cycles_and_independent_modules_joining_historical_cycles() {
     assert!(error.starts_with("Historical native dependency components have changed."));
     assert!(!error.contains("retired"));
     assert_eq!(check_cycle_baseline(&graph, current), Ok(()));
+}
+
+#[test]
+fn settings_has_zero_upward_business_dependencies() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let graph = read_graph(&root);
+    let violations: Vec<_> = graph["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| {
+            !edge["test_only"].as_bool().unwrap() && edge["from"].as_str().unwrap() == "settings"
+        })
+        .map(edge_evidence)
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "`settings` must have zero upward business reverse dependencies:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn outer_domains_do_not_reference_tauri_directly() {
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut violations = Vec::new();
+    for domain in ["im", "kivio_link", "remote_web", "external_agents"] {
+        let mut files = Vec::new();
+        collect_rs_files(&root.join("src-tauri/src").join(domain), &mut files);
+        for file in files {
+            let content = std::fs::read_to_string(&file).unwrap();
+            let rel = file.strip_prefix(&root).unwrap().display().to_string();
+            for (idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains("tauri::")
+                    || trimmed.contains("tauri_plugin_")
+                    || trimmed.contains(".desktop(")
+                {
+                    violations.push(format!("{rel}:{}: {trimmed}", idx + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Outer domains (im, kivio_link, remote_web, external_agents) must route Tauri capabilities through `crate::host`:\n{}",
+        violations.join("\n")
+    );
 }

@@ -309,6 +309,11 @@ opt-level = 0
 [profile.dev.package."*"]
 opt-level = 3
 
+# Windows 下 libtest 默认以 2MB 栈创建测试线程（覆盖 PE /STACK 头），未优化的深层嵌套
+# #[tokio::test] Future 状态机会触发栈溢出；test profile 保持 opt-level = 1 收敛栈帧，dev 维持 0。
+[profile.test]
+opt-level = 1
+
 # release 产物优化：缩小二进制、加快冷启动 mmap。纯产物层优化，不改运行时行为。
 # strip 去符号表（实测省 ~8%）；lto="thin" + codegen-units=1 跨 crate 内联去冗余；
 # opt-level="s" 偏体积。panic 仍保持默认 unwind —— 不设 "abort"，因为 macOS overlay 走
