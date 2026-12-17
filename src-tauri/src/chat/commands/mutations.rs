@@ -2007,7 +2007,7 @@ pub(crate) async fn chat_update_conversation(
                 conversation.force_knowledge_search = force;
             }
             if let Some(entries) = additional_directories {
-                let settings = crate::settings::load_settings(&app);
+                let settings = crate::state::load_settings(&app);
                 let primary = resolve_conversation_working_directory(
                     &app,
                     conversation,

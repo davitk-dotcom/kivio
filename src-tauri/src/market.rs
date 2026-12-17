@@ -969,7 +969,7 @@ async fn set_built_in_enabled(
         }
     }
     let ids = built_in_skill_ids(item);
-    crate::settings::update_settings(app, state, |next| {
+    crate::state::update_settings(app, state, |next| {
         for id in &ids {
             next.chat_tools
                 .disabled_skill_ids
@@ -1115,7 +1115,7 @@ async fn install_plugin(app: &AppHandle, item: &BuiltIn) -> Result<(), String> {
         }
         // 重新安装等于重新加载：清掉可能残留的停用记录。
         let ids = built_in_skill_ids(item);
-        crate::settings::update_settings(app, &app.state::<AppState>(), |next| {
+        crate::state::update_settings(app, &app.state::<AppState>(), |next| {
             next.chat_tools
                 .disabled_skill_ids
                 .retain(|skill| !ids.contains(skill));
@@ -1214,7 +1214,7 @@ async fn uninstall_plugin(app: &AppHandle, item: &BuiltIn) -> Result<(), String>
     }
     // 卸载后不留停用记录，下次安装直接可用。
     let ids = built_in_skill_ids(item);
-    crate::settings::update_settings(app, &app.state::<AppState>(), |next| {
+    crate::state::update_settings(app, &app.state::<AppState>(), |next| {
         next.chat_tools
             .disabled_skill_ids
             .retain(|skill| !ids.contains(skill));

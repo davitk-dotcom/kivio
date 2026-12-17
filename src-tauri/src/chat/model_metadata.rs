@@ -2,6 +2,12 @@ use kivio_agent_sdk::model::anthropic::{claude_thinking_profile, ClaudeThinkingK
 use kivio_agent_sdk::model::gemini::{gemini_thinking_profile, GeminiThinkingProfile};
 use serde_json::Value;
 
+pub(crate) use kivio_host_core::model_database::normalize_model_name;
+pub use kivio_host_core::model_database::reasoning_efforts_for_model;
+use kivio_host_core::model_database::{
+    model_database_entry, normalize_model_sep, override_model_info, provider_model_database_id,
+};
+
 use crate::settings::{ModelInfo, ModelPricing, ModelProvider};
 
 const FALLBACK_CONTEXT_WINDOW_TOKENS: usize = 200_000;
@@ -37,141 +43,6 @@ fn model_vision_from_model_info(info: Option<&ModelInfo>) -> Option<bool> {
 fn model_image_generation_from_model_info(info: Option<&ModelInfo>) -> Option<bool> {
     info.and_then(|info| info.capabilities.as_ref())
         .and_then(|capabilities| capabilities.image_generation)
-}
-
-/// 版本分隔符归一化：数据库键用点号（`claude-sonnet-4.6`），不少 provider 返回连字符
-/// （`claude-sonnet-4-6`）。与前端 `src/data/modelMatching.ts` 的 `normalizeSep` 同构。
-fn normalize_model_sep(value: &str) -> String {
-    value.replace('.', "-")
-}
-
-/// 版本延续判定：DB key 以数字结尾，且候选紧跟 1~2 位纯数字分段（`gpt-5` ← `gpt-5-6-luna`）
-/// 时，不能退化到基础版本，否则会把未知次级版本错配成 `gpt-5`。
-/// 日期/快照后缀（≥3 位数字段，如 `claude-opus-4-8-20260101`）不算版本延续。
-/// 与前端 `isVersionContinuation` 同构。
-fn is_version_continuation(key_norm: &str, candidate: &str, end_idx: usize) -> bool {
-    let Some(last) = key_norm.chars().last() else {
-        return false;
-    };
-    if !last.is_ascii_digit() {
-        return false;
-    }
-    if candidate.as_bytes().get(end_idx) != Some(&b'-') {
-        return false;
-    }
-    // `str::split` 至少产出一段（可为空），对齐前端 `[0]`。
-    let next_segment = candidate[end_idx + 1..].split('-').next().unwrap();
-    let len = next_segment.len();
-    (1..=2).contains(&len) && next_segment.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// 从内置模型库匹配条目。
-///
-/// 与前端 `matchModel` / `matchModelExact` **同构**（精确 → 归一化精确 → 最长前缀 →
-/// 最长包含；均带版本延续保护）。两边必须命中同一条记录，否则 UI 展示的 efforts/定价
-/// 会和真实请求侧不一致（例如 `claude-sonnet-4-6` 前端认 4.6、后端退化到 4）。
-///
-/// 不做生图命名启发式（那是前端 `matchKnownImageGenerationModel` 的展示层兜底）；
-/// 也不为某个 CLI 别名（如 kimi 的 `k3`）放宽匹配——那会污染所有 provider。
-fn model_database_entry(model: &str) -> Option<Value> {
-    let model = model.trim();
-    if model.is_empty() {
-        return None;
-    }
-
-    let snapshot = super::model_database::snapshot();
-    let entries = &snapshot.database;
-    let name = model.to_ascii_lowercase();
-    let stripped = name.rsplit('/').next().unwrap_or(name.as_str());
-
-    // 1. 精确匹配（含 OpenRouter 风格 `provider/model` 去前缀）
-    if let Some(entry) = entries.get(name.as_str()) {
-        return Some(entry.clone());
-    }
-    if stripped != name.as_str() {
-        if let Some(entry) = entries.get(stripped) {
-            return Some(entry.clone());
-        }
-    }
-
-    let index = &snapshot;
-
-    // 1b. 分隔符归一化后的精确匹配（`claude-sonnet-4-6` → `claude-sonnet-4.6`）
-    if let Some(orig) = index
-        .exact_norm
-        .get(&normalize_model_sep(&name))
-        .or_else(|| index.exact_norm.get(&normalize_model_sep(stripped)))
-    {
-        return entries.get(orig).cloned();
-    }
-
-    let norm_name = normalize_model_sep(&name);
-    let norm_stripped = normalize_model_sep(stripped);
-    let candidates: Vec<&str> = if norm_name == norm_stripped {
-        vec![norm_stripped.as_str()]
-    } else {
-        vec![norm_name.as_str(), norm_stripped.as_str()]
-    };
-
-    // 2. 前缀匹配（归一化后最长 key 优先，带版本延续保护）
-    let mut best_prefix: Option<(&str, usize)> = None;
-    for (orig, norm) in &index.pairs {
-        let norm_len = norm.len();
-        let hit = candidates.iter().any(|candidate| {
-            candidate.starts_with(norm.as_str())
-                && norm_len < candidate.len()
-                && !is_version_continuation(norm, candidate, norm_len)
-        });
-        if hit && best_prefix.map_or(true, |(_, len)| norm_len > len) {
-            best_prefix = Some((orig.as_str(), norm_len));
-        }
-    }
-    if let Some((orig, _)) = best_prefix {
-        return entries.get(orig).cloned();
-    }
-
-    // 3. 包含匹配（归一化后最长 key 优先，带版本延续保护）
-    let mut best_contains: Option<(&str, usize)> = None;
-    for (orig, norm) in &index.pairs {
-        let norm_len = norm.len();
-        let hit = candidates.iter().any(|candidate| {
-            if norm.as_str() == *candidate {
-                return false;
-            }
-            match candidate.find(norm.as_str()) {
-                Some(idx) => !is_version_continuation(norm, candidate, idx + norm_len),
-                None => false,
-            }
-        });
-        if hit && best_contains.map_or(true, |(_, len)| norm_len > len) {
-            best_contains = Some((orig.as_str(), norm_len));
-        }
-    }
-    best_contains.and_then(|(orig, _)| entries.get(orig).cloned())
-}
-
-/// Resolve Kimi Code aliases only for its own provider, without widening global matching.
-fn provider_model_database_id<'a>(provider: Option<&ModelProvider>, model: &'a str) -> &'a str {
-    let kimi = provider.is_some_and(|p| {
-        p.request
-            .oauth
-            .as_ref()
-            .is_some_and(|a| a.provider == "kimi")
-            || reqwest::Url::parse(&p.base_url).ok().is_some_and(|url| {
-                url.host_str() == Some("api.kimi.com")
-                    && (url.path() == "/coding" || url.path().starts_with("/coding/"))
-            })
-    });
-    if !kimi {
-        return model;
-    }
-    match model.trim().to_ascii_lowercase().as_str() {
-        "k3" => "kimi-code/k3",
-        "k3-256k" => "kimi-code/k3-256k",
-        "kimi-for-coding" => "kimi-code/kimi-for-coding",
-        "kimi-for-coding-highspeed" => "kimi-code/kimi-for-coding-highspeed",
-        _ => model,
-    }
 }
 
 fn model_database_context_window(model: &str) -> Option<usize> {
@@ -217,54 +88,6 @@ fn model_database_image_generation(model: &str) -> Option<bool> {
         .get("capabilities")
         .and_then(|capabilities| capabilities.get("imageGeneration"))
         .and_then(Value::as_bool)
-}
-
-/// 某模型支持的「思考等级」(reasoning effort) 列表，供前端的等级选择器决定显示哪些档。
-/// 三层优先级：
-/// 1. provider 的 `model_overrides[model].reasoningEfforts`（模型详情抽屉里手填，改完即生效）；
-/// 2. 模型库 `reasoningEfforts` 显式列表（各家支持不构成单调子集，故逐模型列举）；
-/// 3. 都没有才按家族兜底：能认出的 Claude 代际用官方档位表；认不出的 Anthropic 给
-///    安全子集 low/medium/high（不要发明 xhigh/max）；其余同样是 low/medium/high。
-///
-/// 前两层的**显式空数组 = 该模型没有思考深度旋钮**（GLM-4.7 / Kimi K2.x / 通义 / Claude 3.x
-/// 等），上游 `resolve_thinking` 据此不下发任何等级字段。Claude 4 的 UI 档位由 Anthropic
-/// 适配器映射：4.5 及更早 → `budget_tokens`（Opus 4.5 另带 `output_config.effort`），
-/// 4.6+ → adaptive + effort。始终只保留已知合法值并去重，避免脏数据进入请求。
-pub fn reasoning_efforts_for_model(provider: Option<&ModelProvider>, model: &str) -> Vec<String> {
-    // Antigravity OAuth catalog variants already select the effort through the model ID.
-    if provider.is_some_and(crate::provider_oauth::antigravity::is_provider)
-        && crate::provider_oauth::antigravity::model_includes_effort(model)
-    {
-        return vec![];
-    }
-    if let Some(list) = provider
-        .and_then(|provider| override_model_info(provider, model))
-        .and_then(|info| info.reasoning_efforts.as_deref())
-    {
-        return sanitize_efforts(list.iter().map(String::as_str));
-    }
-    if let Some(list) = model_database_entry(provider_model_database_id(provider, model))
-        .as_ref()
-        .and_then(|entry| entry.get("reasoningEfforts"))
-        .and_then(Value::as_array)
-    {
-        return sanitize_efforts(list.iter().filter_map(Value::as_str));
-    }
-    let id = normalize_model_name(provider_model_database_id(provider, model));
-    if id.contains("gemini-3.1-flash-lite-image") {
-        return vec!["high".into()];
-    }
-    if id.contains("gemini-3-pro") {
-        return vec!["low".into(), "high".into()];
-    }
-    if provider.map(ModelProvider::api_format_kind)
-        == Some(crate::settings::ProviderApiFormat::AnthropicMessages)
-    {
-        if let Some(profile) = claude_thinking_profile(model) {
-            return profile.effort_levels();
-        }
-    }
-    vec!["low".into(), "medium".into(), "high".into()]
 }
 
 /// Whether an Off choice can actually be honored, independently of effort levels.
@@ -397,26 +220,6 @@ pub(crate) fn lightweight_thinking_for_model(
     (true, thinking_level)
 }
 
-const REASONING_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
-fn sanitize_efforts<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for item in items {
-        if REASONING_EFFORT_LEVELS.contains(&item) && !out.iter().any(|kept| kept == item) {
-            out.push(item.to_string());
-        }
-    }
-    out
-}
-
-// 思考等级不再在此做「协议级白名单 → 收敛」的二次映射。哪个模型认哪几档是**逐模型**的
-// （xhigh 在 Chat Completions 和 Responses 两个端点都收，但 gpt-5-codex 传了就 400），
-// 用 api_format 粒度去卡必然错，且静默改档会让用户在 UI 选了 xhigh 却发出 high，毫无信号。
-// 唯一判据是模型库的 `reasoningEfforts`（见 `reasoning_efforts_for_model`），前端选择器只
-// 渲染这个列表；值本身已被校验两遍（落盘 `update_conversation_settings` + 取用
-// `resolve_thinking`），到适配器手上必是 `low|medium|high|xhigh|max`。选错档就吃 provider
-// 的 400 —— 那是正确的报错，不是需要兜底的异常。
-
 fn model_pricing_from_model_info(info: Option<&ModelInfo>) -> Option<ModelPricing> {
     info.and_then(|info| info.pricing.clone())
 }
@@ -492,18 +295,6 @@ pub(crate) fn model_supports_video(provider: &ModelProvider, model: &str) -> Opt
         })
 }
 
-/// 归一化模型名：小写 + 去 `models/` 前缀 + trim。出图路由 / override 生图能力判定 /
-/// `is_image_output_model` / 名字启发式统一走这里，消除「换大小写/加 `models/` 前缀就路由错、
-/// override 精确匹配静默失效」三类脆弱。
-pub(crate) fn normalize_model_name(model: &str) -> String {
-    let lower = model.trim().to_ascii_lowercase();
-    lower
-        .strip_prefix("models/")
-        .unwrap_or(&lower)
-        .trim()
-        .to_string()
-}
-
 pub(crate) fn model_supports_image_generation(
     provider: Option<&ModelProvider>,
     model: &str,
@@ -523,18 +314,11 @@ fn override_image_generation(provider: &ModelProvider, model: &str) -> Option<bo
     model_image_generation_from_model_info(override_model_info(provider, model))
 }
 
-/// 取该模型的用户覆盖：先精确 `get(model)`，未命中再按**归一化名**遍历匹配
-/// （小 HashMap，O(n) 可接受），消除大小写 / `models/` 前缀导致 override 静默失效。
-fn override_model_info<'a>(provider: &'a ModelProvider, model: &str) -> Option<&'a ModelInfo> {
-    if let Some(info) = provider.model_overrides.get(model) {
-        return Some(info);
-    }
-    let normalized = normalize_model_name(model);
-    provider
-        .model_overrides
-        .iter()
-        .find(|(key, _)| normalize_model_name(key) == normalized)
-        .map(|(_, info)| info)
+pub fn chat_image_generation_enabled_for_session(
+    settings: &crate::settings::Settings,
+    session: Option<crate::settings::SessionModel<'_>>,
+) -> bool {
+    image_generation_model_for_session(settings, session).is_some()
 }
 
 pub(crate) fn model_can_generate_images_directly(provider: &ModelProvider, model: &str) -> bool {

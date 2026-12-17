@@ -32,6 +32,13 @@ mod tests {
     #[test]
     fn registry_has_ten_agents() {
         assert_eq!(AGENT_DEFS.len(), 10);
+        let reg_ids: std::collections::BTreeSet<&str> = AGENT_DEFS.iter().map(|d| d.id).collect();
+        let core_ids: std::collections::BTreeSet<&str> =
+            kivio_host_core::settings::KNOWN_EXTERNAL_CLI_AGENT_IDS
+                .iter()
+                .copied()
+                .collect();
+        assert_eq!(reg_ids, core_ids);
         assert!(get_agent_def("antigravity").is_some());
         assert!(get_agent_def("claude").is_some());
         assert!(get_agent_def("opencode").is_some());

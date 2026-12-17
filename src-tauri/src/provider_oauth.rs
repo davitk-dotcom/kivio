@@ -20,18 +20,7 @@ const CODEX_BASE: &str = "https://chatgpt.com/backend-api/codex";
 pub const CHATGPT_BASE: &str = "https://api.openai.com/v1";
 pub const KIMI_BASE: &str = "https://api.kimi.com/coding/v1";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OAuthConfig {
-    pub provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_id: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub requires_reauthorization: bool,
-    /// Runtime-only account project, loaded from the local JSON credential store.
-    #[serde(skip)]
-    pub project_id: Option<String>,
-}
+pub use kivio_host_core::oauth::OAuthConfig;
 
 // Deliberately no Debug: these values must never reach logs or the webview.
 #[derive(Serialize, Deserialize)]

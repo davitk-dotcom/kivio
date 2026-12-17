@@ -85,6 +85,43 @@ pub async fn chat_skills_list(
     })
 }
 
+/// Global skill gate: Settings enable list + 插件门闸。
+/// 插件附属 skill 仅在对应插件「仍受支持、已安装且启用」时可用。
+pub fn skill_globally_available(
+    chat_tools: &crate::settings::ChatToolsConfig,
+    skill_id: &str,
+) -> bool {
+    if !crate::plugins::plugin_skill_available(skill_id) {
+        return false;
+    }
+    crate::settings::is_skill_enabled(chat_tools, skill_id)
+}
+
+/// When [`skill_globally_available`] is false, returns a loop/UI-friendly error.
+pub fn skill_global_unavailable_error(
+    chat_tools: &crate::settings::ChatToolsConfig,
+    skill_id: &str,
+    skill_name: &str,
+) -> Option<String> {
+    if !crate::plugins::plugin_skill_available(skill_id) {
+        if let Some(plugin_id) = crate::plugins::skill_owned_by_plugin(skill_id) {
+            if crate::plugins::catalog_plugin(plugin_id).is_none() {
+                return Some(format!(
+                    "Operation tool «{plugin_id}» has been retired; its Skill is unavailable: {skill_name}"
+                ));
+            }
+            return Some(format!(
+                "Skill belongs to operation tool «{plugin_id}» — enable it in 设置 → 电脑操控: {skill_name}"
+            ));
+        }
+        return Some(format!("Skill is unavailable: {skill_name}"));
+    }
+    if !crate::settings::is_skill_enabled(chat_tools, skill_id) {
+        return Some(format!("Skill is disabled in Settings: {skill_name}"));
+    }
+    None
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_skills_read(
     app: AppHandle,
@@ -94,9 +131,7 @@ pub async fn chat_skills_read(
     crate::host::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let settings = state.settings_read().chat_tools.clone();
-        if let Some(err) =
-            crate::settings::skill_global_unavailable_error(&settings, &skill_id, &skill_id)
-        {
+        if let Some(err) = skill_global_unavailable_error(&settings, &skill_id, &skill_id) {
             return SkillReadResult {
                 success: false,
                 skill: None,
@@ -520,5 +555,28 @@ mod tests {
         assert!(leftovers.is_empty(), "bad zip left files behind");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_skills_follow_normal_enable_rules() {
+        let mut legacy = serde_json::to_value(crate::settings::Settings::default()).unwrap();
+        legacy["obsidianVaultPath"] = serde_json::json!("/old/vault");
+        let restored: crate::settings::Settings = serde_json::from_value(legacy).unwrap();
+        assert!(serde_json::to_value(&restored)
+            .unwrap()
+            .get("obsidianVaultPath")
+            .is_none());
+        let mut config = restored.chat_tools;
+        assert!(skill_globally_available(&config, "automation"));
+        assert_eq!(
+            skill_global_unavailable_error(&config, "automation", "Automation"),
+            None
+        );
+        config.disabled_skill_ids = vec!["automation".into()];
+        assert!(!skill_globally_available(&config, "automation"));
+        assert_eq!(
+            skill_global_unavailable_error(&config, "automation", "Automation").as_deref(),
+            Some("Skill is disabled in Settings: Automation")
+        );
     }
 }

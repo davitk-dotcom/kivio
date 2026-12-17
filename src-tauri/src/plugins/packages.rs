@@ -1083,7 +1083,7 @@ async fn set_enabled(
     resolved.package.enabled = enabled;
     write_json(&package_dir(&id)?.join("record.json"), &resolved.package)?;
     let disconnect = std::cell::RefCell::new(Vec::new());
-    let settings_result = crate::settings::update_settings(&app, &state, |settings| {
+    let settings_result = crate::state::update_settings(&app, &state, |settings| {
         *disconnect.borrow_mut() = settings
             .chat_tools
             .servers

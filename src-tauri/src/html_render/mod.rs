@@ -1229,7 +1229,7 @@ fn conversation_image_paths(
                 if let Some(root) = legacy {
                     paths.push(root);
                 } else {
-                    let settings = crate::settings::load_settings(app);
+                    let settings = crate::state::load_settings(app);
                     if let Some(root) = ordinary_image_root(
                         &settings.chat_tools.native_tools.working_directory,
                         &conversation.id,

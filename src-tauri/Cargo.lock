@@ -3969,17 +3969,20 @@ name = "kivio-host-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "directories",
  "futures",
  "kivio-agent-sdk",
  "parking_lot",
  "rand 0.8.5",
  "rusqlite",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
  "ts-rs",
+ "url",
  "uuid",
 ]
 

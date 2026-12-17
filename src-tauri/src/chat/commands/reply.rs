@@ -851,7 +851,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if let Some(record) = requested_skill.and_then(|id| skill_registry.find(id)) {
             selected.push(record.meta.id.clone());
         }
-        selected.retain(|id| crate::settings::skill_globally_available(&effective_chat_tools, id));
+        selected.retain(|id| crate::skills::skill_globally_available(&effective_chat_tools, id));
         selected.sort();
         selected.dedup();
         let request_registry = if selected.is_empty() {
@@ -893,7 +893,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         let tools_capable = agent_prepare::chat_tools_capable(
             &effective_chat_tools,
             settings.chat_memory.enabled,
-            crate::settings::chat_image_generation_enabled_for_session(
+            crate::chat::model_metadata::chat_image_generation_enabled_for_session(
                 &settings,
                 Some(session_model_for_conversation(conversation)),
             ),

@@ -10,7 +10,8 @@ use crate::host::{AppHandle, Manager};
 
 use super::catalog::{catalog_plugin, CatalogPlugin, PLUGIN_CATALOG};
 use super::state::{is_enabled, is_installed, resolve_binary, resolve_binary_for_status};
-use crate::settings::{update_settings, ChatMcpServer, Settings};
+use crate::settings::{ChatMcpServer, Settings};
+use crate::state::update_settings;
 use crate::state::AppState;
 
 /// settings 里 MCP server id：`plugin-<plugin_id>`
@@ -264,7 +265,7 @@ mod tests {
         for id in super::super::catalog::OFFICECLI_OFFICIAL_SKILL_IDS {
             assert_eq!(super::skill_owned_by_plugin(id), Some("officecli"));
             assert!(!super::plugin_skill_available(id));
-            let error = crate::settings::skill_global_unavailable_error(
+            let error = crate::skills::skill_global_unavailable_error(
                 &crate::settings::ChatToolsConfig::default(),
                 id,
                 id,

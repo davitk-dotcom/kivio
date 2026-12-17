@@ -32,7 +32,7 @@ pub fn append_tools(tools: &mut Vec<ChatToolDefinition>, plan_mode: bool) {
 }
 
 fn plan_directory(app: &AppHandle, conversation: &Conversation) -> Result<PathBuf, String> {
-    let settings = crate::settings::load_settings(app);
+    let settings = crate::state::load_settings(app);
     match crate::chat::storage::resolve_conversation_working_directory(
         app,
         conversation,

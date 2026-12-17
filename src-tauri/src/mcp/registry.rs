@@ -1499,7 +1499,7 @@ async fn call_skill_tool(
         .registry()
         .find(&skill_name)
         .ok_or_else(|| format!("Skill not found: {skill_name}"))?;
-    if let Some(err) = crate::settings::skill_global_unavailable_error(
+    if let Some(err) = crate::skills::skill_global_unavailable_error(
         &settings.chat_tools,
         &record.meta.id,
         &skill_name,
@@ -2053,7 +2053,7 @@ mod tests {
             ..Default::default()
         };
         let state = crate::state::test_app_state();
-        crate::settings::update_settings_in_memory(&state, |settings| {
+        crate::state::update_settings_in_memory(&state, |settings| {
             settings.chat_tools.enabled = true;
             settings.chat_tools.servers = vec![server.clone()];
             Ok(())
@@ -2177,7 +2177,7 @@ mod tests {
             )
             .await
             .is_err());
-            crate::settings::update_settings_in_memory(&state, |settings| {
+            crate::state::update_settings_in_memory(&state, |settings| {
                 settings.chat_tools.enabled = false;
                 Ok(())
             })
@@ -2192,7 +2192,7 @@ mod tests {
             )
             .await
             .is_err());
-            crate::settings::update_settings_in_memory(&state, |settings| {
+            crate::state::update_settings_in_memory(&state, |settings| {
                 settings.chat_tools.enabled = true;
                 settings.chat_tools.servers[0].enabled = false;
                 Ok(())

@@ -29,7 +29,7 @@ pub(crate) fn load_runtime_settings(
     app: &host::AppHandle,
     owner: Option<&kivio_link::ownership::ServerOwnershipGuard>,
 ) -> Result<settings::Settings, String> {
-    let settings = settings::load_settings(app);
+    let settings = crate::state::load_settings(app);
     // Set the route before constructing HTTP clients or starting child processes.
     network_proxy::install(&settings.network_proxy);
     external_agents::overrides::sync_from_settings(&settings);

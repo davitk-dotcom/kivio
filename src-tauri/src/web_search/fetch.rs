@@ -37,18 +37,7 @@ pub struct WebFetchPage {
 }
 
 pub fn provider_supports_fetch(provider: WebSearchProvider) -> bool {
-    matches!(
-        provider,
-        WebSearchProvider::Tavily
-            | WebSearchProvider::Exa
-            | WebSearchProvider::ExaMcp
-            | WebSearchProvider::Ollama
-            | WebSearchProvider::Deepseek
-            | WebSearchProvider::Serper
-            | WebSearchProvider::Tinyfish
-            | WebSearchProvider::TinyfishMcp
-            | WebSearchProvider::Kimi
-    )
+    provider.supports_fetch()
 }
 
 /// Effective `web_fetch` provider: explicit `fetch_provider`, else the search

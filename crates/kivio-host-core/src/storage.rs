@@ -8,10 +8,72 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::{rngs::OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
+
+const WRITE_RETRY_ATTEMPTS: usize = 3;
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_temp_path(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    target.with_file_name(format!(".{name}.tmp.{}.{nanos}.{seq}", std::process::id()))
+}
+
+/// Atomically writes `bytes` to `target` without changing parent directory permissions.
+/// Uses a unique sibling temp file (`0600` on Unix) + `sync_all` + atomic `rename` with retry.
+pub fn atomic_write_file(target: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("{label} path has no parent"))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create {label} dir: {e}"))?;
+
+    for attempt in 0..WRITE_RETRY_ATTEMPTS {
+        let tmp_path = atomic_temp_path(target);
+        let write_result = (|| {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, target)
+        })();
+
+        match write_result {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt + 1 < WRITE_RETRY_ATTEMPTS => {
+                let _ = fs::remove_file(&tmp_path);
+                std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+                if e.kind() == ErrorKind::NotFound {
+                    fs::create_dir_all(parent).map_err(|e| format!("create {label} dir: {e}"))?;
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("write {label} file: {e}"));
+            }
+        }
+    }
+
+    Err(format!("write {label} file: exhausted retries"))
+}
 
 pub const KIVIO_LINK_DIR_NAME: &str = "kivio_link";
 pub const ENVIRONMENT_ID_FILE: &str = "environment_id";

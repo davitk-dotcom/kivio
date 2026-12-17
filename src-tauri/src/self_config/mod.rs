@@ -144,7 +144,7 @@ pub fn inspect(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
                 )?;
                 json!({"skills":registry.metas().iter().map(|m| json!({
                     "id":m.id,"name":m.name,"source":m.source,"path":m.path,
-                    "globallyAvailable":crate::settings::skill_globally_available(&settings.chat_tools, &m.id),
+                    "globallyAvailable":crate::skills::skill_globally_available(&settings.chat_tools, &m.id),
                     "disableModelInvocation":m.disable_model_invocation
                 })).collect::<Vec<_>>(),"warnings":registry.warnings,
                 "note":"Registry and global settings. Activation also depends on the current runtime and available tools."})
@@ -389,7 +389,7 @@ fn update_settings(
     ctx: &NativeCallCtx<'_>,
     change: impl FnOnce(&mut Settings) -> Result<(), String>,
 ) -> Result<(), String> {
-    crate::settings::update_settings(ctx.app, ctx.state, change)?;
+    crate::state::update_settings(ctx.app, ctx.state, change)?;
     Ok(())
 }
 

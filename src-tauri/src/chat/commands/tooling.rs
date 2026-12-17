@@ -1,8 +1,9 @@
 use crate::host::AppHandle;
 
 use crate::mcp::{self, ChatToolDefinition};
-use crate::settings::{skill_globally_available, SessionModel, Settings};
+use crate::settings::{SessionModel, Settings};
 use crate::skills;
+use crate::skills::skill_globally_available;
 use crate::state::AppState;
 
 /// Determine which MCP servers can survive this conversation's tool filters
@@ -148,7 +149,9 @@ pub(crate) async fn list_tools_for_chat(
     if !(settings.chat_tools.enabled
         || crate::settings::chat_native_tools_enabled(&settings.chat_tools)
         || crate::settings::chat_memory_tools_enabled(settings)
-        || crate::settings::chat_image_generation_enabled_for_session(settings, session)
+        || crate::chat::model_metadata::chat_image_generation_enabled_for_session(
+            settings, session,
+        )
         || settings.advisor_model().is_some())
     {
         return ChatToolList::default();

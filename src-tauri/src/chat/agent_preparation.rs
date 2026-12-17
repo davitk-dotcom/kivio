@@ -521,7 +521,7 @@ fn build_chat_prompt_with_segments(
             assistant_snapshot.map_or(&[][..], |assistant| assistant.skill_ids.as_slice());
         let catalog =
             skills::format_catalog_with_preferences(registry, active_skill_id, preferred, |id| {
-                crate::settings::skill_globally_available(chat_tools, id)
+                crate::skills::skill_globally_available(chat_tools, id)
             });
         if !catalog.is_empty() {
             append_context_segment(&mut context, &mut segments, "skills", "Skills", &catalog);

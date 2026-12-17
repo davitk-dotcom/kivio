@@ -99,6 +99,7 @@ mod tests {
         assert_eq!(context.config().product_name.as_deref(), Some(name));
         assert_eq!(APP_IDENTIFIER, identifier);
         assert_eq!(is_dev(), dev);
+        assert_eq!(is_dev(), kivio_host_core::settings::is_dev_channel());
         assert_eq!(product_name(), name);
         assert_eq!(user_home_name(), home);
         assert_eq!(oauth_service(), service);

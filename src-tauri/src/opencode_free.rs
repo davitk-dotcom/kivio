@@ -1,7 +1,5 @@
 //! Anonymous OpenCode Zen free tier. No CLI installation or credential import.
-pub fn is_endpoint(base: &str) -> bool {
-    base.trim().trim_end_matches('/') == "https://opencode.ai/zen/v1"
-}
+pub use kivio_host_core::settings::is_opencode_free_endpoint as is_endpoint;
 
 pub fn is_free_model(model: &str) -> bool {
     model == "big-pickle" || (model.ends_with("-free") && model != "ox-alpha-free")

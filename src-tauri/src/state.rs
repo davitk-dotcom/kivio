@@ -1,3 +1,9 @@
+mod settings_store;
+pub(crate) use settings_store::{
+    commit_settings, load_settings, persist_settings, settings_snapshot, update_settings,
+    update_settings_in_memory,
+};
+
 use std::{
     path::PathBuf,
     sync::{
@@ -595,7 +601,7 @@ impl crate::mcp::McpSettingsPersistence for AppState {
         server: &crate::settings::ChatMcpServer,
     ) {
         let Some(app) = sink else {
-            if let Err(error) = crate::settings::update_settings_in_memory(self, |settings| {
+            if let Err(error) = crate::state::update_settings_in_memory(self, |settings| {
                 crate::mcp::manager::apply_refreshed_auth_to_settings(settings, server);
                 Ok(())
             }) {
@@ -608,7 +614,7 @@ impl crate::mcp::McpSettingsPersistence for AppState {
         if !crate::mcp::manager::apply_refreshed_auth_to_settings(&mut probe, server) {
             return;
         }
-        if let Err(error) = crate::settings::update_settings(app, self, |settings| {
+        if let Err(error) = crate::state::update_settings(app, self, |settings| {
             crate::mcp::manager::apply_refreshed_auth_to_settings(settings, server);
             Ok(())
         }) {

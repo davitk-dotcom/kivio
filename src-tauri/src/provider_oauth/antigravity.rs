@@ -33,20 +33,10 @@ fn sessions() -> &'static Mutex<HashMap<String, Session>> {
     SESSIONS.get_or_init(Default::default)
 }
 pub fn is_provider(p: &ModelProvider) -> bool {
-    p.request
-        .oauth
-        .as_ref()
-        .is_some_and(|a| a.provider == "antigravity")
+    kivio_host_core::oauth::is_antigravity_oauth_provider(p.request.oauth.as_ref())
 }
 
-pub(crate) fn model_includes_effort(model: &str) -> bool {
-    model.trim().rsplit_once('-').is_some_and(|(_, suffix)| {
-        matches!(
-            suffix.to_ascii_lowercase().as_str(),
-            "low" | "medium" | "high" | "xhigh"
-        )
-    })
-}
+pub(crate) use kivio_host_core::oauth::antigravity_model_includes_effort as model_includes_effort;
 pub(super) async fn start(proxy_mode: ProviderProxyMode) -> Result<Login, String> {
     let mut active = sessions().lock().await;
     active.retain(|_, s| s.expires > now());

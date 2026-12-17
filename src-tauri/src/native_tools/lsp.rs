@@ -28,15 +28,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
-pub struct LspServerConfig {
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    pub language_id: String,
-    pub extensions: Vec<String>,
-}
+pub use kivio_host_core::lsp::LspServerConfig;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LspPosition {

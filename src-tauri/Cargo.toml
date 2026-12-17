@@ -63,6 +63,7 @@ rand = "0.8"
 url = "2.5"
 rusqlite = { version = "0.41", features = ["bundled"] }
 http = "1"
+directories = "5"
 
 [build-dependencies]
 zstd = "0.13"
@@ -154,7 +155,7 @@ tempfile = { workspace = true }
 portable-pty = "0.8"
 
 # 跨平台 app-data 目录定位。
-directories = "5"
+directories = { workspace = true }
 
 # 解析 Codex 的 config.toml（从本地 CLI 导入 MCP）。
 toml = "0.8"
