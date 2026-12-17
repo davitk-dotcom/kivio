@@ -76,6 +76,7 @@
       "name": "data",
       "role": "foundation",
       "purpose": "Model database and catalog normalization",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/data/**"
       ]
@@ -84,6 +85,7 @@
       "name": "generated",
       "role": "foundation",
       "purpose": "Generated transport contracts",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/generated/**"
       ]
@@ -92,6 +94,7 @@
       "name": "utils",
       "role": "foundation",
       "purpose": "Domain-neutral utilities",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/utils/**"
       ]
@@ -108,6 +111,7 @@
       "name": "theme",
       "role": "foundation",
       "purpose": "Theme definitions, semantic palettes, and application lifecycle",
+      "checkStaticTypeCycles": true,
       "paths": [
         "src/theme/**"
       ]
@@ -132,6 +136,7 @@
       "name": "extension-sdk",
       "role": "sdk",
       "purpose": "Versioned public host capabilities for bundled extensions",
+      "checkStaticTypeCycles": true,
       "paths": [
         "extensions/sdk/**"
       ]
