@@ -122,7 +122,7 @@ impl RecoveryPolicy {
     }
 
     fn degrade(&mut self, kind: FailureKind, error: Option<&str>) -> String {
-        let card = DegradedAnswer::new(kind, &self.language, error);
+        let card = degraded_answer(kind, &self.language, error);
         let text = card.text.clone();
         self.degraded = Some(card);
         text
@@ -141,7 +141,7 @@ impl RecoveryPolicy {
     }
 
     pub(crate) fn model_failure_card(&self, error: &ModelError) -> DegradedAnswer {
-        DegradedAnswer::new(
+        degraded_answer(
             failure_kind(error.kind),
             &self.language,
             Some(&error.message),
@@ -261,20 +261,7 @@ fn build_neutral_reduced_messages(
 /// 为什么不只发拼好的文本：降级信息此前是一段纯文本塞进 assistant 正文，看起来和
 /// 模型的真实回答一模一样，会被复制、会进对话历史再发回模型。结构化后正文归正文、
 /// 故障归卡片。`text` 保留同样的纯文本，供旧前端与外部 CLI 回落。
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DegradedAnswer {
-    /// 失败归类的稳定标识（`rate_limited` / `context_overflow` / `moderation` /
-    /// `empty_response` / `unknown`），前端据此选图标与措辞，不解析文案。
-    pub kind: String,
-    /// 一行人读的失败原因（已按 kind 精确化，不再笼统说"可能上下文过长"）。
-    pub reason: String,
-    /// 供应商返回的原始报错（已剥壳裁剪）。`reason` 只是分类话术，真正能排查的是这个。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// Plain-text fallback, also used to identify the notice in older transcripts.
-    pub text: String,
-}
+pub use kivio_host_core::chat_types::DegradedAnswer;
 
 /// Summarization has its own provider and can fail before the main model runs.
 /// Only the cause and sanitized error message cross the UI boundary, never summary input.
@@ -300,15 +287,13 @@ pub(crate) fn summary_failure_card(error: &ModelError, language: &str) -> Degrad
     }
 }
 
-impl DegradedAnswer {
-    fn new(kind: FailureKind, language: &str, error: Option<&str>) -> Self {
-        let reason = failure_reason_line(kind, language.starts_with("zh"));
-        Self {
-            kind: kind.wire_kind().into(),
-            reason: reason.into(),
-            detail: error.and_then(extract_error_detail),
-            text: reason.into(),
-        }
+fn degraded_answer(kind: FailureKind, language: &str, error: Option<&str>) -> DegradedAnswer {
+    let reason = failure_reason_line(kind, language.starts_with("zh"));
+    DegradedAnswer {
+        kind: kind.wire_kind().into(),
+        reason: reason.into(),
+        detail: error.and_then(extract_error_detail),
+        text: reason.into(),
     }
 }
 
@@ -883,7 +868,7 @@ mod tests {
 
     #[test]
     fn failure_card_preserves_diagnostic_and_reads_older_fallback_text() {
-        let card = DegradedAnswer::new(
+        let card = degraded_answer(
             FailureKind::ProviderUnavailable,
             "zh-CN",
             Some(

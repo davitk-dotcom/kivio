@@ -27,7 +27,6 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::host::AppHandle;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wait_timeout::ChildExt;
 
@@ -43,37 +42,7 @@ const PATCH_PATHSPEC_BATCH_CHARS: usize = 16_000;
 const LITERAL_PATHSPEC_PREFIX: &str = ":(literal)";
 const MAX_PEER_MUTATION_ENTRIES: usize = 2_048;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct TurnDiffFile {
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub old_path: Option<String>,
-    /// `"A"` | `"M"` | `"D"` | `"R"`
-    pub status: String,
-    pub additions: usize,
-    pub deletions: usize,
-    #[serde(default)]
-    pub binary: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct TurnDiffSummary {
-    pub total_files: usize,
-    pub additions: usize,
-    pub deletions: usize,
-    #[serde(default)]
-    pub files: Vec<TurnDiffFile>,
-    #[serde(default)]
-    pub truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub diff_id: Option<String>,
-}
+pub use kivio_host_core::chat_types::{TurnDiffFile, TurnDiffSummary};
 
 pub fn is_valid_turn_diff_id(id: &str) -> bool {
     let Some(uuid) = id.strip_prefix(TURN_DIFF_PREFIX) else {

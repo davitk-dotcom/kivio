@@ -1,4 +1,5 @@
 //! State that lives with an execution host, independent of any window, IPC or GUI runtime.
+pub mod chat_protocol;
 pub mod chat_types;
 pub mod context;
 pub mod hooks;

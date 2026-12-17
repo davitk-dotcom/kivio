@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -9,12 +8,11 @@ use crate::mcp::ChatToolDefinition;
 mod value_schema;
 pub(crate) use value_schema::{answer_value, supports_value_schema, FormChoices};
 
-pub const ASK_USER_TOOL_NAME: &str = "ask_user";
-pub const ASK_USER_PHASE_AWAITING: &str = "awaiting";
-pub const ASK_USER_PHASE_ANSWERED: &str = "answered";
-pub const ASK_USER_PHASE_SKIPPED: &str = "skipped";
-pub const ASK_USER_PHASE_TIMEOUT: &str = "timeout";
-pub const ASK_USER_PHASE_CANCELLED: &str = "cancelled";
+pub use kivio_host_core::chat_types::{
+    AskUserAnswer, AskUserOption, AskUserPromptPayload, AskUserQuestion, AskUserResponseResult,
+    ASK_USER_PHASE_ANSWERED, ASK_USER_PHASE_AWAITING, ASK_USER_PHASE_CANCELLED,
+    ASK_USER_PHASE_SKIPPED, ASK_USER_PHASE_TIMEOUT, ASK_USER_TOOL_NAME,
+};
 
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_QUESTIONS: usize = 4;
@@ -25,60 +23,6 @@ const MAX_OPTION_ID_CHARS: usize = 40;
 const MAX_OPTION_LABEL_CHARS: usize = 200;
 const MAX_OPTION_DESCRIPTION_CHARS: usize = 500;
 const MAX_CUSTOM_TEXT_CHARS: usize = 1200;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AskUserOption {
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AskUserQuestion {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_secret: bool,
-    pub id: String,
-    pub prompt: String,
-    pub options: Vec<AskUserOption>,
-    #[serde(default)]
-    pub allow_multiple: bool,
-    #[serde(default)]
-    pub allow_custom: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_value: Option<String>,
-    #[serde(default = "default_required")]
-    pub required: bool,
-    /// Supported MCP form constraints, retained through history and the generated wire contract.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_schema: Option<Value>,
-}
-
-pub(crate) fn default_required() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AskUserPromptPayload {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub questions: Vec<AskUserQuestion>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AskUserAnswer {
-    #[serde(default, alias = "selectedOptionIds")]
-    pub selected_option_ids: Vec<String>,
-    #[serde(default, alias = "customText")]
-    pub custom_text: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AskUserResponseResult {
-    pub phase: String,
-    #[serde(default)]
-    pub answers: HashMap<String, AskUserAnswer>,
-}
 
 pub struct PendingAskUserPrompt {
     pub run_id: String,
