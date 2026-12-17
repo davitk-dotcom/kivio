@@ -1,3 +1,6 @@
+[workspace]
+resolver = "2"
+
 [package]
 name = "kivio-agent-sdk"
 version = "0.1.0-alpha.1"

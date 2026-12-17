@@ -34,7 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            crates/kivio-host-core -> target
+            src-tauri -> target
             crates/kivio-link-server -> target
       - name: Verify that host services run without desktop libraries
         working-directory: crates/kivio-host-core
