@@ -7,7 +7,7 @@ use super::{AskUserAnswer, AskUserOption, AskUserQuestion};
 /// ACP encodes a titled choice as `oneOf`, and an array as `items.anyOf`
 /// (titled choices) or `items.enum` (plain strings). Card IDs index the
 /// original options so a display label never changes the value sent back.
-pub(crate) struct FormChoices<'a> {
+pub struct FormChoices<'a> {
     entries: &'a [Value],
     titled: bool,
     multiple: bool,
@@ -16,7 +16,7 @@ pub(crate) struct FormChoices<'a> {
 }
 
 impl<'a> FormChoices<'a> {
-    pub(crate) fn parse(schema: &'a Value) -> Option<Self> {
+    pub fn parse(schema: &'a Value) -> Option<Self> {
         let multiple = schema["type"] == "array";
         let entries = if multiple { &schema["items"] } else { schema };
         let titled = entries
@@ -97,7 +97,7 @@ impl<'a> FormChoices<'a> {
             .as_str()
     }
 
-    pub(crate) fn options(&self) -> Vec<AskUserOption> {
+    pub fn options(&self) -> Vec<AskUserOption> {
         self.entries
             .iter()
             .enumerate()
@@ -140,7 +140,7 @@ impl<'a> FormChoices<'a> {
     }
 }
 
-pub(crate) fn supports_value_schema(schema: &Value) -> bool {
+pub fn supports_value_schema(schema: &Value) -> bool {
     let Some(object) = schema.as_object() else {
         return false;
     };
@@ -268,7 +268,7 @@ fn check_value(schema: &Value, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn answer_value(
+pub fn answer_value(
     question: &AskUserQuestion,
     answer: &AskUserAnswer,
 ) -> Result<Option<Value>, String> {

@@ -23,11 +23,11 @@ pub(super) fn normalize_set_name(name: &str) -> Result<String, String> {
     Ok(normalized.chars().take(80).collect())
 }
 
-pub fn sets_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub fn sets_file_path(app: &dyn ChatDataRoot) -> Result<PathBuf, String> {
     Ok(conversations_dir(app)?.join("sets.json"))
 }
 
-pub fn load_set_index(app: &AppHandle) -> Result<ChatSetIndex, String> {
+pub fn load_set_index(app: &dyn ChatDataRoot) -> Result<ChatSetIndex, String> {
     let path = sets_file_path(app)?;
     if !path.exists() {
         return Ok(ChatSetIndex::default());
@@ -36,18 +36,18 @@ pub fn load_set_index(app: &AppHandle) -> Result<ChatSetIndex, String> {
     serde_json::from_str(&content).map_err(|e| format!("parse sets file: {e}"))
 }
 
-pub fn save_set_index(app: &AppHandle, index: &ChatSetIndex) -> Result<(), String> {
+pub fn save_set_index(app: &dyn ChatDataRoot, index: &ChatSetIndex) -> Result<(), String> {
     let path = sets_file_path(app)?;
     let content =
         serde_json::to_string_pretty(index).map_err(|e| format!("serialize sets: {e}"))?;
     atomic_write(&path, &content, "sets")
 }
 
-pub fn get_sets(app: &AppHandle) -> Result<Vec<ChatSet>, String> {
+pub fn get_sets(app: &dyn ChatDataRoot) -> Result<Vec<ChatSet>, String> {
     Ok(load_set_index(app)?.sets)
 }
 
-pub fn find_set_by_id(app: &AppHandle, set_id: &str) -> Result<ChatSet, String> {
+pub fn find_set_by_id(app: &dyn ChatDataRoot, set_id: &str) -> Result<ChatSet, String> {
     validate_set_id(set_id)?;
     load_set_index(app)?
         .sets
@@ -59,7 +59,10 @@ pub fn find_set_by_id(app: &AppHandle, set_id: &str) -> Result<ChatSet, String> 
 /// Live set-level system prompt for a conversation. Looked up by `set_id` on
 /// every call (not frozen), so editing the set applies to in-set conversations
 /// immediately. Missing set / empty prompt → `None`.
-pub fn live_set_system_prompt(app: &AppHandle, conversation: &Conversation) -> Option<String> {
+pub fn live_set_system_prompt(
+    app: &dyn ChatDataRoot,
+    conversation: &Conversation,
+) -> Option<String> {
     conversation
         .set_id
         .as_deref()
@@ -68,7 +71,7 @@ pub fn live_set_system_prompt(app: &AppHandle, conversation: &Conversation) -> O
         .filter(|prompt| !prompt.trim().is_empty())
 }
 
-pub fn create_set(app: &AppHandle, mut set: ChatSet) -> Result<ChatSet, String> {
+pub fn create_set(app: &dyn ChatDataRoot, mut set: ChatSet) -> Result<ChatSet, String> {
     {
         let _catalog = catalog_mutation_lock();
         validate_set_id(&set.id)?;
@@ -80,13 +83,13 @@ pub fn create_set(app: &AppHandle, mut set: ChatSet) -> Result<ChatSet, String> 
         index.sets.insert(0, set.clone());
         save_set_index(app, &index)?;
     }
-    crate::remote_web::record_shell_set_upserted(app, &set);
+    app.notify_shell_set_upserted(&set);
     Ok(set)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn update_set(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     set_id: &str,
     name: Option<String>,
     system_prompt: Option<String>,
@@ -133,36 +136,42 @@ pub fn update_set(
     let set = index.sets[pos].clone();
     save_set_index(app, &index)?;
     drop(_catalog);
-    crate::remote_web::record_shell_set_upserted(app, &set);
+    app.notify_shell_set_upserted(&set);
     Ok(set)
 }
 
-pub async fn delete_set(app: &AppHandle, set_id: &str) -> Result<(), String> {
+pub async fn delete_set_with_repo<H: crate::repository::ConversationHost>(
+    repo: &crate::repository::ConversationRepository,
+    host: &H,
+    set_id: &str,
+) -> Result<(), String> {
     {
         let _catalog = catalog_mutation_lock();
         validate_set_id(set_id)?;
-        let mut index = load_set_index(app)?;
+        let mut index = load_set_index(host)?;
         let Some(pos) = index.sets.iter().position(|set| set.id == set_id) else {
             return Err("集不存在".to_string());
         };
         index.sets.remove(pos);
-        save_set_index(app, &index)?;
+        save_set_index(host, &index)?;
     }
-    crate::remote_web::record_shell_set_deleted(app, set_id);
-    clear_set_from_conversations(app, set_id).await
+    host.notify_shell_set_deleted(set_id);
+    clear_set_from_conversations(repo, host, set_id).await
 }
 
-/// 删除集后，把名下对话的 set_id 清空（对话回到散对话、不丢）。仿 move_project_conversations。
-async fn clear_set_from_conversations(app: &AppHandle, set_id: &str) -> Result<(), String> {
-    crate::chat::repository::repository(app)
-        .bulk_mutate(app, |conversation| {
-            if conversation.set_id.as_deref() != Some(set_id) {
-                return Ok(false);
-            }
-            conversation.set_id = None;
-            Ok(true)
-        })
-        .await
-        .map(|_| ())
-        .map_err(crate::chat::repository::repository_error)
+async fn clear_set_from_conversations<H: crate::repository::ConversationHost>(
+    repo: &crate::repository::ConversationRepository,
+    host: &H,
+    set_id: &str,
+) -> Result<(), String> {
+    repo.bulk_mutate(host, |conversation| {
+        if conversation.set_id.as_deref() != Some(set_id) {
+            return Ok(false);
+        }
+        conversation.set_id = None;
+        Ok(true)
+    })
+    .await
+    .map(|_| ())
+    .map_err(crate::repository::repository_error)
 }

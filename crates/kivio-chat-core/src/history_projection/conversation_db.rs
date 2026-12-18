@@ -1,12 +1,12 @@
 //! A new conversation commits its editable rows and display projection together.
 use super::*;
 
-pub(crate) fn is_primary(path: &Path) -> bool {
+pub fn is_primary(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "sqlite3")
         && path
             .file_stem()
             .and_then(|s| s.to_str())
-            .is_some_and(|id| crate::chat::storage::validate_conversation_id(id).is_ok())
+            .is_some_and(|id| crate::storage::validate_conversation_id(id).is_ok())
 }
 
 pub(super) fn reader(path: &Path) -> Result<Connection> {
@@ -15,7 +15,7 @@ pub(super) fn reader(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-pub(crate) fn read_body(path: &Path) -> Result<String> {
+pub fn read_body(path: &Path) -> Result<String> {
     Ok(
         reader(path)?.query_row("SELECT payload FROM conversation_document", [], |r| {
             r.get(0)
@@ -23,7 +23,7 @@ pub(crate) fn read_body(path: &Path) -> Result<String> {
     )
 }
 
-pub(crate) fn revision(path: &Path) -> std::result::Result<u64, String> {
+pub fn revision(path: &Path) -> std::result::Result<u64, String> {
     let db = reader(path).map_err(|e| e.to_string())?;
     db.query_row("SELECT revision FROM snapshot WHERE singleton=1", [], |r| {
         r.get::<_, i64>(0)
@@ -32,7 +32,7 @@ pub(crate) fn revision(path: &Path) -> std::result::Result<u64, String> {
     .map_err(|e| e.to_string())
 }
 
-pub(crate) fn header_field<T: serde::de::DeserializeOwned>(
+pub fn header_field<T: serde::de::DeserializeOwned>(
     path: &Path,
     field: &str,
 ) -> std::result::Result<Option<T>, String> {
@@ -49,7 +49,7 @@ pub(crate) fn header_field<T: serde::de::DeserializeOwned>(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn write(path: &Path, content: &str) -> Result<()> {
+pub fn write(path: &Path, content: &str) -> Result<()> {
     let temp = if path.try_exists()? {
         None
     } else {

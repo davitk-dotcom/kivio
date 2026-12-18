@@ -4061,6 +4061,7 @@ dependencies = [
  "jsonwebtoken",
  "keyring",
  "kivio-agent-sdk",
+ "kivio-chat-core",
  "kivio-external-agents",
  "kivio-host-core",
  "kivio-im",
@@ -4158,6 +4159,39 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "kivio-chat-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "calamine",
+ "chrono",
+ "directories",
+ "html-escape",
+ "image",
+ "kivio-agent-sdk",
+ "kivio-external-agents",
+ "kivio-host-core",
+ "libc",
+ "parking_lot",
+ "pdf-extract",
+ "regex",
+ "rusqlite",
+ "rustix 1.1.3",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlite-vec",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "wait-timeout",
+ "winapi-util",
+ "windows 0.61.3",
+ "zip",
 ]
 
 [[package]]

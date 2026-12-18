@@ -1,6 +1,6 @@
 use super::*;
 
-pub fn load_project_index(app: &AppHandle) -> Result<ChatProjectIndex, String> {
+pub fn load_project_index(app: &dyn ChatDataRoot) -> Result<ChatProjectIndex, String> {
     read_project_index(&projects_file_path(app)?)
 }
 
@@ -25,7 +25,7 @@ fn read_project_index(path: &Path) -> Result<ChatProjectIndex, String> {
     Ok(index)
 }
 
-pub fn save_project_index(app: &AppHandle, index: &ChatProjectIndex) -> Result<(), String> {
+pub fn save_project_index(app: &dyn ChatDataRoot, index: &ChatProjectIndex) -> Result<(), String> {
     let _catalog = catalog_mutation_lock();
     write_project_index(&projects_file_path(app)?, index)
 }
@@ -36,7 +36,7 @@ fn write_project_index(path: &Path, index: &ChatProjectIndex) -> Result<(), Stri
     atomic_write(path, &content, "projects")
 }
 
-pub fn get_projects(app: &AppHandle) -> Result<Vec<ChatProject>, String> {
+pub fn get_projects(app: &dyn ChatDataRoot) -> Result<Vec<ChatProject>, String> {
     let _catalog = catalog_mutation_lock();
     let path = projects_file_path(app)?;
     let mut project_index = read_project_index(&path)?;
@@ -106,7 +106,10 @@ pub(super) fn reorder_by_ids<T>(
     untouched
 }
 
-pub fn reorder_projects(app: &AppHandle, ids: &[String]) -> Result<Vec<ChatProject>, String> {
+pub fn reorder_projects(
+    app: &dyn ChatDataRoot,
+    ids: &[String],
+) -> Result<Vec<ChatProject>, String> {
     // 只重排、不接收对象：整份写回会把别处（改名/改色）的改动冲掉。
     let projects = {
         let _catalog = catalog_mutation_lock();
@@ -116,11 +119,11 @@ pub fn reorder_projects(app: &AppHandle, ids: &[String]) -> Result<Vec<ChatProje
         write_project_index(&path, &index)?;
         index.projects
     };
-    crate::remote_web::record_shell_projects_upserted(app, &projects);
+    app.notify_shell_projects_upserted(&projects);
     Ok(projects)
 }
 
-pub fn reorder_sets(app: &AppHandle, ids: &[String]) -> Result<Vec<ChatSet>, String> {
+pub fn reorder_sets(app: &dyn ChatDataRoot, ids: &[String]) -> Result<Vec<ChatSet>, String> {
     let sets = {
         let _catalog = catalog_mutation_lock();
         let mut index = load_set_index(app)?;
@@ -128,15 +131,15 @@ pub fn reorder_sets(app: &AppHandle, ids: &[String]) -> Result<Vec<ChatSet>, Str
         save_set_index(app, &index)?;
         index.sets
     };
-    crate::remote_web::record_shell_sets_upserted(app, &sets);
+    app.notify_shell_sets_upserted(&sets);
     Ok(sets)
 }
 
-pub fn create_project(app: &AppHandle, project: ChatProject) -> Result<ChatProject, String> {
+pub fn create_project(app: &dyn ChatDataRoot, project: ChatProject) -> Result<ChatProject, String> {
     create_project_with_options(app, project, false)
 }
 
-pub(crate) enum ProjectRoot<'a> {
+pub enum ProjectRoot<'a> {
     Existing,
     UniqueExisting,
     NewFolder,
@@ -144,7 +147,7 @@ pub(crate) enum ProjectRoot<'a> {
 }
 
 pub fn create_project_with_options(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     project: ChatProject,
     ensure_root_dir: bool,
 ) -> Result<ChatProject, String> {
@@ -154,11 +157,11 @@ pub fn create_project_with_options(
         ProjectRoot::Existing
     };
     let created = register_project(&projects_file_path(app)?, project, root)?;
-    crate::remote_web::record_shell_project_upserted(app, &created);
+    app.notify_shell_project_upserted(&created);
     Ok(created)
 }
 
-pub(crate) fn register_project(
+pub fn register_project(
     index_path: &Path,
     mut project: ChatProject,
     root: ProjectRoot<'_>,
@@ -189,7 +192,7 @@ pub(crate) fn register_project(
                 .map_err(|err| format!("解析存放位置失败：{err}"))?;
             let target = parent.join(&project.name);
             let result = match root {
-                ProjectRoot::Cloned(staged) => crate::utils::rename_no_replace(staged, &target),
+                ProjectRoot::Cloned(staged) => crate::util::rename_no_replace(staged, &target),
                 _ => fs::create_dir(&target),
             };
             result.map_err(|err| {
@@ -200,7 +203,7 @@ pub(crate) fn register_project(
                 }
             })?;
             Some(
-                crate::utils::strip_windows_verbatim_prefix(target)
+                crate::util::strip_windows_verbatim_prefix(target)
                     .to_string_lossy()
                     .into_owned(),
             )
@@ -235,8 +238,9 @@ pub(crate) fn register_project(
     Ok(project)
 }
 
-pub async fn update_project(
-    app: &AppHandle,
+pub async fn update_project_with_repo<H: crate::repository::ConversationHost>(
+    repo: &crate::repository::ConversationRepository,
+    host: &H,
     project_id: &str,
     name: Option<String>,
     description: Option<String>,
@@ -249,7 +253,7 @@ pub async fn update_project(
     validate_project_id(project_id)?;
     let (project, old_name) = {
         let _catalog = catalog_mutation_lock();
-        let path = projects_file_path(app)?;
+        let path = projects_file_path(host)?;
         let mut project_index = read_project_index(&path)?;
         let pos = project_index
             .projects
@@ -292,18 +296,29 @@ pub async fn update_project(
     };
 
     if project.name != old_name {
-        move_project_conversations(app, &old_name, Some(&project.id), Some(&project.name)).await?;
+        move_project_conversations(
+            repo,
+            host,
+            &old_name,
+            Some(&project.id),
+            Some(&project.name),
+        )
+        .await?;
     }
-    crate::remote_web::record_shell_project_upserted(app, &project);
+    host.notify_shell_project_upserted(&project);
 
     Ok(project)
 }
 
-pub async fn delete_project(app: &AppHandle, project_id: &str) -> Result<(), String> {
+pub async fn delete_project_with_repo<H: crate::repository::ConversationHost>(
+    repo: &crate::repository::ConversationRepository,
+    host: &H,
+    project_id: &str,
+) -> Result<(), String> {
     validate_project_id(project_id)?;
     let project = {
         let _catalog = catalog_mutation_lock();
-        let path = projects_file_path(app)?;
+        let path = projects_file_path(host)?;
         let mut project_index = read_project_index(&path)?;
         let Some(pos) = project_index
             .projects
@@ -316,11 +331,11 @@ pub async fn delete_project(app: &AppHandle, project_id: &str) -> Result<(), Str
         write_project_index(&path, &project_index)?;
         project
     };
-    crate::remote_web::record_shell_project_deleted(app, &project.id);
-    move_project_conversations(app, &project.name, Some(&project.id), None).await
+    host.notify_shell_project_deleted(&project.id);
+    move_project_conversations(repo, host, &project.name, Some(&project.id), None).await
 }
 
-pub(crate) fn validate_folder_name(name: &str) -> Result<(), String> {
+pub fn validate_folder_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("项目名称不能为空".into());
     }
@@ -369,7 +384,7 @@ fn normalize_project_root_path(root_path: Option<String>) -> Result<Option<Strin
     fs::canonicalize(path)
         .map(|path| {
             Some(
-                crate::utils::strip_windows_verbatim_prefix(path)
+                crate::util::strip_windows_verbatim_prefix(path)
                     .to_string_lossy()
                     .to_string(),
             )
@@ -443,7 +458,7 @@ fn canonicalize_existing_dir(raw: &str) -> Result<String, String> {
     }
     fs::canonicalize(path)
         .map(|path| {
-            crate::utils::strip_windows_verbatim_prefix(path)
+            crate::util::strip_windows_verbatim_prefix(path)
                 .to_string_lossy()
                 .to_string()
         })
@@ -498,7 +513,7 @@ fn user_home_dir() -> Result<PathBuf, String> {
     }
 }
 
-pub fn find_project_by_id(app: &AppHandle, project_id: &str) -> Result<ChatProject, String> {
+pub fn find_project_by_id(app: &dyn ChatDataRoot, project_id: &str) -> Result<ChatProject, String> {
     validate_project_id(project_id)?;
     load_project_index(app)?
         .projects
@@ -507,7 +522,10 @@ pub fn find_project_by_id(app: &AppHandle, project_id: &str) -> Result<ChatProje
         .ok_or_else(|| "项目不存在".to_string())
 }
 
-pub fn find_project_by_name(app: &AppHandle, name: &str) -> Result<Option<ChatProject>, String> {
+pub fn find_project_by_name(
+    app: &dyn ChatDataRoot,
+    name: &str,
+) -> Result<Option<ChatProject>, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -518,30 +536,30 @@ pub fn find_project_by_name(app: &AppHandle, name: &str) -> Result<Option<ChatPr
         .find(|project| project.name == trimmed))
 }
 
-async fn move_project_conversations(
-    app: &AppHandle,
+async fn move_project_conversations<H: crate::repository::ConversationHost>(
+    repo: &crate::repository::ConversationRepository,
+    host: &H,
     old_name: &str,
     old_project_id: Option<&str>,
     next_name: Option<&str>,
 ) -> Result<(), String> {
-    crate::chat::repository::repository(app)
-        .bulk_mutate(app, |conversation| {
-            let belongs_to_project = conversation.folder.as_deref() == Some(old_name)
-                || old_project_id
-                    .map(|project_id| conversation.project_id.as_deref() == Some(project_id))
-                    .unwrap_or(false);
-            if !belongs_to_project {
-                return Ok(false);
-            }
-            conversation.folder = next_name.map(str::to_string);
-            if next_name.is_none() {
-                conversation.project_id = None;
-            }
-            Ok(true)
-        })
-        .await
-        .map(|_| ())
-        .map_err(crate::chat::repository::repository_error)
+    repo.bulk_mutate(host, |conversation| {
+        let belongs_to_project = conversation.folder.as_deref() == Some(old_name)
+            || old_project_id
+                .map(|project_id| conversation.project_id.as_deref() == Some(project_id))
+                .unwrap_or(false);
+        if !belongs_to_project {
+            return Ok(false);
+        }
+        conversation.folder = next_name.map(str::to_string);
+        if next_name.is_none() {
+            conversation.project_id = None;
+        }
+        Ok(true)
+    })
+    .await
+    .map(|_| ())
+    .map_err(crate::repository::repository_error)
 }
 
 #[cfg(test)]
@@ -610,7 +628,7 @@ mod registration_tests {
         assert!(!blank.exists());
         assert!(!index.exists());
         let target = fs::canonicalize(&cloned).unwrap();
-        let target = crate::utils::strip_windows_verbatim_prefix(target);
+        let target = crate::util::strip_windows_verbatim_prefix(target);
         assert!(clone_result.unwrap_err().contains(target.to_str().unwrap()));
         assert_eq!(
             fs::read_to_string(cloned.join("README")).unwrap(),

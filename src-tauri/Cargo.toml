@@ -40,6 +40,7 @@ members = [
   "../crates/kivio-remote",
   "../crates/kivio-external-agents",
   "../crates/kivio-providers",
+  "../crates/kivio-chat-core",
 ]
 exclude = [
   "../crates/kivio-agent-sdk",
@@ -54,6 +55,7 @@ kivio-im = { path = "../crates/kivio-im" }
 kivio-remote = { path = "../crates/kivio-remote" }
 kivio-external-agents = { path = "../crates/kivio-external-agents" }
 kivio-providers = { path = "../crates/kivio-providers" }
+kivio-chat-core = { path = "../crates/kivio-chat-core" }
 kivio-agent-sdk = { path = "../crates/kivio-agent-sdk" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -102,6 +104,7 @@ kivio-im = { workspace = true }
 kivio-remote = { workspace = true }
 kivio-external-agents = { workspace = true }
 kivio-providers = { workspace = true }
+kivio-chat-core = { workspace = true }
 kivio-agent-sdk = { workspace = true, features = ["skills", "mcp", "coding"] }
 # Tauri 核心及插件
 # 2.12 包含运行时和 Tao 的 DPI 句柄泄漏修复，避免 Windows 无边框缩放逐渐卡顿。

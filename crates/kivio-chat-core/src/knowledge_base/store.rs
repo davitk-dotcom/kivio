@@ -365,7 +365,7 @@ pub(super) fn web_snapshots(conn: &Connection, url: &str) -> Result<Vec<String>,
     ids.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-pub(super) fn commit_web_revision(
+pub fn commit_web_revision(
     conn: &Connection,
     prior_id: &str,
     doc: &KnowledgeDocument,
@@ -425,7 +425,7 @@ pub fn replace_doc_chunks(
 }
 
 /// Commit searchable content and the ready receipt together.
-pub(super) fn commit_doc_index(
+pub fn commit_doc_index(
     conn: &Connection,
     doc_id: &str,
     dim: usize,

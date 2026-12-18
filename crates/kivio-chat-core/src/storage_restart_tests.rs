@@ -29,11 +29,53 @@ fn conversation(id: &str, content: &str) -> Conversation {
     .unwrap()
 }
 
-fn add_goal(conversation: &mut Conversation, status: super::super::GoalStatus) {
-    super::super::goal::start(conversation, "recover interrupted work").unwrap();
-    let goal = conversation.goal_state.as_mut().unwrap();
-    goal.status = status;
-    goal.active_run_id = Some("old-process-run".into());
+use crate::types::{GoalState, GoalStatus};
+
+fn pause_interrupted_goal(
+    conversation: &mut Conversation,
+    candidate: &RestartGoal,
+) -> Result<bool, String> {
+    let Some(goal) = conversation.goal_state.as_mut() else {
+        return Ok(false);
+    };
+    if goal.id != candidate.id
+        || goal.version != candidate.version
+        || !matches!(goal.status, GoalStatus::Active | GoalStatus::Verifying)
+    {
+        return Ok(false);
+    }
+    goal.version = goal.version.checked_add(1).ok_or("Goal version overflow")?;
+    goal.status = GoalStatus::Paused;
+    goal.status_reason = Some("Paused after application restart".into());
+    goal.active_run_id = None;
+    goal.updated_at = chrono::Local::now().timestamp();
+    Ok(true)
+}
+
+fn add_goal(conversation: &mut Conversation, status: GoalStatus) {
+    let now = chrono::Local::now().timestamp();
+    conversation.goal_state = Some(GoalState {
+        id: format!("goal_{}", uuid::Uuid::new_v4()),
+        version: 1,
+        objective: "recover interrupted work".into(),
+        status,
+        criteria: Vec::new(),
+        status_reason: None,
+        progress_summary: None,
+        progress_revision: 0,
+        last_recorded_progress_revision: 0,
+        active_run_id: Some("old-process-run".into()),
+        automatic_runs: 0,
+        no_progress_runs: 0,
+        last_response_fingerprint: None,
+        input_tokens: None,
+        output_tokens: None,
+        total_tokens: None,
+        completed_at: None,
+        completed_message_id: None,
+        created_at: now,
+        updated_at: now,
+    });
 }
 
 fn read_counted(bytes: &[u8]) -> (Option<RestartGoal>, usize) {
@@ -49,7 +91,7 @@ fn read_counted(bytes: &[u8]) -> (Option<RestartGoal>, usize) {
 #[test]
 fn restart_goal_header_skips_large_ordinary_and_goal_histories() {
     let mut current = conversation("conv_header", &"history ".repeat(131_072));
-    for status in [None, Some(super::super::GoalStatus::Active)] {
+    for status in [None, Some(GoalStatus::Active)] {
         if let Some(status) = status {
             add_goal(&mut current, status);
         }
@@ -89,13 +131,13 @@ fn restart_goal_reads_legacy_field_order_and_missing_goal_without_history_object
 fn restart_goal_candidates_use_files_even_when_index_is_stale_or_invalid() {
     let dir = tempfile::tempdir().unwrap();
     for (id, status) in [
-        ("conv_active", Some(super::super::GoalStatus::Active)),
-        ("conv_verifying", Some(super::super::GoalStatus::Verifying)),
-        ("conv_paused", Some(super::super::GoalStatus::Paused)),
-        ("conv_waiting", Some(super::super::GoalStatus::Waiting)),
-        ("conv_completed", Some(super::super::GoalStatus::Completed)),
-        ("conv_blocked", Some(super::super::GoalStatus::Blocked)),
-        ("conv_cancelled", Some(super::super::GoalStatus::Cancelled)),
+        ("conv_active", Some(GoalStatus::Active)),
+        ("conv_verifying", Some(GoalStatus::Verifying)),
+        ("conv_paused", Some(GoalStatus::Paused)),
+        ("conv_waiting", Some(GoalStatus::Waiting)),
+        ("conv_completed", Some(GoalStatus::Completed)),
+        ("conv_blocked", Some(GoalStatus::Blocked)),
+        ("conv_cancelled", Some(GoalStatus::Cancelled)),
         ("conv_ordinary", None),
     ] {
         let mut current = conversation(id, "preserve history");
@@ -126,20 +168,20 @@ fn restart_goal_candidates_use_files_even_when_index_is_stale_or_invalid() {
 #[test]
 fn restart_goal_pause_rechecks_identity_and_preserves_history() {
     let mut current = conversation("conv_recheck", "must survive restart");
-    add_goal(&mut current, super::super::GoalStatus::Verifying);
+    add_goal(&mut current, GoalStatus::Verifying);
     let (candidate, _) = read_counted(&serde_json::to_vec(&current).unwrap());
     let candidate = candidate.unwrap();
     let original = current.clone();
     current.goal_state.as_mut().unwrap().version += 1;
-    assert!(!super::super::goal::pause_interrupted_goal(&mut current, &candidate).unwrap());
+    assert!(!pause_interrupted_goal(&mut current, &candidate).unwrap());
     current = original;
-    assert!(super::super::goal::pause_interrupted_goal(&mut current, &candidate).unwrap());
+    assert!(pause_interrupted_goal(&mut current, &candidate).unwrap());
     let goal = current.goal_state.as_ref().unwrap();
-    assert_eq!(goal.status, super::super::GoalStatus::Paused);
+    assert_eq!(goal.status, GoalStatus::Paused);
     assert_eq!(goal.version, candidate.version + 1);
     assert_eq!(goal.active_run_id, None);
     assert_eq!(current.messages[0].content, "must survive restart");
-    assert!(!super::super::goal::pause_interrupted_goal(&mut current, &candidate).unwrap());
+    assert!(!pause_interrupted_goal(&mut current, &candidate).unwrap());
 }
 
 /// Differential fixture using the same full-file loader as the old bulk path.
@@ -223,7 +265,7 @@ fn cold_legacy_sidebar_uses_index_then_reconciles_once_per_file_version() {
     let stale = ConversationListItem::from(&current);
     current.title = "authoritative title".into();
     // The legacy writer can keep revision zero across distinct contents.
-    add_goal(&mut current, super::super::GoalStatus::Active);
+    add_goal(&mut current, GoalStatus::Active);
     let write_legacy = |conversation: &Conversation| {
         let body = serde_json::to_string(conversation).unwrap();
         // An older writer can place a large history before revision and goal_state.

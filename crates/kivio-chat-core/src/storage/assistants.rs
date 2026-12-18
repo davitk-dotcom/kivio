@@ -1,6 +1,6 @@
 use super::*;
 
-pub fn load_assistant_index(app: &AppHandle) -> Result<ChatAssistantIndex, String> {
+pub fn load_assistant_index(app: &dyn ChatDataRoot) -> Result<ChatAssistantIndex, String> {
     let path = assistants_file_path(app)?;
     if !path.exists() {
         return Ok(ChatAssistantIndex::default());
@@ -15,7 +15,10 @@ pub fn load_assistant_index(app: &AppHandle) -> Result<ChatAssistantIndex, Strin
     Ok(index)
 }
 
-pub fn save_assistant_index(app: &AppHandle, index: &ChatAssistantIndex) -> Result<(), String> {
+pub fn save_assistant_index(
+    app: &dyn ChatDataRoot,
+    index: &ChatAssistantIndex,
+) -> Result<(), String> {
     let path = assistants_file_path(app)?;
     let content =
         serde_json::to_string_pretty(index).map_err(|e| format!("serialize assistants: {e}"))?;
@@ -23,7 +26,7 @@ pub fn save_assistant_index(app: &AppHandle, index: &ChatAssistantIndex) -> Resu
 }
 
 /// Install new profiles and retire discontinued ones while preserving local edits and favorites.
-pub fn sync_builtin_assistants(app: &AppHandle) -> Result<(), String> {
+pub fn sync_builtin_assistants(app: &dyn ChatDataRoot) -> Result<(), String> {
     let _catalog = catalog_mutation_lock();
     let mut index = load_assistant_index(app)?;
     if merge_builtin_assistants(&mut index.assistants)? {
@@ -40,7 +43,7 @@ fn merge_builtin_assistants(assistants: &mut Vec<ChatAssistant>) -> Result<bool,
     assistants.retain(|item| !item.built_in || templates.iter().any(|t| t.id == item.id));
     let mut changed = before != assistants.len();
     for mut template in templates {
-        template.defaults.tool_policy = crate::chat::types::AssistantToolPolicy::Preferences;
+        template.defaults.tool_policy = crate::types::AssistantToolPolicy::Preferences;
         match assistants.iter_mut().find(|item| item.id == template.id) {
             // Zero is the timestamp of a shipped template. Refresh it until the user edits it.
             Some(item) if item.built_in && item.updated_at == 0 => {
@@ -62,7 +65,7 @@ fn merge_builtin_assistants(assistants: &mut Vec<ChatAssistant>) -> Result<bool,
 }
 
 fn clear_missing_default_assistants(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     assistants: &[ChatAssistant],
 ) -> Result<(), String> {
     let mut sets = super::sets::load_set_index(app)?;
@@ -90,7 +93,7 @@ fn clear_missing_default_assistant_ids(sets: &mut [ChatSet], assistants: &[ChatA
 }
 
 pub fn get_assistants(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     include_archived: bool,
 ) -> Result<Vec<ChatAssistant>, String> {
     let index = load_assistant_index(app)?;
@@ -106,7 +109,7 @@ pub fn get_assistants(
     Ok(assistants)
 }
 
-pub fn get_assistant(app: &AppHandle, assistant_id: &str) -> Result<ChatAssistant, String> {
+pub fn get_assistant(app: &dyn ChatDataRoot, assistant_id: &str) -> Result<ChatAssistant, String> {
     validate_assistant_id(assistant_id)?;
     load_assistant_index(app)?
         .assistants
@@ -116,7 +119,7 @@ pub fn get_assistant(app: &AppHandle, assistant_id: &str) -> Result<ChatAssistan
 }
 
 pub fn create_assistant(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     mut assistant: ChatAssistant,
 ) -> Result<ChatAssistant, String> {
     let _catalog = catalog_mutation_lock();
@@ -139,7 +142,7 @@ pub fn create_assistant(
 }
 
 pub fn update_assistant(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     assistant: ChatAssistant,
 ) -> Result<ChatAssistant, String> {
     let _catalog = catalog_mutation_lock();
@@ -176,7 +179,10 @@ pub fn update_assistant(
     Ok(next)
 }
 
-pub fn duplicate_assistant(app: &AppHandle, assistant_id: &str) -> Result<ChatAssistant, String> {
+pub fn duplicate_assistant(
+    app: &dyn ChatDataRoot,
+    assistant_id: &str,
+) -> Result<ChatAssistant, String> {
     let source = get_assistant(app, assistant_id)?;
     let now = chrono::Local::now().timestamp();
     let copy = ChatAssistant {
@@ -191,7 +197,7 @@ pub fn duplicate_assistant(app: &AppHandle, assistant_id: &str) -> Result<ChatAs
     create_assistant(app, copy)
 }
 
-pub fn archive_assistant(app: &AppHandle, assistant_id: &str) -> Result<(), String> {
+pub fn archive_assistant(app: &dyn ChatDataRoot, assistant_id: &str) -> Result<(), String> {
     let _catalog = catalog_mutation_lock();
     validate_assistant_id(assistant_id)?;
     let mut index = load_assistant_index(app)?;
@@ -208,7 +214,7 @@ pub fn archive_assistant(app: &AppHandle, assistant_id: &str) -> Result<(), Stri
 }
 
 pub fn assistant_snapshot(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     assistant_id: &str,
 ) -> Result<ChatAssistantSnapshot, String> {
     let assistant = get_assistant(app, assistant_id)?;
@@ -217,7 +223,7 @@ pub fn assistant_snapshot(
     }
     let mut snapshot = ChatAssistantSnapshot::from(&assistant);
     if !snapshot.defaults.knowledge_base_ids.is_empty() {
-        let libraries = crate::chat::knowledge_base::load_libraries(app)?;
+        let libraries = crate::knowledge_base::load_libraries(app)?;
         snapshot
             .defaults
             .knowledge_base_ids
@@ -262,7 +268,7 @@ fn normalize_assistant(assistant: &mut ChatAssistant) -> Result<(), String> {
 pub(super) fn retire_cua_mcp_server_ids(ids: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| {
-        !crate::computer_control::is_cua_mcp_server_id(id.trim()) && seen.insert(id.clone())
+        !crate::host::host().is_cua_mcp_server_id(id.trim()) && seen.insert(id.clone())
     });
 }
 
@@ -289,7 +295,7 @@ fn normalize_string_list(values: &[String], limit: usize, max_chars: usize) -> V
     out
 }
 
-fn unique_assistant_copy_name(app: &AppHandle, base_name: &str) -> Result<String, String> {
+fn unique_assistant_copy_name(app: &dyn ChatDataRoot, base_name: &str) -> Result<String, String> {
     let index = load_assistant_index(app)?;
     let base = format!("{base_name} 副本");
     if !index

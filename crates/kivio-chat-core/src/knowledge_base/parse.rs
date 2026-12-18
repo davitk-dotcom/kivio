@@ -57,7 +57,7 @@ pub fn parse_file(path: &Path) -> Result<ParsedDoc, String> {
             page_ranges: Vec::new(),
         }),
         "html" | "htm" => Ok(ParsedDoc {
-            text: crate::native_tools::html_to_text(&read_text(path)?),
+            text: crate::host::host().html_to_text(&read_text(path)?),
             markdown: true,
             page_ranges: Vec::new(),
         }),

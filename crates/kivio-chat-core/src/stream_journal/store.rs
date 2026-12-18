@@ -128,10 +128,10 @@ impl Store {
     }
 }
 
-pub(in crate::chat) struct TextReader(Connection);
+pub struct TextReader(Connection);
 
 impl TextReader {
-    pub(in crate::chat) fn restore(self, snapshot: &mut ChatRunSnapshot) -> Result<(), String> {
+    pub fn restore(self, snapshot: &mut ChatRunSnapshot) -> Result<(), String> {
         snapshot.content.clear();
         snapshot.reasoning.clear();
         load_text(&self.0, snapshot).map_err(|e| format!("Reading committed run text failed: {e}"))

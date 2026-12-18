@@ -70,7 +70,7 @@ fn remember_conversation_index_cache(dir: PathBuf, index: ConversationIndex, nee
         .insert(dir, entry);
 }
 
-pub(crate) fn conversation_index_needs_persist(app: &dyn ChatDataRoot) -> bool {
+pub fn conversation_index_needs_persist(app: &dyn ChatDataRoot) -> bool {
     let Ok(dir) = conversations_dir(app) else {
         return false;
     };
@@ -82,7 +82,7 @@ pub(crate) fn conversation_index_needs_persist(app: &dyn ChatDataRoot) -> bool {
 }
 
 /// 把内存里补齐的索引写回 `index.json`。调用方必须持有 `index_lock`。
-pub(crate) fn persist_healed_conversation_index(app: &dyn ChatDataRoot) -> Result<(), String> {
+pub fn persist_healed_conversation_index(app: &dyn ChatDataRoot) -> Result<(), String> {
     if !conversation_index_needs_persist(app) {
         return Ok(());
     }
@@ -90,11 +90,11 @@ pub(crate) fn persist_healed_conversation_index(app: &dyn ChatDataRoot) -> Resul
     save_index(app, &index)
 }
 
-pub(crate) fn load_index_or_scan(app: &dyn ChatDataRoot) -> Result<ConversationIndex, String> {
+pub fn load_index_or_scan(app: &dyn ChatDataRoot) -> Result<ConversationIndex, String> {
     with_cached_index(&conversations_dir(app)?, |entry| entry.index.clone())
 }
 
-pub(crate) fn index_rows_by_id(
+pub fn index_rows_by_id(
     app: &dyn ChatDataRoot,
     ids: &HashSet<String>,
 ) -> Result<Vec<ConversationListItem>, String> {
@@ -166,7 +166,7 @@ pub(super) fn load_index_or_scan_in_dir(dir: &Path) -> Result<(ConversationIndex
 
 /// Called under the index publication lock. A concurrent save or delete can replace
 /// a file while background verification is reading its old inode.
-pub(crate) fn publish_verified_legacy_rows(
+pub fn publish_verified_legacy_rows(
     app: &dyn ChatDataRoot,
     rows: Vec<ConversationListItem>,
 ) -> Result<bool, String> {
@@ -186,7 +186,7 @@ pub(crate) fn publish_verified_legacy_rows(
         let path = dir.join(format!("{}.json", row.id));
         let stamp = fs::File::open(path)
             .ok()
-            .and_then(|file| crate::chat::history_projection::stamp(&file).ok());
+            .and_then(|file| crate::history_projection::stamp(&file).ok());
         let Some(header) = &row.legacy_header else {
             continue;
         };
@@ -204,7 +204,7 @@ pub(crate) fn publish_verified_legacy_rows(
 
 /// 纯逻辑:扫描给定目录,收集有效对话 id(只看文件名,不读内容)。
 /// `validate_conversation_id` 要求 `conv_` 前缀 → 天然排除 index/projects/assistants.json。
-pub(crate) fn conversation_file_ids_in_dir(dir: &Path) -> Result<Vec<String>, String> {
+pub fn conversation_file_ids_in_dir(dir: &Path) -> Result<Vec<String>, String> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| format!("read conversations dir: {e}"))? {
         let entry = entry.map_err(|e| format!("read conversation directory entry: {e}"))?;
@@ -242,7 +242,7 @@ pub(super) fn load_index_in_dir(dir: &Path) -> Result<ConversationIndex, String>
 }
 
 /// 保存对话索引
-pub(crate) fn save_index(app: &dyn ChatDataRoot, index: &ConversationIndex) -> Result<(), String> {
+pub fn save_index(app: &dyn ChatDataRoot, index: &ConversationIndex) -> Result<(), String> {
     let path = index_file_path(app)?;
     let content = serde_json::to_string(index).map_err(|e| format!("serialize index: {e}"))?;
     let result = atomic_write(&path, &content, "index");

@@ -4,7 +4,7 @@ pub(super) fn has_non_empty_value(value: Option<&str>) -> bool {
     value.is_some_and(|value| !value.trim().is_empty())
 }
 
-fn legacy_folder_is_project(app: &AppHandle, folder: Option<&str>) -> Result<bool, String> {
+fn legacy_folder_is_project(app: &dyn ChatDataRoot, folder: Option<&str>) -> Result<bool, String> {
     let Some(folder) = folder.map(str::trim).filter(|folder| !folder.is_empty()) else {
         return Ok(false);
     };
@@ -12,7 +12,7 @@ fn legacy_folder_is_project(app: &AppHandle, folder: Option<&str>) -> Result<boo
 }
 
 pub(super) fn conversation_has_project_binding(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     conversation: &Conversation,
 ) -> Result<bool, String> {
     if has_non_empty_value(conversation.project_id.as_deref()) {
@@ -22,7 +22,7 @@ pub(super) fn conversation_has_project_binding(
 }
 
 pub(super) fn conversation_list_item_has_project_binding(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     item: &ConversationListItem,
 ) -> Result<bool, String> {
     if has_non_empty_value(item.project_id.as_deref()) {
@@ -31,7 +31,7 @@ pub(super) fn conversation_list_item_has_project_binding(
     legacy_folder_is_project(app, item.folder.as_deref())
 }
 
-pub(crate) fn rewrite_conversation_artifact_paths(
+pub fn rewrite_conversation_artifact_paths(
     conversation: &mut Conversation,
     mappings: &[(PathBuf, PathBuf)],
 ) -> Result<bool, String> {
@@ -50,22 +50,25 @@ pub(super) fn map_conversation_resource_paths(
     mut transform: impl FnMut(&str) -> Option<String>,
 ) -> Result<bool, String> {
     fn model_paths(
-        message: &mut crate::chat::model::ModelMessage,
+        message: &mut kivio_agent_sdk::model::types::ModelMessage,
         transform: &mut impl FnMut(&mut String),
     ) {
         for part in &mut message.content {
             match part {
-                crate::chat::model::MessagePart::Image {
+                kivio_agent_sdk::model::types::MessagePart::Image {
                     path: Some(path), ..
                 }
-                | crate::chat::model::MessagePart::GeminiNativePart {
+                | kivio_agent_sdk::model::types::MessagePart::GeminiNativePart {
+                    path: Some(path),
+                    ..
+                }
+                | kivio_agent_sdk::model::types::MessagePart::Video {
                     path: Some(path), ..
                 }
-                | crate::chat::model::MessagePart::Video {
-                    path: Some(path), ..
+                | kivio_agent_sdk::model::types::MessagePart::ImageUrl { url: path, .. } => {
+                    transform(path)
                 }
-                | crate::chat::model::MessagePart::ImageUrl { url: path, .. } => transform(path),
-                crate::chat::model::MessagePart::ToolResult { artifacts, .. } => {
+                kivio_agent_sdk::model::types::MessagePart::ToolResult { artifacts, .. } => {
                     for artifact in artifacts {
                         if let Some(path) = &mut artifact.path {
                             transform(path);
@@ -107,7 +110,7 @@ pub(super) fn map_conversation_resource_paths(
         }
     };
     if let Some(state) = &mut conversation.builtin_history {
-        crate::chat::session_history::map_runtime_messages(state, |runtime| {
+        crate::session_history::map_runtime_messages(state, |runtime| {
             if let Some(model) = runtime.model_message_mut() {
                 model_paths(model, &mut rewrite);
             }
@@ -156,8 +159,11 @@ pub(super) fn map_conversation_resource_paths(
     Ok(changed)
 }
 
-pub async fn migrate_ordinary_conversation_workspaces(
-    app: &AppHandle,
+pub async fn migrate_ordinary_conversation_workspaces_with_repo<
+    H: crate::repository::ConversationHost,
+>(
+    repo: &crate::repository::ConversationRepository,
+    host: &H,
     old_root: &str,
     new_root: &str,
 ) -> Result<(), String> {
@@ -172,87 +178,65 @@ pub async fn migrate_ordinary_conversation_workspaces(
         new_dir: PathBuf,
     }
 
-    crate::chat::repository::repository(app)
-        .bulk_mutate_loaded(app, |conversations| {
-            let mut migrations = Vec::new();
-            for (conversation_index, conversation) in conversations.iter().enumerate() {
-                if conversation_has_project_binding(app, conversation)? {
-                    continue;
-                }
-                migrations.push(WorkspaceMigration {
-                    conversation_index,
-                    old_dir: crate::native_tools::conversation_workspace_directory(
-                        old_root,
-                        &conversation.id,
-                    )?,
-                    legacy_dir: crate::native_tools::legacy_outputs_dir(&conversation.id)?,
-                    new_dir: crate::native_tools::conversation_workspace_directory(
-                        new_root,
-                        &conversation.id,
-                    )?,
-                });
+    repo.bulk_mutate_loaded(host, |conversations| {
+        let core_host = crate::host::host();
+        let mut migrations = Vec::new();
+        for (conversation_index, conversation) in conversations.iter().enumerate() {
+            if conversation_has_project_binding(host, conversation)? {
+                continue;
             }
+            migrations.push(WorkspaceMigration {
+                conversation_index,
+                old_dir: core_host.conversation_workspace_directory(old_root, &conversation.id)?,
+                legacy_dir: core_host.legacy_outputs_dir(&conversation.id)?,
+                new_dir: core_host.conversation_workspace_directory(new_root, &conversation.id)?,
+            });
+        }
 
-            // Validate every conversation before moving the first file. This prevents a
-            // later name conflict from leaving earlier conversations on the new root.
-            for migration in &migrations {
+        for migration in &migrations {
+            if migration.old_dir.exists() {
+                core_host.preflight_directory_merge(&migration.old_dir, &migration.new_dir)?;
+            }
+            if migration.legacy_dir.exists() {
+                core_host.preflight_directory_merge(&migration.legacy_dir, &migration.new_dir)?;
                 if migration.old_dir.exists() {
-                    crate::native_tools::preflight_directory_merge(
-                        &migration.old_dir,
-                        &migration.new_dir,
-                    )?;
-                }
-                if migration.legacy_dir.exists() {
-                    crate::native_tools::preflight_directory_merge(
-                        &migration.legacy_dir,
-                        &migration.new_dir,
-                    )?;
-                    if migration.old_dir.exists() {
-                        crate::native_tools::preflight_directory_merge(
-                            &migration.legacy_dir,
-                            &migration.old_dir,
-                        )?;
-                    }
+                    core_host
+                        .preflight_directory_merge(&migration.legacy_dir, &migration.old_dir)?;
                 }
             }
+        }
 
-            let mut changed = Vec::new();
-            for migration in migrations {
-                let mut mappings = Vec::new();
-                if migration.old_dir.exists() {
-                    crate::native_tools::merge_directory_without_overwrite(
-                        &migration.old_dir,
-                        &migration.new_dir,
-                    )?;
-                    mappings.push((migration.old_dir, migration.new_dir.clone()));
-                }
-                if migration.legacy_dir.exists() {
-                    crate::native_tools::merge_directory_without_overwrite(
-                        &migration.legacy_dir,
-                        &migration.new_dir,
-                    )?;
-                    mappings.push((migration.legacy_dir, migration.new_dir.clone()));
-                }
-                let conversation = &mut conversations[migration.conversation_index];
-                if !mappings.is_empty()
-                    && rewrite_conversation_artifact_paths(conversation, &mappings)?
-                {
-                    changed.push(conversation.id.clone());
-                }
+        let mut changed = Vec::new();
+        for migration in migrations {
+            let mut mappings = Vec::new();
+            if migration.old_dir.exists() {
+                core_host
+                    .merge_directory_without_overwrite(&migration.old_dir, &migration.new_dir)?;
+                mappings.push((migration.old_dir, migration.new_dir.clone()));
             }
-            Ok(changed)
-        })
-        .await
-        .map(|_| ())
-        .map_err(crate::chat::repository::repository_error)
+            if migration.legacy_dir.exists() {
+                core_host
+                    .merge_directory_without_overwrite(&migration.legacy_dir, &migration.new_dir)?;
+                mappings.push((migration.legacy_dir, migration.new_dir.clone()));
+            }
+            let conversation = &mut conversations[migration.conversation_index];
+            if !mappings.is_empty() && rewrite_conversation_artifact_paths(conversation, &mappings)?
+            {
+                changed.push(conversation.id.clone());
+            }
+        }
+        Ok(changed)
+    })
+    .await
+    .map(|_| ())
+    .map_err(crate::repository::repository_error)
 }
 
 pub fn resolve_conversation_working_directory(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     conversation: &Conversation,
     ordinary_working_root: &str,
 ) -> Result<PathBuf, String> {
-    // 选了独立 worktree 的对话始终在 worktree 里读写，不回到项目根。
     if let Some(worktree) = conversation.worktree.as_ref() {
         return Ok(PathBuf::from(&worktree.path));
     }
@@ -262,7 +246,7 @@ pub fn resolve_conversation_working_directory(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+        if let Ok(Some(home)) = app.resolve_bot_home(bot_id) {
             return Ok(home);
         }
     }
@@ -288,12 +272,13 @@ pub fn resolve_conversation_working_directory(
     {
         return Ok(PathBuf::from(cwd));
     }
-    crate::native_tools::ordinary_workspace_directory(ordinary_working_root, &conversation.id)
-        .map(crate::utils::strip_windows_verbatim_prefix)
+    crate::host::host()
+        .ordinary_workspace_directory(ordinary_working_root, &conversation.id)
+        .map(crate::util::strip_windows_verbatim_prefix)
 }
 
 pub fn resolve_conversation_project(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     conversation: &Conversation,
 ) -> Result<Option<ChatProject>, String> {
     if let Some(project_id) = conversation

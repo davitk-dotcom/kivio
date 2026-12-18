@@ -9,13 +9,13 @@ const MAX_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
 /// The set catalog travels with settings so restoring preferences also restores
 /// their named personas and all assistant definitions.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct SetCatalogBackup {
+pub struct SetCatalogBackup {
     sets: Vec<ChatSet>,
     assistants: Vec<ChatAssistant>,
 }
 
 impl SetCatalogBackup {
-    pub(crate) fn validate(&mut self) -> Result<(), String> {
+    pub fn validate(&mut self) -> Result<(), String> {
         let mut ids = HashSet::new();
         for set in &mut self.sets {
             sets::validate_set_id(&set.id)?;
@@ -35,7 +35,7 @@ impl SetCatalogBackup {
     }
 }
 
-pub(crate) fn export_catalog_in(root: &Path) -> Result<SetCatalogBackup, String> {
+pub fn export_catalog_in(root: &Path) -> Result<SetCatalogBackup, String> {
     let _catalog = catalog_mutation_lock();
     let dir = root.join("conversations");
     let sets: ChatSetIndex = read_json(&dir.join("sets.json"))?;
@@ -46,7 +46,7 @@ pub(crate) fn export_catalog_in(root: &Path) -> Result<SetCatalogBackup, String>
     })
 }
 
-pub(crate) fn import_catalog_in(root: &Path, mut backup: SetCatalogBackup) -> Result<(), String> {
+pub fn import_catalog_in(root: &Path, mut backup: SetCatalogBackup) -> Result<(), String> {
     let _catalog = catalog_mutation_lock();
     let dir = root.join("conversations");
     backup.validate()?;
@@ -131,10 +131,12 @@ fn file_paths(conversation: &Conversation) -> HashSet<String> {
         .filter(|attachment| attachment.attachment_type == "folder")
         .map(|attachment| attachment.path.as_str())
         .collect();
-    crate::chat::gc::referenced_attachment_names(conversation)
+    crate::attachment_refs::referenced_attachment_names(conversation)
         .into_iter()
         .filter(|path| !folders.contains(path.as_str()))
-        .filter_map(|path| crate::chat::gc::local_attachment_reference(&path).map(str::to_owned))
+        .filter_map(|path| {
+            crate::attachment_refs::local_attachment_reference(&path).map(str::to_owned)
+        })
         .collect()
 }
 
@@ -149,7 +151,7 @@ fn resolve_file(dir: &Path, id: &str, raw: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{id}_attachments")).join(path))
 }
 
-pub(crate) fn export_in(root: &Path, set_id: &str, path: &Path) -> Result<(), String> {
+pub fn export_in(root: &Path, set_id: &str, path: &Path) -> Result<(), String> {
     let _catalog = catalog_mutation_lock();
     sets::validate_set_id(set_id)?;
     let dir = root.join("conversations");
@@ -286,7 +288,7 @@ fn binding_key(record: &Value) -> Option<(String, String)> {
     Some((agent.to_string(), session.to_string()))
 }
 
-pub(crate) fn import_in(root: &Path, path: &Path) -> Result<ChatSet, String> {
+pub fn import_in(root: &Path, path: &Path) -> Result<ChatSet, String> {
     let _catalog = catalog_mutation_lock();
     if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_BACKUP_BYTES {
         return Err("集备份过大".into());
@@ -358,19 +360,19 @@ pub(crate) fn import_in(root: &Path, path: &Path) -> Result<ChatSet, String> {
         for (prefix, record) in records {
             match prefix.as_str() {
                 "live-" => {
-                    serde_json::from_value::<crate::external_agents::session::LiveSessionHandle>(
+                    serde_json::from_value::<kivio_external_agents::session::LiveSessionHandle>(
                         record.clone(),
                     )
                     .map_err(|e| format!("CLI 绑定无法解析: {e}"))?;
                 }
                 "imported-" => {
-                    serde_json::from_value::<crate::external_agents::import::ImportRecord>(
+                    serde_json::from_value::<kivio_external_agents::import::ImportRecord>(
                         record.clone(),
                     )
                     .map_err(|e| format!("CLI 导入记录无法解析: {e}"))?;
                 }
                 "" => {
-                    serde_json::from_value::<crate::external_agents::types::ExternalAgentSession>(
+                    serde_json::from_value::<kivio_external_agents::types::ExternalAgentSession>(
                         record.clone(),
                     )
                     .map_err(|e| format!("CLI 会话无法解析: {e}"))?;
@@ -530,8 +532,11 @@ pub(crate) fn import_in(root: &Path, path: &Path) -> Result<ChatSet, String> {
             }
         }
         if let Some(goal) = &mut conversation.goal_state {
-            if crate::chat::goal::is_running(goal.status) {
-                goal.status = crate::chat::GoalStatus::Paused;
+            if matches!(
+                goal.status,
+                crate::types::GoalStatus::Active | crate::types::GoalStatus::Verifying
+            ) {
+                goal.status = crate::types::GoalStatus::Paused;
                 goal.active_run_id = None;
             }
         }
@@ -649,10 +654,10 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         fixture(source.path());
         let attachment_dir = source.path().join("conversations/conv_one_attachments");
-        let mut conversation = crate::chat::attachments::all_tree_resource_fixture();
+        let mut conversation = crate::attachments::all_tree_resource_fixture();
         let state = conversation.builtin_history.as_mut().unwrap();
         let mut history = state.snapshot.clone().into_history();
-        crate::chat::attachments::externalize_history_media_in_dir(&attachment_dir, &mut history)
+        crate::attachments::externalize_history_media_in_dir(&attachment_dir, &mut history)
             .unwrap();
         state.snapshot = history.snapshot().unwrap();
         let archived_path = attachment_dir.join("archived.pdf");
@@ -661,7 +666,7 @@ mod tests {
             "id":"archived-ui", "role":"assistant", "content":"archived", "timestamp":1,
             "artifacts":[{"name":"archived.pdf", "mime_type":"application/pdf", "data_url":"", "path":archived_path}],
         })).unwrap());
-        crate::chat::session_history::archive_branch(&mut conversation).unwrap();
+        crate::session_history::archive_branch(&mut conversation).unwrap();
         conversation.messages.clear();
         fs::write(
             source.path().join("conversations/conv_one.json"),
@@ -866,7 +871,7 @@ mod tests {
             b"model image bytes"
         );
         assert!(
-            matches!(&conversation.messages[0].model_messages[0].content[0], crate::chat::model::MessagePart::Image { path: Some(path), .. } if path == "msgimg-test.png")
+            matches!(&conversation.messages[0].model_messages[0].content[0], kivio_agent_sdk::model::types::MessagePart::Image { path: Some(path), .. } if path == "msgimg-test.png")
         );
         assert_eq!(
             conversation.messages[0].api_messages[0]["content"][0]["image_url"]["url"],

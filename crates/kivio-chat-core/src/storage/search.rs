@@ -4,7 +4,7 @@ use std::{cmp::Ordering, collections::HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::chat::{Conversation, ConversationListItem, ConversationSearchHit};
+use crate::types::{Conversation, ConversationListItem, ConversationSearchHit};
 
 use super::{conversation_file_path, load_index_or_scan, ChatDataRoot};
 
@@ -350,7 +350,7 @@ fn text_matches_tokens(lower_text: &str, needle: &str, tokens: &[&str]) -> bool 
 }
 
 fn item_meta_matches(item: &ConversationListItem, needle: &str, tokens: &[&str]) -> bool {
-    let title = if crate::chat::commands::title::is_placeholder_title(&item.title) {
+    let title = if crate::host::host().is_placeholder_title(&item.title) {
         String::new()
     } else {
         item.title.to_lowercase()
@@ -393,7 +393,7 @@ where
     F: FnMut(&str, &str) -> Option<Conversation>,
 {
     let tokens = split_search_tokens(needle);
-    let usable_title = !crate::chat::commands::title::is_placeholder_title(&item.title);
+    let usable_title = !crate::host::host().is_placeholder_title(&item.title);
     let title_lower = if usable_title {
         item.title.to_lowercase()
     } else {
@@ -525,7 +525,7 @@ fn conversation_matches_with_meta(
         return load_conversation_for_search(app, &item.id, needle)
             .is_some_and(|conv| messages_match(&conv, needle));
     }
-    let title_lower = if crate::chat::commands::title::is_placeholder_title(&item.title) {
+    let title_lower = if crate::host::host().is_placeholder_title(&item.title) {
         String::new()
     } else {
         item.title.to_lowercase()
@@ -727,7 +727,7 @@ pub(super) fn make_search_snippet(text: &str, needle_lower: &str) -> String {
                 .min_by_key(|(pos, _)| *pos)
         });
     let Some((pos, match_len)) = hit else {
-        return crate::chat::agent::execute::truncate_chars(&flat, 140);
+        return crate::util::truncate_chars(&flat, 140);
     };
     let start = flat.floor_char_boundary(pos.saturating_sub(48));
     let end = flat.ceil_char_boundary((pos + match_len + 72).min(flat.len()));

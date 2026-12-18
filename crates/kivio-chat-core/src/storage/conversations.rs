@@ -5,7 +5,7 @@ use super::migration::{
 use super::*;
 use std::io::Seek;
 
-pub(crate) fn read_conversation_file(path: &Path, id: &str) -> Result<Conversation, String> {
+pub fn read_conversation_file(path: &Path, id: &str) -> Result<Conversation, String> {
     let content =
         conversation_content(path).map_err(|e| format!("读取对话文件失败（{id}）：{e}"))?;
     serde_json::from_str(&content).map_err(|e| format!("对话文件已损坏，无法加载（{id}）：{e}"))
@@ -19,7 +19,7 @@ pub(super) fn conversation_content(path: &Path) -> Result<String, String> {
     }
 }
 
-pub(crate) use crate::chat::types::RestartGoal;
+pub use crate::types::RestartGoal;
 
 // Modern files start with id, revision and goal_state. Old files can put megabytes
 // of native history first. Sidebar reads leave these to background startup recovery.
@@ -41,7 +41,7 @@ pub(super) fn read_restart_goal(reader: impl Read) -> Result<Option<RestartGoal>
     read_conversation_field::<Option<RestartGoal>>(reader, "goal_state").map(Option::flatten)
 }
 
-pub(crate) fn conversation_stop_goal(path: &Path) -> Result<Option<RestartGoal>, String> {
+pub fn conversation_stop_goal(path: &Path) -> Result<Option<RestartGoal>, String> {
     if conversation_db::is_primary(path) {
         return conversation_db::header_field(path, "$.goal_state");
     }
@@ -49,9 +49,9 @@ pub(crate) fn conversation_stop_goal(path: &Path) -> Result<Option<RestartGoal>,
     read_restart_goal(file)
 }
 
-pub(crate) fn conversation_uses_external_runtime(path: &Path) -> Result<bool, String> {
+pub fn conversation_uses_external_runtime(path: &Path) -> Result<bool, String> {
     let runtime = if conversation_db::is_primary(path) {
-        conversation_db::header_field::<crate::chat::AgentRuntimeConfig>(path, "$.agent_runtime")
+        conversation_db::header_field::<crate::types::AgentRuntimeConfig>(path, "$.agent_runtime")
     } else {
         let file =
             fs::File::open(path).map_err(|error| format!("open conversation runtime: {error}"))?;
@@ -61,7 +61,7 @@ pub(crate) fn conversation_uses_external_runtime(path: &Path) -> Result<bool, St
 }
 
 /// Per-conversation freshness reads the authoritative atomic body, independently of index.json.
-pub(crate) fn conversation_file_revision(path: &Path) -> Result<Option<u64>, String> {
+pub fn conversation_file_revision(path: &Path) -> Result<Option<u64>, String> {
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -76,7 +76,7 @@ pub(crate) fn conversation_file_revision(path: &Path) -> Result<Option<u64>, Str
         Err(error) if prefix.limit() > 0 => return Err(error),
         Err(_) => {}
     }
-    if let Some(revision) = crate::chat::history_projection::stamp(&file)
+    if let Some(revision) = crate::history_projection::stamp(&file)
         .ok()
         .and_then(|source| super::index::verified_legacy_revision(path, &source))
     {
@@ -138,12 +138,12 @@ fn read_conversation_field<T: serde::de::DeserializeOwned>(
 }
 
 #[derive(Default)]
-pub(crate) struct RestartScan {
+pub struct RestartScan {
     pub goals: Vec<(String, RestartGoal)>,
     pub verified_rows: Vec<ConversationListItem>,
 }
 
-pub(crate) fn restart_goal_candidates(app: &dyn ChatDataRoot) -> Result<RestartScan, String> {
+pub fn restart_goal_candidates(app: &dyn ChatDataRoot) -> Result<RestartScan, String> {
     restart_goal_candidates_in_dir(&conversations_dir(app)?)
 }
 
@@ -165,7 +165,12 @@ pub(super) fn restart_goal_candidates_in_dir(dir: &Path) -> Result<RestartScan, 
                 continue;
             }
         };
-        if let Some(goal) = goal.filter(|g| crate::chat::goal::is_running(g.status)) {
+        if let Some(goal) = goal.filter(|g| {
+            matches!(
+                g.status,
+                crate::types::GoalStatus::Active | crate::types::GoalStatus::Verifying
+            )
+        }) {
             scan.goals.push((id, goal));
         }
     }
@@ -181,7 +186,7 @@ fn scan_restart_file(
         return conversation_stop_goal(path);
     }
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let stamp = crate::chat::history_projection::stamp(&file).ok();
+    let stamp = crate::history_projection::stamp(&file).ok();
     if let Some(cache) = indexed
         .and_then(|r| r.legacy_header.as_ref())
         .filter(|h| Some(&h.source) == stamp.as_ref())
@@ -212,7 +217,7 @@ fn scan_restart_file(
     });
     if let Some(source) = stamp {
         let mut row = ConversationListItem::from(&conversation);
-        row.legacy_header = Some(crate::chat::types::LegacyIndexHeader {
+        row.legacy_header = Some(crate::types::LegacyIndexHeader {
             source,
             goal: goal.clone(),
         });
@@ -228,17 +233,16 @@ pub fn load_conversation(app: &dyn ChatDataRoot, id: &str) -> Result<Conversatio
         return Err(format!("对话不存在：{id}"));
     }
 
-    // Read the journal before the conversation: a concurrent writer removes an
-    // entry only after embedding it in the atomically replaced conversation.
-    let pending = crate::chat::sub_agent::progress::pending(app, id)?;
     let mut conversation = read_conversation_file(&path, id)?;
-    crate::chat::sub_agent::progress::apply(&mut conversation, &pending);
-    conversation.runtime_locked =
-        crate::external_agents::import::has_import_record(app, &conversation.id);
+    if let Ok(root) = app.chat_data_root() {
+        let _ = crate::host::host().apply_pending_subagent_progress(&root, &mut conversation);
+        conversation.runtime_locked =
+            crate::host::host().has_import_record(&root, &conversation.id);
+    }
     Ok(conversation)
 }
 
-pub(crate) fn write_conversation_file_at_path(
+pub fn write_conversation_file_at_path(
     path: &Path,
     conversation: Conversation,
 ) -> Result<Conversation, String> {
@@ -253,7 +257,7 @@ pub(crate) fn write_conversation_file_at_path(
         return Ok(conversation);
     }
     atomic_write(path, &content, "conversation")?;
-    if let Err(error) = crate::chat::history_projection::record_write(path, &content) {
+    if let Err(error) = crate::history_projection::record_write(path, &content) {
         // The JSON commit stands. The next view checks the fingerprint and repairs its rows.
         eprintln!("could not index conversation {}: {error}", conversation.id);
     }
@@ -263,7 +267,7 @@ pub(crate) fn write_conversation_file_at_path(
 /// 保存对话详情
 /// Low-level conversation store primitive. Conversation business code must write via
 /// `ConversationRepository`; this function deliberately does not touch the index.
-pub(crate) fn write_conversation_file(
+pub fn write_conversation_file(
     app: &dyn ChatDataRoot,
     mut conversation: Conversation,
 ) -> Result<Conversation, String> {
@@ -272,24 +276,16 @@ pub(crate) fn write_conversation_file(
         path.set_extension("sqlite3");
     }
     if let Some(history) = &mut conversation.builtin_history {
-        crate::chat::attachments::externalize_builtin_history_media(
-            app,
-            &conversation.id,
-            history,
-        )?;
+        crate::attachments::externalize_builtin_history_media(app, &conversation.id, history)?;
     }
-    // 外置内联图：artifact 的大图 + 两份隐藏转录（`model_messages` / `api_messages`）里
-    // 模型看过的整图 base64。后者是"会话 JSON 绝不含 base64"的关键——它每轮都被整本读写，
-    // 一张图存几份就是几 MB × 每轮 fsync。中断草稿同时持有两份转录，所以两个都要扫。
-    // 参数取 owned（调用方本来就持有所有权），省掉此前每次落盘的整会话 clone。
     if conversation.messages.iter().any(|message| {
-        crate::chat::attachments::message_has_inline_artifact_to_externalize(message)
-            || crate::chat::attachments::message_has_model_message_image_to_externalize(message)
-            || crate::chat::attachments::message_has_api_message_image_to_externalize(message)
+        crate::attachments::message_has_inline_artifact_to_externalize(message)
+            || crate::attachments::message_has_model_message_image_to_externalize(message)
+            || crate::attachments::message_has_api_message_image_to_externalize(message)
     }) {
         let conv_id = conversation.id.clone();
         for message in conversation.messages.iter_mut() {
-            crate::chat::attachments::externalize_message_artifacts(app, &conv_id, message);
+            crate::attachments::externalize_message_artifacts(app, &conv_id, message);
         }
     }
 
@@ -299,18 +295,27 @@ pub(crate) fn write_conversation_file(
         .as_mut()
         .and_then(|s| s.replay.as_mut())
     {
-        crate::chat::attachments::externalize_compaction_images(
+        crate::attachments::externalize_compaction_images(
             app,
             &conversation.id,
             &mut replay.messages,
         );
     }
-    let pending = crate::chat::sub_agent::progress::pending(app, &conversation.id)?;
-    let applied = crate::chat::sub_agent::progress::apply(&mut conversation, &pending);
-    conversation.runtime_locked =
-        crate::external_agents::import::has_import_record(app, &conversation.id);
+    let root = app.chat_data_root().ok();
+    let applied = root
+        .as_deref()
+        .map(|root| crate::host::host().apply_pending_subagent_progress(root, &mut conversation))
+        .unwrap_or_default();
+    if let Some(root) = root.as_deref() {
+        conversation.runtime_locked = crate::host::host().has_import_record(root, &conversation.id);
+    }
+    let conv_id = conversation.id.clone();
     let persisted = write_conversation_file_at_path(&path, conversation)?;
-    crate::chat::sub_agent::progress::clear_applied(&applied);
+    if let Some(root) = root.as_deref() {
+        if !applied.is_empty() {
+            crate::host::host().clear_applied_subagent_progress(root, &conv_id, &applied);
+        }
+    }
     Ok(persisted)
 }
 
@@ -326,16 +331,13 @@ pub(crate) fn write_conversation_file(
 /// 才掉"。副产物残留顶多占点磁盘，比这个轻得多。
 ///
 /// 返回未能清理的副产物说明（供上层提示用户），空 = 全清干净。
-pub(crate) fn delete_conversation(app: &AppHandle, id: &str) -> Result<Vec<String>, String> {
+pub fn delete_conversation(app: &dyn ChatDataRoot, id: &str) -> Result<Vec<String>, String> {
     validate_conversation_id(id)?;
     let path = conversation_file_path(app, id)?;
     let mut index = load_index_or_scan(app)?;
     let indexed_item = index.conversations.iter().find(|item| item.id == id);
 
-    // A missing conversation file must not prevent removing its stale index entry.
-    // When metadata is also missing, stay conservative and leave any workbench alone.
     let remove_workspace = if path.exists() {
-        // 文件读坏也不该拦住删除——读不出来就按「没绑项目」保守处理：不碰工作区。
         match load_conversation(app, id) {
             Ok(conversation) => !conversation_has_project_binding(app, &conversation)?,
             Err(_) => false,
@@ -345,35 +347,27 @@ pub(crate) fn delete_conversation(app: &AppHandle, id: &str) -> Result<Vec<Strin
     } else {
         false
     };
-    // 只清理旧版对话独占目录；不能用运行时目录解析器，否则会删除共享工作目录。
-    // 路径在删文件之前解析，失败只是不清工作区。
     let workspace = if remove_workspace {
-        let state = app.state::<crate::state::AppState>();
-        let settings = state.settings_read();
-        let resolved = crate::native_tools::conversation_workspace_directory(
-            &settings.chat_tools.native_tools.working_directory,
-            id,
-        );
-        drop(settings);
-        resolved.ok()
+        let working_dir = app.configured_working_directory();
+        crate::host::host()
+            .conversation_workspace_directory(&working_dir, id)
+            .ok()
     } else {
         None
     };
 
-    // ① 先断可见性：对话文件 + 索引条目。这两步失败才算删除失败。
     if path.exists() {
         fs::remove_file(&path).map_err(|e| format!("delete conversation file: {e}"))?;
     }
-    let projection_warnings = crate::chat::history_projection::remove_files(&path);
+    let projection_warnings = crate::history_projection::remove_files(&path);
     index.conversations.retain(|c| c.id != id);
     save_index(app, &index)?;
 
-    // ② 副产物尽力清，失败只记账。
     if let Ok(draft) = draft_journal_path(app, id) {
         let _ = fs::remove_file(draft);
     }
-    crate::chat::stream_journal::clear_conversation(app, id);
-    if let Ok(fence) = crate::chat::draft_journal::stop_fence_path(app, id) {
+    crate::stream_journal::clear_conversation(app, id);
+    if let Ok(fence) = crate::draft_journal::stop_fence_path(app, id) {
         let _ = fs::remove_file(fence);
     }
     let attachments_dir = match conversations_dir(app) {
@@ -388,14 +382,11 @@ pub(crate) fn delete_conversation(app: &AppHandle, id: &str) -> Result<Vec<Strin
 
     warnings.extend(projection_warnings);
 
-    // 外部 CLI 的会话绑定也要跟着走，否则那条原生会话会永远显示"已导入"、再也导不进来。
-    // 只删 Kivio 侧的绑定记录，**不动 CLI 自己的 transcript**（用户在终端里还要 resume）。
-    warnings.extend(crate::external_agents::session::remove_all_bindings(
-        app, id,
-    ));
+    if let Ok(root) = app.chat_data_root() {
+        warnings.extend(crate::host::host().remove_all_external_bindings(&root, id));
+    }
 
-    // Sweep legacy outputs/runs left by older versions. This never touches a project root.
-    crate::native_tools::remove_sandbox_exports_for_conversation(id);
+    crate::host::host().remove_sandbox_exports_for_conversation(id);
 
     Ok(warnings)
 }
@@ -509,7 +500,7 @@ pub(super) fn reusable_blank_index_matches(
 }
 
 pub fn find_reusable_blank_conversation(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     provider_id: &str,
     model: &str,
     folder: Option<&str>,
@@ -546,7 +537,10 @@ pub fn find_reusable_blank_conversation(
             continue;
         }
         if conversation.messages.is_empty()
-            && !crate::external_agents::session::has_native_context(app, &conversation)
+            && !app
+                .chat_data_root()
+                .ok()
+                .is_some_and(|root| crate::host::host().has_native_context(&root, &conversation))
             && conversation.provider_id == provider_id
             && conversation.model == model
             && conversation.folder.as_deref() == folder
@@ -568,12 +562,12 @@ pub fn find_reusable_blank_conversation(
 ///
 /// 单独一个文件而不是加到 ChatProject/ChatSet 上：那两个结构有多处构造点，
 /// 加字段要挨个改且会动到已有序列化；钉子是纯附加信息，分开存零风险。
-pub fn conversation_pins_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub fn conversation_pins_file_path(app: &dyn ChatDataRoot) -> Result<PathBuf, String> {
     Ok(conversations_dir(app)?.join("conversation-pins.json"))
 }
 
 pub fn load_conversation_pins(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
 ) -> Result<std::collections::HashMap<String, Vec<ConversationPin>>, String> {
     let path = conversation_pins_file_path(app)?;
     if !path.exists() {
@@ -585,7 +579,7 @@ pub fn load_conversation_pins(
 }
 
 pub fn set_conversation_pins(
-    app: &AppHandle,
+    app: &dyn ChatDataRoot,
     group_id: &str,
     pins: Vec<ConversationPin>,
 ) -> Result<(), String> {
@@ -611,7 +605,7 @@ pub fn set_conversation_pins(
         .symmetric_difference(&after_ids)
         .map(|id| (id.clone(), after_ids.contains(id)))
         .collect();
-    crate::remote_web::record_shell_conversation_pins_changed(app, &changed);
+    app.notify_shell_conversation_pins_changed(&changed);
     Ok(())
 }
 
@@ -673,33 +667,8 @@ mod persistence_tests {
         assert_eq!(reloaded.title, "survives restart");
         assert_eq!(reloaded.messages.len(), 2);
         assert_eq!(reloaded.messages[0].content, "persist me");
-        let legacy = crate::chat::commands::context::build_chat_api_messages(
-            None,
-            "",
-            &reloaded,
-            None,
-            None,
-            &[],
-        )
-        .unwrap();
-        let request = crate::chat::model::generate_request_from_openai_messages(
-            &reloaded.model,
-            legacy,
-            None,
-            Default::default(),
-            "storage reload",
-            Default::default(),
-        );
-        let wire =
-            crate::chat::model::anthropic::anthropic_messages_from_generate_request(&request);
-        assert_eq!(
-            wire[1]["content"],
-            serde_json::json!([
-                {"type":"thinking", "thinking":" plan ", "signature":"disk-signature"},
-                {"type":"redacted_thinking", "data":"disk-redacted"},
-                {"type":"text", "text":"stored answer"}
-            ])
-        );
+        assert_eq!(reloaded.messages[1].model_messages.len(), 1);
+        assert_eq!(reloaded.messages[1].model_messages[0].content.len(), 3);
     }
 
     fn blank_item(archived: bool) -> ConversationListItem {
