@@ -16,6 +16,8 @@ pub const fn is_dev() -> bool {
     )
 }
 
+const _: () = assert!(is_dev() == kivio_host_core::settings::is_dev_channel());
+
 pub fn product_name() -> &'static str {
     match APP_IDENTIFIER {
         "com.zmair.kivio.dev" => "Kivio Dev",

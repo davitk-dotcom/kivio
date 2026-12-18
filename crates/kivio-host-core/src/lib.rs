@@ -12,3 +12,6 @@ pub mod settings;
 pub mod shell;
 pub mod storage;
 pub mod turns;
+
+#[cfg(test)]
+mod build_channel;
