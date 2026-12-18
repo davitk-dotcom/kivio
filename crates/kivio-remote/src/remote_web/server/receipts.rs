@@ -3,7 +3,7 @@
 use super::*;
 use crate::kivio_link::shell::{CommandAdmission, CommandTarget, ShellStateStore};
 use crate::remote_web::backend::ReceiptReconcileKind;
-use crate::remote_web::policy::{development_owner, DevelopmentCommand};
+use crate::remote_web::policy::{authorize_rpc_command, ReceiptRequirement};
 use sha2::{Digest, Sha256};
 
 type RpcResult = Result<(RpcBody, Option<u64>, bool), ApiError>;
@@ -37,7 +37,7 @@ fn fingerprint(cmd: &str, args: &Map<String, Value>) -> Result<String, ApiError>
 }
 
 fn conflict(reason: &str) -> ApiError {
-    ApiError(StatusCode::CONFLICT, Value::String(reason.into()))
+    ApiError::new(StatusCode::CONFLICT, Value::String(reason.into()))
 }
 
 fn target_for(cmd: &str, args: &Map<String, Value>) -> Result<CommandTarget, ApiError> {
@@ -54,9 +54,7 @@ fn target_for(cmd: &str, args: &Map<String, Value>) -> Result<CommandTarget, Api
         "chat_send_message" => {
             let conversation = id("conversationId", "conversation_id")
                 .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains(['/', '\\']))
-                .ok_or_else(|| {
-                    ApiError(StatusCode::BAD_REQUEST, "Invalid conversation id".into())
-                })?;
+                .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Invalid conversation id"))?;
             target.conversation_id = Some(conversation.to_owned());
             target.message_id = Some(match id("userMessageId", "user_message_id") {
                 None => format!("msg_{}", Uuid::new_v4()),
@@ -67,9 +65,9 @@ fn target_for(cmd: &str, args: &Map<String, Value>) -> Result<CommandTarget, Api
                     s.to_owned()
                 }
                 _ => {
-                    return Err(ApiError(
+                    return Err(ApiError::new(
                         StatusCode::BAD_REQUEST,
-                        "Invalid user message id".into(),
+                        "Invalid user message id",
                     ))
                 }
             });
@@ -160,9 +158,9 @@ async fn replay(
             return Err(conflict("Command ID conflict"));
         }
         if stored.status == CommandReceiptStatus::Rejected {
-            return Err(ApiError(
+            return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "Command previously rejected".into(),
+                "Command previously rejected",
             ));
         }
         // Re-read the original host after a lost reply. Never journal a full
@@ -227,17 +225,7 @@ pub(super) async fn dispatch(
         mut args,
         command_id,
     } = request;
-    let development = DevelopmentCommand::parse(&cmd);
-    let allowed = if development.is_some() {
-        development_owner(session).is_some()
-    } else if session.is_local_admin() {
-        local_admin_rpc_allowed(&cmd)
-    } else {
-        rpc_allowed(&cmd)
-    };
-    if !allowed {
-        return Err(ApiError::forbidden());
-    }
+    let policy = authorize_rpc_command(&cmd, session)?;
 
     let link = state.gateway.kivio_link();
     let shell = link.shell();
@@ -246,48 +234,32 @@ pub(super) async fn dispatch(
             .or_else(|| args.get("command_id"))
             .and_then(Value::as_str)
     });
-    if matches!(
-        cmd.as_str(),
-        "chat_stop_run" | "chat_consent_run" | "bot_group_post" | "automation_cancel_run"
-    ) {
-        if !session.has_full_environment_access() {
-            return Err(ApiError::forbidden());
-        }
-        if identifier.is_none() {
-            return Err(ApiError(
+    match policy.receipt {
+        ReceiptRequirement::Required if identifier.is_none() => {
+            return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "Command ID required".into(),
+                "Command ID required",
             ));
         }
-    }
-    if market_write(&cmd) && identifier.is_none() {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Market command ID required".into(),
-        ));
-    }
-    // A development mutation must be recoverable by its ID. Live PTY input,
-    // resize and output are never journaled and cannot be replayed.
-    if let Some(command) = development {
-        if command.requires_receipt() != identifier.is_some() {
-            return Err(ApiError(
+        ReceiptRequirement::Forbidden if identifier.is_some() => {
+            return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "Invalid development command ID".into(),
+                "Command ID is not accepted for this command",
             ));
         }
+        _ => {}
     }
     let mut creation_id = None;
     let mut key = None;
     if let Some(id) = identifier {
         let id = id.trim();
         if id.is_empty() || id.len() > 256 {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "Invalid command ID".into(),
-            ));
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid command ID"));
         }
         if !session.has_write_access() {
-            return Err(ApiError::forbidden());
+            return Err(ApiError::policy_denied(
+                "Write access is required to record or query command receipts",
+            ));
         }
         let scoped = scoped_key(link.descriptor_service().environment_id(), session, id)?;
         let target = target_for(&cmd, &args)?;
@@ -317,9 +289,9 @@ pub(super) async fn dispatch(
             }
         }
     } else if lookup {
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "Command ID required".into(),
+            "Command ID required",
         ));
     }
 
@@ -344,7 +316,7 @@ pub(super) async fn dispatch(
     if let Some(key) = key {
         let status = match &result {
             Ok(_) => CommandReceiptStatus::Accepted,
-            Err(e) if e.0 == StatusCode::BAD_REQUEST => CommandReceiptStatus::Rejected,
+            Err(e) if e.status == StatusCode::BAD_REQUEST => CommandReceiptStatus::Rejected,
             Err(_) => return result.map(|body| (body, None, false)),
         };
         let cached = compact_response(&cmd, response);

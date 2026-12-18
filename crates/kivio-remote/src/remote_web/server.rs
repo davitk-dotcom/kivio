@@ -48,7 +48,7 @@ use crate::kivio_link::tunnel::{
 
 use super::auth::{AuthError, SESSION_TTL, WS_TICKET_TTL};
 use super::backend::{ApiError, DevViteConfig, RemoteBackend, RpcBody, Unlisten};
-use super::policy::{allowed_asset, development_owner, local_admin_rpc_allowed, rpc_allowed};
+use super::policy::{allowed_asset, development_owner, SessionTier};
 use super::RemoteWebGateway;
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -208,22 +208,19 @@ pub async fn serve(
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "ok": false, "error": self.1 }))).into_response()
+        (self.status, Json(self.to_response_json())).into_response()
     }
 }
 
 fn unauthorized() -> ApiError {
-    ApiError(
+    ApiError::new(
         StatusCode::UNAUTHORIZED,
-        "Remote Web authentication required".into(),
+        "Remote Web authentication required",
     )
 }
 
 fn forbidden() -> ApiError {
-    ApiError(
-        StatusCode::FORBIDDEN,
-        "Remote Web request origin or client header rejected".into(),
-    )
+    ApiError::policy_denied("Remote Web request origin or client header rejected")
 }
 
 fn oauth_error_response(err: OAuthExchangeError) -> Response {
@@ -299,7 +296,7 @@ fn oauth_error_response(err: OAuthExchangeError) -> Response {
             resp
         }
         OAuthExchangeError::Internal(msg) => {
-            ApiError(StatusCode::INTERNAL_SERVER_ERROR, Value::String(msg)).into_response()
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, Value::String(msg)).into_response()
         }
     }
 }
@@ -923,7 +920,7 @@ async fn login(
             .map_err(|_| ApiError::internal())?
             .map_err(|error| match error {
                 AuthError::RateLimited => {
-                    ApiError(StatusCode::TOO_MANY_REQUESTS, error.to_string().into())
+                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, error.to_string())
                 }
                 AuthError::InvalidCredential => unauthorized(),
                 _ => ApiError::internal(),
@@ -1164,11 +1161,15 @@ async fn execute_rpc_with_receipts(
         && args.get("bindToSessionKey").and_then(Value::as_bool) == Some(true)
     {
         // A route upgrade issues a full-scope grant. Never elevate a restricted key.
-        if development_owner(session).is_none() {
-            return Err(ApiError::forbidden());
+        if SessionTier::from_session(session) != SessionTier::OwnerFullDevice {
+            return Err(ApiError::requires_full_device(
+                "Direct LAN route upgrade requires a verified full-device DPoP session",
+            ));
         }
         let Some(jkt) = session.proof_key_thumbprint.clone() else {
-            return Err(ApiError::forbidden());
+            return Err(ApiError::requires_full_device(
+                "Direct LAN route upgrade requires a bound DPoP device key",
+            ));
         };
         let preferred = args
             .get("preferredBaseUrl")
@@ -1177,7 +1178,7 @@ async fn execute_rpc_with_receipts(
         let info = state
             .gateway
             .create_pairing_with_binding(preferred, Some(jkt))
-            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, Value::String(e)))?;
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, Value::String(e)))?;
         let encoded = serde_json::to_string(&info).map_err(|_| ApiError::internal())?;
         return Ok((RpcBody::Json(encoded), None, false));
     }
@@ -1185,7 +1186,7 @@ async fn execute_rpc_with_receipts(
     let lookup = cmd == "kivio_command_status";
     let request = if lookup {
         serde_json::from_value(Value::Object(args))
-            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid command lookup".into()))?
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid command lookup"))?
     } else {
         Rpc {
             cmd,
@@ -1226,9 +1227,9 @@ async fn rpc(
         .map(str::to_owned);
     if let (Some(body), Some(header)) = (&request.command_id, &header_cid) {
         if body != header {
-            return Err(ApiError(
+            return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "Conflicting command IDs".into(),
+                "Conflicting command IDs",
             ));
         }
     }
@@ -1464,8 +1465,10 @@ async fn cloud_link_proof(
     UnifiedAuth(session): UnifiedAuth,
     Json(req): Json<CloudLinkProofRequest>,
 ) -> Result<Response, ApiError> {
-    if !session.is_local_admin() {
-        return Err(ApiError::forbidden());
+    if SessionTier::from_session(&session) != SessionTier::LocalAdmin {
+        return Err(ApiError::local_admin_only(
+            "Generating a Kivio Link host proof requires local administrator access",
+        ));
     }
     let proof = state
         .gateway
@@ -1477,7 +1480,7 @@ async fn cloud_link_proof(
             req.nonce.as_deref(),
         )
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, Value::String(e)))?;
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, Value::String(e)))?;
     Ok(Json(json!({
         "environmentId": state.gateway.kivio_link().descriptor_service().environment_id(),
         "proof": proof,
@@ -1569,7 +1572,7 @@ async fn preview_loopback_tunnel(
         return resp;
     }
     if query.port == 0 {
-        return ApiError(StatusCode::BAD_REQUEST, "Invalid preview port 0".into()).into_response();
+        return ApiError::new(StatusCode::BAD_REQUEST, "Invalid preview port 0").into_response();
     }
 
     match dial_host_preview_loopback(query.port).await {
@@ -1821,6 +1824,7 @@ enum ServerFrame<'a> {
     Hello {
         protocol_version: u32,
         session_id: Uuid,
+        session_tier: &'static str,
         server_time: i64,
         server_time_ms: i64,
         environment_id: &'a str,
@@ -2073,6 +2077,7 @@ async fn relay(
         ServerFrame::Hello {
             protocol_version: PROTOCOL_VERSION,
             session_id: session.session_id,
+            session_tier: SessionTier::from_session(session).as_str(),
             server_time: now_ms,
             server_time_ms: now_ms,
             environment_id: desc_svc.environment_id(),
@@ -2300,17 +2305,8 @@ async fn relay(
                                     .await?;
                                 }
                                 Err(api_err) => {
-                                    send_json_value(
-                                        socket,
-                                        &json!({
-                                            "type": "rpc_result",
-                                            "id": id,
-                                            "ok": false,
-                                            "status": api_err.0.as_u16(),
-                                            "error": api_err.1,
-                                        }),
-                                    )
-                                    .await?;
+                                    send_json_value(socket, &api_err.to_ws_rpc_error_frame(id))
+                                        .await?;
                                 }
                             }
                         }
@@ -2699,7 +2695,7 @@ mod tests {
                 let raw = cmd == "get_model_database" && args.get("catalog").is_none();
                 self.calls.lock().push((cmd, args.clone()));
                 if fail {
-                    return Err(ApiError(
+                    return Err(ApiError::new(
                         StatusCode::BAD_REQUEST,
                         json!({"kind": "not_found"}),
                     ));
@@ -2898,6 +2894,7 @@ mod tests {
         let hello = frame(socket).await;
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["protocolVersion"], 1);
+        assert_eq!(hello["sessionTier"], "session_basic");
         assert!(hello["serverTime"].as_i64().unwrap() > 0);
         hello["sessionId"].as_str().unwrap().parse().unwrap()
     }
@@ -3710,5 +3707,434 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn rpc_and_websocket_enforce_session_tiers_and_structured_403_codes() {
+        use crate::kivio_link::auth::{GRANT_TYPE_TOKEN_EXCHANGE, TOKEN_TYPE_BOOTSTRAP};
+        use crate::kivio_link::crypto::DpopClientKeyPair;
+
+        let fixture = Fixture::start(None).await;
+        let base_url = format!("http://{}", fixture.addr);
+        let token_url = format!("{base_url}/oauth/token");
+        let rpc_url = format!("{base_url}/api/v1/rpc");
+        let ticket_url = format!("{base_url}/api/v1/auth/ws-ticket");
+        let ws_base_url = format!("ws://{}/ws/v1", fixture.addr);
+
+        let mint_dpop = |scopes: Option<Vec<String>>| {
+            let gateway = Arc::clone(&fixture.gateway);
+            let client = fixture.client.clone();
+            let base_url = base_url.clone();
+            let token_url = token_url.clone();
+            async move {
+                let cred = gateway
+                    .kivio_link()
+                    .auth()
+                    .issue_pairing_credential(&base_url, None, scopes, Utc::now())
+                    .unwrap();
+                let key = DpopClientKeyPair::generate().unwrap();
+                let resp = client
+                    .post(&token_url)
+                    .header(
+                        "DPoP",
+                        key.sign_proof("POST", &token_url, Utc::now().timestamp(), None, None)
+                            .unwrap(),
+                    )
+                    .form(&[
+                        ("grant_type", GRANT_TYPE_TOKEN_EXCHANGE),
+                        ("subject_token", cred.code.as_str()),
+                        ("subject_token_type", TOKEN_TYPE_BOOTSTRAP),
+                    ])
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                let access = resp["access_token"].as_str().unwrap().to_owned();
+                (key, access)
+            }
+        };
+
+        let dpop_rpc = |key: &DpopClientKeyPair,
+                        access: &str,
+                        cmd: &str,
+                        args: Value,
+                        command_id: Option<&str>| {
+            let client = fixture.client.clone();
+            let rpc_url = rpc_url.clone();
+            let proof = key
+                .sign_proof("POST", &rpc_url, Utc::now().timestamp(), None, Some(access))
+                .unwrap();
+            let auth = format!("DPoP {access}");
+            let body = json!({ "cmd": cmd, "args": args, "commandId": command_id });
+            async move {
+                client
+                    .post(&rpc_url)
+                    .header(header::AUTHORIZATION, auth)
+                    .header("DPoP", proof)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Cookie session (`session_basic`): structured 403 codes on HTTP RPC
+        let cookie = fixture.device().await;
+        for (cmd, expected_code, expected_tier) in [
+            ("lens_read_image", "local_only", Some("local_physical_only")),
+            (
+                "desktop_pet_set_enabled",
+                "local_only",
+                Some("local_physical_only"),
+            ),
+            (
+                "remote_web_update_config",
+                "local_admin_only",
+                Some("local_admin_only"),
+            ),
+            (
+                "chat_mcp_test_server",
+                "local_admin_only",
+                Some("local_admin_only"),
+            ),
+            (
+                "dock_fs_write",
+                "requires_full_device",
+                Some("owner_full_device"),
+            ),
+            (
+                "dock_terminal_create",
+                "requires_full_device",
+                Some("owner_full_device"),
+            ),
+            ("future_desktop_command", "policy_denied", None),
+        ] {
+            let resp = fixture
+                .post("/api/v1/rpc", &cookie)
+                .json(&json!({ "cmd": cmd }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{cmd}");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["ok"], false, "{cmd}: {body}");
+            assert_eq!(body["code"], expected_code, "{cmd}: {body}");
+            assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(body["error"], body["message"]);
+            assert_eq!(
+                body.get("requiredTier").and_then(Value::as_str),
+                expected_tier
+            );
+        }
+
+        // 2. OwnerFullDevice DPoP session (`owner_full_device`): hello sessionTier + RPC + WS RPC
+        let (owner_key, owner_access) = mint_dpop(None).await;
+        // Allowed privileged dev commands with proper receipt rules
+        assert_eq!(
+            dpop_rpc(
+                &owner_key,
+                &owner_access,
+                "dock_fs_write",
+                json!({}),
+                Some("cmd-fs-1"),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        // Receipt required -> 400 when omitted
+        assert_eq!(
+            dpop_rpc(&owner_key, &owner_access, "dock_fs_write", json!({}), None)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Receipt forbidden -> 400 when supplied, 200 when omitted
+        assert_eq!(
+            dpop_rpc(
+                &owner_key,
+                &owner_access,
+                "dock_terminal_write",
+                json!({}),
+                Some("forbidden-id"),
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            dpop_rpc(
+                &owner_key,
+                &owner_access,
+                "dock_terminal_read",
+                json!({}),
+                None,
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        // LocalAdminOnly and LocalPhysicalOnly still denied with exact codes
+        let admin_denied: Value = dpop_rpc(
+            &owner_key,
+            &owner_access,
+            "remote_web_update_config",
+            json!({}),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(admin_denied["code"], "local_admin_only");
+        assert_eq!(admin_denied["requiredTier"], "local_admin_only");
+
+        let local_denied: Value = dpop_rpc(
+            &owner_key,
+            &owner_access,
+            "lens_read_image",
+            json!({}),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(local_denied["code"], "local_only");
+        assert_eq!(local_denied["requiredTier"], "local_physical_only");
+
+        // OwnerFullDevice WebSocket hello emits `sessionTier = "owner_full_device"` and structured WS rpc_result errors
+        let ticket_resp: Value = fixture
+            .client
+            .post(&ticket_url)
+            .header(header::AUTHORIZATION, format!("DPoP {owner_access}"))
+            .header(
+                "DPoP",
+                owner_key
+                    .sign_proof(
+                        "POST",
+                        &ticket_url,
+                        Utc::now().timestamp(),
+                        None,
+                        Some(&owner_access),
+                    )
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let owner_ticket = ticket_resp["ticket"].as_str().unwrap();
+        let ws_dpop = owner_key
+            .sign_proof(
+                "GET",
+                &format!("{base_url}/ws/v1"),
+                Utc::now().timestamp(),
+                None,
+                None,
+            )
+            .unwrap();
+        let ws_url = format!("{ws_base_url}?ticket={owner_ticket}&dpop={ws_dpop}");
+        let (mut owner_ws, _) = connect_async(ws_url.into_client_request().unwrap())
+            .await
+            .unwrap();
+        let owner_hello = frame(&mut owner_ws).await;
+        assert_eq!(owner_hello["type"], "hello");
+        assert_eq!(owner_hello["sessionTier"], "owner_full_device");
+
+        owner_ws
+            .send(WsMessage::Text(
+                json!({ "type": "rpc", "id": 7, "cmd": "lens_read_image", "args": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let ws_err = frame(&mut owner_ws).await;
+        assert_eq!(ws_err["type"], "rpc_result");
+        assert_eq!(ws_err["id"], 7);
+        assert_eq!(ws_err["ok"], false);
+        assert_eq!(ws_err["status"], 403);
+        assert_eq!(ws_err["code"], "local_only");
+        assert_eq!(ws_err["requiredTier"], "local_physical_only");
+        assert_eq!(ws_err["error"], ws_err["message"]);
+
+        // 3. Scoped DPoP (`access:read`) & (`access:write`)
+        let (read_key, read_access) = mint_dpop(Some(vec!["access:read".into()])).await;
+        assert_eq!(
+            dpop_rpc(
+                &read_key,
+                &read_access,
+                "chat_get_conversations",
+                json!({}),
+                None,
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let read_write_denied: Value = dpop_rpc(
+            &read_key,
+            &read_access,
+            "chat_send_message",
+            json!({}),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(read_write_denied["code"], "policy_denied");
+
+        let (write_key, write_access) = mint_dpop(Some(vec!["access:write".into()])).await;
+        let scoped_dev_denied: Value = dpop_rpc(
+            &write_key,
+            &write_access,
+            "dock_fs_write",
+            json!({}),
+            Some("scoped-1"),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(scoped_dev_denied["code"], "requires_full_device");
+        assert_eq!(scoped_dev_denied["requiredTier"], "owner_full_device");
+
+        let scoped_upgrade_denied: Value = dpop_rpc(
+            &write_key,
+            &write_access,
+            "remote_web_create_pairing",
+            json!({ "bindToSessionKey": true }),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(scoped_upgrade_denied["code"], "requires_full_device");
+
+        let scoped_ticket_resp: Value = fixture
+            .client
+            .post(&ticket_url)
+            .header(header::AUTHORIZATION, format!("DPoP {write_access}"))
+            .header(
+                "DPoP",
+                write_key
+                    .sign_proof(
+                        "POST",
+                        &ticket_url,
+                        Utc::now().timestamp(),
+                        None,
+                        Some(&write_access),
+                    )
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let scoped_ticket = scoped_ticket_resp["ticket"].as_str().unwrap();
+        let scoped_ws_dpop = write_key
+            .sign_proof(
+                "GET",
+                &format!("{base_url}/ws/v1"),
+                Utc::now().timestamp(),
+                None,
+                None,
+            )
+            .unwrap();
+        let (mut scoped_ws, _) = connect_async(
+            format!("{ws_base_url}?ticket={scoped_ticket}&dpop={scoped_ws_dpop}")
+                .into_client_request()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let scoped_hello = frame(&mut scoped_ws).await;
+        assert_eq!(scoped_hello["type"], "hello");
+        assert_eq!(scoped_hello["sessionTier"], "scoped");
+
+        // 4. LocalAdmin (`local_admin`): allowed for LocalAdminOnly(rpc_dispatched) and OwnerFullDevice,
+        // blocked for LocalPhysicalOnly / non-dispatched LocalAdminOnly / device_push_*
+        let admin_token = fixture
+            .gateway
+            .kivio_link()
+            .auth()
+            .local_admin_token()
+            .to_owned();
+        let admin_rpc = |cmd: &str, command_id: Option<&str>| {
+            let client = fixture.client.clone();
+            let rpc_url = rpc_url.clone();
+            let admin_token = admin_token.clone();
+            let body = json!({ "cmd": cmd, "args": {}, "commandId": command_id });
+            async move {
+                client
+                    .post(&rpc_url)
+                    .bearer_auth(admin_token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            admin_rpc("kivio_link_host_snapshot", None).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            admin_rpc("dock_fs_write", Some("admin-fs-1"))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let admin_ipc_only: Value = admin_rpc("chat_mcp_test_server", None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_ipc_only["code"], "local_only");
+        let admin_push_denied: Value = admin_rpc("device_push_key", None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_push_denied["code"], "policy_denied");
+
+        let admin_ticket_resp: Value = fixture
+            .client
+            .post(&ticket_url)
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let admin_ticket = admin_ticket_resp["ticket"].as_str().unwrap();
+        let (mut admin_ws, _) = connect_async(
+            format!("{ws_base_url}?ticket={admin_ticket}")
+                .into_client_request()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let admin_hello = frame(&mut admin_ws).await;
+        assert_eq!(admin_hello["type"], "hello");
+        assert_eq!(admin_hello["sessionTier"], "local_admin");
     }
 }
