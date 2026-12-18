@@ -1,5 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setEnvironmentCapabilities } from '../../api/environmentView'
+import { RemoteWebSessionContext } from '../../components/remoteWebSession'
 import {
   desktopDirectDiscoveryApi,
   desktopPreviewTunnelApi,
@@ -46,6 +48,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
 
   afterEach(() => {
     cleanup()
+    setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
     resetSharedEnvironmentRegistryForTest()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
@@ -449,5 +452,25 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
     }
+  })
+
+  it('surfaces weak-Cookie vs full-device DPoP session tier guidance in Remote Web session card', () => {
+    const webCtx = { status: 'connected' as const, busy: false, error: '', signOut: vi.fn(async () => {}) }
+    setEnvironmentCapabilities({ sessionTier: 'session_basic', hostPhysicalTools: false })
+    const { rerender } = render(
+      <RemoteWebSessionContext.Provider value={webCtx}>
+        <KivioLinkEnvironmentsSection lang="zh" />
+      </RemoteWebSessionContext.Provider>,
+    )
+    expect(screen.getByText(/局域网 Cookie 基础会话/)).toBeTruthy()
+    expect(screen.getByText(/HTTPS\/DPoP/)).toBeTruthy()
+
+    setEnvironmentCapabilities({ sessionTier: 'owner_full_device', hostPhysicalTools: false })
+    rerender(
+      <RemoteWebSessionContext.Provider value={webCtx}>
+        <KivioLinkEnvironmentsSection lang="zh" />
+      </RemoteWebSessionContext.Provider>,
+    )
+    expect(screen.getByText(/全权设备会话（DPoP）/)).toBeTruthy()
   })
 })

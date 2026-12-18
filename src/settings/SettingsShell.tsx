@@ -9,6 +9,8 @@ import {
   Languages, ScanEye, LibraryBig, ChartColumn, CloudUpload, Info,
 } from 'lucide-react'
 import { confirm, open, save } from '../api/environmentDialog'
+import { environmentCapabilities, subscribeEnvironmentCapabilities } from '../api/environmentView'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import {
   api,
   type Settings as SettingsType,
@@ -168,6 +170,11 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   }
   const editorController = editorControllerRef.current
   const editorView = useSyncExternalStore(editorController.subscribe, () => editorController.snapshot)
+  const envCapabilities = useSyncExternalStore(
+    subscribeEnvironmentCapabilities,
+    environmentCapabilities,
+    environmentCapabilities,
+  )
   const { settings, loading, loadError, hasUnsavedChanges } = editorView
   const setSettings = useCallback((update: SetStateAction<SettingsData | null>) => {
     editorController.edit((current) => {
@@ -865,8 +872,13 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     : (lang === 'zh' ? '未配置聊天模型' : 'No chat model configured')
 
   const zh = lang === 'zh'
-  const isRemoteWeb = typeof document !== 'undefined' && document.documentElement.dataset.remoteWeb === '1'
-  const remoteHiddenTabs = new Set(['hotkeys', 'computerControl', 'translate', 'lens', 'backup'])
+  const isRemoteWeb = isRemoteWebSession()
+  const hasHostPhysicalTools = !isRemoteWeb && envCapabilities.hostPhysicalTools
+  const isLocalAdmin = !isRemoteWeb && envCapabilities.sessionTier === 'local_admin'
+  const hiddenTabs = new Set<SettingsTab>([
+    ...(!hasHostPhysicalTools ? (['hotkeys', 'computerControl', 'translate', 'lens'] as const) : []),
+    ...(!isLocalAdmin ? (['backup'] as const) : []),
+  ])
   // 分组只决定导航里的排列；标签页 id 与各页内容不变。
   const allNavGroups = [
     {
@@ -926,12 +938,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       ],
     },
   ]
-  const navGroups = isRemoteWeb
+  const navGroups = hiddenTabs.size > 0
     ? allNavGroups
-        .map((group) => ({ ...group, items: group.items.filter((item) => !remoteHiddenTabs.has(item.id)) }))
+        .map((group) => ({ ...group, items: group.items.filter((item) => !hiddenTabs.has(item.id)) }))
         .filter((group) => group.items.length > 0)
     : allNavGroups
-  const displayTab = isRemoteWeb && remoteHiddenTabs.has(activeTab) ? 'general' : activeTab
+  const displayTab = hiddenTabs.has(activeTab) ? 'general' : activeTab
   const pageMeta: Record<typeof activeTab, { title: string; subtitle: string; right?: string }> = {
     backup: {
       title: lang === 'zh' ? '备份与同步' : 'Backup & sync',
@@ -1142,7 +1154,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
           <div
             className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isPluginsTab ? ' kv-scroll--fill' : ''}${isPluginsTab ? ' kv-scroll--plugins' : ''}`}
           >
-            {!isRemoteWeb && activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
+            {isLocalAdmin && activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
 
             {activeTab === 'themes' && (
               <ThemeTab settings={settings} lang={lang} draft={themeDraft}
@@ -1167,7 +1179,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   t={t}
                   lang={lang}
                   onUpdateSettings={updateSettings}
-                  hideStartupWindow={isRemoteWeb}
+                  hideStartupWindow={!hasHostPhysicalTools}
                 />
 
                 <NetworkProxyGroup
@@ -1195,7 +1207,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   </SettingRow>
                 </SettingsGroup>
 
-                {!isRemoteWeb && permissions.status?.platform === 'macos' && (
+                {hasHostPhysicalTools && permissions.status?.platform === 'macos' && (
                   <PermissionsGroup
                     t={t}
                     permissionStatus={permissions.status}
@@ -1208,7 +1220,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== 翻译设置标签页 ===== */}
-            {!isRemoteWeb && activeTab === 'translate' && (
+            {hasHostPhysicalTools && activeTab === 'translate' && (
               <>
                 <TranslateTab
                   settings={settings}
@@ -1241,7 +1253,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== 快捷键标签页：集中所有全局热键 ===== */}
-            {!isRemoteWeb && activeTab === 'hotkeys' && (
+            {hasHostPhysicalTools && activeTab === 'hotkeys' && (
               <HotkeysTab
                 settings={settings}
                 t={t}
@@ -1257,7 +1269,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             )}
 
             {/* ===== Lens 标签页 ===== */}
-            {!isRemoteWeb && activeTab === 'lens' && (
+            {hasHostPhysicalTools && activeTab === 'lens' && (
               <LensTab
                 settings={settings}
                 t={t}
@@ -1337,7 +1349,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
               isRemoteWeb ? <KivioLinkEnvironmentsSection lang={lang} /> : <RemoteAccessTab lang={lang} />
             )}
 
-            {!isRemoteWeb && activeTab === 'computerControl' && (
+            {hasHostPhysicalTools && activeTab === 'computerControl' && (
               <ComputerControlTab lang={lang} tools={settings.chatTools} onChange={updateChatTools} />
             )}
 

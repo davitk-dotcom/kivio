@@ -1,5 +1,5 @@
 import { createMemoryCredentialVault } from './clientStore'
-import { invokeEnvironmentRpc, type EditorSessionSource } from '../api/remoteBridge'
+import { invokeEnvironmentRpc, RemoteHttpError, type EditorSessionSource } from '../api/remoteBridge'
 import { selectEnvironmentView } from '../api/environmentView'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EnvironmentAuthorizationService } from './authorization'
@@ -11,7 +11,13 @@ import {
   toServerClock,
 } from './clock'
 import type { ConnectionDriver, EnvironmentConnectionLease, RouteCheck, RoutePreflight } from './driver'
-import type { ConnectionCatalogEntry, PreparedConnection } from './model'
+import {
+  deriveFallbackSessionTier,
+  hasFullDeviceAccess,
+  type ConnectionCatalogEntry,
+  type PreparedConnection,
+  type PreparedHttpAuthorization,
+} from './model'
 import {
   CLIENT_PING_FRAME,
   IdleOnlyClientPingController,
@@ -415,6 +421,128 @@ describe('mutation receipt recovery', () => {
     try {
       await expect(session.invokeRpc('dock_fs_list')).rejects.toMatchObject({ status: 403, message: 'Unavailable' })
     } finally { session.close() }
+  })
+
+  it('parses structured 403 policy responses in invokeRpc across all policy error codes', async () => {
+    const responses = [
+      {
+        ok: false,
+        code: 'local_only',
+        error: 'Desktop physical only',
+        message: 'Desktop physical only',
+        requiredTier: 'local_physical_only',
+      },
+      {
+        ok: false,
+        code: 'local_admin_only',
+        error: 'Host admin required',
+        message: 'Host admin required',
+        requiredTier: 'local_admin_only',
+      },
+      {
+        ok: false,
+        code: 'requires_full_device',
+        error: 'Requires ES256 DPoP full device',
+        message: 'Requires ES256 DPoP full device',
+        requiredTier: 'owner_full_device',
+      },
+      {
+        ok: false,
+        code: 'policy_denied',
+        error: 'Path inside app_data_dir is denied',
+        message: 'Path inside app_data_dir is denied',
+      },
+    ]
+    let index = 0
+    const session = connect(async () => Response.json(responses[index++]!, { status: 403 }), true)
+    try {
+      const err1 = await session.invokeRpc('lens_capture').catch(e => e)
+      expect(err1).toBeInstanceOf(RemoteHttpError)
+      const e1 = err1 as RemoteHttpError
+      expect(e1).toMatchObject({ status: 403, code: 'local_only', requiredTier: 'local_physical_only' })
+      expect(e1.message).toContain('本机桌面窗口')
+
+      const err2 = await session.invokeRpc('remote_web_create_pairing').catch(e => e)
+      expect(err2).toBeInstanceOf(RemoteHttpError)
+      const e2 = err2 as RemoteHttpError
+      expect(e2).toMatchObject({ status: 403, code: 'local_admin_only', requiredTier: 'local_admin_only' })
+      expect(e2.message).toContain('宿主机本机管理端')
+
+      const err3 = await session.invokeRpc('dock_fs_write', {}).catch(e => e)
+      expect(err3).toBeInstanceOf(RemoteHttpError)
+      const e3 = err3 as RemoteHttpError
+      expect(e3).toMatchObject({ status: 403, code: 'requires_full_device', requiredTier: 'owner_full_device' })
+      expect(e3.message).toContain('DPoP')
+
+      const err4 = await session.invokeRpc('chat_create_project', {}).catch(e => e)
+      expect(err4).toBeInstanceOf(RemoteHttpError)
+      const e4 = err4 as RemoteHttpError
+      expect(e4).toMatchObject({ status: 403, code: 'policy_denied' })
+      expect(e4.requiredTier).toBeUndefined()
+      expect(e4.message).toContain('Path inside app_data_dir is denied')
+    } finally { session.close() }
+  })
+
+  it('propagates sessionTier from WS hello and falls back safely from connection auth kind', async () => {
+    expect(deriveFallbackSessionTier({ kind: 'LocalDaemon' })).toBe('local_admin')
+    expect(deriveFallbackSessionTier({ kind: 'SameOriginCookie' })).toBe('session_basic')
+    expect(deriveFallbackSessionTier({ kind: 'Dpop', accessToken: 't', expiresAtEpochMs: 1 })).toBe('owner_full_device')
+    expect(deriveFallbackSessionTier({ kind: 'Bearer', token: 'b' })).toBe('scoped')
+    expect(hasFullDeviceAccess('local_admin')).toBe(true)
+    expect(hasFullDeviceAccess('owner_full_device')).toBe(true)
+    expect(hasFullDeviceAccess('session_basic')).toBe(false)
+    expect(hasFullDeviceAccess('scoped')).toBe(false)
+
+    const openWith = (httpAuthorization: PreparedHttpAuthorization, helloFrame: Record<string, unknown>) => {
+      const ws = new MockWebSocket()
+      const session = openEnvironmentRpcSession({
+        prepared: {
+          environmentId: 'env-tier',
+          label: 'Tier Host',
+          target: { kind: 'Direct', environmentId: 'env-tier', label: 'Tier Host', connectionId: 'c1' },
+          httpBaseUrl: 'https://host.example.com',
+          socketUrl: 'wss://host.example.com/ws/v1',
+          httpAuthorization,
+        },
+        auth: new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() }),
+        createWebSocket: () => ws,
+      })
+      ws.open()
+      ws.receive(helloFrame)
+      return session
+    }
+
+    // Explicit hello.sessionTier overrides fallback (e.g. a scoped DPoP token)
+    const scopedDpop = openWith(
+      { kind: 'Dpop', accessToken: 'tok', expiresAtEpochMs: Date.now() + 60_000 },
+      { type: 'hello', protocolVersion: 1, environmentId: 'env-tier', sessionTier: 'scoped' },
+    )
+    try {
+      const hello = await scopedDpop.ready
+      expect(hello.sessionTier).toBe('scoped')
+      expect(scopedDpop.getSessionTier?.()).toBe('scoped')
+    } finally { scopedDpop.close() }
+
+    // Legacy host omitting sessionTier derives safe fallback from auth kind
+    const legacyCookie = openWith(
+      { kind: 'SameOriginCookie' },
+      { type: 'hello', protocolVersion: 1, environmentId: 'env-tier' },
+    )
+    try {
+      const hello = await legacyCookie.ready
+      expect(hello.sessionTier).toBe('session_basic')
+      expect(legacyCookie.getSessionTier?.()).toBe('session_basic')
+    } finally { legacyCookie.close() }
+
+    const legacyDpop = openWith(
+      { kind: 'Dpop', accessToken: 'tok', expiresAtEpochMs: Date.now() + 60_000 },
+      { type: 'hello', protocolVersion: 1, environmentId: 'env-tier' },
+    )
+    try {
+      const hello = await legacyDpop.ready
+      expect(hello.sessionTier).toBe('owner_full_device')
+      expect(legacyDpop.getSessionTier?.()).toBe('owner_full_device')
+    } finally { legacyDpop.close() }
   })
 
   it.each([200, 401, 403, 404])('does not retry invalid results or rejected reads (%i)', async status => {

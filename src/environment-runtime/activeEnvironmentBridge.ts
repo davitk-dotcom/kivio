@@ -4,6 +4,7 @@ import { bindEmbeddedHost } from './embeddedHost'
 import { matchesTarget } from './targetedCommand'
 import { convertFileSrc as nativeConvertFileSrc, invoke as nativeInvoke } from '@tauri-apps/api/core'
 import { listen as nativeListen, type EventCallback, type EventName, type Options } from '@tauri-apps/api/event'
+import { isRemoteSessionTier } from '../api/environmentContracts'
 import { bindDesktopIpc, type DesktopIpc } from '../api/environmentIpc'
 import {
   createEditorEventRelay,
@@ -14,11 +15,21 @@ import {
   type BoundHostSession,
   type EditorSessionSource,
 } from '../api/remoteBridge'
-import { environmentView, requireCurrentView, selectEnvironmentView } from '../api/environmentView'
+import {
+  environmentView,
+  requireCurrentView,
+  selectEnvironmentView,
+  setEnvironmentCapabilities,
+} from '../api/environmentView'
 import { bindDesktopPreferences } from '../api/clientPreferences'
 import { refreshSettingsSnapshot } from '../api/settingsCache'
 import { joinBaseUrlPath } from './hostClassification'
-import { ConnectionBlockedError, isConnectionAttemptError } from './model'
+import {
+  ConnectionBlockedError,
+  deriveFallbackSessionTier,
+  isConnectionAttemptError,
+  supportsHostPhysicalFeatures,
+} from './model'
 import { getSharedEnvironmentRegistry, type EnvironmentRegistry } from './registry'
 import type { EnvironmentRpcSession } from './session'
 
@@ -172,10 +183,18 @@ function wrapRpcSession(
     return shell?.status === 'live' ? shell.snapshot?.projects : undefined
   }
   let projectRead = 0
+  const hostPhysicalTools = supportsHostPhysicalFeatures(
+    session.prepared.target,
+    session.prepared.descriptor,
+  )
   const bound: BoundHostSession = {
     environmentId,
     httpBaseUrl: session.prepared.httpBaseUrl,
     serverVersion: session.prepared.descriptor?.serverVersion,
+    get sessionTier() {
+      return session.getSessionTier?.() ?? deriveFallbackSessionTier(session.prepared.httpAuthorization)
+    },
+    hostPhysicalTools,
     async invokeRpc(cmd, args, options) {
       const list = cmd === 'chat_get_projects' && !options?.commandId && !Object.keys(args).length
       const view = environmentView()
@@ -538,8 +557,15 @@ export function installDesktopMultiEnvironmentBridge(
     const snap = registry.getSnapshot()
     const currentEnvId = editorOwner(registry)
     const isLocal = registry.isEmbeddedPrimaryLocal(currentEnvId)
+    const primaryLocal = snap.primaryLocalEnvironmentId === currentEnvId
     const nextSession = isLocal ? null : sessionSource.getEditorSession()
-    selectEnvironmentView(currentEnvId, snap.primaryLocalEnvironmentId === currentEnvId, isLocal ? registry : nextSession)
+    const nextCapabilities = isLocal
+      ? { sessionTier: 'local_admin' as const, hostPhysicalTools: true }
+      : {
+          sessionTier: nextSession?.sessionTier ?? (primaryLocal ? 'local_admin' as const : 'owner_full_device' as const),
+          hostPhysicalTools: nextSession?.hostPhysicalTools ?? false,
+        }
+    selectEnvironmentView(currentEnvId, primaryLocal, isLocal ? registry : nextSession, nextCapabilities)
 
     const envChanged = lastEditorOwner !== null && lastEditorOwner !== currentEnvId
     const sessionReady = lastEditorOwner !== null && nextSession !== null && nextSession !== attachedSession
@@ -555,6 +581,14 @@ export function installDesktopMultiEnvironmentBridge(
         unsubFrames = nextSession.subscribeFrames((frame) => {
           if (target !== environmentView() || nextSession !== attachedSession || registry.isEmbeddedPrimaryLocal(editorOwner(registry)) || lifetime.signal.aborted) return
           switch (frame.type) {
+            case 'hello':
+              if (isRemoteSessionTier(frame.sessionTier)) {
+                setEnvironmentCapabilities({
+                  sessionTier: frame.sessionTier,
+                  hostPhysicalTools: nextSession.hostPhysicalTools ?? false,
+                })
+              }
+              break
             case 'tauri_event':
               if (typeof frame.event === 'string' && !isDesktopAlwaysLocalEvent(frame.event)) {
                 dispatchSyntheticEvent(frame.event, frame.payload)
@@ -706,6 +740,7 @@ export function installDesktopMultiEnvironmentBridge(
     unbindEmbedded()
     unbindIpc()
     remoteChannels.clear()
+    setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
     installed = false
   }
 }

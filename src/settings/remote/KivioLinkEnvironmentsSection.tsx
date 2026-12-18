@@ -1,5 +1,6 @@
 import { useRemoteWebSession } from '../../components/remoteWebSession'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from 'react'
+import { environmentCapabilities, subscribeEnvironmentCapabilities } from '../../api/environmentView'
 import {
   ArrowDown,
   ArrowUp,
@@ -81,6 +82,11 @@ function PillBadge({ active, children }: { active: boolean; children: string }) 
 export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
   const zh = lang === 'zh'
   const webSession = useRemoteWebSession(lang)
+  const envCapabilities = useSyncExternalStore(
+    subscribeEnvironmentCapabilities,
+    environmentCapabilities,
+    environmentCapabilities,
+  )
   const isDesktop = safeIsTauriRuntime()
   const registry = getSharedEnvironmentRegistry()
   const runtime = useEnvironmentRuntimeSnapshot(registry)
@@ -266,13 +272,24 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
     ? `已关联 ${linkedCount} 台设备`
     : `${linkedCount} linked ${linkedCount === 1 ? 'device' : 'devices'}`
   const remoteEntries = runtime.entries.filter((e) => e.target.kind !== 'PrimaryLocal')
+  const webSessionDescription = webSession
+    ? envCapabilities.sessionTier === 'session_basic'
+      ? (zh
+          ? `${webSession.label} · 局域网 Cookie 基础会话（宿主机开发与高级配置需改用 HTTPS/DPoP 或 Kivio Link 全权配对）`
+          : `${webSession.label} · LAN Cookie basic session (privileged host development and configuration require HTTPS/DPoP or Kivio Link full-device pairing)`)
+      : envCapabilities.sessionTier === 'owner_full_device'
+        ? (zh ? `${webSession.label} · 全权设备会话（DPoP）` : `${webSession.label} · Full-device session (DPoP)`)
+        : envCapabilities.sessionTier === 'scoped'
+          ? (zh ? `${webSession.label} · 受限权限会话` : `${webSession.label} · Scoped session`)
+          : webSession.label
+    : ''
   return (
     <div className="space-y-4">
       {webSession && (
         <SettingsGroup>
           <SettingRow
             label={zh ? '当前网页会话' : 'Current web session'}
-            description={webSession.label}
+            description={webSessionDescription}
           >
             <Button size="sm" disabled={webSession.busy} onClick={() => void webSession.signOut()}>
               {zh ? '退出远程会话' : 'Sign out of Remote Web'}

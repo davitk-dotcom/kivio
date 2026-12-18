@@ -1,7 +1,36 @@
 import { SERIALIZE_TO_IPC_FN } from '@tauri-apps/api/core'
-import { readRpcResult, UnconfirmedCommandError } from './environmentContracts'
+import {
+  extractRemotePolicyError,
+  formatRemotePolicyError,
+  isRemoteSessionTier,
+  parseRemotePolicyError,
+  readRpcResult,
+  RemoteHttpError,
+  UnconfirmedCommandError,
+  type RemoteCommandTier,
+  type RemotePolicyErrorCode,
+  type RemotePolicyErrorInfo,
+  type RemoteSessionTier,
+} from './environmentContracts'
 import { copyToClipboard } from '../utils/clipboard'
-import { environmentView, requireCurrentView, selectEnvironmentView, subscribeEnvironmentView } from './environmentView'
+import {
+  environmentView,
+  requireCurrentView,
+  selectEnvironmentView,
+  setEnvironmentCapabilities,
+  subscribeEnvironmentView,
+} from './environmentView'
+
+export {
+  extractRemotePolicyError,
+  formatRemotePolicyError,
+  parseRemotePolicyError,
+  RemoteHttpError,
+  type RemoteCommandTier,
+  type RemotePolicyErrorCode,
+  type RemotePolicyErrorInfo,
+  type RemoteSessionTier,
+}
 
 const API = '/api/v1'
 const RESET_EVENT = 'chat-protocol-channel-reset'
@@ -26,12 +55,6 @@ export function sidebarChangeScope(event: Record<string, unknown>): 'rows' | nul
 }
 
 export type RemoteConnectionStatus = 'connecting' | 'connected' | 'reconnecting'
-
-export class RemoteHttpError extends Error {
-  constructor(readonly status: number, readonly detail?: unknown) {
-    super(typeof detail === 'string' ? detail : `Remote Web HTTP ${status}`)
-  }
-}
 
 let appVersion = 'remote'
 
@@ -65,8 +88,9 @@ async function responseValue(response: Response): Promise<unknown> {
     return null
   }
   const data: unknown = await response.json().catch(() => null)
+  const policy = response.status === 403 ? parseRemotePolicyError(data) : null
   const detail = data && typeof data === 'object' && 'error' in data ? data.error : undefined
-  throw new RemoteHttpError(response.status, detail)
+  throw new RemoteHttpError(response.status, detail, policy)
 }
 
 function remotePost(path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
@@ -102,6 +126,8 @@ export interface BoundHostSession {
   readonly environmentId: string
   readonly httpBaseUrl: string
   readonly serverVersion?: string
+  readonly sessionTier?: RemoteSessionTier
+  readonly hostPhysicalTools?: boolean
   invokeRpc(
     cmd: string,
     args: Record<string, unknown>,
@@ -250,7 +276,7 @@ const READ_ONLY_COMMAND_PREFIXES = [
 const READ_ONLY_COMMAND_EXACT = new Set([
   'dock_capabilities', 'dock_project_repositories', 'dock_project_preview',
   'dock_terminal_read',
-  'dock_fs_list', 'dock_fs_search', 'dock_fs_read', 'dock_project_icon', 'dock_resolve_cwd',
+  'dock_fs_list', 'dock_fs_search', 'dock_fs_page', 'dock_fs_read', 'dock_project_icon', 'dock_resolve_cwd',
   'dock_git_status', 'dock_git_snapshot', 'dock_git_diff', 'dock_git_log', 'dock_git_commit_diff',
   'dock_git_branches', 'dock_git_diff_stat', 'dock_git_publish_readiness',
   'dock_pr_list', 'dock_pr_links', 'dock_pr_detail',
@@ -272,7 +298,9 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'chat_imported_history_stale',
   'chat_external_native_session_id',
   'chat_memory_get',
+  'chat_workflow_runs',
   'mcp_app_load_resource',
+  'bot_groups',
   'bot_dm_contacts',
   'bot_dm_receiving_topics',
   'bot_dm_page',
@@ -285,8 +313,33 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'scheduled_tasks_runs_dashboard',
   'scheduled_task_preview',
   'scheduled_task_webhook_status',
+  'automation_list',
+  'automation_get',
+  'automation_validate',
+  'automation_active_run',
+  'automation_runs_list',
+  'automation_run_get',
+  'workspace_board_snapshot',
+  'workspace_board_project_git',
+  'kb_list_libraries',
+  'kb_list_documents',
+  'notes_list',
+  'notes_search',
+  'notes_read',
+  'notes_trash_list',
+  'notes_folders_list',
+  'plugins_list',
+  'plugins_list_cached',
+  'plugin_packages_list',
+  'plugin_marketplaces_list',
+  'extensions_list',
+  'mobile_catalog',
+  'media_station_list',
+  'media_station_read',
   'market_snapshot',
   'host_resources_snapshot',
+  'device_notifications',
+  'device_push_key',
   'device_pending_interactions',
   'device_project_identities',
   'remote_sign_asset_url',
@@ -298,6 +351,9 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'kivio_preview_tunnels_list',
   'webdav_load',
   'webdav_list',
+  'fetch_models',
+  'test_provider_connection',
+  'test_web_search',
   'network_proxy_test',
 ])
 
@@ -624,6 +680,14 @@ export function installRemoteTauriBridge({
 
   function handleInboundFrame(frame: Record<string, unknown>) {
     switch (frame.type) {
+      case 'hello':
+        if (isRemoteSessionTier(frame.sessionTier)) {
+          setEnvironmentCapabilities({
+            sessionTier: frame.sessionTier,
+            hostPhysicalTools: attachedSession?.hostPhysicalTools ?? false,
+          })
+        }
+        break
       case 'tauri_event':
         if (typeof frame.event === 'string') dispatch(frame.event, frame.payload)
         break
@@ -659,7 +723,10 @@ export function installRemoteTauriBridge({
   function syncBoundSession() {
     if (!sessionSource || disposed || lifetime.signal.aborted) return
     const next = sessionSource.getEditorSession()
-    selectEnvironmentView(sessionSource.getEditorOwner(), false, next)
+    selectEnvironmentView(sessionSource.getEditorOwner(), false, next, {
+      sessionTier: next?.sessionTier ?? 'owner_full_device',
+      hostPhysicalTools: next?.hostPhysicalTools ?? false,
+    })
     if (next === attachedSession) return
     unsubSessionFrames?.()
     unsubSessionFrames = undefined
@@ -713,6 +780,7 @@ export function installRemoteTauriBridge({
     document.documentElement.style.removeProperty('--kv-vvh')
     document.documentElement.style.removeProperty('--kv-vvt')
     delete document.documentElement.dataset.keyboardOpen
+    setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
     Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
     Reflect.deleteProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__')
   }
@@ -787,6 +855,12 @@ export function installRemoteTauriBridge({
         switch (frame.type) {
           case 'hello':
             retry = 1000
+            setEnvironmentCapabilities({
+              sessionTier: isRemoteSessionTier(frame.sessionTier)
+                ? frame.sessionTier
+                : (authorizeHeaders ? 'owner_full_device' : 'session_basic'),
+              hostPhysicalTools: false,
+            })
             onStatusChange('connected')
             if (hasConnected) {
               for (const id of Array.from(channels.keys())) unregisterCallback(id)
@@ -1031,6 +1105,9 @@ export function installRemoteTauriBridge({
         if (commandId && (error.status === 408 || error.status === 409 || error.status >= 500)) {
           throw new UnconfirmedCommandError()
         }
+        if (error.code) {
+          throw error
+        }
         // Tauri rejects with the command's original value, including objects.
         throw error.detail ?? error
       }
@@ -1135,6 +1212,10 @@ export function installRemoteTauriBridge({
     unsubSessionSource = sessionSource.subscribeEditorSession(syncBoundSession)
     syncBoundSession()
   } else {
+    setEnvironmentCapabilities({
+      sessionTier: authorizeHeaders ? 'owner_full_device' : 'session_basic',
+      hostPhysicalTools: false,
+    })
     void connect()
   }
   return stop

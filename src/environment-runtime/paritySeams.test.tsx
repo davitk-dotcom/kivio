@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { openEnvironmentRoute } from './navigation'
 import { convertFileSrc, invokeEntity as invoke, listen } from '../api/environmentIpc'
+import { environmentCapabilities } from '../api/environmentView'
 import { createMemoryCredentialVault } from './clientStore'
 import { render, screen, waitFor } from '@testing-library/react'
 import { Channel } from '@tauri-apps/api/core'
@@ -65,6 +66,7 @@ class MockEnvironmentWebSocket {
         serverTimeMs: Date.now(),
         environmentId: envId,
         ackWindow: 1,
+        sessionTier: 'owner_full_device',
       })
     })
   }
@@ -475,6 +477,10 @@ describe('Multi-device production parity seams', () => {
     await desktopRegistry.start()
 
     // While PrimaryLocal is active, workspace RPCs stay 100% local in-process
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'local_admin',
+      hostPhysicalTools: true,
+    })
     await expect(invoke('chat_get_conversations', { limit: 5 })).resolves.toEqual({
       servedBy: 'local-tauri',
     })
@@ -489,6 +495,10 @@ describe('Multi-device production parity seams', () => {
       expect(desktopRegistry.getSupervisor('env-host-b')?.getSession()).not.toBeNull()
     })
     openEnvironmentRoute(desktopRegistry, 'env-host-b', '#chat/shared')
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'owner_full_device',
+      hostPhysicalTools: false,
+    })
 
     await expect(invoke('chat_get_conversations', { limit: 5 })).resolves.toEqual({
       servedBy: 'env-host-b',

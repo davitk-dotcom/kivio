@@ -1,6 +1,7 @@
 import type {
   DesktopSshEnvironmentTarget,
   ExecutionEnvironmentDescriptor,
+  RemoteSessionTier,
 } from '../api/environmentContracts'
 
 export type EnvironmentId = string
@@ -342,4 +343,28 @@ export function supportsNativeVoiceHelper(
 ): boolean {
   if (!target || target.kind !== 'PrimaryLocal') return false
   return descriptor?.capabilities.nativeVoiceHelper !== false
+}
+
+/**
+ * Safe fallback tier derived from connection authorization when talking to a
+ * host whose WS `hello` frame omits `sessionTier`.
+ */
+export function deriveFallbackSessionTier(
+  authorization: PreparedHttpAuthorization | null | undefined,
+): RemoteSessionTier {
+  if (!authorization) return 'session_basic'
+  switch (authorization.kind) {
+    case 'LocalDaemon':
+      return 'local_admin'
+    case 'Dpop':
+      return 'owner_full_device'
+    case 'SameOriginCookie':
+      return 'session_basic'
+    case 'Bearer':
+      return 'scoped'
+  }
+}
+
+export function hasFullDeviceAccess(tier: RemoteSessionTier | null | undefined): boolean {
+  return tier === 'local_admin' || tier === 'owner_full_device'
 }

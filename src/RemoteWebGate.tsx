@@ -4,6 +4,7 @@ import { pruneBrowserPush } from './api/browserPush'
 import { ClientStorageError } from './api/environmentContracts'
 import {
   checkRemoteSession,
+  formatRemotePolicyError,
   installRemoteTauriBridge,
   loginRemote,
   logoutRemote,
@@ -113,6 +114,12 @@ function describePairingError(cause: unknown, t: (typeof labels)['en']): string 
   if (cause instanceof PairingInputError) return cause.message
   if (cause instanceof ClientStorageError) return t.storageFailed
   if (cause instanceof RemoteHttpError) {
+    if (cause.code) {
+      return formatRemotePolicyError(
+        { code: cause.code, requiredTier: cause.requiredTier, rawMessage: cause.rawMessage },
+        { lang: t === labels.zh ? 'zh' : 'en' },
+      )
+    }
     return cause.status === 401 ? t.denied : cause.status === 429 ? t.limited : t.unavailable
   }
   if (isConnectionAttemptError(cause) && cause instanceof ConnectionBlockedError) {

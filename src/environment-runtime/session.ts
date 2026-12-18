@@ -1,10 +1,20 @@
-import { InvalidRpcResultError, readRpcResult, UnconfirmedCommandError, type ReportedDirectEndpoint } from '../api/environmentContracts'
+import {
+  InvalidRpcResultError,
+  isRemoteSessionTier,
+  parseRemotePolicyError,
+  readRpcResult,
+  RemoteHttpError,
+  UnconfirmedCommandError,
+  type RemoteSessionTier,
+  type ReportedDirectEndpoint,
+} from '../api/environmentContracts'
 import type { EnvironmentAuthorizationService } from './authorization'
 import { recordServerClock } from './clock'
 import { joinBaseUrlPath } from './hostClassification'
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
+  deriveFallbackSessionTier,
   type ConnectionAttemptError,
   type PreparedConnection,
   type PreparedHttpAuthorization,
@@ -35,6 +45,7 @@ export interface SessionHelloPayload {
   readonly directEndpoints?: ReadonlyArray<ReportedDirectEndpoint>
   readonly ackWindow?: number
   readonly workspaceWatch?: boolean
+  readonly sessionTier?: RemoteSessionTier
 }
 
 /**
@@ -220,6 +231,7 @@ export interface EnvironmentRpcSession {
   readonly closed: Promise<ConnectionAttemptError>
   getInboundFrames(): number
   isAwaitingReply(): boolean
+  getSessionTier?(): RemoteSessionTier
   updateHttpAuthorization(nextAuth: PreparedHttpAuthorization): void
   probe(signal?: AbortSignal): Promise<void>
   sendFrame(frame: Record<string, unknown>): void
@@ -266,6 +278,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
   const wallNow = options.wallNow ?? (() => Date.now())
 
   let currentHttpAuth = prepared.httpAuthorization
+  let sessionTier: RemoteSessionTier = deriveFallbackSessionTier(prepared.httpAuthorization)
   let inboundFrames = 0
   let awaitingReply = false
   const activeReads = new Set<AbortController>()
@@ -482,6 +495,10 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       if (directEndpoints && directEndpoints.length > 0) {
         for (const listener of endpointListeners) listener(directEndpoints)
       }
+      const reportedSessionTier = isRemoteSessionTier(frame.sessionTier)
+        ? frame.sessionTier
+        : deriveFallbackSessionTier(currentHttpAuth)
+      sessionTier = reportedSessionTier
       resolveReady({
         protocolVersion: typeof frame.protocolVersion === 'number' ? frame.protocolVersion : 1,
         sessionId: typeof frame.sessionId === 'string' ? frame.sessionId : undefined,
@@ -490,6 +507,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         directEndpoints,
         ...(frame.workspaceWatch === true ? { workspaceWatch: true } : {}),
         ackWindow: typeof frame.ackWindow === 'number' ? frame.ackWindow : undefined,
+        sessionTier: reportedSessionTier,
       })
     }
 
@@ -683,6 +701,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       throw transportFailure(res.status)
     }
     const errData: unknown = await res.json().catch(() => null)
+    const policy = res.status === 403 ? parseRemotePolicyError(errData) : null
     const detail = isRecord(errData) && 'error' in errData ? errData.error : `RPC HTTP ${res.status}`
     // An earlier token may have expired during in-place renewal. Its delayed
     // 401 must not tear down the socket using the replacement credential.
@@ -705,6 +724,9 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     if ((commandId || checkingReceipt) && res.status === 409) {
       throw new UnconfirmedCommandError(typeof detail === 'string' ? detail : undefined)
     }
+    if (policy) {
+      throw new RemoteHttpError(res.status, detail, policy)
+    }
     const error = detail instanceof Error ? detail : new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
     throw Object.assign(error, { status: res.status })
   }
@@ -715,8 +737,10 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     closed: closedPromise,
     getInboundFrames: () => inboundFrames,
     isAwaitingReply: () => awaitingReply,
+    getSessionTier: () => sessionTier,
     updateHttpAuthorization(nextAuth) {
       currentHttpAuth = nextAuth
+      if (!readySettled) sessionTier = deriveFallbackSessionTier(nextAuth)
     },
     probe(signal?: AbortSignal): Promise<void> {
       if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))

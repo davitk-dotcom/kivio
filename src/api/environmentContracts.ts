@@ -1434,3 +1434,170 @@ export class UnconfirmedCommandError extends Error {
     super(message)
   }
 }
+
+export type RemotePolicyErrorCode =
+  | 'local_only'
+  | 'local_admin_only'
+  | 'requires_full_device'
+  | 'policy_denied'
+
+export type RemoteCommandTier =
+  | 'local_physical_only'
+  | 'local_admin_only'
+  | 'owner_full_device'
+  | 'session_basic'
+
+export type RemoteSessionTier =
+  | 'local_admin'
+  | 'owner_full_device'
+  | 'session_basic'
+  | 'scoped'
+
+export interface RemotePolicyErrorInfo {
+  readonly code: RemotePolicyErrorCode
+  readonly requiredTier?: RemoteCommandTier
+  readonly rawMessage?: string
+}
+
+const REMOTE_POLICY_ERROR_CODES = new Set<string>([
+  'local_only',
+  'local_admin_only',
+  'requires_full_device',
+  'policy_denied',
+])
+
+const REMOTE_COMMAND_TIERS = new Set<string>([
+  'local_physical_only',
+  'local_admin_only',
+  'owner_full_device',
+  'session_basic',
+])
+
+const REMOTE_SESSION_TIERS = new Set<string>([
+  'local_admin',
+  'owner_full_device',
+  'session_basic',
+  'scoped',
+])
+
+const GENERIC_POLICY_DENIED_MESSAGES = new Set([
+  'forbidden',
+  'unavailable',
+  'this operation is unavailable in remote web',
+])
+
+export function isRemotePolicyErrorCode(value: unknown): value is RemotePolicyErrorCode {
+  return typeof value === 'string' && REMOTE_POLICY_ERROR_CODES.has(value)
+}
+
+export function isRemoteCommandTier(value: unknown): value is RemoteCommandTier {
+  return typeof value === 'string' && REMOTE_COMMAND_TIERS.has(value)
+}
+
+export function isRemoteSessionTier(value: unknown): value is RemoteSessionTier {
+  return typeof value === 'string' && REMOTE_SESSION_TIERS.has(value)
+}
+
+/**
+ * Parses the structured 403 JSON envelope from `/api/v1/rpc`.
+ * Returns `null` for legacy unstructured `{ ok: false, error: '...' }` responses.
+ */
+export function parseRemotePolicyError(payload: unknown): RemotePolicyErrorInfo | null {
+  if (!isRecord(payload) || !isRemotePolicyErrorCode(payload.code)) return null
+  const rawTier = payload.requiredTier ?? payload.required_tier
+  const requiredTier = isRemoteCommandTier(rawTier) ? rawTier : undefined
+  const rawMessage =
+    typeof payload.message === 'string' && payload.message.trim()
+      ? payload.message.trim()
+      : typeof payload.error === 'string' && payload.error.trim()
+        ? payload.error.trim()
+        : undefined
+  return {
+    code: payload.code,
+    ...(requiredTier ? { requiredTier } : {}),
+    ...(rawMessage ? { rawMessage } : {}),
+  }
+}
+
+export function formatRemotePolicyError(
+  info: RemotePolicyErrorInfo,
+  options?: { readonly lang?: 'zh' | 'en' },
+): string {
+  const en = options?.lang === 'en'
+  switch (info.code) {
+    case 'local_only':
+      return en
+        ? 'This feature is only available in the local desktop window and cannot run in a remote session.'
+        : '此功能为本机桌面窗口专属能力，无法在远程会话中执行。'
+    case 'local_admin_only':
+      return en
+        ? 'This host administration action can only be run from the local desktop app or host CLI.'
+        : '此宿主机管理操作仅限在宿主机本机管理端或 CLI 中执行。'
+    case 'requires_full_device':
+      return en
+        ? 'The current restricted or LAN Cookie session cannot perform privileged host development or configuration actions. Pair this device with full access over HTTPS / Tailscale HTTPS (ES256 DPoP) or Kivio Link and try again.'
+        : '当前为受限或局域网 Cookie 会话，无法执行此宿主机开发或配置操作。请改用 HTTPS / Tailscale HTTPS（ES256 DPoP 配对）或 Kivio Link 完成全权设备配对后再试。'
+    case 'policy_denied': {
+      const reason = info.rawMessage?.trim()
+      const hasSpecificReason =
+        Boolean(reason) && !GENERIC_POLICY_DENIED_MESSAGES.has(reason!.toLowerCase())
+      if (en) {
+        return hasSpecificReason
+          ? `Blocked by host security policy: ${reason}`
+          : 'Blocked by host security policy.'
+      }
+      return hasSpecificReason
+        ? `宿主机安全策略拒绝了该路径或操作：${reason}`
+        : '宿主机安全策略拒绝了该路径或操作。'
+    }
+  }
+}
+
+export class RemoteHttpError extends Error {
+  readonly code?: RemotePolicyErrorCode
+  readonly requiredTier?: RemoteCommandTier
+  readonly rawMessage?: string
+
+  constructor(
+    readonly status: number,
+    readonly detail?: unknown,
+    policy?: RemotePolicyErrorInfo | null,
+  ) {
+    super(
+      policy
+        ? formatRemotePolicyError(policy)
+        : typeof detail === 'string'
+          ? detail
+          : `Remote Web HTTP ${status}`,
+    )
+    this.name = 'RemoteHttpError'
+    if (policy) {
+      this.code = policy.code
+      this.requiredTier = policy.requiredTier
+      this.rawMessage = policy.rawMessage
+    }
+  }
+}
+
+export function extractRemotePolicyError(error: unknown): RemotePolicyErrorInfo | null {
+  if (error instanceof RemoteHttpError && error.code) {
+    return {
+      code: error.code,
+      ...(error.requiredTier ? { requiredTier: error.requiredTier } : {}),
+      ...(error.rawMessage ? { rawMessage: error.rawMessage } : {}),
+    }
+  }
+  if (!isRecord(error) || !isRemotePolicyErrorCode(error.code)) return null
+  const requiredTier = isRemoteCommandTier(error.requiredTier) ? error.requiredTier : undefined
+  const rawMessage =
+    typeof error.rawMessage === 'string' && error.rawMessage.trim()
+      ? error.rawMessage.trim()
+      : typeof error.message === 'string' && error.message.trim()
+        ? error.message.trim()
+        : undefined
+  return {
+    code: error.code,
+    ...(requiredTier ? { requiredTier } : {}),
+    ...(rawMessage ? { rawMessage } : {}),
+  }
+}

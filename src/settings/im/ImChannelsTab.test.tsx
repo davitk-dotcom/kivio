@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { setEnvironmentCapabilities } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import { ImChannelsTab } from './ImChannelsTab'
 import { BotImSection } from './BotImSection'
@@ -464,16 +465,21 @@ describe('Settings ImChannelsTab & BotImSection', () => {
     expect(mockCreateChannel).not.toHaveBeenCalled()
   })
 
-  it.each(['remote', 'windows'])('keeps iMessage permission controls local on %s', async (host) => {
-    if (host === 'remote') document.documentElement.dataset.remoteWeb = '1'
-    else vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
-    render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} defaultPlatform="imessage" onClose={() => {}} />)
-    expect(screen.getByText(/in Kivio Desktop on your Mac/)).toBeVisible()
-    expect(screen.getByRole('button', { name: 'Request & Check Permissions' })).toBeDisabled()
-    expect(screen.queryByRole('button', { name: 'Open Automation' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Create Channel' })).toBeDisabled()
-    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Enter', metaKey: true })
-    expect(mockCreateChannel).not.toHaveBeenCalled()
+  it.each(['remote', 'remote-desktop', 'windows'])('keeps iMessage permission controls local on %s', async (host) => {
+    try {
+      if (host === 'remote') document.documentElement.dataset.remoteWeb = '1'
+      else if (host === 'remote-desktop') setEnvironmentCapabilities({ sessionTier: 'owner_full_device', hostPhysicalTools: false })
+      else vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+      render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} defaultPlatform="imessage" onClose={() => {}} />)
+      expect(screen.getByText(/in Kivio Desktop on your Mac/)).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Request & Check Permissions' })).toBeDisabled()
+      expect(screen.queryByRole('button', { name: 'Open Automation' })).toBeNull()
+      expect(screen.getByRole('button', { name: 'Create Channel' })).toBeDisabled()
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Enter', metaKey: true })
+      expect(mockCreateChannel).not.toHaveBeenCalled()
+    } finally {
+      setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
+    }
   })
 
   it('ignores a late iMessage permission result after switching channels', async () => {

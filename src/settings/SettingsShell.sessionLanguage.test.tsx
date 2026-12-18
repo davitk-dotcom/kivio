@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { setEnvironmentCapabilities } from '../api/environmentView'
 import type { SettingsSnapshot } from '../api/tauri'
 import { i18n } from '../components/i18n'
 import { makeSettings } from './tabs/testFixtures'
@@ -40,6 +41,28 @@ vi.mock('../api/tauri', async (importOriginal) => {
 })
 
 describe('SettingsShell session center language slot', () => {
+  afterEach(() => {
+    setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
+  })
+
+  it('hides local-physical and local-admin tabs when viewing a remote DPoP host while keeping hooks and IM accessible', async () => {
+    setEnvironmentCapabilities({ sessionTier: 'owner_full_device', hostPhysicalTools: false })
+    render(
+      <SettingsShell
+        variant="embedded"
+        onClose={vi.fn()}
+        onSettingsChange={vi.fn()}
+        renderReleaseNotes={() => null}
+      />,
+    )
+    expect(await screen.findByRole('button', { name: i18n.zh.tabHooks })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: i18n.zh.chatNavIm })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: i18n.zh.tabHotkeys })).toBeNull()
+    expect(screen.queryByRole('button', { name: i18n.zh.tabTranslation })).toBeNull()
+    expect(screen.queryByRole('button', { name: i18n.zh.lensTabLabel })).toBeNull()
+    expect(screen.queryByRole('button', { name: '备份与同步' })).toBeNull()
+  })
+
   it('includes the Plugins settings tab and omits retired connector entry', async () => {
     const user = userEvent.setup()
     const renderPluginCenter = (lang: 'zh' | 'en') => <p data-testid="plugin-center-slot">{lang}</p>

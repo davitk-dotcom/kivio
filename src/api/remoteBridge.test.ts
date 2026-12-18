@@ -6,9 +6,11 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  checkRemoteSession, installRemoteTauriBridge, isRemoteWebDocument, isRemoteWebSession,
-  loginRemote, logoutRemote, takeRemotePairingCode,
+  checkRemoteSession, extractRemotePolicyError, formatRemotePolicyError,
+  installRemoteTauriBridge, isMutatingRpcCommand, isRemoteWebDocument, isRemoteWebSession,
+  loginRemote, logoutRemote, parseRemotePolicyError, RemoteHttpError, takeRemotePairingCode,
 } from './remoteBridge'
+import { environmentCapabilities } from './environmentView'
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -488,6 +490,153 @@ describe('Remote Web Tauri bridge', () => {
       ])
     } finally {
       clickSpy.mockRestore()
+    }
+  })
+
+  it('parses structured 403 policy errors with actionable guidance while preserving legacy 403 compatibility', async () => {
+    const { socket } = await startBridge()
+    socket.open()
+    fetchMock
+      .mockResolvedValueOnce(json({
+        ok: false,
+        error: 'Desktop only',
+        code: 'local_only',
+        message: 'Desktop only',
+        requiredTier: 'local_physical_only',
+      }, 403))
+      .mockResolvedValueOnce(json({
+        ok: false,
+        error: 'Local admin required',
+        code: 'local_admin_only',
+        message: 'Local admin required',
+        requiredTier: 'local_admin_only',
+      }, 403))
+      .mockResolvedValueOnce(json({
+        ok: false,
+        error: 'DPoP full device required',
+        code: 'requires_full_device',
+        message: 'DPoP full device required',
+        requiredTier: 'owner_full_device',
+      }, 403))
+      .mockResolvedValueOnce(json({
+        ok: false,
+        error: 'rootPath cannot point inside app_data_dir',
+        code: 'policy_denied',
+        message: 'rootPath cannot point inside app_data_dir',
+      }, 403))
+      .mockResolvedValueOnce(json({ ok: false, error: 'Unavailable' }, 403))
+
+    const localOnly = await invoke('lens_capture').catch(e => e)
+    expect(localOnly).toBeInstanceOf(RemoteHttpError)
+    const localOnlyErr = localOnly as RemoteHttpError
+    expect(localOnlyErr).toMatchObject({
+      status: 403,
+      code: 'local_only',
+      requiredTier: 'local_physical_only',
+    })
+    expect(localOnlyErr.message).toContain('本机桌面窗口')
+    expect(extractRemotePolicyError(localOnlyErr)).toEqual({
+      code: 'local_only',
+      requiredTier: 'local_physical_only',
+      rawMessage: 'Desktop only',
+    })
+
+    const localAdmin = await invoke('remote_web_reset_master_token').catch(e => e)
+    expect(localAdmin).toBeInstanceOf(RemoteHttpError)
+    const localAdminErr = localAdmin as RemoteHttpError
+    expect(localAdminErr).toMatchObject({
+      status: 403,
+      code: 'local_admin_only',
+      requiredTier: 'local_admin_only',
+    })
+    expect(localAdminErr.message).toContain('宿主机本机管理端')
+
+    const fullDevice = await invoke('save_settings', {}).catch(e => e)
+    expect(fullDevice).toBeInstanceOf(RemoteHttpError)
+    const fullDeviceErr = fullDevice as RemoteHttpError
+    expect(fullDeviceErr).toMatchObject({
+      status: 403,
+      code: 'requires_full_device',
+      requiredTier: 'owner_full_device',
+    })
+    expect(fullDeviceErr.message).toContain('Cookie')
+    expect(fullDeviceErr.message).toContain('DPoP')
+    expect(fullDeviceErr.message).toContain('Kivio Link')
+    expect(formatRemotePolicyError(extractRemotePolicyError(fullDeviceErr)!, { lang: 'en' })).toContain('DPoP')
+
+    const policyDenied = await invoke('chat_create_project', { rootPath: '/app_data' }).catch(e => e)
+    expect(policyDenied).toBeInstanceOf(RemoteHttpError)
+    const policyDeniedErr = policyDenied as RemoteHttpError
+    expect(policyDeniedErr).toMatchObject({
+      status: 403,
+      code: 'policy_denied',
+    })
+    expect(policyDeniedErr.requiredTier).toBeUndefined()
+    expect(policyDeniedErr.message).toContain('rootPath cannot point inside app_data_dir')
+
+    // Legacy unstructured 403 without `code` remains backward compatible.
+    expect(parseRemotePolicyError({ ok: false, error: 'Unavailable' })).toBeNull()
+    await expect(invoke('dock_fs_list')).rejects.toBe('Unavailable')
+  })
+
+  it('tracks sessionTier from WS hello and falls back to session_basic on same-origin Cookie bridge', async () => {
+    const { socket } = await startBridge()
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'session_basic',
+      hostPhysicalTools: false,
+    })
+    socket.readyState = TestSocket.OPEN
+    socket.onopen?.()
+    socket.deliver({ type: 'hello', protocolVersion: 1, sessionTier: 'scoped' })
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'scoped',
+      hostPhysicalTools: false,
+    })
+    dispose?.()
+    dispose = undefined
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'local_admin',
+      hostPhysicalTools: true,
+    })
+  })
+
+  it('keeps read-only RPC commands free of mutation command IDs while preserving write receipts', () => {
+    for (const cmd of [
+      'dock_fs_page',
+      'dock_fs_list',
+      'automation_list',
+      'automation_get',
+      'automation_validate',
+      'automation_runs_list',
+      'automation_run_get',
+      'automation_active_run',
+      'workspace_board_snapshot',
+      'notes_list',
+      'notes_read',
+      'kb_list_libraries',
+      'device_notifications',
+      'device_push_key',
+      'bot_groups',
+      'plugins_list',
+      'extensions_list',
+      'dock_terminal_write',
+      'dock_terminal_resize',
+    ]) {
+      expect(isMutatingRpcCommand(cmd), cmd).toBe(false)
+    }
+    for (const cmd of [
+      'chat_send_message',
+      'chat_stop_run',
+      'chat_consent_run',
+      'bot_group_post',
+      'automation_save',
+      'automation_cancel_run',
+      'market_install',
+      'dock_fs_write',
+      'dock_git_commit',
+      'save_settings',
+    ]) {
+      expect(isMutatingRpcCommand(cmd), cmd).toBe(true)
     }
   })
 })

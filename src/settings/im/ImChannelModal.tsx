@@ -1,5 +1,6 @@
+import { environmentCapabilities, subscribeEnvironmentCapabilities } from '../../api/environmentView'
 import { isRemoteWebSession } from '../../api/remoteBridge'
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type MutableRefObject, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type MutableRefObject, type ReactNode } from 'react'
 import {
   CheckCircle2,
   ChevronDown,
@@ -205,6 +206,11 @@ export function ImChannelModal({
 }) {
   const zh = lang === 'zh'
   const remoteWeb = isRemoteWebSession()
+  const envCapabilities = useSyncExternalStore(
+    subscribeEnvironmentCapabilities,
+    environmentCapabilities,
+    environmentCapabilities,
+  )
   const isEditing = Boolean(editing)
   const editingId = editing?.id
   const editingRef = useRef(editing)
@@ -460,7 +466,7 @@ export function ImChannelModal({
   if (!open) return null
 
   const meta = getImPlatformMeta(platform)
-  const macUnavailable = meta.macOnly && (remoteWeb || !isTauriRuntime() || getPlatform() !== 'macos')
+  const macUnavailable = meta.macOnly && (remoteWeb || !envCapabilities.hostPhysicalTools || !isTauriRuntime() || getPlatform() !== 'macos')
   const guide = macUnavailable
     ? (zh ? '请在 Mac 本机的 Kivio Desktop 中配置 iMessage 并申请权限。' : 'Set up iMessage and request access in Kivio Desktop on your Mac.')
     : (zh ? meta.zhGuide : meta.enGuide)
