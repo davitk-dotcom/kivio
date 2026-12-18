@@ -16,10 +16,10 @@ use reqwest::header::ACCEPT_ENCODING;
 use serde_json::Value;
 
 use crate::api::{send_model_with_failover, with_chat_request_timeout};
-use crate::settings::{CacheRetention, ProviderApiFormat};
 use crate::usage::{
     chat_usage_source_for_label, error_kind_from_message, operation_from_label, UsageRecordInput,
 };
+use kivio_host_core::settings::{CacheRetention, ProviderApiFormat};
 
 use super::{
     FirstTokenStreamSink, GenerateOutput, GenerateRequest, LanguageModelProvider, ModelError,
@@ -138,7 +138,7 @@ impl OpenAiResponsesProvider<'_> {
                     .header(ACCEPT_ENCODING, "identity");
                 req = crate::provider_request::apply_api_key_auth(
                     req,
-                    crate::settings::ProviderApiFormat::OpenAiResponses,
+                    kivio_host_core::settings::ProviderApiFormat::OpenAiResponses,
                     key,
                 );
                 for (name, value) in self.extra_header_pairs(&request.metadata, body) {
@@ -166,7 +166,7 @@ impl OpenAiResponsesProvider<'_> {
                 )
                 .await;
         }
-        crate::chat::video::reject_unimplemented_transport(&request, "Responses")?;
+        crate::model::video::reject_unimplemented_transport(&request, "Responses")?;
         let label = request_label(&request, "Responses API");
         let started_at = chrono::Local::now().timestamp();
         let started = std::time::Instant::now();
@@ -257,7 +257,7 @@ impl OpenAiResponsesProvider<'_> {
         sink: &mut (dyn StreamSink + Send),
     ) -> Result<GenerateOutput, ModelError> {
         let label = request_label(&request, "Responses stream");
-        crate::chat::video::reject_unimplemented_transport(&request, "Responses")?;
+        crate::model::video::reject_unimplemented_transport(&request, "Responses")?;
         let started_at = chrono::Local::now().timestamp();
         let started = std::time::Instant::now();
         let mut measured_sink = FirstTokenStreamSink::new(sink, started);
@@ -343,8 +343,8 @@ impl OpenAiResponsesProvider<'_> {
         // 官方 DeepSeek 文档是 `POST https://api.deepseek.com/responses`。
         // Chat Completions 预设常带 `/v1`，直接拼接会打到 `/v1/responses`；剥掉 `/v1`。
         // `/anthropic` 不能走这条（那边是 Messages，不是 Responses）。
-        if crate::utils::is_official_deepseek_api(base)
-            && !crate::utils::is_official_deepseek_anthropic_api(base)
+        if crate::util::is_official_deepseek_api(base)
+            && !crate::util::is_official_deepseek_anthropic_api(base)
         {
             let origin = if base.to_ascii_lowercase().ends_with("/v1") {
                 base[..base.len() - 3].trim_end_matches('/')
@@ -408,7 +408,7 @@ impl OpenAiResponsesProvider<'_> {
                 .thinking_level
                 .as_deref()
                 .is_some_and(|level| !level.trim().is_empty())
-            && !crate::chat::model_metadata::reasoning_efforts_for_model(
+            && !crate::model_metadata::reasoning_efforts_for_model(
                 Some(self.config.source),
                 &request.model,
             )
@@ -416,7 +416,7 @@ impl OpenAiResponsesProvider<'_> {
         let temperature = if request.options.temperature.is_none() && active_reasoning_effort {
             None
         } else {
-            crate::chat::model_metadata::temperature_for_request(
+            crate::model_metadata::temperature_for_request(
                 request.options.temperature,
                 Some(self.config.source),
                 &request.model,
@@ -434,7 +434,7 @@ impl OpenAiResponsesProvider<'_> {
             prompt_cache_retention,
             endpoint: reqwest::Url::parse(self.config.base_url).ok(),
             provider_id: Some(self.config.id.into()),
-            hosted_web_search: crate::chat::model_metadata::deepseek_hosted_web_search(
+            hosted_web_search: crate::model_metadata::deepseek_hosted_web_search(
                 self.config.base_url,
                 &request.model,
             )
@@ -450,7 +450,7 @@ impl OpenAiResponsesProvider<'_> {
                 options.extra_body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
             }
             if options.extra_body.get("parallel_tool_calls").is_none()
-                && request.options.tool_choice != crate::chat::model::ToolChoice::None
+                && request.options.tool_choice != crate::model::ToolChoice::None
                 && (!request.tools.is_empty() || request.options.builtin_web_search)
             {
                 options.extra_body["parallel_tool_calls"] = Value::Bool(true);
@@ -490,7 +490,7 @@ impl OpenAiResponsesProvider<'_> {
     /// Authorization 用首个 key（正常发送用的也是它）派生脱敏预览。
     fn debug_request_headers(
         &self,
-        metadata: &crate::chat::model::RequestMetadata,
+        metadata: &crate::model::RequestMetadata,
         body: &Value,
     ) -> std::collections::BTreeMap<String, String> {
         let mut headers = std::collections::BTreeMap::new();
@@ -502,7 +502,7 @@ impl OpenAiResponsesProvider<'_> {
         for (name, value) in self.extra_header_pairs(metadata, body) {
             headers.insert(name, value);
         }
-        crate::chat::request_debug::sanitize_headers(headers)
+        crate::model::debug::sanitize_headers(headers)
     }
 
     /// 发送路径与请求调试面板共用的附加头：会话亲和头（与 Chat Completions 一致）+
@@ -512,7 +512,7 @@ impl OpenAiResponsesProvider<'_> {
     /// Accept 按**最终请求体**的 `stream` 取值：ChatGPT 套餐 会把体强制改成流式。
     fn extra_header_pairs(
         &self,
-        metadata: &crate::chat::model::RequestMetadata,
+        metadata: &crate::model::RequestMetadata,
         body: &Value,
     ) -> Vec<(String, String)> {
         crate::provider_request::model_header_pairs(
@@ -533,28 +533,25 @@ impl OpenAiResponsesProvider<'_> {
         started_at: i64,
         duration: std::time::Duration,
     ) {
-        let Some(debug) = (self.transport.request_debug)() else {
+        if !self.transport.debug_enabled {
             return;
-        };
-        let record = crate::chat::request_debug::build_debug_record(
-            crate::chat::request_debug::DebugRecordArgs {
-                provider: self.config.source,
-                request,
-                label,
-                started_at,
-                duration_ms: duration.as_millis() as u64,
-                status: "success",
-                url: self.responses_url(),
-                headers: self.debug_request_headers(&request.metadata, body),
-                body: body.clone(),
-                stream: body["stream"] == true,
-                response: crate::chat::request_debug::RequestDebugResponse::from_output(
-                    output,
-                    Some(200),
-                ),
+        }
+        (self.transport.record_debug)(super::debug::DebugCaptureArgs {
+            provider: self.config.source,
+            request,
+            label,
+            started_at,
+            duration_ms: duration.as_millis() as u64,
+            status: "success",
+            url: self.responses_url(),
+            headers: self.debug_request_headers(&request.metadata, body),
+            body: body.clone(),
+            stream: body["stream"] == true,
+            response: super::debug::DebugResponseCapture::Output {
+                output,
+                status_code: Some(200),
             },
-        );
-        debug.record(record);
+        });
     }
 
     /// 记录一次失败调用到请求调试缓冲。开关关时首行短路（零开销）。
@@ -567,28 +564,25 @@ impl OpenAiResponsesProvider<'_> {
         started_at: i64,
         duration: std::time::Duration,
     ) {
-        let Some(debug) = (self.transport.request_debug)() else {
+        if !self.transport.debug_enabled {
             return;
-        };
-        let record = crate::chat::request_debug::build_debug_record(
-            crate::chat::request_debug::DebugRecordArgs {
-                provider: self.config.source,
-                request,
-                label,
-                started_at,
-                duration_ms: duration.as_millis() as u64,
-                status: "error",
-                url: self.responses_url(),
-                headers: self.debug_request_headers(&request.metadata, body),
-                body: body.clone(),
-                stream: body["stream"] == true,
-                response: crate::chat::request_debug::RequestDebugResponse::from_error(
-                    error,
-                    crate::api::extract_status_code(error),
-                ),
+        }
+        (self.transport.record_debug)(super::debug::DebugCaptureArgs {
+            provider: self.config.source,
+            request,
+            label,
+            started_at,
+            duration_ms: duration.as_millis() as u64,
+            status: "error",
+            url: self.responses_url(),
+            headers: self.debug_request_headers(&request.metadata, body),
+            body: body.clone(),
+            stream: body["stream"] == true,
+            response: super::debug::DebugResponseCapture::Error {
+                error,
+                status_code: crate::api::extract_status_code(error),
             },
-        );
-        debug.record(record);
+        });
     }
 
     fn record_usage_success(
@@ -708,17 +702,15 @@ fn request_label(request: &GenerateRequest, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::model::{GenerateOptions, MessagePart, ModelMessage, ModelRole};
-    use crate::settings::{ModelInfo, ModelProvider};
+    use crate::host::ProviderRuntime;
+    use crate::model::{GenerateOptions, MessagePart, ModelMessage, ModelRole};
+    use kivio_host_core::settings::{ModelInfo, ModelProvider};
 
     fn responses_temperature_body(
         provider_temperature: Option<f64>,
         request_temperature: Option<f64>,
     ) -> Value {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let model = "custom-temperature-model";
         let mut model_overrides = std::collections::HashMap::new();
         if let Some(temperature) = provider_temperature {
@@ -770,7 +762,7 @@ mod tests {
 
     #[test]
     fn deepseek_flash_declares_deepseek_web_search_and_pro_keeps_standard_tool() {
-        let state = crate::state::test_app_state();
+        let state = crate::host::DefaultProviderRuntime::default();
         for (base, model, expected) in [
             (
                 "https://api.deepseek.com",
@@ -842,10 +834,7 @@ mod tests {
         thinking: bool,
         provider_options: Value,
     ) -> (Value, std::collections::BTreeMap<String, String>) {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut provider = ModelProvider {
             id: "test".into(),
             name: "Relay".into(),
@@ -871,7 +860,7 @@ mod tests {
                 role: ModelRole::User,
                 content: vec![MessagePart::Text { text: "hi".into() }],
             }],
-            tools: vec![crate::chat::model::ModelTool {
+            tools: vec![crate::model::ModelTool {
                 name: "read".into(),
                 description: "read".into(),
                 input_schema: serde_json::json!({ "type": "object", "properties": {} }),
@@ -881,7 +870,7 @@ mod tests {
                 provider_options,
                 ..Default::default()
             },
-            metadata: crate::chat::model::RequestMetadata {
+            metadata: crate::model::RequestMetadata {
                 conversation_id: Some("conv_abc".into()),
                 ..Default::default()
             },
@@ -913,10 +902,7 @@ mod tests {
 
     #[test]
     fn accept_follows_final_body_stream_flag() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let provider = ModelProvider {
             id: "test".into(),
             name: "Relay".into(),
@@ -990,10 +976,7 @@ mod tests {
 
     #[test]
     fn responses_prompt_cache_retention_none_long_and_learn() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let body_with = |retention: &str| {
             let provider = ModelProvider {
                 id: "test".into(),
@@ -1007,7 +990,7 @@ mod tests {
                 api_format: "openai_responses".into(),
                 model_overrides: Default::default(),
                 compress_request_body: false,
-                request: crate::settings::ProviderRequestConfig {
+                request: kivio_host_core::settings::ProviderRequestConfig {
                     prompt_cache_retention: retention.into(),
                     ..Default::default()
                 },
@@ -1023,7 +1006,7 @@ mod tests {
                 }],
                 tools: Vec::new(),
                 options: GenerateOptions::default(),
-                metadata: crate::chat::model::RequestMetadata {
+                metadata: crate::model::RequestMetadata {
                     conversation_id: Some("conv_abc".into()),
                     ..Default::default()
                 },
@@ -1042,16 +1025,14 @@ mod tests {
         let long = body_with("long");
         assert_eq!(long["prompt_cache_key"], "conv_abc");
         assert_eq!(long["prompt_cache_retention"], "24h");
-        state
-            .provider_runtime()
-            .mark_prompt_cache_retention_unsupported("https://api.openai.com/v1");
+        state.mark_prompt_cache_retention_unsupported("https://api.openai.com/v1");
         let after = body_with("long");
         assert_eq!(after["prompt_cache_key"], "conv_abc");
         assert!(after.get("prompt_cache_retention").is_none());
     }
 
     fn replay_request_body(
-        state: &crate::state::AppState,
+        state: &crate::host::DefaultProviderRuntime,
         api_format: &str,
         part_model: &str,
         request_model: &str,
@@ -1119,11 +1100,8 @@ mod tests {
         .unwrap()
     }
 
-    fn fresh_state() -> crate::state::AppState {
-        crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        )
+    fn fresh_state() -> crate::host::DefaultProviderRuntime {
+        crate::host::DefaultProviderRuntime::default()
     }
 
     #[test]
@@ -1157,9 +1135,7 @@ mod tests {
     #[test]
     fn learned_unsupported_endpoint_stops_replaying_reasoning_items() {
         let state = fresh_state();
-        state
-            .provider_runtime()
-            .mark_reasoning_replay_unsupported("https://relay.example.com/v1", "gpt-5.6");
+        state.mark_reasoning_replay_unsupported("https://relay.example.com/v1", "gpt-5.6");
         let body = replay_request_body(&state, "openai_responses", "gpt-5.6", "gpt-5.6");
         let input = body["input"].as_array().unwrap();
         assert!(
@@ -1221,10 +1197,7 @@ mod tests {
 
     #[test]
     fn active_reasoning_effort_omits_model_temperature_override_on_relays() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut model_overrides = std::collections::HashMap::new();
         model_overrides.insert(
             "gpt-6.3-astra".into(),

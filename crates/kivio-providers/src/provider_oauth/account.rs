@@ -1,5 +1,5 @@
 use super::{claims, http, read_tokens, refresh_lock, resolve_provider};
-use crate::{settings::ModelProvider, state::AppState};
+use kivio_host_core::settings::ModelProvider;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -41,11 +41,7 @@ fn identity(access: &Value, refresh: &Value) -> AccountIdentity {
         account_id,
     }
 }
-#[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn provider_oauth_account(
-    state: crate::host::State<'_, AppState>,
-    provider: ModelProvider,
-) -> Result<AccountIdentity, String> {
+pub async fn provider_oauth_account(provider: ModelProvider) -> Result<AccountIdentity, String> {
     let auth = provider
         .request
         .oauth
@@ -61,7 +57,7 @@ pub async fn provider_oauth_account(
             account_id: reg.subject,
         });
     }
-    let resolved = resolve_provider(&state, &provider).await?;
+    let resolved = resolve_provider(&provider).await?;
     if auth.provider == "antigravity" {
         let response = http(provider.request.proxy_mode)?
             .get("https://openidconnect.googleapis.com/v1/userinfo")

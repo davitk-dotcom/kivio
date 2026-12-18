@@ -1,6 +1,16 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+struct TestSearchHost(reqwest::Client);
+impl WebSearchHost for TestSearchHost {
+    fn http(&self) -> reqwest::Client {
+        self.0.clone()
+    }
+}
+fn test_search_host() -> TestSearchHost {
+    TestSearchHost(reqwest::Client::builder().no_proxy().build().unwrap())
+}
+
 async fn server(
     status: &str,
     body: serde_json::Value,
@@ -47,7 +57,7 @@ async fn deepseek_search_uses_raw_api_and_preserves_sources() {
             {"title":"Official guide", "url":"https://example.com/guide", "summary":"Query summary", "snippet":"Short snippet", "content":"", "date":"2026-10-18T00:00:00+00:00", "rerank_score":2.4},
             {"title":"Article", "url":"https://example.com/article", "summary":"", "snippet":"Snippet fallback", "content":"Full Markdown", "date":null, "rerank_score":1.8}
         ]})).await;
-        let state = crate::state::test_app_state();
+        let state = test_search_host();
         // Old saved model/prompt fields must not prevent the new API from using
         // the existing provider, credential and gateway address.
         let config: LensWebSearchConfig = serde_json::from_value(serde_json::json!({
@@ -59,7 +69,7 @@ async fn deepseek_search_uses_raw_api_and_preserves_sources() {
             "maxResults": 2
         }))
         .unwrap();
-        let results = search_web(&state, &config, " Rust site:example.com ", None, 1, None)
+        let results = search_web(&state, &config, " Rust site:example.com ", None, 1)
             .await
             .unwrap();
         let request = request.await.unwrap();
@@ -109,16 +119,9 @@ async fn image_lookup_returns_visual_matches_and_keeps_the_source_page_without_a
         max_results: 2,
         ..Default::default()
     };
-    let results = search_web(
-        &crate::state::test_app_state(),
-        &config,
-        "",
-        Some(photo.path()),
-        1,
-        None,
-    )
-    .await
-    .unwrap();
+    let results = search_web(&test_search_host(), &config, "", Some(photo.path()), 1)
+        .await
+        .unwrap();
     let request = request.await.unwrap();
     assert!(request.starts_with("POST /v1/responses "));
     let body: serde_json::Value =
@@ -158,15 +161,7 @@ async fn deepseek_empty_search_is_success_and_errors_are_reported() {
             deepseek_base_url: base,
             ..Default::default()
         };
-        let result = search_web(
-            &crate::state::test_app_state(),
-            &config,
-            "Rust",
-            None,
-            1,
-            None,
-        )
-        .await;
+        let result = search_web(&test_search_host(), &config, "Rust", None, 1).await;
         request.await.unwrap();
         match expected {
             None => assert!(result.unwrap().is_empty()),
@@ -191,15 +186,9 @@ async fn deepseek_fetch_routes_explicit_and_followed_provider() {
             deepseek_base_url: format!("{base}/v1"),
             ..Default::default()
         };
-        let page = fetch_web(
-            &crate::state::test_app_state(),
-            &config,
-            "https://example.com/guide",
-            1,
-            None,
-        )
-        .await
-        .unwrap();
+        let page = fetch_web(&test_search_host(), &config, "https://example.com/guide", 1)
+            .await
+            .unwrap();
         let request = request.await.unwrap();
         assert!(request.starts_with("POST /v1/tools/fetch HTTP/1.1\r\n"));
         assert!(request

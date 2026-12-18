@@ -7,13 +7,13 @@ pub(super) const LABEL: &str = "Grok Build (Cursor)";
 const API: &str = "https://api2.cursor.sh";
 const PAGE_SIZE: usize = 1000;
 
-pub(crate) struct Account {
+pub struct Account {
     key: String,
     rows: Vec<UsageRecord>,
 }
 
 pub(crate) async fn read_configured() -> Option<Result<Account, String>> {
-    let key = crate::external_agents::overrides::env_for("grok")
+    let key = kivio_external_agents::overrides::env_for("grok")
         .into_iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("CURSOR_API_KEY"))
         .map(|(_, v)| v)

@@ -18,7 +18,7 @@ pub(crate) async fn discover_home() -> Result<Option<PathBuf>, String> {
     else {
         return Ok(None);
     };
-    let mut child = crate::external_agents::spawn::cli_probe_command(bin)
+    let mut child = kivio_external_agents::spawn::cli_probe_command(bin)
         .args([
             "serve",
             "--disable-shell",

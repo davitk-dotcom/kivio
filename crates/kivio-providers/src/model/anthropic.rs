@@ -3,10 +3,10 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING};
 use serde_json::Value;
 
 use crate::api::{send_model_with_failover, with_chat_request_timeout};
-use crate::settings::CacheRetention;
 use crate::usage::{
     chat_usage_source_for_label, error_kind_from_message, operation_from_label, UsageRecordInput,
 };
+use kivio_host_core::settings::CacheRetention;
 
 use super::{
     FirstTokenStreamSink, GenerateOutput, GenerateRequest, LanguageModelProvider, ModelError,
@@ -162,7 +162,7 @@ impl LanguageModelProvider for AnthropicMessagesProvider<'_> {
 
 impl AnthropicMessagesProvider<'_> {
     async fn generate_inner(&self, request: GenerateRequest) -> Result<GenerateOutput, ModelError> {
-        crate::chat::video::reject_unimplemented_transport(&request, "Anthropic Messages")?;
+        crate::model::video::reject_unimplemented_transport(&request, "Anthropic Messages")?;
         let label = request_label(&request, "Anthropic Messages API");
         let started_at = chrono::Local::now().timestamp();
         let started = std::time::Instant::now();
@@ -275,7 +275,7 @@ impl AnthropicMessagesProvider<'_> {
         sink: &mut (dyn StreamSink + Send),
     ) -> Result<GenerateOutput, ModelError> {
         let label = request_label(&request, "Anthropic stream");
-        crate::chat::video::reject_unimplemented_transport(&request, "Anthropic Messages")?;
+        crate::model::video::reject_unimplemented_transport(&request, "Anthropic Messages")?;
         let started_at = chrono::Local::now().timestamp();
         let started = std::time::Instant::now();
         let mut measured_sink = FirstTokenStreamSink::new(sink, started);
@@ -383,17 +383,17 @@ impl AnthropicMessagesProvider<'_> {
                 serde_json::json!({"user_id": self.user_id(&request.metadata)});
         }
         let options = AnthropicMessagesOptions {
-            temperature: crate::chat::model_metadata::temperature_for_request(
+            temperature: crate::model_metadata::temperature_for_request(
                 request.options.temperature,
                 Some(self.config.source),
                 &request.model,
             ),
-            default_max_tokens: crate::settings::default_chat_max_output_tokens(),
-            allow_unsigned_thinking: crate::utils::is_official_deepseek_anthropic_api(
+            default_max_tokens: kivio_host_core::settings::default_chat_max_output_tokens(),
+            allow_unsigned_thinking: crate::util::is_official_deepseek_anthropic_api(
                 self.config.base_url,
             ),
             provider_id: Some(self.config.id.to_string()),
-            hosted_web_search: crate::chat::model_metadata::deepseek_hosted_web_search(
+            hosted_web_search: crate::model_metadata::deepseek_hosted_web_search(
                 self.config.base_url,
                 &request.model,
             )
@@ -421,7 +421,7 @@ impl AnthropicMessagesProvider<'_> {
     /// 不发 prompt_cache_key」天然排除了这些路径，这里对齐同一条门。
     fn prompt_cache_control(
         &self,
-        metadata: &crate::chat::model::RequestMetadata,
+        metadata: &crate::model::RequestMetadata,
     ) -> Option<AnthropicCacheTtl> {
         if self.config.cache_retention == CacheRetention::None {
             return None;
@@ -441,7 +441,7 @@ impl AnthropicMessagesProvider<'_> {
 
     /// `metadata.user_id`：Claude Code 身份下是它自己的 JSON 形状（设备 + 会话），
     /// 否则是本机稳定的匿名设备 id —— 官方建议的「不透明的终端用户标识」。
-    fn user_id(&self, metadata: &crate::chat::model::RequestMetadata) -> String {
+    fn user_id(&self, metadata: &crate::model::RequestMetadata) -> String {
         let device_id = crate::provider_request::device_id();
         if !self.config.claude_code {
             return device_id.to_string();
@@ -562,7 +562,7 @@ impl AnthropicMessagesProvider<'_> {
         for (name, value) in self.extra_header_pairs(request, stream, body) {
             headers.insert(name, value);
         }
-        crate::chat::request_debug::sanitize_headers(headers)
+        crate::model::debug::sanitize_headers(headers)
     }
 
     /// 记录一次成功调用到请求调试缓冲。开关关时首行短路（零开销）。
@@ -575,29 +575,26 @@ impl AnthropicMessagesProvider<'_> {
         started_at: i64,
         duration: std::time::Duration,
     ) {
-        let Some(debug) = (self.transport.request_debug)() else {
+        if !self.transport.debug_enabled {
             return;
-        };
+        }
         let body = self.request_body(request, stream);
-        let record = crate::chat::request_debug::build_debug_record(
-            crate::chat::request_debug::DebugRecordArgs {
-                provider: self.config.source,
-                request,
-                label,
-                started_at,
-                duration_ms: duration.as_millis() as u64,
-                status: "success",
-                url: self.messages_url(),
-                headers: self.debug_request_headers(request, stream, &body),
-                body,
-                stream,
-                response: crate::chat::request_debug::RequestDebugResponse::from_output(
-                    output,
-                    Some(200),
-                ),
+        (self.transport.record_debug)(super::debug::DebugCaptureArgs {
+            provider: self.config.source,
+            request,
+            label,
+            started_at,
+            duration_ms: duration.as_millis() as u64,
+            status: "success",
+            url: self.messages_url(),
+            headers: self.debug_request_headers(request, stream, &body),
+            body,
+            stream,
+            response: super::debug::DebugResponseCapture::Output {
+                output,
+                status_code: Some(200),
             },
-        );
-        debug.record(record);
+        });
     }
 
     /// 记录一次失败调用到请求调试缓冲。开关关时首行短路（零开销）。
@@ -610,29 +607,26 @@ impl AnthropicMessagesProvider<'_> {
         started_at: i64,
         duration: std::time::Duration,
     ) {
-        let Some(debug) = (self.transport.request_debug)() else {
+        if !self.transport.debug_enabled {
             return;
-        };
+        }
         let body = self.request_body(request, stream);
-        let record = crate::chat::request_debug::build_debug_record(
-            crate::chat::request_debug::DebugRecordArgs {
-                provider: self.config.source,
-                request,
-                label,
-                started_at,
-                duration_ms: duration.as_millis() as u64,
-                status: "error",
-                url: self.messages_url(),
-                headers: self.debug_request_headers(request, stream, &body),
-                body,
-                stream,
-                response: crate::chat::request_debug::RequestDebugResponse::from_error(
-                    error,
-                    crate::api::extract_status_code(error),
-                ),
+        (self.transport.record_debug)(super::debug::DebugCaptureArgs {
+            provider: self.config.source,
+            request,
+            label,
+            started_at,
+            duration_ms: duration.as_millis() as u64,
+            status: "error",
+            url: self.messages_url(),
+            headers: self.debug_request_headers(request, stream, &body),
+            body,
+            stream,
+            response: super::debug::DebugResponseCapture::Error {
+                error,
+                status_code: crate::api::extract_status_code(error),
             },
-        );
-        debug.record(record);
+        });
     }
 
     fn record_usage_success(
@@ -744,14 +738,14 @@ fn request_label(request: &GenerateRequest, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::model::{GenerateOptions, MessagePart, ModelMessage, ModelRole};
-    use crate::settings::ModelInfo;
+    use crate::model::{GenerateOptions, MessagePart, ModelMessage, ModelRole};
+    use kivio_host_core::settings::ModelInfo;
 
     #[test]
     fn end_to_end_openai_dangling_history_becomes_paired_wire() {
         // Real entry point: an OpenAI-format history where an assistant tool_call
         // was never answered (interrupted turn), followed by the next user prompt.
-        use crate::chat::model::generate_request_from_openai_messages;
+        use crate::model::generate_request_from_openai_messages;
         let openai = vec![
             serde_json::json!({ "role": "user", "content": "hi" }),
             serde_json::json!({
@@ -768,7 +762,7 @@ mod tests {
         let request = generate_request_from_openai_messages(
             "claude-opus-4-8",
             openai,
-            None,
+            Vec::new(),
             Default::default(),
             "test",
             Default::default(),
@@ -851,10 +845,7 @@ mod tests {
         provider_temperature: Option<f64>,
         request_temperature: Option<f64>,
     ) -> Value {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut model_overrides = std::collections::HashMap::new();
         if let Some(temperature) = provider_temperature {
             model_overrides.insert(
@@ -865,7 +856,7 @@ mod tests {
                 },
             );
         }
-        let provider = crate::settings::ModelProvider {
+        let provider = kivio_host_core::settings::ModelProvider {
             id: "test".into(),
             name: "Test".into(),
             api_keys: vec!["sk-test".into()],
@@ -1070,11 +1061,8 @@ mod tests {
 
     #[test]
     fn builtin_web_search_appends_server_tool() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
-        let provider = crate::settings::ModelProvider {
+        let state = crate::host::DefaultProviderRuntime::default();
+        let provider = kivio_host_core::settings::ModelProvider {
             id: "test".into(),
             name: "Test".into(),
             api_keys: vec!["sk-test".into()],
@@ -1146,10 +1134,7 @@ mod tests {
 
     #[test]
     fn prompt_caching_off_leaves_body_untouched() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let provider = cache_test_provider(false, "short");
         let adapter = AnthropicMessagesProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -1166,10 +1151,7 @@ mod tests {
 
     #[test]
     fn prompt_caching_marks_tools_system_and_last_message() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let provider = cache_test_provider(true, "short");
         let adapter = AnthropicMessagesProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -1200,10 +1182,7 @@ mod tests {
 
     #[test]
     fn long_retention_adds_ttl_and_beta_header() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let provider = cache_test_provider(true, "long");
         let adapter = AnthropicMessagesProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -1244,10 +1223,7 @@ mod tests {
     #[test]
     fn long_retention_on_any_host_sends_ttl() {
         // 对齐 pi：long 默认 supportsLongCacheRetention=true，不做主机名启发式。
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut provider = cache_test_provider(true, "long");
         provider.base_url = "https://api.deepseek.com/anthropic".into();
         let adapter = AnthropicMessagesProvider::new(
@@ -1270,10 +1246,7 @@ mod tests {
     fn one_shot_calls_get_no_breakpoints_even_with_caching_on() {
         // 翻译器 / 截图翻译 / Lens / 上下文压缩 / 标题总结走同一个生成入口，但都没有
         // conversation_id。给它们打断点 = 按 1.25× 写一份下次内容全变、永远读不到的缓存。
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let provider = cache_test_provider(true, "short");
         let adapter = AnthropicMessagesProvider::new(
             ModelTransport::for_test(&state, &provider),
@@ -1308,8 +1281,11 @@ mod tests {
         assert!(!p.prompt_caching_enabled());
     }
 
-    fn cache_test_provider(caching: bool, retention: &str) -> crate::settings::ModelProvider {
-        crate::settings::ModelProvider {
+    fn cache_test_provider(
+        caching: bool,
+        retention: &str,
+    ) -> kivio_host_core::settings::ModelProvider {
+        kivio_host_core::settings::ModelProvider {
             id: "test".into(),
             name: "Test".into(),
             api_keys: vec!["sk-test".into()],
@@ -1321,7 +1297,7 @@ mod tests {
             api_format: "anthropic_messages".into(),
             model_overrides: Default::default(),
             compress_request_body: false,
-            request: crate::settings::ProviderRequestConfig {
+            request: kivio_host_core::settings::ProviderRequestConfig {
                 prompt_cache_retention: if caching {
                     retention.into()
                 } else {
@@ -1353,7 +1329,7 @@ mod tests {
             tools: vec![cache_test_tool("read"), cache_test_tool("write")],
             options: GenerateOptions::default(),
             // 有会话 id 才会打断点（一次性调用不该付这份钱），见 prompt_cache_control。
-            metadata: crate::chat::model::RequestMetadata {
+            metadata: crate::model::RequestMetadata {
                 conversation_id: Some("conv_abc".into()),
                 ..Default::default()
             },
@@ -1363,10 +1339,7 @@ mod tests {
     fn identity_adapter_request(
         cli_identity: &str,
     ) -> (Value, std::collections::BTreeMap<String, String>) {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut provider = cache_test_provider(false, "short");
         provider.request.cli_identity = cli_identity.to_string();
         let adapter = AnthropicMessagesProvider::new(
@@ -1416,10 +1389,7 @@ mod tests {
 
     #[test]
     fn claude_code_identity_renames_tools_and_maps_them_back() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut provider = cache_test_provider(false, "short");
         provider.request.cli_identity = "claude_code".into();
         let adapter = AnthropicMessagesProvider::new(
@@ -1469,7 +1439,7 @@ mod tests {
         .expect("output");
         assert_eq!(output.tool_calls[0].function_name, "read");
         assert_eq!(
-            crate::chat::model::openai_messages_from_model_messages(&[output.replay_message()])[0]
+            crate::model::openai_messages_from_model_messages(&[output.replay_message()])[0]
                 ["tool_calls"][0]["function"]["name"],
             "read"
         );
@@ -1489,10 +1459,7 @@ mod tests {
 
     #[test]
     fn claude_code_tool_mapping_preserves_case_distinct_mcp_calls() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut provider = cache_test_provider(false, "short");
         provider.request.cli_identity = "claude_code".into();
         let adapter = AnthropicMessagesProvider::new(
@@ -1539,7 +1506,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            crate::chat::model::openai_messages_from_model_messages(&[output.replay_message()])[0]
+            crate::model::openai_messages_from_model_messages(&[output.replay_message()])[0]
                 ["tool_calls"][1]["function"]["name"],
             "mcp__server__Read"
         );
@@ -1562,12 +1529,9 @@ mod tests {
     fn accept_header_defaults_but_user_value_wins() {
         let (_, headers) = identity_adapter_request("");
         assert_eq!(headers["Accept"], "application/json");
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut provider = cache_test_provider(false, "short");
-        provider.request.custom_headers = vec![crate::settings::ProviderCustomHeader {
+        provider.request.custom_headers = vec![kivio_host_core::settings::ProviderCustomHeader {
             key: "accept".into(),
             value: "text/event-stream".into(),
         }];
@@ -1588,12 +1552,9 @@ mod tests {
 
     #[test]
     fn manual_thinking_declares_interleaved_beta_and_merges_user_betas() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut provider = cache_test_provider(true, "long");
-        provider.request.custom_headers = vec![crate::settings::ProviderCustomHeader {
+        provider.request.custom_headers = vec![kivio_host_core::settings::ProviderCustomHeader {
             key: "anthropic-beta".into(),
             value: "foo-1, extended-cache-ttl-2025-04-11".into(),
         }];

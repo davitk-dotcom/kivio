@@ -617,13 +617,13 @@ mod tests {
             )
             .unwrap();
         assert!((repriced - 0.0012).abs() < 1e-12);
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), temp.path().into());
+        let ledger = UsageLedger::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        state.usage_ledger.price_refresh.set(sender).unwrap();
+        ledger.price_refresh.set(sender).unwrap();
         for (model, message_id) in [("gateway", "new"), ("missing", "missing")] {
             record_model_call(
-                &state,
+                temp.path(),
+                &ledger,
                 UsageRecordInput {
                     provider: &provider,
                     model,

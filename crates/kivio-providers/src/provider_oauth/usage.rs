@@ -1,5 +1,5 @@
 use super::{antigravity, header_pairs, http, now, resolve_provider, KIMI_BASE};
-use crate::{settings::ModelProvider, state::AppState};
+use kivio_host_core::settings::ModelProvider;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -615,11 +615,7 @@ async fn api_key_usage(provider: &ModelProvider) -> Result<AccountUsage, String>
 }
 
 /// Account quota for OAuth sessions and API-key plans that publish a quota endpoint.
-#[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn provider_oauth_usage(
-    state: crate::host::State<'_, AppState>,
-    provider: ModelProvider,
-) -> Result<AccountUsage, String> {
+pub async fn provider_oauth_usage(provider: ModelProvider) -> Result<AccountUsage, String> {
     if provider.request.oauth.is_none() {
         return api_key_usage(&provider).await;
     }
@@ -631,7 +627,7 @@ pub async fn provider_oauth_usage(
         .provider
         .clone();
     if kind == "antigravity" {
-        let resolved = resolve_provider(&state, &provider).await?;
+        let resolved = resolve_provider(&provider).await?;
         return antigravity_usage(&resolved).await;
     }
     let url = match kind.as_str() {
@@ -639,7 +635,7 @@ pub async fn provider_oauth_usage(
         "codex" => "https://chatgpt.com/backend-api/wham/usage".into(),
         _ => return Err("This provider does not expose account usage here".into()),
     };
-    let resolved = resolve_provider(&state, &provider).await?;
+    let resolved = resolve_provider(&provider).await?;
     let client = http(provider.request.proxy_mode)?;
     let mut request = client
         .get(url)

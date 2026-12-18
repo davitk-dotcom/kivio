@@ -7,12 +7,12 @@ use super::{
 };
 use super::{ModelTransport, ProviderConfig};
 use crate::api::{send_model_with_failover, with_chat_request_timeout};
-use crate::settings::CacheRetention;
 use crate::usage::{
     chat_usage_source_for_label, error_kind_from_message, operation_from_label, UsageRecordInput,
 };
-use crate::utils;
+use crate::util as utils;
 pub use kivio_agent_sdk::model::openai::output_from_chat_completion;
+use kivio_host_core::settings::CacheRetention;
 
 pub(super) struct OpenAiChatProvider<'a> {
     transport: ModelTransport<'a>,
@@ -99,9 +99,9 @@ impl OpenAiChatProvider<'_> {
         stream: bool,
         label: &str,
     ) -> Result<reqwest::Response, ModelError> {
-        if crate::chat::video::has_video(request) {
-            crate::chat::video::validate_request(self.config.source, request)?;
-            crate::chat::video::validate_body(body)?;
+        if crate::model::video::has_video(request) {
+            crate::model::video::validate_request(self.config.source, request)?;
+            crate::model::video::validate_body(body)?;
         }
         if self.config.opencode_free && !crate::opencode_free::is_free_model(&request.model) {
             return Err("OpenCode Free only supports free models; refresh the model list".into());
@@ -116,7 +116,7 @@ impl OpenAiChatProvider<'_> {
                 let req = self.transport.client.post(self.chat_completions_url());
                 let req = crate::provider_request::apply_api_key_auth(
                     req,
-                    crate::settings::ProviderApiFormat::OpenAiChat,
+                    kivio_host_core::settings::ProviderApiFormat::OpenAiChat,
                     key,
                 );
                 let req = crate::api::attach_json_body(
@@ -308,7 +308,7 @@ impl OpenAiChatProvider<'_> {
     fn with_session_headers(
         &self,
         request: reqwest::RequestBuilder,
-        metadata: &crate::chat::model::RequestMetadata,
+        metadata: &crate::model::RequestMetadata,
         stream: bool,
     ) -> reqwest::RequestBuilder {
         let mut request = request;
@@ -328,7 +328,7 @@ impl OpenAiChatProvider<'_> {
     /// `model_header_pairs`，故与真实发送零漂移。Authorization 用首个 key 派生脱敏预览。
     fn debug_request_headers(
         &self,
-        metadata: &crate::chat::model::RequestMetadata,
+        metadata: &crate::model::RequestMetadata,
         stream: bool,
     ) -> std::collections::BTreeMap<String, String> {
         let mut headers = std::collections::BTreeMap::new();
@@ -345,7 +345,7 @@ impl OpenAiChatProvider<'_> {
         ) {
             headers.insert(name, value);
         }
-        crate::chat::request_debug::sanitize_headers(headers)
+        crate::model::debug::sanitize_headers(headers)
     }
 
     /// 记录一次成功调用到请求调试缓冲。开关关时首行短路 → 不构造 body/headers（零开销）。
@@ -358,28 +358,25 @@ impl OpenAiChatProvider<'_> {
         started_at: i64,
         duration: std::time::Duration,
     ) {
-        let Some(debug) = (self.transport.request_debug)() else {
+        if !self.transport.debug_enabled {
             return;
-        };
-        let record = crate::chat::request_debug::build_debug_record(
-            crate::chat::request_debug::DebugRecordArgs {
-                provider: self.config.source,
-                request,
-                label,
-                started_at,
-                duration_ms: duration.as_millis() as u64,
-                status: "success",
-                url: self.chat_completions_url(),
-                headers: self.debug_request_headers(&request.metadata, stream),
-                body: self.request_body(request, stream),
-                stream,
-                response: crate::chat::request_debug::RequestDebugResponse::from_output(
-                    output,
-                    Some(200),
-                ),
+        }
+        (self.transport.record_debug)(super::debug::DebugCaptureArgs {
+            provider: self.config.source,
+            request,
+            label,
+            started_at,
+            duration_ms: duration.as_millis() as u64,
+            status: "success",
+            url: self.chat_completions_url(),
+            headers: self.debug_request_headers(&request.metadata, stream),
+            body: self.request_body(request, stream),
+            stream,
+            response: super::debug::DebugResponseCapture::Output {
+                output,
+                status_code: Some(200),
             },
-        );
-        debug.record(record);
+        });
     }
 
     /// 记录一次失败调用到请求调试缓冲。开关关时首行短路（零开销）。
@@ -392,28 +389,25 @@ impl OpenAiChatProvider<'_> {
         started_at: i64,
         duration: std::time::Duration,
     ) {
-        let Some(debug) = (self.transport.request_debug)() else {
+        if !self.transport.debug_enabled {
             return;
-        };
-        let record = crate::chat::request_debug::build_debug_record(
-            crate::chat::request_debug::DebugRecordArgs {
-                provider: self.config.source,
-                request,
-                label,
-                started_at,
-                duration_ms: duration.as_millis() as u64,
-                status: "error",
-                url: self.chat_completions_url(),
-                headers: self.debug_request_headers(&request.metadata, stream),
-                body: self.request_body(request, stream),
-                stream,
-                response: crate::chat::request_debug::RequestDebugResponse::from_error(
-                    error,
-                    crate::api::extract_status_code(error),
-                ),
+        }
+        (self.transport.record_debug)(super::debug::DebugCaptureArgs {
+            provider: self.config.source,
+            request,
+            label,
+            started_at,
+            duration_ms: duration.as_millis() as u64,
+            status: "error",
+            url: self.chat_completions_url(),
+            headers: self.debug_request_headers(&request.metadata, stream),
+            body: self.request_body(request, stream),
+            stream,
+            response: super::debug::DebugResponseCapture::Error {
+                error,
+                status_code: crate::api::extract_status_code(error),
             },
-        );
-        debug.record(record);
+        });
     }
 
     fn request_body(&self, request: &GenerateRequest, stream: bool) -> Value {
@@ -445,7 +439,7 @@ impl OpenAiChatProvider<'_> {
                 .thinking_level
                 .as_deref()
                 .is_some_and(|level| !level.trim().is_empty())
-            && !crate::chat::model_metadata::reasoning_efforts_for_model(
+            && !crate::model_metadata::reasoning_efforts_for_model(
                 Some(self.config.source),
                 &request.model,
             )
@@ -453,7 +447,7 @@ impl OpenAiChatProvider<'_> {
         let temperature = if request.options.temperature.is_none() && active_reasoning_effort {
             None
         } else {
-            crate::chat::model_metadata::temperature_for_request(
+            crate::model_metadata::temperature_for_request(
                 request.options.temperature,
                 Some(self.config.source),
                 &request.model,
@@ -565,9 +559,9 @@ fn request_label(request: &GenerateRequest, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::model::{GenerateOptions, MessagePart, ModelMessage, ModelRole};
-    use crate::settings::{ModelInfo, ModelProvider};
-    use crate::state::AppState;
+    use crate::host::ProviderRuntime;
+    use crate::model::{GenerateOptions, MessagePart, ModelMessage, ModelRole};
+    use kivio_host_core::settings::{ModelInfo, ModelProvider};
 
     /// Build a real OpenAI-compatible provider request body via the production
     /// `request_body` path and assert how thinking maps to the wire.
@@ -589,8 +583,7 @@ mod tests {
         base_url: &str,
         model: &str,
     ) -> Value {
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), std::env::temp_dir());
+        let state = crate::host::DefaultProviderRuntime::default();
         let provider = ModelProvider {
             id: "test".into(),
             name: "Test".into(),
@@ -633,8 +626,7 @@ mod tests {
         provider_temperature: Option<f64>,
         request_temperature: Option<f64>,
     ) -> Value {
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), std::env::temp_dir());
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut model_overrides = std::collections::HashMap::new();
         if let Some(temperature) = provider_temperature {
             model_overrides.insert(
@@ -788,8 +780,7 @@ mod tests {
 
     #[test]
     fn request_body_omits_max_tokens_when_zero() {
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), std::env::temp_dir());
+        let state = crate::host::DefaultProviderRuntime::default();
         let provider = ModelProvider {
             id: "test".into(),
             name: "Test".into(),
@@ -854,8 +845,7 @@ mod tests {
 
     #[test]
     fn active_reasoning_effort_omits_model_temperature_override_on_relays() {
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), std::env::temp_dir());
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut model_overrides = std::collections::HashMap::new();
         model_overrides.insert(
             "gpt-6.3-astra".into(),
@@ -910,8 +900,7 @@ mod tests {
     #[test]
     fn model_extra_body_merges_into_request_body_root() {
         // model_overrides[model].extra_body 原样进 body 根部（NVIDIA NIM chat_template_kwargs 用例）。
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), std::env::temp_dir());
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut model_overrides = std::collections::HashMap::new();
         model_overrides.insert(
             "deepseek-ai/deepseek-v4-pro".to_string(),
@@ -974,8 +963,7 @@ mod tests {
 
     #[test]
     fn request_body_carries_session_cache_key_and_stream_usage() {
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), std::env::temp_dir());
+        let state = crate::host::DefaultProviderRuntime::default();
         let provider = ModelProvider {
             id: "test".into(),
             name: "Test".into(),
@@ -996,7 +984,7 @@ mod tests {
             ModelTransport::for_test(&state, &provider),
             ProviderConfig::from_settings(&provider),
         );
-        let tool = crate::chat::model::ModelTool {
+        let tool = crate::model::ModelTool {
             name: "web_fetch".into(),
             description: "Fetch".into(),
             input_schema: serde_json::json!({ "type": "object" }),
@@ -1010,7 +998,7 @@ mod tests {
             }],
             tools: vec![tool],
             options: GenerateOptions::default(),
-            metadata: crate::chat::model::RequestMetadata {
+            metadata: crate::model::RequestMetadata {
                 conversation_id: Some("conv_abc".into()),
                 ..Default::default()
             },
@@ -1038,8 +1026,7 @@ mod tests {
     fn learned_unsupported_endpoint_skips_prompt_cache_key() {
         // 端点被记入 prompt_cache_key_unsupported 后，即便有会话 id 也不再发该字段；
         // 未记入的端点照常硬发。这是「默认开 + 400 自愈」学习后的就地跳过。
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), std::env::temp_dir());
+        let state = crate::host::DefaultProviderRuntime::default();
         let make = |base_url: &str| {
             let provider = ModelProvider {
                 id: "test".into(),
@@ -1070,7 +1057,7 @@ mod tests {
                 }],
                 tools: Vec::new(),
                 options: GenerateOptions::default(),
-                metadata: crate::chat::model::RequestMetadata {
+                metadata: crate::model::RequestMetadata {
                     conversation_id: Some("conv_abc".into()),
                     ..Default::default()
                 },
@@ -1084,9 +1071,7 @@ mod tests {
             "conv_abc"
         );
         // 学习该端点拒绝后：就地跳过。
-        state
-            .provider_runtime()
-            .mark_prompt_cache_key_unsupported("https://integrate.api.nvidia.com/v1");
+        state.mark_prompt_cache_key_unsupported("https://integrate.api.nvidia.com/v1");
         assert!(make("https://integrate.api.nvidia.com/v1")
             .get("prompt_cache_key")
             .is_none());
@@ -1100,8 +1085,7 @@ mod tests {
     #[test]
     fn prompt_caching_toggle_gates_the_cache_key() {
         // retention=none 不发；short 发 key；long 发 key+24h（对齐 pi，不按主机降级）。
-        let state =
-            AppState::new_headless(crate::settings::Settings::default(), std::env::temp_dir());
+        let state = crate::host::DefaultProviderRuntime::default();
         let body_with = |base_url: &str, retention: &str| {
             let provider = ModelProvider {
                 id: "test".into(),
@@ -1115,7 +1099,7 @@ mod tests {
                 api_format: "openai_chat".into(),
                 model_overrides: Default::default(),
                 compress_request_body: false,
-                request: crate::settings::ProviderRequestConfig {
+                request: kivio_host_core::settings::ProviderRequestConfig {
                     prompt_cache_retention: retention.into(),
                     ..Default::default()
                 },
@@ -1136,7 +1120,7 @@ mod tests {
                     }],
                     tools: Vec::new(),
                     options: GenerateOptions::default(),
-                    metadata: crate::chat::model::RequestMetadata {
+                    metadata: crate::model::RequestMetadata {
                         conversation_id: Some("conv_abc".into()),
                         ..Default::default()
                     },
@@ -1157,9 +1141,7 @@ mod tests {
         assert_eq!(relay["prompt_cache_key"], "conv_abc");
         assert_eq!(relay["prompt_cache_retention"], "24h");
         // 学习停发 24h 后仍保留 key。
-        state
-            .provider_runtime()
-            .mark_prompt_cache_retention_unsupported("https://api.deepseek.com/v1");
+        state.mark_prompt_cache_retention_unsupported("https://api.deepseek.com/v1");
         let after = body_with("https://api.deepseek.com/v1", "long");
         assert_eq!(after["prompt_cache_key"], "conv_abc");
         assert!(after.get("prompt_cache_retention").is_none());

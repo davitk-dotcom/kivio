@@ -4064,6 +4064,7 @@ dependencies = [
  "kivio-external-agents",
  "kivio-host-core",
  "kivio-im",
+ "kivio-providers",
  "kivio-remote",
  "libc",
  "lopdf",
@@ -4269,6 +4270,46 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "url",
+]
+
+[[package]]
+name = "kivio-providers"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "directories",
+ "flate2",
+ "form_urlencoded",
+ "futures",
+ "http",
+ "image",
+ "jsonwebtoken",
+ "kivio-agent-sdk",
+ "kivio-external-agents",
+ "kivio-host-core",
+ "parking_lot",
+ "percent-encoding",
+ "prost",
+ "rand 0.8.5",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "uuid",
+ "windows 0.61.3",
+ "zstd",
 ]
 
 [[package]]

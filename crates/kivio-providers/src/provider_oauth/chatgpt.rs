@@ -61,7 +61,6 @@ pub struct SavedAccount {
     plan_enabled: bool,
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
 pub fn provider_oauth_chatgpt_accounts() -> Result<Vec<SavedAccount>, String> {
     saved_accounts(&credential_root()?)
 }
@@ -137,7 +136,7 @@ fn host_id(root: &Path) -> Result<String, String> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-            crate::chat::storage::atomic_write(&path, &id, "ChatGPT host ID")?;
+            kivio_host_core::storage::atomic_write_file(&path, id.as_bytes(), "ChatGPT host ID")?;
             Ok(id)
         }
         _ => Err("Cannot read this host's saved ChatGPT identifier".into()),
@@ -168,7 +167,7 @@ struct Attempt {
 
 impl Attempt {
     async fn open(
-        app: &crate::host::AppHandle,
+        open_external: &Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
         host: &str,
         registration: Option<&Registration>,
         client_id: String,
@@ -187,11 +186,8 @@ impl Attempt {
                 .expect("loopback URL"),
             client_id,
         };
-        crate::commands::open_external(
-            app.clone(),
-            attempt.authorization_url(host, registration).into(),
-        )
-        .map_err(|_| "Could not open the browser for ChatGPT sign-in")?;
+        open_external(attempt.authorization_url(host, registration).into())
+            .map_err(|_| "Could not open the browser for ChatGPT sign-in")?;
         Ok((attempt, listener))
     }
 
@@ -290,7 +286,7 @@ impl Attempt {
         mut self,
         mut listener: TcpListener,
         proxy_mode: ProviderProxyMode,
-        app: crate::host::AppHandle,
+        open_external: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
         host: String,
         mut profile: LoginProfile,
     ) -> Result<OAuthConfig, String> {
@@ -321,8 +317,13 @@ impl Attempt {
                 // The registration was issued but its code expired. Retry once with fresh proof,
                 // the issued client and the same expected identity; never replay the spent code.
                 restarted = true;
-                (self, listener) =
-                    Self::open(&app, &host, profile.registration.as_ref(), client_id).await?;
+                (self, listener) = Self::open(
+                    &open_external,
+                    &host,
+                    profile.registration.as_ref(),
+                    client_id,
+                )
+                .await?;
                 continue;
             }
             return Err(format!(
@@ -445,9 +446,9 @@ impl LoginProfile {
 }
 
 pub(super) async fn start(
-    app: crate::host::AppHandle,
     credential_id: Option<String>,
     proxy_mode: ProviderProxyMode,
+    open_external: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
 ) -> Result<Login, String> {
     let (host, profile) = {
         let _lock = store_lock().await?;
@@ -464,14 +465,19 @@ pub(super) async fn start(
         .as_ref()
         .map(|reg| reg.client_id.clone())
         .unwrap_or_else(|| DYNAMIC.into());
-    let (attempt, listener) =
-        Attempt::open(&app, &host, profile.registration.as_ref(), initial_client).await?;
+    let (attempt, listener) = Attempt::open(
+        &open_external,
+        &host,
+        profile.registration.as_ref(),
+        initial_client,
+    )
+    .await?;
     let login_id = uuid::Uuid::new_v4().to_string();
     let expires = now() + 300;
     let task = tokio::spawn(async move {
         tokio::time::timeout(
             Duration::from_secs(300),
-            attempt.exchange(listener, proxy_mode, app, host, profile),
+            attempt.exchange(listener, proxy_mode, open_external, host, profile),
         )
         .await
         .map_err(|_| "ChatGPT sign-in expired. Start again.".to_string())?

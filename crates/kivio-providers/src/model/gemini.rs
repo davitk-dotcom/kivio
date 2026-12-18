@@ -63,9 +63,9 @@ impl GeminiProvider<'_> {
         let started = std::time::Instant::now();
         let body = self.request_body(&request, false);
         kivio_agent_sdk::model::gemini::validate_request_body(&request.model, &body)?;
-        if crate::chat::video::has_video(&request) {
-            crate::chat::video::validate_request(self.config.source, &request)?;
-            crate::chat::video::validate_body(&body)?;
+        if crate::model::video::has_video(&request) {
+            crate::model::video::validate_request(self.config.source, &request)?;
+            crate::model::video::validate_body(&body)?;
         }
         let url = self.endpoint_url(&request.model, false);
         let response = send_model_with_failover(
@@ -183,9 +183,9 @@ impl GeminiProvider<'_> {
         let sink = &mut measured_sink;
         let body = self.request_body(&request, true);
         kivio_agent_sdk::model::gemini::validate_request_body(&request.model, &body)?;
-        if crate::chat::video::has_video(&request) {
-            crate::chat::video::validate_request(self.config.source, &request)?;
-            crate::chat::video::validate_body(&body)?;
+        if crate::model::video::has_video(&request) {
+            crate::model::video::validate_request(self.config.source, &request)?;
+            crate::model::video::validate_body(&body)?;
         }
         let url = self.endpoint_url(&request.model, true);
         let response = send_model_with_failover(
@@ -305,18 +305,18 @@ impl GeminiProvider<'_> {
             request,
             &GeminiOptions {
                 extra_body: self.config.source.model_extra_body(&request.model).clone(),
-                temperature: crate::chat::model_metadata::temperature_for_request(
+                temperature: crate::model_metadata::temperature_for_request(
                     request.options.temperature,
                     Some(self.config.source),
                     &request.model,
                 ),
-                omit_thinking_config: crate::chat::model_metadata::agent_model_capabilities(
+                omit_thinking_config: crate::model_metadata::agent_model_capabilities(
                     self.config.source,
                     &request.model,
                 )
                 .reasoning
                     == Some(false),
-                image_output: crate::chat::model_metadata::is_image_output_model(&request.model),
+                image_output: crate::model_metadata::is_image_output_model(&request.model),
                 legacy_tool_parameters: custom_bridge,
                 include_tool_ids: custom_bridge,
                 provider_id: Some(self.config.id.to_string()),
@@ -333,7 +333,7 @@ impl GeminiProvider<'_> {
     /// 重建本次请求实际会带的 headers（脱敏后）供请求调试面板展示。
     fn debug_request_headers(
         &self,
-        metadata: &crate::chat::model::RequestMetadata,
+        metadata: &crate::model::RequestMetadata,
     ) -> std::collections::BTreeMap<String, String> {
         let mut headers = std::collections::BTreeMap::new();
         if let Some(key) = self.config.preferred_api_key {
@@ -349,7 +349,7 @@ impl GeminiProvider<'_> {
         ) {
             headers.insert(name, value);
         }
-        crate::chat::request_debug::sanitize_headers(headers)
+        crate::model::debug::sanitize_headers(headers)
     }
 
     fn record_debug_success(
@@ -361,28 +361,25 @@ impl GeminiProvider<'_> {
         started_at: i64,
         duration: std::time::Duration,
     ) {
-        let Some(debug) = (self.transport.request_debug)() else {
+        if !self.transport.debug_enabled {
             return;
-        };
-        let record = crate::chat::request_debug::build_debug_record(
-            crate::chat::request_debug::DebugRecordArgs {
-                provider: self.config.source,
-                request,
-                label,
-                started_at,
-                duration_ms: duration.as_millis() as u64,
-                status: "success",
-                url: self.endpoint_url(&request.model, stream),
-                headers: self.debug_request_headers(&request.metadata),
-                body: self.request_body(request, stream),
-                stream,
-                response: crate::chat::request_debug::RequestDebugResponse::from_output(
-                    output,
-                    Some(200),
-                ),
+        }
+        (self.transport.record_debug)(super::debug::DebugCaptureArgs {
+            provider: self.config.source,
+            request,
+            label,
+            started_at,
+            duration_ms: duration.as_millis() as u64,
+            status: "success",
+            url: self.endpoint_url(&request.model, stream),
+            headers: self.debug_request_headers(&request.metadata),
+            body: self.request_body(request, stream),
+            stream,
+            response: super::debug::DebugResponseCapture::Output {
+                output,
+                status_code: Some(200),
             },
-        );
-        debug.record(record);
+        });
     }
 
     fn record_debug_failure(
@@ -394,28 +391,25 @@ impl GeminiProvider<'_> {
         started_at: i64,
         duration: std::time::Duration,
     ) {
-        let Some(debug) = (self.transport.request_debug)() else {
+        if !self.transport.debug_enabled {
             return;
-        };
-        let record = crate::chat::request_debug::build_debug_record(
-            crate::chat::request_debug::DebugRecordArgs {
-                provider: self.config.source,
-                request,
-                label,
-                started_at,
-                duration_ms: duration.as_millis() as u64,
-                status: "error",
-                url: self.endpoint_url(&request.model, stream),
-                headers: self.debug_request_headers(&request.metadata),
-                body: self.request_body(request, stream),
-                stream,
-                response: crate::chat::request_debug::RequestDebugResponse::from_error(
-                    error,
-                    crate::api::extract_status_code(error),
-                ),
+        }
+        (self.transport.record_debug)(super::debug::DebugCaptureArgs {
+            provider: self.config.source,
+            request,
+            label,
+            started_at,
+            duration_ms: duration.as_millis() as u64,
+            status: "error",
+            url: self.endpoint_url(&request.model, stream),
+            headers: self.debug_request_headers(&request.metadata),
+            body: self.request_body(request, stream),
+            stream,
+            response: super::debug::DebugResponseCapture::Error {
+                error,
+                status_code: crate::api::extract_status_code(error),
             },
-        );
-        debug.record(record);
+        });
     }
 
     fn record_usage_success(
@@ -517,11 +511,11 @@ fn request_label(request: &GenerateRequest, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::model::GenerateOptions;
-    use crate::settings::ModelInfo;
+    use crate::model::GenerateOptions;
+    use kivio_host_core::settings::ModelInfo;
 
-    fn provider() -> crate::settings::ModelProvider {
-        crate::settings::ModelProvider {
+    fn provider() -> kivio_host_core::settings::ModelProvider {
+        kivio_host_core::settings::ModelProvider {
             id: "test".into(),
             name: "Gemini".into(),
             api_keys: vec!["AIza-test".into()],
@@ -540,10 +534,7 @@ mod tests {
     }
 
     fn body_for(request: &GenerateRequest, stream: bool) -> Value {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let p = provider();
         GeminiProvider::new(
             ModelTransport::for_test(&state, &p),
@@ -554,10 +545,7 @@ mod tests {
 
     #[test]
     fn antigravity_adapter_envelope_headers_and_response() {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut p = provider();
         p.base_url = antigravity::BASE.into();
         p.request.oauth = Some(crate::provider_oauth::OAuthConfig {
@@ -575,9 +563,30 @@ mod tests {
             model: "claude-test-thinking".into(),
             system: "System prompt".into(),
             messages: vec![ModelMessage::text(ModelRole::User, "Hello")],
-            tools: vec![ModelTool::from(
-                &crate::mcp::types::native_present_artifacts_tool(),
-            )],
+            tools: vec![ModelTool {
+                name: "present_artifacts".into(),
+                description: "Present artifacts".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "artifact_ids": {
+                            "type": "array",
+                            "items": { "type": "string", "minLength": 1 },
+                            "minItems": 0,
+                            "maxItems": 16
+                        },
+                        "paths": {
+                            "type": "array",
+                            "items": { "type": "string", "minLength": 1 }
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["prepare", "preview"]
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+            }],
             options: Default::default(),
             metadata: Default::default(),
         };
@@ -767,10 +776,7 @@ mod tests {
         provider_temperature: Option<f64>,
         request_temperature: Option<f64>,
     ) -> Value {
-        let state = crate::state::AppState::new_headless(
-            crate::settings::Settings::default(),
-            std::env::temp_dir(),
-        );
+        let state = crate::host::DefaultProviderRuntime::default();
         let mut p = provider();
         let model = "custom-temperature-model";
         if let Some(temperature) = provider_temperature {
@@ -868,7 +874,7 @@ mod tests {
 
 #[cfg(test)]
 mod interrupted_history_tests {
-    use crate::chat::model::generate_request_from_openai_messages;
+    use crate::model::generate_request_from_openai_messages;
     #[test]
     fn interrupted_tool_history_keeps_function_response_name() {
         let messages = vec![
@@ -883,12 +889,12 @@ mod interrupted_history_tests {
         let request = generate_request_from_openai_messages(
             "m",
             messages,
-            None,
+            Vec::new(),
             Default::default(),
             "t",
             Default::default(),
         );
-        let gemini = crate::chat::model::gemini::gemini_contents_from_generate_request(&request);
+        let gemini = crate::model::gemini::gemini_contents_from_generate_request(&request);
         assert_eq!(gemini[1]["parts"][0]["functionResponse"]["name"], "read");
     }
 }

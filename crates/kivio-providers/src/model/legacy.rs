@@ -1,7 +1,5 @@
 use serde_json::Value;
 
-use crate::mcp::ChatToolDefinition;
-
 use super::types::{
     model_message_from_openai_message, openai_message_text_content, GenerateOptions,
     GenerateRequest, GenerateRequestContext, MessagePart, ModelMessage, ModelRole, ModelTool,
@@ -11,7 +9,7 @@ use super::types::{
 pub fn generate_request_from_openai_messages(
     model: &str,
     messages: Vec<Value>,
-    tools: Option<&[ChatToolDefinition]>,
+    tools: Vec<ModelTool>,
     options: GenerateOptions,
     label: &str,
     context: GenerateRequestContext,
@@ -37,11 +35,7 @@ pub fn generate_request_from_openai_messages(
         model,
         system_parts,
         model_messages,
-        tools
-            .unwrap_or_default()
-            .iter()
-            .map(ModelTool::from)
-            .collect(),
+        tools,
         options,
         RequestMetadata {
             label: label.to_string(),
@@ -172,7 +166,7 @@ MCP note after the path.";
         let request = generate_request_from_openai_messages(
             "m",
             messages,
-            None,
+            Vec::new(),
             Default::default(),
             "t",
             Default::default(),
@@ -212,7 +206,7 @@ MCP note after the path.";
         let request = generate_request_from_openai_messages(
             "m",
             messages,
-            None,
+            Vec::new(),
             Default::default(),
             "t",
             Default::default(),

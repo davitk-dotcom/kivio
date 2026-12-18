@@ -9,11 +9,10 @@ use reqwest::RequestBuilder;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{
-    api::send_with_retry,
-    settings::{LensWebSearchConfig, WebSearchProvider},
-    state::AppState,
-};
+use kivio_host_core::settings::{LensWebSearchConfig, WebSearchProvider};
+
+use super::WebSearchHost;
+use crate::api::send_with_retry;
 
 use super::{
     deepseek_api_url, exa_mcp_server, kimi_search_url, map_tinyfish_mcp_error, normalized_base_url,
@@ -48,11 +47,10 @@ pub fn resolved_fetch_provider(config: &LensWebSearchConfig) -> Option<WebSearch
 }
 
 pub async fn fetch_web(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
-    app: Option<&crate::host::AppHandle>,
 ) -> Result<WebFetchPage, String> {
     let url = url.trim();
     if url.is_empty() {
@@ -73,7 +71,7 @@ pub async fn fetch_web(
         WebSearchProvider::Ollama => fetch_ollama(state, config, url, retry_attempts).await,
         WebSearchProvider::Serper => fetch_serper(state, config, url, retry_attempts).await,
         WebSearchProvider::Tinyfish => fetch_tinyfish(state, config, url, retry_attempts).await,
-        WebSearchProvider::TinyfishMcp => fetch_tinyfish_mcp(state, config, url, app).await,
+        WebSearchProvider::TinyfishMcp => fetch_tinyfish_mcp(state, config, url).await,
         WebSearchProvider::Kimi => fetch_kimi(state, config, url, retry_attempts).await,
         _ => Err(format!(
             "{} does not provide a URL fetch API",
@@ -174,7 +172,7 @@ struct DeepseekFetchResponse {
 }
 
 async fn fetch_deepseek(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
@@ -232,7 +230,7 @@ fn tavily_extract_depth(search_depth: &str) -> &'static str {
 }
 
 async fn fetch_tavily(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
@@ -308,7 +306,7 @@ struct ExaContentsResult {
 }
 
 async fn fetch_exa(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
@@ -346,22 +344,22 @@ async fn fetch_exa(
 }
 
 async fn fetch_exa_mcp(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
 ) -> Result<WebFetchPage, String> {
     let server = exa_mcp_server(config)?;
-    let result = crate::mcp::conn::call_tool_once(
-        &server,
-        &state.http(),
-        "web_fetch_exa",
-        serde_json::json!({
-            "urls": [url],
-            "maxCharacters": MAX_OUTPUT_CHARS,
-        }),
-        FETCH_MCP_TIMEOUT,
-    )
-    .await?;
+    let result = state
+        .call_mcp_once(
+            &server,
+            "web_fetch_exa",
+            serde_json::json!({
+                "urls": [url],
+                "maxCharacters": MAX_OUTPUT_CHARS,
+            }),
+            FETCH_MCP_TIMEOUT,
+        )
+        .await?;
     if result.is_error {
         return Err(format!("Exa MCP fetch failed: {}", result.content));
     }
@@ -382,7 +380,7 @@ struct OllamaFetchResponse {
 }
 
 async fn fetch_ollama(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
@@ -427,7 +425,7 @@ struct SerperScrapeMetadata {
 }
 
 async fn fetch_serper(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
@@ -500,7 +498,7 @@ fn tinyfish_fetch_endpoint() -> &'static str {
 }
 
 async fn fetch_tinyfish(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
@@ -575,10 +573,9 @@ fn tinyfish_result_to_page(url: &str, result: TinyfishFetchResult) -> Result<Web
 }
 
 async fn fetch_tinyfish_mcp(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
-    app: Option<&crate::host::AppHandle>,
 ) -> Result<WebFetchPage, String> {
     let base = normalized_base_url(&config.tinyfish_mcp_url, "https://agent.tinyfish.ai/mcp");
     if base.is_empty() {
@@ -586,15 +583,13 @@ async fn fetch_tinyfish_mcp(
     }
     let server = tinyfish_mcp_server(state, config, base);
     let result = state
-        .mcp_call_tool(
-            app,
+        .call_mcp_pooled(
             &server,
             "fetch_content",
             serde_json::json!({
                 "urls": [url],
                 "format": "markdown",
             }),
-            None,
         )
         .await
         .map_err(|err| map_tinyfish_mcp_error(&err))?;
@@ -622,7 +617,7 @@ fn kimi_fetch_url(configured: &str) -> String {
 }
 
 async fn fetch_kimi(
-    state: &AppState,
+    state: &dyn WebSearchHost,
     config: &LensWebSearchConfig,
     url: &str,
     retry_attempts: usize,
@@ -730,11 +725,11 @@ fn page_from_object(url: &str, value: &Value, method: &'static str) -> Option<We
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::WebSearchProvider;
+    use kivio_host_core::settings::WebSearchProvider;
 
     #[test]
     fn resolved_fetch_provider_follows_search_until_overridden() {
-        let mut config = crate::settings::LensWebSearchConfig::default();
+        let mut config = kivio_host_core::settings::LensWebSearchConfig::default();
         config.provider = WebSearchProvider::Exa;
         assert_eq!(
             resolved_fetch_provider(&config),

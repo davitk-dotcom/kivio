@@ -438,8 +438,8 @@ fn trend(
 }
 
 #[derive(Default)]
-pub(crate) struct UsageLedger {
-    pub(super) price_refresh: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>>,
+pub struct UsageLedger {
+    pub price_refresh: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>>,
     stats_reader: Mutex<Option<StatsReader>>,
 }
 
@@ -488,19 +488,15 @@ fn valid_until(
 }
 
 impl UsageLedger {
-    pub(super) fn append(&self, dir: &Path, record: &UsageRecord) -> Result<(), String> {
+    pub fn append(&self, dir: &Path, record: &UsageRecord) -> Result<(), String> {
         insert(&open(dir)?, record)
     }
 
-    pub(super) fn stats(
-        &self,
-        dir: &Path,
-        query: UsageStatsQuery,
-    ) -> Result<UsageStatsResponse, String> {
+    pub fn stats(&self, dir: &Path, query: UsageStatsQuery) -> Result<UsageStatsResponse, String> {
         self.with_stats_reader(dir, |reader| reader.stats(query, Local::now()))
     }
 
-    pub(super) fn stats_revision(&self, dir: &Path) -> Result<i64, String> {
+    pub fn stats_revision(&self, dir: &Path) -> Result<i64, String> {
         self.with_stats_reader(dir, |reader| read_revision(&reader.db))
     }
 
@@ -523,7 +519,7 @@ impl UsageLedger {
         }
     }
 
-    pub(super) fn clear(&self, dir: &Path) -> Result<(), String> {
+    pub fn clear(&self, dir: &Path) -> Result<(), String> {
         let mut db = open(dir)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)

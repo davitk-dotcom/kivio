@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
 
 use super::oauth::{self, TokenResponse};
-use crate::settings::ChatMcpServer;
+use kivio_host_core::settings::ChatMcpServer;
 
 // Public application identity, registered by Kivio's maintainer. Never embed its secret.
 pub const CLIENT_ID: &str = "Ov23liilcX7ps76sGn1r";

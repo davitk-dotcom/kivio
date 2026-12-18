@@ -56,7 +56,7 @@ fn expand(value: &str, home: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(value))
 }
 fn roots(id: &str, variable: &str, fallback: &str, home: &Path) -> Vec<PathBuf> {
-    let env = crate::external_agents::overrides::env_for(id);
+    let env = kivio_external_agents::overrides::env_for(id);
     let configured = |key: &str| {
         env.iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
@@ -126,7 +126,7 @@ fn roots(id: &str, variable: &str, fallback: &str, home: &Path) -> Vec<PathBuf> 
             "claude" => result.push(base.join("projects")),
             "opencode" => result.push(base),
             "pi" => {
-                if let Some(dir) = crate::external_agents::import::pi_configured_session_dir(
+                if let Some(dir) = kivio_external_agents::import::pi_configured_session_dir(
                     &base.join("settings.json"),
                 ) {
                     let path = expand(&dir, home);
