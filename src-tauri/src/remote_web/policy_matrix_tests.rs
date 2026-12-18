@@ -100,18 +100,18 @@ fn strip_rust_comments(src: &str) -> String {
     out
 }
 
-/// Extracts all command identifiers registered inside `tauri::generate_handler![...]` in `src-tauri/src/lib.rs`.
+/// Extracts all command identifiers registered inside `generate_handler![...]` in `src-tauri/src/lib.rs`.
 fn parse_generate_handler_commands(lib_rs: &str) -> Vec<String> {
     let stripped = strip_rust_comments(lib_rs);
-    let marker = "tauri::generate_handler![";
+    let marker = "generate_handler![";
     let start = stripped
         .find(marker)
-        .expect("src-tauri/src/lib.rs must contain `tauri::generate_handler![`")
+        .expect("src-tauri/src/lib.rs must contain `generate_handler![`")
         + marker.len();
     let rest = &stripped[start..];
     let end = rest
         .find(']')
-        .expect("unterminated `tauri::generate_handler![...]` macro");
+        .expect("unterminated `generate_handler![...]` macro");
     let body = &rest[..end];
 
     body.split(',')
@@ -302,7 +302,7 @@ fn command_policy_manifest_covers_all_tauri_commands_without_drift_or_duplicates
     let tauri_commands = parse_generate_handler_commands(&lib_rs);
     assert!(
         !tauri_commands.is_empty(),
-        "parsed zero commands from tauri::generate_handler!"
+        "parsed zero commands from generate_handler!"
     );
 
     // 1. No duplicate entries in generate_handler!
