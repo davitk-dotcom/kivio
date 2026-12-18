@@ -316,7 +316,9 @@ pub(super) async fn dispatch(
     if let Some(key) = key {
         let status = match &result {
             Ok(_) => CommandReceiptStatus::Accepted,
-            Err(e) if e.status == StatusCode::BAD_REQUEST => CommandReceiptStatus::Rejected,
+            Err(e) if e.status == StatusCode::BAD_REQUEST || e.status == StatusCode::FORBIDDEN => {
+                CommandReceiptStatus::Rejected
+            }
             Err(_) => return result.map(|body| (body, None, false)),
         };
         let cached = compact_response(&cmd, response);

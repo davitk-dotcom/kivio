@@ -2972,13 +2972,86 @@ fn validate_file_watch(
     target: &crate::scheduled_tasks::types::TaskTarget,
 ) -> ApiResult<()> {
     use crate::scheduled_tasks::types::TaskTarget;
+    use std::path::Component;
 
-    let path = Path::new(path.trim());
-    if !path.is_absolute() {
-        return Err(ApiError::policy_denied(
-            "File watch path must be an absolute path",
-        ));
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::policy_denied("File watch path cannot be empty"));
     }
+    let raw_path = Path::new(trimmed);
+    let candidate_owned: PathBuf = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        if raw_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir
+            )
+        }) {
+            return Err(ApiError::policy_denied(
+                "Relative file watch path cannot contain parent traversal or drive prefixes",
+            ));
+        }
+        // Resolve relative watch paths (such as Bot default `"inbox"`) against the
+        // target conversation's bot home or bound project root, matching `watch.rs`.
+        let base = match target {
+            TaskTarget::Conversation { conversation_id } => {
+                let conversation = crate::chat::storage::load_conversation(app, conversation_id)
+                    .map_err(|_| ApiError::policy_denied("Target conversation cannot be loaded"))?;
+                if let Some(home) = conversation
+                    .bot_id
+                    .as_deref()
+                    .and_then(|id| crate::bots::resolve_bot_home(app, id).ok())
+                {
+                    home
+                } else if let Some(project_root) = conversation
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| {
+                        crate::chat::storage::get_projects(app)
+                            .ok()
+                            .and_then(|projects| {
+                                projects
+                                    .into_iter()
+                                    .find(|p| p.id == pid)
+                                    .and_then(|p| p.root_path)
+                            })
+                    })
+                    .filter(|r| !r.trim().is_empty())
+                {
+                    PathBuf::from(project_root)
+                } else {
+                    return Err(ApiError::policy_denied(
+                        "Relative file watch path requires a target bot or project conversation",
+                    ));
+                }
+            }
+            TaskTarget::NewConversation { project_id, .. } => {
+                if let Some(project_root) = project_id
+                    .as_deref()
+                    .and_then(|pid| {
+                        crate::chat::storage::get_projects(app)
+                            .ok()
+                            .and_then(|projects| {
+                                projects
+                                    .into_iter()
+                                    .find(|p| p.id == pid)
+                                    .and_then(|p| p.root_path)
+                            })
+                    })
+                    .filter(|r| !r.trim().is_empty())
+                {
+                    PathBuf::from(project_root)
+                } else {
+                    return Err(ApiError::policy_denied(
+                        "File watch path must be absolute when creating a new conversation without a bound project",
+                    ));
+                }
+            }
+        };
+        base.join(raw_path)
+    };
+    let path = candidate_owned.as_path();
     let resolved = match path.canonicalize() {
         Ok(path) => path,
         Err(error)
@@ -3274,6 +3347,84 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, tier: SessionTier) ->
             return Err(ApiError::policy_denied(
                 "Attachment path is outside permitted asset directories",
             ));
+        }
+    }
+
+    if cmd == "test_web_search" {
+        if let Some(image_path) =
+            opt_arg::<String>(args, "imagePath", "image_path")?.filter(|p| !p.trim().is_empty())
+        {
+            validate_pasted_paths(&[Value::String(image_path)])?;
+        }
+        if !tier.is_full_device_or_admin() {
+            let previous = app.state::<crate::state::AppState>();
+            let current = previous.settings_read().lens.web_search.clone();
+            let config: crate::settings::LensWebSearchConfig = req_arg(args, "config", "config")?;
+            if config.tinyfish_mcp_url.trim() != current.tinyfish_mcp_url.trim()
+                || config.exa_mcp_url.trim() != current.exa_mcp_url.trim()
+                || serde_json::to_value(&config.tinyfish_mcp_auth).ok()
+                    != serde_json::to_value(&current.tinyfish_mcp_auth).ok()
+            {
+                return Err(ApiError::requires_full_device(
+                    "Testing custom web-search MCP endpoints requires a verified full-device session",
+                ));
+            }
+        }
+    }
+
+    if cmd == "chat_skills_list" || cmd == "chat_skills_read" {
+        let root = data_root(app)?;
+        let is_registered_bot_home = |raw: &str| -> bool {
+            let Ok(canon) = Path::new(raw).canonicalize() else {
+                return false;
+            };
+            let Some(bots) = app.try_state::<crate::bots::Bots>() else {
+                return false;
+            };
+            bots.store
+                .list_bots()
+                .into_iter()
+                .filter_map(|bot| crate::bots::resolve_bot_home(app, &bot.id).ok())
+                .filter_map(|home| home.canonicalize().ok())
+                .any(|home| canon == home)
+        };
+        if let Some(project_cwd) =
+            opt_arg::<String>(args, "projectCwd", "project_cwd")?.filter(|p| !p.trim().is_empty())
+        {
+            let trimmed = project_cwd.trim();
+            if !is_registered_bot_home(trimmed) {
+                if tier.is_full_device_or_admin() {
+                    validate_project_root_path(Path::new(trimmed), &root)?;
+                } else {
+                    let cwd_args = serde_json::json!({ "workdir": trimmed });
+                    development::checked_workdir(app, cmd, &cwd_args, false)?;
+                }
+            }
+        }
+        if cmd == "chat_skills_list" {
+            if let Some(scan_paths) =
+                opt_arg::<Vec<String>>(args, "skillScanPaths", "skill_scan_paths")?
+                    .filter(|paths| !paths.is_empty())
+            {
+                let saved_paths: Vec<String> = app
+                    .state::<crate::state::AppState>()
+                    .settings_read()
+                    .chat_tools
+                    .skill_scan_paths
+                    .clone();
+                for raw in &scan_paths {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || is_registered_bot_home(trimmed) {
+                        continue;
+                    }
+                    if tier.is_full_device_or_admin() {
+                        validate_project_root_path(Path::new(trimmed), &root)?;
+                    } else if !saved_paths.iter().any(|s| s.trim() == trimmed) {
+                        let cwd_args = serde_json::json!({ "workdir": trimmed });
+                        development::checked_workdir(app, cmd, &cwd_args, false)?;
+                    }
+                }
+            }
         }
     }
 

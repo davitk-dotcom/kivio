@@ -1568,8 +1568,19 @@ async fn preview_loopback_tunnel(
             .map(|u| u.0)
     };
 
-    if let Err(resp) = authed {
-        return resp;
+    let session = match authed {
+        Ok(session) => session,
+        Err(resp) => return resp,
+    };
+    if session.method == AuthSessionMethod::Cookie && !origin_matches_host(&parts.headers) {
+        return ApiError::policy_denied("Cross-origin preview tunnel requests are not permitted")
+            .into_response();
+    }
+    if !SessionTier::from_session(&session).is_full_device_or_admin() {
+        return ApiError::requires_full_device(
+            "Opening a host localhost preview tunnel requires a verified full-device session",
+        )
+        .into_response();
     }
     if query.port == 0 {
         return ApiError::new(StatusCode::BAD_REQUEST, "Invalid preview port 0").into_response();

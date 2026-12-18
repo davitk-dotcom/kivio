@@ -305,6 +305,7 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'bot_dm_contacts',
   'bot_dm_receiving_topics',
   'bot_dm_page',
+  'bots_open_page_preview',
   'im_snapshot',
   'usage_get_stats',
   'provider_oauth_account',
@@ -337,6 +338,8 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'mobile_catalog',
   'media_station_list',
   'media_station_read',
+  'media_station_reference',
+  'kivio_command_status',
   'market_snapshot',
   'host_resources_snapshot',
   'device_notifications',
@@ -727,7 +730,7 @@ export function installRemoteTauriBridge({
     const next = sessionSource.getEditorSession()
     const sameRemoteEnv = environmentView().environmentId === owner && !environmentView().primaryLocal
     selectEnvironmentView(owner, false, next, {
-      sessionTier: next?.sessionTier ?? (sameRemoteEnv ? environmentCapabilities().sessionTier : 'owner_full_device'),
+      sessionTier: next?.sessionTier ?? (sameRemoteEnv ? environmentCapabilities().sessionTier : 'session_basic'),
       hostPhysicalTools: next?.hostPhysicalTools ?? false,
     })
     if (next === attachedSession) return

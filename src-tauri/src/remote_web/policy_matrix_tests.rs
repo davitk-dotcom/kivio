@@ -2235,3 +2235,169 @@ async fn remote_web_guards_enforce_snake_case_attachments_and_conversation_addit
         .await;
     assert_eq!(cookie_clear.0, StatusCode::OK, "{:?}", cookie_clear.1);
 }
+
+#[tokio::test]
+async fn preview_tunnel_and_extra_rpc_guards_and_relative_file_watch_work_as_designed() {
+    let h = HostMatrixHarness::start().await;
+
+    // 1. `/api/v1/preview/tunnel` must reject SessionBasic Cookie & Scoped read with 403 requires_full_device
+    let base_url = h.base_url();
+    let cookie_tunnel = h
+        .client
+        .get(format!("{base_url}/api/v1/preview/tunnel?port=1"))
+        .header("Cookie", &h.cookie_header)
+        .header("Origin", &base_url)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .unwrap();
+    let cookie_tunnel_status = cookie_tunnel.status();
+    let cookie_tunnel_body: Value = cookie_tunnel.json().await.unwrap();
+    assert_requires_full_device(
+        &(cookie_tunnel_status, cookie_tunnel_body),
+        "cookie preview_loopback_tunnel",
+    );
+
+    let scoped_tunnel_url = format!("{base_url}/api/v1/preview/tunnel?port=1");
+    let scoped_proof = h
+        .scoped_read
+        .key
+        .sign_proof(
+            "GET",
+            &scoped_tunnel_url,
+            Utc::now().timestamp(),
+            None,
+            Some(&h.scoped_read.access_token),
+        )
+        .unwrap();
+    let scoped_tunnel = h
+        .client
+        .get(&scoped_tunnel_url)
+        .header(
+            "Authorization",
+            format!("DPoP {}", h.scoped_read.access_token),
+        )
+        .header("DPoP", scoped_proof)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .unwrap();
+    let scoped_tunnel_status = scoped_tunnel.status();
+    let scoped_tunnel_body: Value = scoped_tunnel.json().await.unwrap();
+    assert_requires_full_device(
+        &(scoped_tunnel_status, scoped_tunnel_body),
+        "scoped_read preview_loopback_tunnel",
+    );
+
+    // 2. `test_web_search`: reject arbitrary host imagePath and custom MCP URL on SessionBasic
+    let ws_bad_img = h
+        .rpc_cookie(
+            "test_web_search",
+            json!({
+                "config": { "provider": "deepseek" },
+                "query": "hello",
+                "imagePath": h.data_dir.join("settings.json"),
+            }),
+            None,
+        )
+        .await;
+    assert_policy_denied(&ws_bad_img, "cookie test_web_search imagePath");
+
+    let ws_custom_mcp = h
+        .rpc_cookie(
+            "test_web_search",
+            json!({
+                "config": { "provider": "exa", "exaMcpUrl": "http://127.0.0.1:9999/mcp" },
+                "query": "hello",
+            }),
+            None,
+        )
+        .await;
+    assert_requires_full_device(&ws_custom_mcp, "cookie test_web_search custom exaMcpUrl");
+
+    // 3. `chat_skills_list`: reject arbitrary unregistered dir on Scoped(access:read)
+    let unregistered = h.safe_root.join("unregistered-dir");
+    std::fs::create_dir_all(&unregistered).unwrap();
+    let scoped_skills = h
+        .rpc_dpop(
+            &h.scoped_read,
+            "chat_skills_list",
+            json!({ "projectCwd": unregistered }),
+            None,
+        )
+        .await;
+    assert_policy_denied(&scoped_skills, "scoped_read chat_skills_list unregistered");
+
+    let scoped_scan = h
+        .rpc_dpop(
+            &h.scoped_read,
+            "chat_skills_list",
+            json!({ "skillScanPaths": [unregistered] }),
+            None,
+        )
+        .await;
+    assert_policy_denied(
+        &scoped_scan,
+        "scoped_read chat_skills_list unregistered skillScanPaths",
+    );
+
+    // 4. Relative `fileWatch` path ("inbox") works on OwnerFullDevice for a project-bound conversation,
+    //    while parent traversal ("../escape") is still denied.
+    let inbox_dir = h.registered_repo.join("inbox");
+    std::fs::create_dir_all(&inbox_dir).unwrap();
+    let created_conv = h
+        .rpc_dpop(
+            &h.owner_full,
+            "chat_create_conversation",
+            json!({ "title": "Watch Conv", "projectId": "proj_registered" }),
+            None,
+        )
+        .await;
+    assert_eq!(created_conv.0, StatusCode::OK, "{:?}", created_conv.1);
+    let conv_id = created_conv.1["conversation"]["id"]
+        .as_str()
+        .expect("conversation id")
+        .to_owned();
+
+    let rel_ok = h
+        .rpc_dpop(
+            &h.owner_full,
+            "scheduled_task_save",
+            json!({
+                "task": {
+                    "name": "Relative Inbox Watch",
+                    "prompt": "Check new files",
+                    "enabled": false,
+                    "schedule": { "kind": "fileWatch", "path": "inbox" },
+                    "target": { "kind": "conversation", "conversationId": conv_id },
+                }
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(rel_ok.0, StatusCode::OK, "{:?}", rel_ok.1);
+
+    let rel_bad = h
+        .rpc_dpop(
+            &h.owner_full,
+            "scheduled_task_save",
+            json!({
+                "task": {
+                    "name": "Escape Watch",
+                    "prompt": "Escape",
+                    "enabled": false,
+                    "schedule": { "kind": "fileWatch", "path": "../escape" },
+                    "target": { "kind": "conversation", "conversationId": conv_id },
+                }
+            }),
+            None,
+        )
+        .await;
+    assert_policy_denied(&rel_bad, "owner_full relative traversal fileWatch");
+}

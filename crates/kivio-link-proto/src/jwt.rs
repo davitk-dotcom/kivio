@@ -2,7 +2,7 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::de::DeserializeOwned;
@@ -328,7 +328,7 @@ pub fn verify_ed25519_jwt<T: DeserializeOwned>(
     // Verify cryptographic signature BEFORE checking time window so clock skew is accurately identified.
     let signing_input = format!("{h_b64}.{p_b64}");
     verifying_key
-        .verify(signing_input.as_bytes(), &signature)
+        .verify_strict(signing_input.as_bytes(), &signature)
         .map_err(|_| JwtVerifyError::InvalidSignature)?;
 
     let payload_bytes = URL_SAFE_NO_PAD

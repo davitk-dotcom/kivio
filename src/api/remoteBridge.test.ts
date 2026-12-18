@@ -658,6 +658,28 @@ describe('Remote Web Tauri bridge', () => {
     })
   })
 
+  it('defaults unconnected remote environments to conservative session_basic before hello arrives', () => {
+    const onStatusChange = vi.fn()
+    const onRevoked = vi.fn()
+    dispose = installRemoteTauriBridge({
+      onStatusChange,
+      onRevoked,
+      sessionSource: {
+        getEditorOwner: () => 'env-initial-unconnected',
+        getEditorSession: () => null,
+        waitForEditorSession: async () => {
+          throw new Error('offline')
+        },
+        subscribeEditorSession: () => () => {},
+        resolveAssetUrl: () => null,
+      },
+    })
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'session_basic',
+      hostPhysicalTools: false,
+    })
+  })
+
   it('keeps read-only RPC commands free of mutation command IDs while preserving write receipts', () => {
     for (const cmd of [
       'dock_fs_page',
@@ -675,6 +697,9 @@ describe('Remote Web Tauri bridge', () => {
       'device_notifications',
       'device_push_key',
       'bot_groups',
+      'bots_open_page_preview',
+      'media_station_reference',
+      'kivio_command_status',
       'plugins_list',
       'extensions_list',
       'dock_terminal_write',

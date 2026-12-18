@@ -234,24 +234,69 @@ pub fn resolve_tool_write_path(
     Ok(path)
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        const VERBATIM_UNC: &str = r"\\?\UNC\";
+        const VERBATIM: &str = r"\\?\";
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(VERBATIM_UNC) {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(VERBATIM) {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn path_starts_with_platform(path: &Path, base: &Path) -> bool {
+    let norm_path = strip_verbatim_prefix(path);
+    let norm_base = strip_verbatim_prefix(base);
+    #[cfg(windows)]
+    {
+        let mut p_it = norm_path.components();
+        for b_comp in norm_base.components() {
+            let Some(p_comp) = p_it.next() else {
+                return false;
+            };
+            if !p_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        norm_path.starts_with(&norm_base)
+    }
+}
+
 pub(super) fn credential_path(path: &Path) -> bool {
     crate::host::host().app_data_dir().is_some_and(|root| {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         [
             "vault",
             "im/credentials",
-            "remote_web/auth.json",
+            "remote_web",
+            "kivio_link",
+            "external-cli-providers",
             "provider-oauth",
             "mcp-oauth",
+            "server-runtime.json",
         ]
         .iter()
         .any(|relative| {
             let private = canonical_root.join(relative);
-            path.starts_with(&private)
-                || path.starts_with(root.join(relative))
+            path_starts_with_platform(path, &private)
+                || path_starts_with_platform(path, &root.join(relative))
                 || private
                     .canonicalize()
-                    .is_ok_and(|resolved| path.starts_with(resolved))
+                    .is_ok_and(|resolved| path_starts_with_platform(path, &resolved))
         })
     })
 }
@@ -715,5 +760,29 @@ mod tests {
     fn conversation_workspace_directory_rejects_path_like_ids() {
         assert!(conversation_workspace_directory("C:/tmp", "../conv_bad").is_err());
         assert!(conversation_workspace_directory("C:/tmp", "conv_good-123").is_ok());
+    }
+
+    #[test]
+    fn path_starts_with_platform_handles_verbatim_and_windows_casing() {
+        let base = Path::new("/tmp/kivio-data/kivio_link");
+        assert!(path_starts_with_platform(
+            Path::new("/tmp/kivio-data/kivio_link/auth_state.json"),
+            base
+        ));
+        assert!(!path_starts_with_platform(
+            Path::new("/tmp/kivio-data/kivio_link_other/file.json"),
+            base
+        ));
+        #[cfg(windows)]
+        {
+            assert!(path_starts_with_platform(
+                Path::new(r"\\?\C:\Users\Demo\AppData\Kivio\VAULT\secrets.json"),
+                Path::new(r"C:\Users\demo\AppData\kivio\vault")
+            ));
+            assert!(path_starts_with_platform(
+                Path::new(r"C:\Users\Demo\AppData\Kivio\KIVIO_LINK\Auth_State.JSON"),
+                Path::new(r"\\?\C:\Users\demo\AppData\kivio\kivio_link")
+            ));
+        }
     }
 }
