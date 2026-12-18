@@ -4,8 +4,8 @@ use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::der::pem::LineEnding;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use p256::EncodedPoint;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -141,8 +141,7 @@ fn verifying_key_from_jwk(jwk: &DpopPublicJwk) -> Option<VerifyingKey> {
     uncompressed[0] = 0x04;
     uncompressed[1..33].copy_from_slice(&x);
     uncompressed[33..65].copy_from_slice(&y);
-    let point = EncodedPoint::from_bytes(uncompressed).ok()?;
-    VerifyingKey::from_encoded_point(&point).ok()
+    VerifyingKey::from_sec1_bytes(&uncompressed).ok()
 }
 
 /// Computes the RFC 7638 JWK SHA-256 thumbprint for an EC P-256 public JWK:
@@ -215,13 +214,19 @@ struct OutboundDpopPayload<'a> {
 
 impl DpopKeyPair {
     pub fn generate() -> Self {
-        let signing_key = SigningKey::random(&mut OsRng);
+        let signing_key = loop {
+            let mut secret = [0u8; 32];
+            OsRng.fill_bytes(&mut secret);
+            if let Ok(key) = SigningKey::from_slice(&secret) {
+                break key;
+            }
+        };
         Self::from_signing_key(signing_key)
     }
 
     pub fn from_signing_key(signing_key: SigningKey) -> Self {
         let verifying_key = signing_key.verifying_key();
-        let point = verifying_key.to_encoded_point(false);
+        let point = verifying_key.to_sec1_point(false);
         let x = URL_SAFE_NO_PAD.encode(point.x().expect("uncompressed P-256 point has x"));
         let y = URL_SAFE_NO_PAD.encode(point.y().expect("uncompressed P-256 point has y"));
         let public_jwk = DpopPublicJwk {

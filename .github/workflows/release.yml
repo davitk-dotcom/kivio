@@ -180,6 +180,11 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
+      - name: Exclude workspace and Cargo paths from Windows Defender
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:RUNNER_TEMP"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:

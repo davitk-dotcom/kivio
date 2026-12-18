@@ -4761,7 +4761,12 @@ mod tests {
         let mut s = Settings::default();
         s.screenshot_translation.ocr_mode = Some(OcrMode::Legacy);
         let s = sanitize_settings(s);
-        assert_eq!(s.screenshot_translation.ocr_mode, Some(OcrMode::RapidOcr));
+        let expected_ocr = if cfg!(target_os = "linux") {
+            Some(OcrMode::CloudVision)
+        } else {
+            Some(OcrMode::RapidOcr)
+        };
+        assert_eq!(s.screenshot_translation.ocr_mode, expected_ocr);
     }
 
     #[test]
@@ -5764,15 +5769,14 @@ mod tests {
 
         assert_eq!(canonical.theme, "system");
         assert_eq!(canonical.theme_color, "neutral");
-        assert_eq!(
-            canonical.screenshot_translation.ocr_mode,
+        let expected_ocr = if cfg!(target_os = "linux") {
+            Some(OcrMode::CloudVision)
+        } else {
             Some(OcrMode::RapidOcr)
-        );
+        };
+        assert_eq!(canonical.screenshot_translation.ocr_mode, expected_ocr);
         assert!(!persisted.screenshot_translation.use_system_ocr);
-        assert_eq!(
-            persisted.screenshot_translation.ocr_mode,
-            Some(OcrMode::RapidOcr)
-        );
+        assert_eq!(persisted.screenshot_translation.ocr_mode, expected_ocr);
     }
 
     #[test]
