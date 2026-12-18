@@ -345,7 +345,9 @@ pub fn verify_ed25519_jwt<T: DeserializeOwned>(
         return Err(JwtVerifyError::ClaimMismatch("jti must be non-empty"));
     }
     if registered.exp <= registered.iat {
-        return Err(JwtVerifyError::ClaimMismatch("exp must be greater than iat"));
+        return Err(JwtVerifyError::ClaimMismatch(
+            "exp must be greater than iat",
+        ));
     }
 
     let now = options.now_epoch_seconds;
