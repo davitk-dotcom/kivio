@@ -5,8 +5,6 @@ use std::path::Path;
 use crate::host::{AppHandle, Emitter, Manager, State};
 pub use kivio_chat_core::repository::*;
 
-const CONVERSATIONS_CHANGED_EVENT: &str = "chat-conversations-changed";
-
 pub fn repository(app: &AppHandle) -> State<'_, ConversationRepository> {
     super::storage::ensure_host_installed();
     app.state::<ConversationRepository>()

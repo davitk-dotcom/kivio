@@ -2,7 +2,7 @@ use kivio_agent_sdk::model::anthropic::{claude_thinking_profile, ClaudeThinkingK
 use kivio_agent_sdk::model::gemini::{gemini_thinking_profile, GeminiThinkingProfile};
 use serde_json::Value;
 
-pub(crate) use kivio_host_core::model_database::normalize_model_name;
+pub use kivio_host_core::model_database::normalize_model_name;
 pub use kivio_host_core::model_database::reasoning_efforts_for_model;
 use kivio_host_core::model_database::{
     model_database_entry, normalize_model_sep, override_model_info, provider_model_database_id,

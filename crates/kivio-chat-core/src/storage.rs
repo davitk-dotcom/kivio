@@ -153,16 +153,16 @@ pub fn validate_assistant_id(id: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static FAIL_WRITE_UNDER: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn fail_write_under_for_test(root: Option<(&Path, &str)>) {
     *FAIL_WRITE_UNDER.lock().unwrap() =
         root.map(|(path, label)| (path.to_owned(), label.to_owned()));
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn check_test_write(path: &Path, label: &str) -> Result<(), String> {
     if FAIL_WRITE_UNDER
         .lock()
@@ -180,7 +180,7 @@ pub fn atomic_write(path: &Path, content: &str, label: &str) -> Result<(), Strin
 }
 
 pub fn atomic_write_bytes(path: &Path, content: &[u8], label: &str) -> Result<(), String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     check_test_write(path, label)?;
     let parent = path
         .parent()

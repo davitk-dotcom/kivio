@@ -355,7 +355,7 @@ fn delete_doc_rows(conn: &Connection, doc_id: &str) -> Result<bool, String> {
     Ok(n > 0)
 }
 
-pub(super) fn web_snapshots(conn: &Connection, url: &str) -> Result<Vec<String>, String> {
+pub fn web_snapshots(conn: &Connection, url: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare("SELECT doc_id FROM web_sources WHERE url=?1 ORDER BY doc_id")
         .map_err(|e| e.to_string())?;
@@ -409,7 +409,7 @@ fn vec_table_exists(conn: &Connection) -> Result<bool, String> {
 
 /// Replace all of a document's chunks (delete old + insert new) in one tx.
 /// `dim` is the embedding dimension (used to lazily create the vec table).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn replace_doc_chunks(
     conn: &Connection,
     doc_id: &str,

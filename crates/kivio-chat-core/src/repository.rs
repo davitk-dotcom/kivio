@@ -441,7 +441,7 @@ impl ConversationRepository {
         lock
     }
 
-    pub(crate) async fn with_conversation_storage<T, F>(
+    pub async fn with_conversation_storage<T, F>(
         &self,
         id: &str,
         operation: F,
@@ -1119,7 +1119,7 @@ impl ConversationRepository {
     }
 
     /// A rejected change keeps the current revision and leaves the index untouched.
-    pub(crate) async fn mutate_if<F>(
+    pub async fn mutate_if<F>(
         &self,
         app: &impl ConversationHost,
         id: &str,
@@ -1133,7 +1133,7 @@ impl ConversationRepository {
             .await
     }
 
-    pub(crate) async fn mutate_if_with_updated_at<F>(
+    pub async fn mutate_if_with_updated_at<F>(
         &self,
         app: &impl ConversationHost,
         id: &str,

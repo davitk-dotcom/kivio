@@ -103,7 +103,7 @@ MCP form elicitation supports the explicitly validated schema subset documented 
 
 ## Storage
 
-[ConversationHost](../src-tauri/src/chat/repository/host.rs) supplies data location, native session retirement and change publication. The repository owns revision checks, the write and index update. A verified body followed by a failed cleanup is a committed mutation. Recover its revision before deciding whether further work is needed.
+[ConversationHost](../crates/kivio-chat-core/src/repository/host.rs) supplies data location, native session retirement and change publication. The repository owns revision checks, the write and index update. A verified body followed by a failed cleanup is a committed mutation. Recover its revision before deciding whether further work is needed.
 
 Conversation files remain the source of truth. The existing repository contract continues to own keyed locks, revision/CAS, migration barriers and index locks. Conversation, index, project, set, assistant, migration and search implementations are private `chat::storage` modules behind the existing facade. Search tolerates a corrupt conversation as a skipped result rather than blocking valid conversations.
 

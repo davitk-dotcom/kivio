@@ -322,6 +322,7 @@ custom-protocol = ["desktop", "tauri/custom-protocol"]
 
 [dev-dependencies]
 kivio-host-core = { workspace = true, features = ["test-support"] }
+kivio-chat-core = { workspace = true, features = ["test-support"] }
 kivio-remote = { workspace = true, features = ["test-support"] }
 tauri = { version = "2.12", features = ["test"] }
 # Named DST zones keep schedule regressions independent of the process timezone.

@@ -5,10 +5,9 @@ use crate::chat::model::ModelTool;
 use crate::chat::types::ContextUsageSegment;
 use crate::settings::ModelProvider;
 
-pub use kivio_chat_core::context_measure::{
-    context_segment_color, measure_prepared_request_with, resolve_display, utf16_content_chars,
-    DisplayMeasurement, LiveContextMeasurement,
-};
+#[cfg(test)]
+pub use kivio_chat_core::context_measure::LiveContextMeasurement;
+pub use kivio_chat_core::context_measure::{measure_prepared_request_with, resolve_display};
 
 /// Three display groups measured from the request that is about to be sent.
 pub(crate) fn measure_prepared_request(

@@ -378,7 +378,6 @@ pub fn unsubscribe_label(state: &AppState, label: &str) {
     state.chat_protocol().subscribers().remove(label);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 fn emit_protocol<R: crate::host::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent) {
     #[cfg(feature = "desktop")]
     if let Ok(desktop) = app.desktop() {
@@ -1321,9 +1320,21 @@ mod tests {
             .is_none());
     }
 
+    fn text_segment(id: &str) -> ChatSegmentPayload {
+        ChatSegmentPayload {
+            id: id.to_string(),
+            kind: ChatSegmentKind::Text,
+            phase: ChatSegmentPhase::Plain,
+            order: 0,
+            step_number: None,
+            round: None,
+            text: None,
+            tool_call_id: None,
+        }
+    }
+
     #[test]
     fn journalled_sync_restores_long_answers_and_replays_only_later_commits() {
-        use super::super::stream_journal::StreamJournal;
         let dir = tempfile::tempdir().unwrap();
         let app = crate::host::AppHandle::new(dir.path().to_path_buf());
         let conversation = serde_json::from_value(serde_json::json!({
@@ -1335,8 +1346,13 @@ mod tests {
         let mut hub = state.hub();
         hub.register("conv_sync", "run", "msg_text", 1).unwrap();
         let run = hub.runs.get_mut("run").unwrap();
-        let journal =
-            StreamJournal::new(&app, &conversation, run.snapshot.clone(), |_| {}).unwrap();
+        let journal = super::super::stream_journal::new_for_app(
+            &app,
+            &conversation,
+            run.snapshot.clone(),
+            |_| {},
+        )
+        .unwrap();
         run.journal = Some(journal);
         let text = format!("开头{}结尾", "中文".repeat(100_000));
         let segment = Some(text_segment("answer"));

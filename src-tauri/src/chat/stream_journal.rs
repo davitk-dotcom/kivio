@@ -1,9 +1,6 @@
 //! Thin runtime-generic `AppHandle<R>` adapter over `kivio_chat_core::stream_journal`.
 
-pub use kivio_chat_core::stream_journal::{
-    clear_conversation, find_artifact, message_id_from_path, pending_paths, read, remove_path,
-    CompactionCheckpoint, RecoveredStream, StreamJournal, TextReader,
-};
+pub use kivio_chat_core::stream_journal::{CompactionCheckpoint, StreamJournal};
 
 use crate::host::{AppHandle, Manager, Runtime};
 

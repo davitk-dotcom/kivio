@@ -10,11 +10,11 @@ use crate::state::AppState;
 
 pub use kivio_providers::usage::{
     chat_usage_source_for_label, error_kind_from_message, estimate_model_cost,
-    failure_status_from_message, native, operation_from_label, pricing,
-    reasoning_effort_for_request, store, today_usage, BotRoutineRun, BotUsageBucket,
-    BotUsageReport, TodayUsage, TurnUsageSummary, UsageGroupStats, UsageLedger, UsageRecord,
-    UsageRecordInput, UsageStatsQuery, UsageStatsResponse, UsageSummary, UsageTrendPoint,
-    UsageTrendSource,
+    failure_status_from_message, model_usage_from_anthropic_value, model_usage_from_openai_value,
+    native, operation_from_label, pricing, reasoning_effort_for_request, store, today_usage,
+    BotRoutineRun, BotUsageBucket, BotUsageReport, TodayUsage, TurnUsageSummary, UsageGroupStats,
+    UsageLedger, UsageRecord, UsageRecordInput, UsageStatsQuery, UsageStatsResponse, UsageSummary,
+    UsageTrendPoint, UsageTrendSource,
 };
 
 pub fn usage_dir(app: &AppHandle) -> Result<PathBuf, String> {

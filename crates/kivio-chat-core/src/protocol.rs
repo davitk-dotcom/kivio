@@ -95,7 +95,7 @@ pub struct PendingDelta {
 }
 
 impl PendingDelta {
-    fn into_event(self) -> ChatRunEvent {
+    pub fn into_event(self) -> ChatRunEvent {
         match self.kind {
             PendingDeltaKind::Text => ChatRunEvent::TextDelta {
                 delta: self.delta,
@@ -221,7 +221,7 @@ impl ChatProtocolHub {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn register(
         &mut self,
         conversation_id: &str,

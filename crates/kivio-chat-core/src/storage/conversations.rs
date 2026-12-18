@@ -251,7 +251,7 @@ pub fn write_conversation_file_at_path(
     let content =
         serde_json::to_string(&conversation).map_err(|e| format!("serialize conversation: {e}"))?;
     if conversation_db::is_primary(path) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         check_test_write(path, "conversation")?;
         conversation_db::write(path, &content).map_err(|e| format!("保存对话失败：{e}"))?;
         return Ok(conversation);

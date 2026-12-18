@@ -29,7 +29,8 @@ fn edge_evidence(edge: &Value) -> String {
     )
 }
 
-// Existing non-test native dependency component (45 modules; `settings` exited with 0 outgoing edges).
+// Existing non-test native dependency component (43 modules; `settings`, `computer_control`,
+// `network_proxy`, `opencode_free`, and `provider_request` are outside the cycle).
 // Shrink or split this baseline in the same commit whenever modules leave the cycle.
 const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "agents",
@@ -40,7 +41,6 @@ const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "bots",
     "chat",
     "commands",
-    "computer_control",
     "connectors",
     "desktop_pet",
     "dock",
@@ -62,7 +62,6 @@ const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "peer_handoff",
     "plugins",
     "provider_oauth",
-    "provider_request",
     "rapidocr",
     "reading",
     "remote_web",
@@ -278,6 +277,8 @@ fn outer_domains_do_not_reference_tauri_directly() {
         root.join("src-tauri/src/kivio_link"),
         root.join("src-tauri/src/remote_web"),
         root.join("src-tauri/src/external_agents"),
+        root.join("crates/kivio-providers/src"),
+        root.join("crates/kivio-chat-core/src"),
         root.join("crates/kivio-im/src"),
         root.join("crates/kivio-remote/src"),
         root.join("crates/kivio-external-agents/src"),

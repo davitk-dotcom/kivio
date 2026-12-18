@@ -32,6 +32,8 @@ pub(crate) fn load_runtime_settings(
     let settings = crate::state::load_settings(app);
     // Set the route before constructing HTTP clients or starting child processes.
     network_proxy::install(&settings.network_proxy);
+    crate::provider_oauth::ensure_host_installed();
+    chat::storage::ensure_host_installed();
     external_agents::ensure_host_installed();
     external_agents::overrides::sync_from_settings(&settings);
     if let Some(owner) = owner {

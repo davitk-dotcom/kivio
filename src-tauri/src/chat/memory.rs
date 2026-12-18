@@ -2,7 +2,7 @@
 
 pub use kivio_chat_core::memory::{
     l1_prompt_block_at, lock_memory, memory_dir_at, read_all_at, read_layer_at, save_layer_at,
-    save_layer_at_with_expected, ChatMemoryState, MemoryLayer, MemoryLayerContent,
+    save_layer_at_with_expected, tool_modify_at, ChatMemoryState, MemoryLayer, MemoryLayerContent,
     MemoryModifyArgs, DIRECTORY, L1_MAX_BYTES,
 };
 
