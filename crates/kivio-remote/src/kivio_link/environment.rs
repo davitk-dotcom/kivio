@@ -1261,7 +1261,7 @@ impl EnvironmentDescriptorService {
         ExecutionEnvironmentDescriptor {
             environment_id: self.environment_id.clone(),
             label,
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            server_version: crate::KIVIO_APP_VERSION.to_owned(),
             protocol_version: 1,
             db_migration: Some("v1".into()),
             platform: self.platform.clone(),

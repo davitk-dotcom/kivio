@@ -38,7 +38,7 @@ pub const TOKEN_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:acce
 pub const TOKEN_TYPE_BOOTSTRAP: &str = "urn:kivio:params:oauth:token-type:environment-bootstrap";
 
 pub const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
-pub(crate) const MAX_NOTIFICATION_LEASE_SECONDS: i64 = 86400;
+pub const MAX_NOTIFICATION_LEASE_SECONDS: i64 = 86400;
 pub const RENEWABLE_WINDOW_DAYS: i64 = 30;
 pub const PAIRING_CODE_TTL_SECS: i64 = 300;
 pub const CLOUD_BOOTSTRAP_TTL_SECS: i64 = 3600;
@@ -58,7 +58,7 @@ fn local_proof_payload(owner: &str, method: &str, url: &str, nonce: Uuid, at: i6
     format!("kivio-local-v1\n{owner}\n{method}\n{url}\n{nonce}\n{at}")
 }
 
-pub(crate) fn sign_local_request(
+pub fn sign_local_request(
     token: &str,
     owner: &str,
     method: &str,
@@ -183,7 +183,7 @@ impl AuthenticatedEnvironmentSession {
         self.subject == SUBJECT_ADMIN_BOOTSTRAP
     }
 
-    pub(crate) fn has_full_environment_access(&self) -> bool {
+    pub fn has_full_environment_access(&self) -> bool {
         self.is_local_admin() || self.scopes.iter().any(|scope| scope == "environment:full")
     }
 

@@ -39,7 +39,7 @@ pub struct PrimaryLocalBootstrap {
 impl PrimaryLocalBootstrap {
     /// Only available through the local desktop IPC. The frontend cannot select
     /// a signing host or use this command to retrieve the daemon's admin token.
-    pub(crate) fn primary_local_proof(
+    pub fn primary_local_proof(
         &self,
         app_data_dir: &Path,
         method: &str,
@@ -52,7 +52,7 @@ impl PrimaryLocalBootstrap {
             .ok_or("Local daemon is no longer running")?;
         let host = format!("http://127.0.0.1:{}", runtime.port);
         if self.environment_id != runtime.environment_id
-            || runtime.version != env!("CARGO_PKG_VERSION")
+            || runtime.version != crate::KIVIO_APP_VERSION
             || self.http_base_url != host
             || runtime.owner_id.is_empty()
         {
@@ -110,7 +110,7 @@ pub fn read_local_admin_token(app_data_dir: &Path) -> Option<String> {
         .map(|s| s.token)
 }
 
-pub(super) async fn probe_descriptor(
+pub async fn probe_descriptor(
     port: u16,
     expected_env_id: &str,
 ) -> Option<ExecutionEnvironmentDescriptor> {
@@ -133,7 +133,7 @@ pub(super) async fn probe_descriptor(
 /// so Desktop Kivio can seamlessly reuse it as `PrimaryLocal` instead of crashing or killing jobs.
 pub async fn probe_reusable_local_daemon(app_data_dir: &Path) -> Option<PrimaryLocalBootstrap> {
     let runtime = read_persisted_server_runtime(app_data_dir).ok().flatten()?;
-    if runtime.version != env!("CARGO_PKG_VERSION") || runtime.port == 0 {
+    if runtime.version != crate::KIVIO_APP_VERSION || runtime.port == 0 {
         return None;
     }
     let expected_env_id = read_environment_id(app_data_dir).ok().flatten()?;
@@ -141,7 +141,7 @@ pub async fn probe_reusable_local_daemon(app_data_dir: &Path) -> Option<PrimaryL
         return None;
     }
     let descriptor = probe_descriptor(runtime.port, &expected_env_id).await?;
-    if descriptor.server_version != env!("CARGO_PKG_VERSION") {
+    if descriptor.server_version != crate::KIVIO_APP_VERSION {
         return None;
     }
     // Never reinitialize an active owner's credential or send it to the renderer.

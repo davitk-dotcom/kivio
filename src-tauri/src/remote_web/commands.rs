@@ -14,12 +14,12 @@ pub(crate) fn remote_web_snapshot(
 }
 
 pub(crate) async fn remote_web_update_config(
-    app: AppHandle,
+    _app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
     config: RemoteWebConfig,
 ) -> Result<RemoteWebSnapshot, String> {
     gateway
-        .apply_config(&app, config)
+        .apply_config(config)
         .await
         .map_err(|error| error.to_string())
 }
@@ -60,22 +60,22 @@ pub(crate) fn remote_web_copy_master_token(app: AppHandle) -> Result<(), String>
 }
 
 pub(crate) fn remote_web_revoke_session(
-    app: AppHandle,
+    _app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
     session_id: Uuid,
 ) -> Result<RemoteWebSnapshot, String> {
     gateway
         .revoke_session(session_id)
         .map_err(|error| error.to_string())?;
-    Ok(gateway.publish_snapshot(&app))
+    Ok(gateway.publish_snapshot())
 }
 
 pub(crate) fn remote_web_reset_master_token(
-    app: AppHandle,
+    _app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
 ) -> Result<RemoteWebSnapshot, String> {
     gateway
         .reset_master_token()
         .map_err(|error| error.to_string())?;
-    Ok(gateway.publish_snapshot(&app))
+    Ok(gateway.publish_snapshot())
 }

@@ -45,7 +45,9 @@ use crate::kivio_link::tunnel::{
     KivioLinkHostUpdateInput, TunnelFrame, INITIAL_TUNNEL_STREAM_WINDOW,
 };
 
-use super::backend::{listen_event, ApiResult, EventHandler, RemoteBackend, RpcBody, Unlisten};
+use super::backend::{
+    listen_event, ApiResult, BoxFuture, EventHandler, RemoteBackend, RpcBody, Unlisten,
+};
 use super::server::serve;
 use super::RemoteWebGateway;
 
@@ -76,81 +78,90 @@ impl StatefulTestBackend {
 }
 
 impl RemoteBackend for StatefulTestBackend {
-    async fn rpc(
-        &self,
+    fn rpc<'a>(
+        &'a self,
         cmd: String,
         args: Value,
-        session: &crate::kivio_link::auth::AuthenticatedEnvironmentSession,
+        session: &'a crate::kivio_link::auth::AuthenticatedEnvironmentSession,
         reserved_creation_id: Option<String>,
-    ) -> ApiResult<RpcBody> {
-        let call_no = self.rpc_count.fetch_add(1, Ordering::SeqCst) + 1;
-        if cmd == "chat_send_message" {
-            let release = self.hold_send.lock().take();
-            if let Some(release) = release {
-                assert!(args["userMessageId"].as_str().unwrap().starts_with("msg_"));
-                release.await.unwrap();
-                return Ok(RpcBody::Json(json!({"success": true}).to_string()));
+    ) -> BoxFuture<'a, ApiResult<RpcBody>> {
+        Box::pin(async move {
+            let call_no = self.rpc_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if cmd == "chat_send_message" {
+                let release = self.hold_send.lock().take();
+                if let Some(release) = release {
+                    assert!(args["userMessageId"].as_str().unwrap().starts_with("msg_"));
+                    release.await.unwrap();
+                    return Ok(RpcBody::Json(json!({"success": true}).to_string()));
+                }
             }
-        }
-        if cmd == "chat_create_conversation" {
-            if let Some(id) = reserved_creation_id {
-                tokio::task::yield_now().await;
-                return Ok(RpcBody::Json(json!({"id": id}).to_string()));
+            if cmd == "chat_create_conversation" {
+                if let Some(id) = reserved_creation_id {
+                    tokio::task::yield_now().await;
+                    return Ok(RpcBody::Json(json!({"id": id}).to_string()));
+                }
             }
-        }
-        let out = json!({
-            "cmd": cmd,
-            "args": args,
-            "callNo": call_no,
-            "isLocalAdmin": session.is_local_admin(),
-            "id": format!("conv_{call_no}"),
-        });
-        Ok(RpcBody::Json(out.to_string()))
+            let out = json!({
+                "cmd": cmd,
+                "args": args,
+                "callNo": call_no,
+                "isLocalAdmin": session.is_local_admin(),
+                "id": format!("conv_{call_no}"),
+            });
+            Ok(RpcBody::Json(out.to_string()))
+        })
     }
 
     fn listen(&self, event: &str, handler: EventHandler) -> Unlisten {
         listen_event(&self.app, event, handler)
     }
 
-    async fn build_shell_snapshot(
-        &self,
+    fn build_shell_snapshot<'a>(
+        &'a self,
         snapshot_sequence: u64,
         omit_idle_subagents: bool,
         omit_older_settled: bool,
-    ) -> ApiResult<ShellSnapshot> {
-        let projects = self.projects.lock().clone();
-        let threads = self.threads.lock().clone();
-        Ok(build_trimmed_shell_snapshot(
-            snapshot_sequence,
-            projects,
-            vec![json!({"id": "set_1", "name": "Default Set"})],
-            vec![json!({"id": "bot_1", "name": "Ops Bot"})],
-            threads,
-            omit_idle_subagents,
-            omit_older_settled,
-        ))
+    ) -> BoxFuture<'a, ApiResult<ShellSnapshot>> {
+        Box::pin(async move {
+            let projects = self.projects.lock().clone();
+            let threads = self.threads.lock().clone();
+            Ok(build_trimmed_shell_snapshot(
+                snapshot_sequence,
+                projects,
+                vec![json!({"id": "set_1", "name": "Default Set"})],
+                vec![json!({"id": "bot_1", "name": "Ops Bot"})],
+                threads,
+                omit_idle_subagents,
+                omit_older_settled,
+            ))
+        })
     }
 
-    async fn shell_lineage_rows(&self, _id: &str) -> ApiResult<Vec<ShellConversationRow>> {
-        Ok(self.threads.lock().clone())
+    fn shell_lineage_rows<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> BoxFuture<'a, ApiResult<Vec<ShellConversationRow>>> {
+        Box::pin(async move { Ok(self.threads.lock().clone()) })
     }
 
-    async fn resolve_shell_change_rows(
-        &self,
-        changes: &[ShellAggregateChange],
-    ) -> ApiResult<Option<Vec<ShellResolvedChangeRow>>> {
-        let rows = self
-            .threads
-            .lock()
-            .iter()
-            .map(|r| {
-                (
-                    (ShellAggregateKind::Conversation, r.id.clone()),
-                    serde_json::to_value(r).unwrap(),
-                )
-            })
-            .collect();
-        super::backend::resolve_changes(changes, rows)
+    fn resolve_shell_change_rows<'a>(
+        &'a self,
+        changes: &'a [ShellAggregateChange],
+    ) -> BoxFuture<'a, ApiResult<Option<Vec<ShellResolvedChangeRow>>>> {
+        Box::pin(async move {
+            let rows = self
+                .threads
+                .lock()
+                .iter()
+                .map(|r| {
+                    (
+                        (ShellAggregateKind::Conversation, r.id.clone()),
+                        serde_json::to_value(r).unwrap(),
+                    )
+                })
+                .collect();
+            super::backend::resolve_changes(changes, rows)
+        })
     }
 }
 
@@ -168,7 +179,8 @@ struct MultiDeviceHarness {
 impl MultiDeviceHarness {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let gateway = Arc::new(RemoteWebGateway::load(dir.path().join("remote_web")).unwrap());
+        let gateway =
+            Arc::new(RemoteWebGateway::load_isolated(dir.path().join("remote_web")).unwrap());
         let app = AppHandle::new(dir.path().to_owned());
         let backend = StatefulTestBackend::new(app.clone());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -177,8 +189,7 @@ impl MultiDeviceHarness {
         let task = tokio::spawn(serve(
             listener,
             Arc::clone(&gateway),
-            backend.clone(),
-            None,
+            Arc::new(backend.clone()),
             None,
             shutdown.clone(),
         ));
@@ -1707,13 +1718,13 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
         now,
     );
     assert!(check(&prior, "POST", &rpc_url, "127.0.0.1", now).is_err());
-    assert!(!super::backend::local_admin_rpc_allowed(
+    assert!(!super::policy::local_admin_rpc_allowed(
         "remote_web_reveal_master_token"
     ));
-    assert!(!super::backend::local_admin_rpc_allowed(
+    assert!(!super::policy::local_admin_rpc_allowed(
         "remote_web_copy_master_token"
     ));
-    assert!(!super::backend::local_admin_rpc_allowed(
+    assert!(!super::policy::local_admin_rpc_allowed(
         "kivio_primary_local_proof"
     ));
 
@@ -1786,7 +1797,7 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
         );
     }
     // A replacement owner must reject the previous owner's proof on every platform.
-    drop(h.gateway.ownership.lock().take());
+    drop(h.gateway.take_ownership_guard());
     let next = ServerOwnershipGuard::acquire(h.dir.path()).unwrap();
     assert_ne!(next.owner_id(), owner);
     h.gateway.attach_ownership_guard(next, "headless");

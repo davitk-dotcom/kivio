@@ -117,6 +117,7 @@ pub(crate) fn install_host_services(
     app.manage(im::ImGateway::load(root.join("im"))?);
     let gateway = std::sync::Arc::new(remote_web::RemoteWebGateway::load_owned(owner, mode)?);
     permit.check()?;
+    remote_web::attach_host_hooks(app, &gateway);
     app.manage(std::sync::Arc::clone(&gateway));
     wire_peer_handoff_into_gateway(app, &gateway);
 
@@ -223,9 +224,10 @@ fn wire_peer_handoff_into_gateway(
         &svc,
     )));
 
-    gateway.set_extension_rpc_handler(std::sync::Arc::new(|app, cmd, args| match cmd {
+    let app_for_ext = app.clone();
+    gateway.set_extension_rpc_handler(std::sync::Arc::new(move |cmd, args| match cmd {
         "kivio_peer_settings" => {
-            let app_clone = app.clone();
+            let app_clone = app_for_ext.clone();
             let action_val = args
                 .get("action")
                 .filter(|v| v.is_object())
@@ -238,7 +240,7 @@ fn wire_peer_handoff_into_gateway(
             }))
         }
         "kivio_peer_client_pairing" => {
-            let app_clone = app.clone();
+            let app_clone = app_for_ext.clone();
             let input_val = args
                 .get("input")
                 .filter(|v| v.is_object())
@@ -253,7 +255,7 @@ fn wire_peer_handoff_into_gateway(
             }))
         }
         "kivio_peer_thread_relay" => {
-            let app_clone = app.clone();
+            let app_clone = app_for_ext.clone();
             let action_val = args
                 .get("action")
                 .filter(|v| v.is_object())
@@ -267,7 +269,7 @@ fn wire_peer_handoff_into_gateway(
             }))
         }
         "kivio_peer_handoff" => {
-            let app_clone = app.clone();
+            let app_clone = app_for_ext.clone();
             let action_val = args
                 .get("action")
                 .filter(|v| v.is_object())

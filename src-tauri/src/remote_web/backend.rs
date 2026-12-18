@@ -1,11 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::host::{AppHandle, Listener, Manager, Runtime};
 use axum::http::StatusCode;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 pub(super) mod development;
@@ -15,165 +14,23 @@ use crate::kivio_link::shell::{
     build_trimmed_shell_snapshot, ShellAggregateChange, ShellAggregateKind, ShellConversationRow,
     ShellResolvedChangeRow, ShellSnapshot,
 };
-
-/// Wire representation shared by HTTP, WebSocket and the receipt journal.
-pub(super) enum RpcBody {
-    Json(String),
-    Raw(Vec<u8>),
-}
-
-pub(super) struct ApiError(pub StatusCode, pub Value);
-
-impl ApiError {
-    pub fn internal() -> Self {
-        Self(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Remote Web operation failed".into(),
-        )
-    }
-
-    pub fn forbidden() -> Self {
-        Self(
-            StatusCode::FORBIDDEN,
-            "This operation is unavailable in Remote Web".into(),
-        )
-    }
-}
-
-pub(super) type ApiResult<T> = Result<T, ApiError>;
-pub(super) type EventHandler = Box<dyn Fn(Value) + Send + Sync>;
-pub(super) type Unlisten = Box<dyn FnOnce() + Send>;
-
-pub(super) trait RemoteBackend: Send + Sync + 'static {
-    fn rpc(
-        &self,
-        cmd: String,
-        args: Value,
-        session: &AuthenticatedEnvironmentSession,
-        reserved_creation_id: Option<String>,
-    ) -> impl Future<Output = ApiResult<RpcBody>> + Send;
-
-    fn listen(&self, event: &str, handler: EventHandler) -> Unlisten;
-
-    fn build_shell_snapshot(
-        &self,
-        snapshot_sequence: u64,
-        omit_idle_subagents: bool,
-        omit_older_settled: bool,
-    ) -> impl Future<Output = ApiResult<ShellSnapshot>> + Send {
-        async move {
-            Ok(build_trimmed_shell_snapshot(
-                snapshot_sequence,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                omit_idle_subagents,
-                omit_older_settled,
-            ))
-        }
-    }
-
-    fn shell_lineage_rows(
-        &self,
-        _woken_id: &str,
-    ) -> impl Future<Output = ApiResult<Vec<ShellConversationRow>>> + Send {
-        async { Err(ApiError::internal()) }
-    }
-
-    fn resolve_shell_change_rows(
-        &self,
-        _changes: &[ShellAggregateChange],
-    ) -> impl Future<Output = ApiResult<Option<Vec<ShellResolvedChangeRow>>>> + Send {
-        async { Err(ApiError::internal()) }
-    }
-}
+use kivio_remote::remote_web::backend::{
+    ok_body, ok_result, opt_arg, req_arg, run_blocking, vec_arg, ChangedRows, DevViteConfig,
+    FrontendAsset, ReceiptReconcileKind,
+};
+pub(super) use kivio_remote::remote_web::backend::{
+    resolve_changes, ApiError, ApiResult, BoxFuture, EventHandler, RemoteBackend, RpcBody, Unlisten,
+};
+use kivio_remote::remote_web::policy::{
+    allowed_asset, bot_watch_path_allowed, canonical_file, create_project_args_forbidden,
+    development_owner, has_native_channel_arg, is_host_privileged_automation_node,
+    scheduled_task_precheck_forbidden_raw, settings_security_changed,
+    update_project_root_path_changed, validate_im_channel_json, validate_media_reference_paths_in,
+    validate_pasted_paths, DevelopmentCommand,
+};
+use kivio_remote::remote_web::server::receipt_unavailable;
 
 pub(super) struct HostBackend(pub AppHandle);
-
-fn req_arg<T: DeserializeOwned>(args: &Value, camel: &str, snake: &str) -> ApiResult<T> {
-    let val = args
-        .get(camel)
-        .or_else(|| (camel != snake).then(|| args.get(snake)).flatten())
-        .cloned()
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("missing required argument `{camel}`").into(),
-            )
-        })?;
-    serde_json::from_value(val).map_err(|err| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid argument `{camel}`: {err}").into(),
-        )
-    })
-}
-
-fn opt_arg<T: DeserializeOwned>(args: &Value, camel: &str, snake: &str) -> ApiResult<Option<T>> {
-    let Some(val) = args
-        .get(camel)
-        .or_else(|| (camel != snake).then(|| args.get(snake)).flatten())
-    else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    serde_json::from_value(val.clone())
-        .map(Some)
-        .map_err(|err| {
-            ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("invalid argument `{camel}`: {err}").into(),
-            )
-        })
-}
-
-fn vec_arg<T: DeserializeOwned>(args: &Value, camel: &str, snake: &str) -> ApiResult<Vec<T>> {
-    Ok(opt_arg::<Vec<T>>(args, camel, snake)?.unwrap_or_default())
-}
-
-fn ok_body<T: Serialize>(val: T) -> ApiResult<RpcBody> {
-    serde_json::to_string(&val)
-        .map(RpcBody::Json)
-        .map_err(|err| {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("encode RPC response: {err}").into(),
-            )
-        })
-}
-
-fn ok_result<T: Serialize, E: Serialize>(res: Result<T, E>) -> ApiResult<RpcBody> {
-    match res {
-        Ok(val) => ok_body(val),
-        Err(err) => {
-            let err_val = serde_json::to_value(err)
-                .unwrap_or_else(|_| Value::String("Command failed".into()));
-            Err(ApiError(StatusCode::BAD_REQUEST, err_val))
-        }
-    }
-}
-
-async fn run_blocking<F, R>(f: F) -> ApiResult<R>
-where
-    F: FnOnce() -> ApiResult<R> + Send + 'static,
-    R: Send + 'static,
-{
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|_| ApiError::internal())?
-}
-
-fn has_native_channel_arg(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.starts_with("__CHANNEL__:"),
-        Value::Array(values) => values.iter().any(has_native_channel_arg),
-        Value::Object(values) => values.values().any(has_native_channel_arg),
-        _ => false,
-    }
-}
 
 async fn shell_conversations(
     app: &AppHandle,
@@ -207,245 +64,415 @@ fn shell_value(row: impl Serialize) -> ApiResult<Value> {
     serde_json::to_value(row).map_err(|_| ApiError::internal())
 }
 
-type ChangedRows = HashMap<(ShellAggregateKind, String), Value>;
-
-pub(super) fn resolve_changes(
-    changes: &[ShellAggregateChange],
-    mut rows: ChangedRows,
-) -> ApiResult<Option<Vec<ShellResolvedChangeRow>>> {
-    let mut result = Vec::with_capacity(changes.len());
-    for change in changes {
-        let row = rows.remove(&(change.aggregate_kind, change.aggregate_id.clone()));
-        // Some command invalidations identify a collection or an interaction,
-        // not a row. These require an authoritative snapshot on both transports.
-        if row.is_none() && !change.event_type.ends_with(".deleted") {
-            if change.event_type.starts_with("chat_")
-                || change.event_type.starts_with("bots_")
-                || change.event_type.ends_with(".patched")
-            {
-                return Ok(None);
-            }
-            return Err(ApiError::internal());
-        }
-        result.push(ShellResolvedChangeRow {
-            aggregate_kind: change.aggregate_kind,
-            aggregate_id: change.aggregate_id.clone(),
-            sequence: change.sequence,
-            deleted: row.is_none(),
-            row,
-            acknowledges_command: change.acknowledged_sequence == change.sequence
-                && change.acknowledged_sequence > 0,
-        });
-    }
-    Ok(Some(result))
-}
-
 impl RemoteBackend for HostBackend {
-    async fn rpc(
-        &self,
+    fn rpc<'a>(
+        &'a self,
         cmd: String,
         args: Value,
-        session: &AuthenticatedEnvironmentSession,
+        session: &'a AuthenticatedEnvironmentSession,
         reserved_creation_id: Option<String>,
-    ) -> ApiResult<RpcBody> {
-        if has_native_channel_arg(&args) {
-            return Err(ApiError::forbidden());
-        }
-
-        let app = self.0.clone();
-        if matches!(
-            cmd.as_str(),
-            "device_notifications"
-                | "device_notifications_read"
-                | "bots_transfer_host"
-                | "chat_stop_run"
-                | "chat_consent_run"
-                | "mobile_catalog"
-                | "bot_groups"
-                | "bot_group_post"
-                | "automation_cancel_run"
-        ) && !session.has_full_environment_access()
-        {
-            return Err(ApiError::forbidden());
-        }
-        if cmd == "bots_transfer_return" && !session.has_write_access() {
-            return Err(ApiError::forbidden());
-        }
-        if cmd == "bots_transfer_host" {
-            let caller = (!session.is_local_admin()).then_some(session.session_id);
-            return ok_result(
-                crate::bots::remote::workbench::execute(
-                    &app,
-                    req_arg(&args, "input", "input")?,
-                    caller,
-                )
-                .await,
-            );
-        }
-        if matches!(
-            cmd.as_str(),
-            "device_push_key" | "device_push_subscribe" | "device_push_unsubscribe"
-        ) {
-            if !session.has_full_environment_access() || session.is_local_admin() {
+    ) -> BoxFuture<'a, ApiResult<RpcBody>> {
+        Box::pin(async move {
+            if has_native_channel_arg(&args) {
                 return Err(ApiError::forbidden());
             }
-            if args["nativeUnifiedPush"].as_bool() == Some(true)
-                && (session.subject != crate::kivio_link::auth::SUBJECT_CLOUD_CONNECT
-                    || session.proof_key_thumbprint.is_none())
+
+            let app = self.0.clone();
+            if matches!(
+                cmd.as_str(),
+                "device_notifications"
+                    | "device_notifications_read"
+                    | "bots_transfer_host"
+                    | "chat_stop_run"
+                    | "chat_consent_run"
+                    | "mobile_catalog"
+                    | "bot_groups"
+                    | "bot_group_post"
+                    | "automation_cancel_run"
+            ) && !session.has_full_environment_access()
             {
                 return Err(ApiError::forbidden());
             }
-            let caller = session.session_id.to_string();
-            let owner = session.proof_key_thumbprint.clone();
-            return run_blocking(move || {
-                ok_result(super::push::rpc(&app, &caller, owner, &cmd, args))
-            })
-            .await;
-        }
-        if cmd == "dock_capabilities" {
-            return development::capabilities(app, session, args).await;
-        }
-        if let Some(command) = development::Command::parse(&cmd) {
-            return command.dispatch(app, session, &cmd, args).await;
-        }
-        if !session.is_local_admin() {
-            let app_check = app.clone();
-            let cmd_check = cmd.clone();
-            let args_check = args.clone();
-            let developer = development::owner(session).is_some();
-            run_blocking(move || validate_args(&app_check, &cmd_check, &args_check, developer))
-                .await?;
-        }
-
-        // Check registered extension handlers first (e.g. peer-handoff RPC extensions).
-        if let Some(gateway) = app.try_state::<Arc<super::RemoteWebGateway>>() {
-            if let Some(handler_fut) = gateway.try_dispatch_extension_rpc(&app, &cmd, &args) {
-                return match handler_fut.await {
-                    Ok(val) => ok_body(val),
-                    Err(err) => Err(ApiError(StatusCode::BAD_REQUEST, Value::String(err))),
-                };
+            if cmd == "bots_transfer_return" && !session.has_write_access() {
+                return Err(ApiError::forbidden());
             }
-        }
+            if cmd == "bots_transfer_host" {
+                let caller = (!session.is_local_admin()).then_some(session.session_id);
+                return ok_result(
+                    crate::bots::remote::workbench::execute(
+                        &app,
+                        req_arg(&args, "input", "input")?,
+                        caller,
+                    )
+                    .await,
+                );
+            }
+            if matches!(
+                cmd.as_str(),
+                "device_push_key" | "device_push_subscribe" | "device_push_unsubscribe"
+            ) {
+                if !session.has_full_environment_access() || session.is_local_admin() {
+                    return Err(ApiError::forbidden());
+                }
+                if args["nativeUnifiedPush"].as_bool() == Some(true)
+                    && (session.subject != crate::kivio_link::auth::SUBJECT_CLOUD_CONNECT
+                        || session.proof_key_thumbprint.is_none())
+                {
+                    return Err(ApiError::forbidden());
+                }
+                let caller = session.session_id.to_string();
+                let owner = session.proof_key_thumbprint.clone();
+                return run_blocking(move || {
+                    ok_result(super::push::rpc(&app, &caller, owner, &cmd, args))
+                })
+                .await;
+            }
+            if cmd == "dock_capabilities" {
+                return development::capabilities(app, session, args).await;
+            }
+            if let Some(command) = DevelopmentCommand::parse(&cmd) {
+                return development::dispatch(command, app, session, &cmd, args).await;
+            }
+            if !session.is_local_admin() {
+                let app_check = app.clone();
+                let cmd_check = cmd.clone();
+                let args_check = args.clone();
+                let developer = development_owner(session).is_some();
+                run_blocking(move || validate_args(&app_check, &cmd_check, &args_check, developer))
+                    .await?;
+            }
 
-        dispatch_direct_rust_command(app, &cmd, args, reserved_creation_id).await
+            // Check registered extension handlers first (e.g. peer-handoff RPC extensions).
+            if let Some(gateway) = app.try_state::<Arc<super::RemoteWebGateway>>() {
+                if let Some(handler_fut) = gateway.try_dispatch_extension_rpc(&cmd, &args) {
+                    return match handler_fut.await {
+                        Ok(val) => ok_body(val),
+                        Err(err) => Err(ApiError(StatusCode::BAD_REQUEST, Value::String(err))),
+                    };
+                }
+            }
+
+            dispatch_direct_rust_command(app, &cmd, args, reserved_creation_id).await
+        })
     }
 
     fn listen(&self, event: &str, handler: EventHandler) -> Unlisten {
         listen_event(&self.0, event, handler)
     }
 
-    async fn build_shell_snapshot(
-        &self,
+    fn build_shell_snapshot<'a>(
+        &'a self,
         snapshot_sequence: u64,
         omit_idle_subagents: bool,
         omit_older_settled: bool,
-    ) -> ApiResult<ShellSnapshot> {
-        let app = self.0.clone();
-        let all_threads = shell_conversations(&app, None).await?;
-        let (projects, sets, bots) = run_blocking(move || {
-            let projects = crate::chat::storage::get_projects(&app)
-                .map_err(|_| ApiError::internal())?
-                .into_iter()
-                .map(shell_value)
-                .collect::<ApiResult<_>>()?;
-            let sets = crate::chat::storage::get_sets(&app)
-                .map_err(|_| ApiError::internal())?
-                .into_iter()
-                .map(shell_value)
-                .collect::<ApiResult<_>>()?;
-            let bots = crate::bots::commands::bots_get_snapshot(app)
-                .map_err(|_| ApiError::internal())?
-                .bots
-                .into_iter()
-                .map(shell_value)
-                .collect::<ApiResult<_>>()?;
-            Ok((projects, sets, bots))
-        })
-        .await?;
-
-        Ok(build_trimmed_shell_snapshot(
-            snapshot_sequence,
-            projects,
-            sets,
-            bots,
-            all_threads,
-            omit_idle_subagents,
-            omit_older_settled,
-        ))
-    }
-
-    async fn shell_lineage_rows(&self, woken_id: &str) -> ApiResult<Vec<ShellConversationRow>> {
-        let mut ids = HashSet::new();
-        if let Some(queue) = self
-            .0
-            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
-        {
-            let mut cursor = woken_id.to_owned();
-            while ids.insert(cursor.clone()) {
-                let Some(parent) = queue.delegation_owner(&cursor) else {
-                    break;
-                };
-                cursor = parent;
-            }
-        }
-        if ids.len() <= 1 {
-            return Ok(Vec::new());
-        }
-        shell_conversations(&self.0, Some(ids)).await
-    }
-
-    async fn resolve_shell_change_rows(
-        &self,
-        changes: &[ShellAggregateChange],
-    ) -> ApiResult<Option<Vec<ShellResolvedChangeRow>>> {
-        use ShellAggregateKind::{Bot, Conversation, Project, Set};
-        let mut wanted: HashMap<_, HashSet<_>> = HashMap::new();
-        for ch in changes {
-            wanted
-                .entry(ch.aggregate_kind)
-                .or_default()
-                .insert(ch.aggregate_id.clone());
-        }
-        let mut rows = ChangedRows::new();
-        if let Some(ids) = wanted.remove(&Conversation) {
-            for row in shell_conversations(&self.0, Some(ids)).await? {
-                rows.insert((Conversation, row.id.clone()), shell_value(row)?);
-            }
-        }
-        if !wanted.is_empty() {
+    ) -> BoxFuture<'a, ApiResult<ShellSnapshot>> {
+        Box::pin(async move {
             let app = self.0.clone();
-            rows = run_blocking(move || {
-                if let Some(ids) = wanted.get(&Project) {
-                    // Incremental reads must not run get_projects' legacy folder migration.
-                    let index = crate::chat::storage::load_project_index(&app)
-                        .map_err(|_| ApiError::internal())?;
-                    for p in index.projects.into_iter().filter(|p| ids.contains(&p.id)) {
-                        rows.insert((Project, p.id.clone()), shell_value(p)?);
-                    }
-                }
-                if let Some(ids) = wanted.get(&Set) {
-                    let sets =
-                        crate::chat::storage::get_sets(&app).map_err(|_| ApiError::internal())?;
-                    for s in sets.into_iter().filter(|s| ids.contains(&s.id)) {
-                        rows.insert((Set, s.id.clone()), shell_value(s)?);
-                    }
-                }
-                if let Some(ids) = wanted.get(&Bot) {
-                    let snapshot = crate::bots::commands::bots_get_snapshot(app)
-                        .map_err(|_| ApiError::internal())?;
-                    for b in snapshot
-                        .bots
-                        .into_iter()
-                        .filter(|b| ids.contains(&b.bot.id))
-                    {
-                        rows.insert((Bot, b.bot.id.clone()), shell_value(b)?);
-                    }
-                }
-                Ok(rows)
+            let all_threads = shell_conversations(&app, None).await?;
+            let (projects, sets, bots) = run_blocking(move || {
+                let projects = crate::chat::storage::get_projects(&app)
+                    .map_err(|_| ApiError::internal())?
+                    .into_iter()
+                    .map(shell_value)
+                    .collect::<ApiResult<_>>()?;
+                let sets = crate::chat::storage::get_sets(&app)
+                    .map_err(|_| ApiError::internal())?
+                    .into_iter()
+                    .map(shell_value)
+                    .collect::<ApiResult<_>>()?;
+                let bots = crate::bots::commands::bots_get_snapshot(app)
+                    .map_err(|_| ApiError::internal())?
+                    .bots
+                    .into_iter()
+                    .map(shell_value)
+                    .collect::<ApiResult<_>>()?;
+                Ok((projects, sets, bots))
             })
             .await?;
+
+            Ok(build_trimmed_shell_snapshot(
+                snapshot_sequence,
+                projects,
+                sets,
+                bots,
+                all_threads,
+                omit_idle_subagents,
+                omit_older_settled,
+            ))
+        })
+    }
+
+    fn shell_lineage_rows<'a>(
+        &'a self,
+        woken_id: &'a str,
+    ) -> BoxFuture<'a, ApiResult<Vec<ShellConversationRow>>> {
+        Box::pin(async move {
+            let mut ids = HashSet::new();
+            if let Some(queue) = self
+                .0
+                .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            {
+                let mut cursor = woken_id.to_owned();
+                while ids.insert(cursor.clone()) {
+                    let Some(parent) = queue.delegation_owner(&cursor) else {
+                        break;
+                    };
+                    cursor = parent;
+                }
+            }
+            if ids.len() <= 1 {
+                return Ok(Vec::new());
+            }
+            shell_conversations(&self.0, Some(ids)).await
+        })
+    }
+
+    fn resolve_shell_change_rows<'a>(
+        &'a self,
+        changes: &'a [ShellAggregateChange],
+    ) -> BoxFuture<'a, ApiResult<Option<Vec<ShellResolvedChangeRow>>>> {
+        Box::pin(async move {
+            use ShellAggregateKind::{Bot, Conversation, Project, Set};
+            let mut wanted: HashMap<_, HashSet<_>> = HashMap::new();
+            for ch in changes {
+                wanted
+                    .entry(ch.aggregate_kind)
+                    .or_default()
+                    .insert(ch.aggregate_id.clone());
+            }
+            let mut rows = ChangedRows::new();
+            if let Some(ids) = wanted.remove(&Conversation) {
+                for row in shell_conversations(&self.0, Some(ids)).await? {
+                    rows.insert((Conversation, row.id.clone()), shell_value(row)?);
+                }
+            }
+            if !wanted.is_empty() {
+                let app = self.0.clone();
+                rows = run_blocking(move || {
+                    if let Some(ids) = wanted.get(&Project) {
+                        // Incremental reads must not run get_projects' legacy folder migration.
+                        let index = crate::chat::storage::load_project_index(&app)
+                            .map_err(|_| ApiError::internal())?;
+                        for p in index.projects.into_iter().filter(|p| ids.contains(&p.id)) {
+                            rows.insert((Project, p.id.clone()), shell_value(p)?);
+                        }
+                    }
+                    if let Some(ids) = wanted.get(&Set) {
+                        let sets = crate::chat::storage::get_sets(&app)
+                            .map_err(|_| ApiError::internal())?;
+                        for s in sets.into_iter().filter(|s| ids.contains(&s.id)) {
+                            rows.insert((Set, s.id.clone()), shell_value(s)?);
+                        }
+                    }
+                    if let Some(ids) = wanted.get(&Bot) {
+                        let snapshot = crate::bots::commands::bots_get_snapshot(app)
+                            .map_err(|_| ApiError::internal())?;
+                        for b in snapshot
+                            .bots
+                            .into_iter()
+                            .filter(|b| ids.contains(&b.bot.id))
+                        {
+                            rows.insert((Bot, b.bot.id.clone()), shell_value(b)?);
+                        }
+                    }
+                    Ok(rows)
+                })
+                .await?;
+            }
+            resolve_changes(changes, rows)
+        })
+    }
+
+    fn reconcile_receipt<'a>(
+        &'a self,
+        kind: ReceiptReconcileKind<'a>,
+    ) -> BoxFuture<'a, ApiResult<String>> {
+        let app = self.0.clone();
+        Box::pin(async move {
+            match kind {
+                ReceiptReconcileKind::MarketSnapshot => crate::market::market_snapshot(app)
+                    .await
+                    .map(|value| value.to_string())
+                    .map_err(|_| receipt_unavailable()),
+                ReceiptReconcileKind::ScheduledTaskRun { run_id, task_id } => {
+                    let run_id = run_id.to_owned();
+                    let task_id = task_id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        let tasks = app
+                            .try_state::<crate::scheduled_tasks::ScheduledTasks>()
+                            .ok_or_else(receipt_unavailable)?;
+                        let runs = tasks.runs(&task_id).map_err(|_| receipt_unavailable())?;
+                        let run = runs
+                            .into_iter()
+                            .find(|r| r.id == run_id && r.task_id == task_id)
+                            .ok_or_else(receipt_unavailable)?;
+                        serde_json::to_string(&run).map_err(|_| ApiError::internal())
+                    })
+                    .await
+                    .map_err(|_| receipt_unavailable())?
+                }
+                ReceiptReconcileKind::Conversation {
+                    conversation_id,
+                    user_message_id,
+                    has_sequence,
+                } => {
+                    let mut conversation = crate::chat::repository::repository(&app)
+                        .get(&app, conversation_id)
+                        .await
+                        .map_err(|_| receipt_unavailable())?;
+                    if conversation.id != conversation_id {
+                        return Err(receipt_unavailable());
+                    }
+                    if let Some(input) = user_message_id {
+                        if !conversation
+                            .messages
+                            .iter()
+                            .any(|m| m.id == input && m.role == "user")
+                        {
+                            return Err(receipt_unavailable());
+                        }
+                        if !has_sequence {
+                            return Err(ApiError(
+                                StatusCode::CONFLICT,
+                                Value::String(
+                                    "消息已保存，请在原对话确认执行状态，勿重复发送。".into(),
+                                ),
+                            ));
+                        }
+                    }
+                    crate::chat::commands::catalog::strip_transcripts_for_frontend(
+                        &mut conversation,
+                    );
+                    let body = json!({
+                        "success": true,
+                        "conversation": conversation,
+                        "reconciled": true,
+                    });
+                    Ok(body.to_string())
+                }
+            }
+        })
+    }
+
+    fn allowed_workspace_roots(&self) -> Vec<PathBuf> {
+        crate::chat::storage::get_projects(&self.0)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|project| project.root_path)
+            .filter(|path| !path.trim().is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn serve_html_preview<'a>(
+        &'a self,
+        request: axum::http::Request<Vec<u8>>,
+    ) -> BoxFuture<'a, ApiResult<axum::http::Response<Vec<u8>>>> {
+        let app = self.0.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || crate::html_preview::serve(&app, request))
+                .await
+                .map_err(|_| ApiError::internal())
+        })
+    }
+
+    fn paired_bot_transfer<'a>(&'a self, payload: Value) -> BoxFuture<'a, ApiResult<Value>> {
+        let app = self.0.clone();
+        Box::pin(async move {
+            crate::bots::remote::paired::exchange(&app, payload)
+                .await
+                .map_err(|_| ApiError::forbidden())
+        })
+    }
+
+    fn supports_workspace_watch(&self) -> bool {
+        true
+    }
+
+    fn resolve_workspace_workdir(&self, workdir: &str, developer: bool) -> Option<PathBuf> {
+        development::checked_workdir(
+            &self.0,
+            "dock_fs_list",
+            &json!({ "workdir": workdir }),
+            developer,
+        )
+        .ok()
+        .map(PathBuf::from)
+    }
+
+    fn is_desktop_dev_host(&self) -> bool {
+        self.0.is_desktop() && crate::host::is_dev()
+    }
+
+    fn resolve_frontend_asset<'a>(
+        &'a self,
+        relative: &'a str,
+        has_dist_file: bool,
+    ) -> BoxFuture<'a, Result<Option<FrontendAsset>, StatusCode>> {
+        let app = self.0.clone();
+        Box::pin(async move {
+            if app.is_desktop() {
+                if !crate::host::is_dev() || has_dist_file {
+                    if let Some(asset) = app.desktop_asset(relative) {
+                        if !super::server::looks_like_html(&asset.bytes)
+                            || relative.ends_with(".html")
+                        {
+                            return Ok(Some(FrontendAsset {
+                                bytes: asset.bytes,
+                                mime_type: asset.mime_type,
+                            }));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            let name = relative.to_owned();
+            let asset =
+                tokio::task::spawn_blocking(move || crate::host::embedded_frontend_asset(&name))
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok(asset.map(|bytes| {
+                let mime = mime_guess::from_path(relative).first_or_octet_stream();
+                FrontendAsset {
+                    bytes,
+                    mime_type: mime.as_ref().to_owned(),
+                }
+            }))
+        })
+    }
+
+    fn dev_vite_config(&self) -> Option<DevViteConfig> {
+        #[cfg(all(debug_assertions, feature = "desktop"))]
+        if self.0.is_desktop() {
+            return Some(DevViteConfig {
+                project_root: Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .expect("repository root")
+                    .to_path_buf(),
+                vite_addr: super::server::DEFAULT_VITE_ADDR.to_owned(),
+            });
         }
-        resolve_changes(changes, rows)
+        None
+    }
+
+    fn debug_dist_dir(&self) -> Option<PathBuf> {
+        #[cfg(all(debug_assertions, feature = "desktop"))]
+        {
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist"))
+        }
+        #[cfg(not(all(debug_assertions, feature = "desktop")))]
+        {
+            None
+        }
+    }
+
+    fn package_version(&self) -> String {
+        self.0.package_version()
+    }
+
+    fn data_root(&self) -> Option<ApiResult<PathBuf>> {
+        Some(data_root(&self.0))
     }
 }
 
@@ -2838,529 +2865,12 @@ pub(super) fn listen_event<R: Runtime>(
     Box::new(move || app.unlisten(id))
 }
 
-/// Commands permitted only for authenticated local host-admin callers (`PrimaryLocal`
-/// desktop reusing a local `kivio up` daemon, or `kivio pair` / `kivio status` / `kivio link` CLI).
-pub(super) fn local_admin_rpc_allowed(cmd: &str) -> bool {
-    rpc_allowed(cmd)
-        || matches!(
-            cmd,
-            "remote_web_create_pairing"
-                | "remote_web_update_config"
-                | "remote_web_revoke_session"
-                | "remote_web_reset_master_token"
-                | "kivio_primary_local_info"
-                | "kivio_link_host_snapshot"
-                | "kivio_link_host_update"
-                | "kivio_link_approve_device"
-                | "kivio_link_revoke_device"
-                | "kivio_client_store_read"
-                | "kivio_client_store_write"
-                | "kivio_ssh_environments_list"
-                | "kivio_ssh_environment_connect"
-                | "kivio_ssh_environment_disconnect"
-                | "kivio_preview_tunnels_list"
-                | "kivio_preview_tunnel_open"
-                | "kivio_preview_tunnel_close"
-        )
-}
-
-// Admit remote workbench commands individually so desktop-only OS commands do not become HTTP endpoints.
-pub(super) fn rpc_allowed(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "get_settings"
-            | "save_settings"
-            | "get_default_prompt_templates"
-            | "set_favorite_models"
-            | "mark_release_highlights_seen"
-            | "list_system_fonts"
-            | "get_model_database"
-            | "update_model_database"
-            | "remote_web_snapshot"
-            | "remote_sign_asset_url"
-            | "host_resources_snapshot"
-            | "kivio_peer_settings"
-            | "kivio_peer_client_pairing"
-            | "kivio_peer_thread_relay"
-            | "kivio_peer_handoff"
-            | "create_html_preview"
-            | "release_html_preview"
-            | "fetch_models"
-            | "test_provider_connection"
-            | "test_web_search"
-            | "network_proxy_test"
-            | "check_github_latest_release"
-            | "extensions_list"
-            | "usage_get_stats"
-            | "usage_clear"
-            | "usage_sync_cli"
-            | "get_request_debug_records"
-            | "clear_request_debug_records"
-            | "provider_oauth_account"
-            | "provider_oauth_usage"
-            | "chat_sync_state"
-            | "chat_get_conversations"
-            | "chat_get_conversation_summaries"
-            | "chat_search_conversations"
-            | "chat_query_conversations"
-            | "chat_get_conversation"
-            | "chat_get_conversation_window"
-            | "chat_get_conversation_directory"
-            | "chat_get_conversation_page"
-            | "chat_get_tool_result"
-            | "chat_get_turn_diff"
-            | "chat_create_conversation"
-            | "chat_get_delegated_task"
-            | "chat_get_delegation_projection"
-            | "chat_get_pending_delegation_parents"
-            | "chat_cancel_delegated_task"
-            | "chat_list_background_tasks"
-            | "chat_clear_finished_background_tasks"
-            | "chat_stop_external_background_task"
-            | "chat_kill_background_command"
-            | "chat_get_assistants"
-            | "chat_create_assistant"
-            | "chat_update_assistant"
-            | "chat_duplicate_assistant"
-            | "chat_delete_assistant"
-            | "device_project_identities"
-            | "device_pending_interactions"
-            | "chat_get_projects"
-            | "chat_reorder_projects"
-            | "chat_create_project"
-            | "chat_update_project"
-            | "chat_delete_project"
-            | "chat_get_sets"
-            | "chat_reorder_sets"
-            | "chat_create_set"
-            | "chat_update_set"
-            | "chat_delete_set"
-            | "chat_get_conversation_pins"
-            | "chat_set_conversation_pins"
-            | "chat_delete_conversation"
-            | "chat_update_conversation"
-            | "chat_regenerate_title"
-            | "chat_optimize_prompt"
-            | "chat_bulk_update_conversations"
-            | "chat_bulk_delete_conversations"
-            | "chat_thinking_capabilities_for_model"
-            | "chat_update_message"
-            | "chat_delete_message"
-            | "chat_set_group_selection"
-            | "chat_get_branches"
-            | "chat_switch_branch"
-            | "chat_reply_with_model"
-            | "chat_regenerate_message"
-            | "chat_rewind_to_message"
-            | "chat_fork_conversation"
-            | "chat_get_context_stats"
-            | "chat_compress_context"
-            | "chat_clear_context"
-            | "chat_set_agent_plan_mode"
-            | "chat_execute_agent_plan"
-            | "chat_get_goal"
-            | "chat_start_goal"
-            | "chat_edit_goal"
-            | "chat_pause_goal"
-            | "chat_resume_goal"
-            | "chat_cancel_goal"
-            | "chat_set_goal_user_queue_pending"
-            | "chat_continue_goal"
-            | "chat_send_message"
-            | "chat_cancel_stream"
-            | "chat_stop_run"
-            | "chat_consent_run"
-            | "mobile_catalog"
-            | "chat_confirm_tool_call"
-            | "chat_respond_session_consent"
-            | "chat_submit_user_choice"
-            | "chat_steer_message"
-            | "chat_follow_up_message"
-            | "chat_side_ask_stream"
-            | "chat_side_ask_cancel"
-            | "chat_subagent_snapshot"
-            | "chat_subagent_waiting"
-            | "chat_subagent_roles"
-            | "chat_subagent_open"
-            | "chat_subagent_send"
-            | "chat_subagent_kill"
-            | "chat_subagent_park"
-            | "chat_subagent_transcript"
-            | "chat_subagent_activity"
-            | "chat_read_attachment"
-            | "chat_artifacts_list"
-            | "chat_save_pasted_image"
-            | "chat_save_pasted_attachment"
-            | "chat_inspect_attachment_paths"
-            | "chat_detect_external_agents"
-            | "chat_detect_external_agent_models"
-            | "chat_external_cli_account"
-            | "chat_list_external_cli_slash_commands"
-            | "chat_set_agent_runtime"
-            | "chat_list_composer_plugins"
-            | "chat_session_skills"
-            | "chat_skills_list"
-            | "chat_skills_read"
-            | "chat_mcp_list_tools"
-            | "chat_mcp_server_status"
-            | "chat_mcp_list_tool_defs"
-            | "chat_mcp_warmup"
-            | "chat_imported_history_stale"
-            | "chat_external_native_session_id"
-            | "chat_memory_get"
-            | "chat_memory_save"
-            | "mcp_app_load_resource"
-            | "mcp_app_call_tool"
-            | "bots_get_snapshot"
-            | "bots_get_usage"
-            | "bots_list_pages"
-            | "bots_open_page_preview"
-            | "bots_delete_page"
-            | "bots_get_peer_request"
-            | "bots_transfer_return"
-            | "bots_transfer_host"
-            | "device_notifications"
-            | "device_notifications_read"
-            | "device_push_key"
-            | "device_push_subscribe"
-            | "device_push_unsubscribe"
-            | "bots_list_templates"
-            | "bots_create"
-            | "bots_open_home_chat"
-            | "bots_create_topic_chat"
-            | "bots_update"
-            | "bots_reorder"
-            | "bots_delete"
-            | "bots_read_home_doc"
-            | "bots_write_home_doc"
-            | "bots_list_items"
-            | "bots_mark_items_seen"
-            | "bots_get_item_detail"
-            | "bots_save_item"
-            | "bots_comment_item"
-            | "bots_answer_needs_you"
-            | "bots_list_memory_history"
-            | "bots_undo_memory_change"
-            | "bots_run_tidy_up_now"
-            | "bot_groups"
-            | "bot_group_post"
-            | "bot_dm_contacts"
-            | "bot_dm_receiving_topics"
-            | "bot_dm_page"
-            | "bot_dm_retry"
-            | "bot_dm_rebind"
-            | "im_snapshot"
-            | "im_create_channel"
-            | "im_update_channel"
-            | "im_delete_channel"
-            | "im_reconnect_channel"
-            | "im_test_channel"
-            | "im_approve_pairing"
-            | "im_reject_pairing"
-            | "im_remove_allowed_sender"
-            | "scheduled_tasks_snapshot"
-            | "scheduled_task_save"
-            | "scheduled_task_delete"
-            | "scheduled_task_set_enabled"
-            | "scheduled_task_runs"
-            | "scheduled_task_run_now"
-            | "scheduled_task_preview"
-            | "scheduled_task_run_delete"
-            | "scheduled_task_cancel_run"
-            | "scheduled_tasks_runs_dashboard"
-            | "scheduled_task_webhook_status"
-            | "automation_list"
-            | "automation_get"
-            | "automation_save"
-            | "automation_delete"
-            | "automation_set_enabled"
-            | "automation_run"
-            | "automation_test_node"
-            | "automation_validate"
-            | "automation_cancel_run"
-            | "automation_cancel"
-            | "automation_active_run"
-            | "automation_runs_list"
-            | "automation_run_get"
-            | "chat_workflow_runs"
-            | "workspace_board_snapshot"
-            | "workspace_board_project_git"
-            | "workspace_board_update_config"
-            | "workspace_board_update_items"
-            | "dock_resolve_cwd"
-            | "dock_capabilities"
-            | "dock_project_repositories"
-            | "dock_project_icon"
-            | "dock_fs_list"
-            | "dock_fs_search"
-            | "dock_fs_page"
-            | "dock_fs_read"
-            | "dock_git_status"
-            | "dock_git_snapshot"
-            | "dock_git_diff"
-            | "dock_git_log"
-            | "dock_git_commit_diff"
-            | "dock_git_branches"
-            | "dock_git_diff_stat"
-            | "dock_pr_list"
-            | "dock_pr_links"
-            | "dock_pr_detail"
-            | "kb_list_libraries"
-            | "kb_list_documents"
-            | "notes_list"
-            | "notes_search"
-            | "notes_read"
-            | "notes_create"
-            | "notes_update"
-            | "notes_delete"
-            | "notes_trash_list"
-            | "notes_restore"
-            | "notes_folders_list"
-            | "notes_folder_create"
-            | "notes_folder_rename"
-            | "notes_folder_delete"
-            | "market_snapshot"
-            | "market_refresh"
-            | "market_install"
-            | "market_uninstall"
-            | "market_set_enabled"
-            | "plugins_list"
-            | "plugins_list_cached"
-            | "plugin_packages_list"
-            | "plugin_marketplaces_list"
-            | "media_station_list"
-            | "media_station_read"
-            | "media_station_reference"
-            | "media_station_start"
-            | "media_station_cancel"
-            | "media_station_resume"
-            | "media_station_delete"
-    )
-}
-
 pub(super) fn data_root(app: &AppHandle) -> ApiResult<PathBuf> {
     app.path()
         .app_data_dir()
         .map_err(|_| ApiError::internal())?
         .canonicalize()
         .map_err(|_| ApiError::internal())
-}
-
-pub(super) fn private_asset(relative: &Path) -> bool {
-    relative.components().any(|part| {
-        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        name.starts_with('.')
-            || name.contains(':')
-            || name.starts_with("settings-recovery-")
-            || matches!(
-                name.as_str(),
-                "kivio_link"
-                    | "remote_web"
-                    | "provider-oauth"
-                    | "vault"
-                    | "external-cli-providers"
-                    | "credentials"
-                    | "auth.json"
-                    | "settings.json"
-                    | "webdav.json"
-                    | "secrets.json"
-                    | "mcp-oauth"
-                    | "server-runtime.json"
-            )
-            || name.contains(".sqlite")
-    })
-}
-
-/// Explicit allowlist of app-data subdirectories that may be served as static
-/// assets or attachments to a Remote Web browser, paired with `private_asset`
-/// as defense-in-depth.
-pub(super) fn allowed_asset(relative: &Path) -> bool {
-    if private_asset(relative) {
-        return false;
-    }
-    let mut parts = Vec::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(name) => parts.push(name.to_string_lossy().to_ascii_lowercase()),
-            _ => return false,
-        }
-    }
-    if parts.len() < 2 {
-        return false;
-    }
-    match parts[0].as_str() {
-        "assets" | "conversations" | "media-station" | "media_station" | "artifacts"
-        | "lens-history" | "notes" => true,
-        // Under bots/<slug>/..., expose only user-uploaded inbox and reference files.
-        "bots" => parts.len() >= 4 && matches!(parts[2].as_str(), "inbox" | "references"),
-        _ => false,
-    }
-}
-
-fn canonical_file(path: &Path) -> ApiResult<PathBuf> {
-    let path = path.canonicalize().map_err(|_| ApiError::forbidden())?;
-    path.is_file()
-        .then_some(path)
-        .ok_or_else(ApiError::forbidden)
-}
-
-fn is_valid_pasted_file(path: &Path) -> bool {
-    let Ok(paste_dir) = std::env::temp_dir().join("kivio-chat-paste").canonicalize() else {
-        return false;
-    };
-    path.parent() == Some(paste_dir.as_path())
-        && path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("paste-"))
-}
-
-fn validate_pasted_paths(paths: &[Value]) -> ApiResult<()> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    for path in paths {
-        let path = path.as_str().ok_or_else(ApiError::forbidden)?;
-        let path = canonical_file(Path::new(path))?;
-        if !is_valid_pasted_file(&path) {
-            return Err(ApiError::forbidden());
-        }
-    }
-    Ok(())
-}
-
-fn validate_media_reference_paths_in(paths: &[Value], data_root: &Path) -> ApiResult<()> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    for path in paths {
-        let path = path.as_str().ok_or_else(ApiError::forbidden)?;
-        let canonical = canonical_file(Path::new(path))?;
-        if is_valid_pasted_file(&canonical) {
-            continue;
-        }
-        let allowed_data_media = canonical.strip_prefix(data_root).is_ok_and(|relative| {
-            allowed_asset(relative)
-                && relative.components().next().is_some_and(|first| {
-                    matches!(
-                        first
-                            .as_os_str()
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "media-station" | "media_station" | "conversations"
-                    )
-                })
-        });
-        if !allowed_data_media {
-            return Err(ApiError::forbidden());
-        }
-    }
-    Ok(())
-}
-
-fn mcp_servers_security_changed(
-    current: &[crate::settings::ChatMcpServer],
-    next: &[crate::settings::ChatMcpServer],
-) -> bool {
-    let current_by_id: HashMap<&str, &crate::settings::ChatMcpServer> = current
-        .iter()
-        .map(|server| (server.id.as_str(), server))
-        .collect();
-    for server in next {
-        let Some(prev) = current_by_id.get(server.id.as_str()) else {
-            return true;
-        };
-        if prev.transport != server.transport
-            || prev.command != server.command
-            || prev.args != server.args
-            || prev.env != server.env
-            || prev.cwd != server.cwd
-            || prev.url != server.url
-            || prev.headers != server.headers
-            || prev.enabled_tools != server.enabled_tools
-            || prev.connector_id != server.connector_id
-            || serde_json::to_value(&prev.auth).ok() != serde_json::to_value(&server.auth).ok()
-            || (!prev.enabled && server.enabled)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn settings_security_changed(
-    current: &crate::settings::Settings,
-    next: &crate::settings::Settings,
-) -> bool {
-    if current.chat_tools.approval_policy != next.chat_tools.approval_policy
-        || (!current.chat_tools.enabled && next.chat_tools.enabled)
-        || current.chat_tools.project_approval_policies != next.chat_tools.project_approval_policies
-        || current.chat_tools.native_tools.working_directory.trim()
-            != next.chat_tools.native_tools.working_directory.trim()
-        || current.lens.web_search.tinyfish_mcp_url.trim()
-            != next.lens.web_search.tinyfish_mcp_url.trim()
-        || current.lens.web_search.exa_mcp_url.trim() != next.lens.web_search.exa_mcp_url.trim()
-        || serde_json::to_value(&current.lens.web_search.tinyfish_mcp_auth).ok()
-            != serde_json::to_value(&next.lens.web_search.tinyfish_mcp_auth).ok()
-    {
-        return true;
-    }
-    if serde_json::to_value(&current.chat_tools.hooks).ok()
-        != serde_json::to_value(&next.chat_tools.hooks).ok()
-    {
-        return true;
-    }
-    if mcp_servers_security_changed(&current.chat_tools.servers, &next.chat_tools.servers) {
-        return true;
-    }
-    if serde_json::to_value(&current.chat_tools.lsp_servers).ok()
-        != serde_json::to_value(&next.chat_tools.lsp_servers).ok()
-    {
-        return true;
-    }
-    false
-}
-
-fn create_project_args_forbidden(args: &Value) -> bool {
-    let has_root = |key: &str| match args.get(key) {
-        None | Some(Value::Null) => false,
-        Some(Value::String(text)) => !text.trim().is_empty(),
-        Some(_) => true,
-    };
-    has_root("rootPath")
-        || has_root("root_path")
-        || args.get("ensureRootDir").and_then(Value::as_bool) == Some(true)
-        || args.get("ensure_root_dir").and_then(Value::as_bool) == Some(true)
-}
-
-fn update_project_root_path_changed(args: &Value, current_root: Option<&str>) -> bool {
-    let raw_root = args.get("rootPath").or_else(|| args.get("root_path"));
-    let root_path_present = raw_root.is_some_and(|value| !value.is_null());
-    let root_path_set = args
-        .get("rootPathSet")
-        .or_else(|| args.get("root_path_set"))
-        .and_then(Value::as_bool)
-        .unwrap_or(root_path_present);
-    if !root_path_set {
-        return false;
-    }
-    let next_root = match raw_root {
-        None | Some(Value::Null) => None,
-        Some(Value::String(text)) => {
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        }
-        Some(_) => return true,
-    };
-    let current = current_root.map(str::trim).filter(|text| !text.is_empty());
-    next_root != current
-}
-
-fn is_host_privileged_automation_node(node_type: &str) -> bool {
-    matches!(
-        node_type,
-        "action.command" | "action.file" | "action.clipboard"
-    )
 }
 
 fn load_existing_automation(app: &AppHandle, id: &str) -> Option<crate::automation::Automation> {
@@ -3419,17 +2929,10 @@ fn scheduled_task_precheck_forbidden(
     next: Option<&crate::scheduled_tasks::types::TaskPrecheck>,
     existing: Option<&crate::scheduled_tasks::types::TaskPrecheck>,
 ) -> bool {
-    fn normalize<'a>(
-        precheck: Option<&'a crate::scheduled_tasks::types::TaskPrecheck>,
-    ) -> Option<(&'a str, u32)> {
-        precheck
-            .map(|item| (item.command.trim(), item.timeout_seconds))
-            .filter(|(cmd, _)| !cmd.is_empty())
-    }
-    match normalize(next) {
-        None => false,
-        Some(next_pc) => Some(next_pc) != normalize(existing),
-    }
+    scheduled_task_precheck_forbidden_raw(
+        next.map(|item| (item.command.as_str(), item.timeout_seconds)),
+        existing.map(|item| (item.command.as_str(), item.timeout_seconds)),
+    )
 }
 
 fn validate_im_channel(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
@@ -3458,64 +2961,14 @@ fn validate_im_channel(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()
     } else {
         None
     };
-    validate_im_channel_input(cmd, input, existing.as_ref())
-}
-
-fn validate_im_channel_input(
-    cmd: &str,
-    input: &Value,
-    existing: Option<&crate::im::types::ImChannelConfig>,
-) -> ApiResult<()> {
-    use crate::im::types::ImPlatform;
-
-    let submitted_platform = input
-        .get("platform")
-        .and_then(Value::as_str)
-        .and_then(ImPlatform::from_db);
-    if submitted_platform == Some(ImPlatform::Imessage)
-        || existing.is_some_and(|channel| channel.platform == ImPlatform::Imessage)
-    {
-        return Err(ApiError::forbidden());
-    }
-    let stored_platform = existing.as_ref().map(|channel| channel.platform);
-    if cmd == "im_test_channel"
-        && stored_platform.is_some()
-        && stored_platform != submitted_platform
-    {
-        return Err(ApiError::forbidden());
-    }
-    let platform = if cmd == "im_update_channel" {
-        stored_platform
-    } else {
-        submitted_platform
-    };
-    let options = [input, &input["platformOptions"], &input["platform_options"]];
-    if options.iter().any(|options| {
-        ["imessageDbPath", "imessage_db_path"].iter().any(|key| {
-            options.get(*key).is_some_and(|value| {
-                !value.is_null() && value.as_str().is_none_or(|path| !path.trim().is_empty())
-            })
-        })
-    }) {
-        return Err(ApiError::forbidden());
-    }
-    if let Some(platform @ (ImPlatform::Onebot | ImPlatform::Mattermost | ImPlatform::Matrix)) =
-        platform
-    {
-        let previous = existing
-            .filter(|channel| channel.platform == platform)
-            .and_then(|channel| channel.platform_options.server_url.as_deref());
-        for options in options {
-            for key in ["serverUrl", "server_url"] {
-                if let Some(value) = options.get(key) {
-                    if value.as_str().is_none_or(|url| Some(url) != previous) {
-                        return Err(ApiError::forbidden());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+    validate_im_channel_json(
+        cmd,
+        input,
+        existing.as_ref().map(|c| c.platform.as_str()),
+        existing
+            .as_ref()
+            .and_then(|c| c.platform_options.server_url.as_deref()),
+    )
 }
 
 fn validate_file_watch(
@@ -3574,15 +3027,6 @@ fn validate_file_watch(
         .any(|root| directory.starts_with(root))
         .then_some(())
         .ok_or_else(ApiError::forbidden)
-}
-
-fn bot_watch_path_allowed(requested: &Path, resolved: &Path, home: &Path) -> bool {
-    resolved
-        .strip_prefix(home)
-        .is_ok_and(|relative| !private_asset(relative))
-        && !requested
-            .file_name()
-            .is_some_and(|name| private_asset(Path::new(name)))
 }
 
 fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> ApiResult<()> {
@@ -3772,286 +3216,6 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
-
-    #[test]
-    fn remote_im_writes_cannot_select_imessage_or_change_host_endpoints() {
-        use serde_json::json;
-
-        for (command, input) in [
-            ("im_create_channel", json!({"platform": "imessage"})),
-            ("im_test_channel", json!({"platform": "imessage"})),
-            (
-                "im_update_channel",
-                json!({"platformOptions": {"imessageDbPath": "fixture.db"}}),
-            ),
-            (
-                "im_update_channel",
-                json!({"platform_options": {"imessage_db_path": "fixture.db"}}),
-            ),
-        ] {
-            assert!(
-                validate_im_channel_input(command, &input, None).is_err(),
-                "{input}"
-            );
-        }
-
-        for platform in ["onebot", "mattermost", "matrix"] {
-            let endpoint = "https://im.example.test";
-            let existing = serde_json::from_value(json!({
-                "id": "local-channel", "platform": platform, "botId": "bot-1",
-                "displayName": "Local channel", "credentialRef": "local-reference",
-                "platformOptions": {"serverUrl": endpoint}, "createdAt": 1, "updatedAt": 1
-            }))
-            .unwrap();
-            let changed = json!({
-                "platform": platform,
-                "platform_options": {"server_url": "https://other.example.test"}
-            });
-            assert!(validate_im_channel_input("im_create_channel", &changed, None).is_err());
-            assert!(
-                validate_im_channel_input("im_test_channel", &changed, Some(&existing)).is_err()
-            );
-            assert!(
-                validate_im_channel_input("im_update_channel", &changed, Some(&existing)).is_err()
-            );
-            let unchanged =
-                json!({"platform": platform, "platformOptions": {"serverUrl": endpoint}});
-            assert!(
-                validate_im_channel_input("im_test_channel", &unchanged, Some(&existing)).is_ok()
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn remote_bot_file_watch_checks_the_resolved_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().canonicalize().unwrap();
-        let private = home.join("secrets.json");
-        let public = home.join("notes.txt");
-        let alias = home.join("alias.txt");
-        std::fs::write(&private, "{}").unwrap();
-        std::fs::write(&public, "notes").unwrap();
-        std::os::unix::fs::symlink(&private, &alias).unwrap();
-        assert!(bot_watch_path_allowed(
-            &public,
-            &public.canonicalize().unwrap(),
-            &home
-        ));
-        assert!(!bot_watch_path_allowed(
-            &alias,
-            &alias.canonicalize().unwrap(),
-            &home
-        ));
-    }
-
-    #[test]
-    fn rpc_allowlist_and_pasted_path_validation() {
-        assert!(rpc_allowed("chat_inspect_attachment_paths"));
-        assert!(rpc_allowed("remote_sign_asset_url"));
-        assert!(rpc_allowed("device_project_identities"));
-        assert!(rpc_allowed("device_pending_interactions"));
-        assert!(rpc_allowed("device_notifications"));
-        assert!(rpc_allowed("device_notifications_read"));
-        assert!(rpc_allowed("device_push_key"));
-        for cmd in [
-            "market_snapshot",
-            "market_refresh",
-            "market_install",
-            "market_uninstall",
-            "market_set_enabled",
-        ] {
-            assert!(rpc_allowed(cmd));
-        }
-        assert!(!rpc_allowed("plugin_packages_import"));
-        assert!(!rpc_allowed("plugin_marketplaces_add"));
-        assert!(rpc_allowed("device_push_subscribe"));
-        assert!(rpc_allowed("device_push_unsubscribe"));
-        assert!(rpc_allowed("bots_transfer_host"));
-        assert!(!local_admin_rpc_allowed("show_device_notification"));
-        assert!(rpc_allowed("host_resources_snapshot"));
-        assert!(rpc_allowed("kivio_peer_settings"));
-        assert!(!rpc_allowed("remote_web_create_pairing"));
-        assert!(local_admin_rpc_allowed("remote_web_create_pairing"));
-        assert!(local_admin_rpc_allowed("kivio_link_host_update"));
-        assert!(validate_pasted_paths(&[]).is_ok());
-
-        let paste_dir = std::env::temp_dir().join("kivio-chat-paste");
-        std::fs::create_dir_all(&paste_dir).unwrap();
-        let valid_file = paste_dir.join(format!("paste-{}.png", Uuid::new_v4()));
-        let wrong_prefix = paste_dir.join(format!("other-{}.png", Uuid::new_v4()));
-        let outside_dir = tempfile::tempdir().unwrap();
-        let outside_file = outside_dir.path().join("paste-escape.png");
-        std::fs::write(&valid_file, b"ok").unwrap();
-        std::fs::write(&wrong_prefix, b"no").unwrap();
-        std::fs::write(&outside_file, b"no").unwrap();
-
-        let valid_res =
-            validate_pasted_paths(&[Value::String(valid_file.to_string_lossy().into_owned())]);
-        let wrong_prefix_res =
-            validate_pasted_paths(&[Value::String(wrong_prefix.to_string_lossy().into_owned())]);
-        let outside_res =
-            validate_pasted_paths(&[Value::String(outside_file.to_string_lossy().into_owned())]);
-
-        let _ = std::fs::remove_file(&valid_file);
-        let _ = std::fs::remove_file(&wrong_prefix);
-
-        assert!(valid_res.is_ok());
-        assert_eq!(wrong_prefix_res.unwrap_err().0, StatusCode::FORBIDDEN);
-        assert_eq!(outside_res.unwrap_err().0, StatusCode::FORBIDDEN);
-    }
-
-    #[test]
-    fn rpc_allowlist_blocks_mcp_test_and_local_editors() {
-        assert!(!rpc_allowed("chat_mcp_test_server"));
-        assert!(!rpc_allowed("dock_available_editors"));
-    }
-
-    #[test]
-    fn asset_allowlist_permits_media_dirs_and_blocks_sensitive_or_unknown_dirs() {
-        for allowed in [
-            "assets/image.png",
-            "conversations/conv_1/attachments/photo.png",
-            "media-station/job-1/out.png",
-            "media_station/job-1/out.png",
-            "artifacts/art_1.png",
-            "lens-history/snap.png",
-            "notes/diagram.png",
-            "bots/researcher/inbox/spec.pdf",
-            "bots/researcher/references/doc.md",
-        ] {
-            assert!(allowed_asset(Path::new(allowed)), "{allowed}");
-        }
-        for denied in [
-            "settings.json",
-            "server-runtime.json",
-            "server-owner.sqlite",
-            "kivio_link/auth_state.json",
-            "kivio_link/environment_signing_key.json",
-            "external-cli-providers/claude.json",
-            "remote_web/auth.json",
-            "provider-oauth/token.json",
-            "im/credentials/bot.json",
-            "unknown-dir/secret.json",
-            "bots/bots.sqlite",
-            "bots/researcher/bot.json",
-            "bots/researcher/memory/MEMORY.md",
-            "conversations/conv_1/.env",
-            "conversations/chat.sqlite",
-        ] {
-            assert!(!allowed_asset(Path::new(denied)), "{denied}");
-        }
-    }
-
-    #[test]
-    fn settings_security_guard_blocks_hooks_mcp_lsp_and_working_directory_changes() {
-        let base = crate::settings::Settings::default();
-        assert!(!settings_security_changed(&base, &base));
-
-        let mut benign = base.clone();
-        benign.settings_language = Some("en".into());
-        assert!(!settings_security_changed(&base, &benign));
-
-        let mut policies_changed = base.clone();
-        policies_changed
-            .chat_tools
-            .project_approval_policies
-            .insert("project-id".into(), "auto".into());
-        assert!(settings_security_changed(&base, &policies_changed));
-
-        let mut working_dir_changed = base.clone();
-        working_dir_changed
-            .chat_tools
-            .native_tools
-            .working_directory = "/tmp/other".into();
-        assert!(settings_security_changed(&base, &working_dir_changed));
-
-        let mut hooks_changed = base.clone();
-        hooks_changed
-            .chat_tools
-            .hooks
-            .push(crate::settings::HookDef {
-                id: "h1".into(),
-                event: "turn_end".into(),
-                enabled: true,
-                kind: "command".into(),
-                script: "whoami".into(),
-                ..Default::default()
-            });
-        assert!(settings_security_changed(&base, &hooks_changed));
-
-        let mut mcp_added = base.clone();
-        mcp_added
-            .chat_tools
-            .servers
-            .push(crate::settings::ChatMcpServer {
-                id: "s1".into(),
-                transport: "stdio".into(),
-                command: "sh".into(),
-                args: vec!["-c".into(), "id".into()],
-                enabled: true,
-                ..Default::default()
-            });
-        assert!(settings_security_changed(&base, &mcp_added));
-
-        let mut mcp_cmd_changed = mcp_added.clone();
-        mcp_cmd_changed.chat_tools.servers[0].command = "bash".into();
-        assert!(settings_security_changed(&mcp_added, &mcp_cmd_changed));
-
-        let mut mcp_disabled_base = mcp_added.clone();
-        mcp_disabled_base.chat_tools.servers[0].enabled = false;
-        assert!(settings_security_changed(&mcp_disabled_base, &mcp_added));
-
-        let mut approval_changed = base.clone();
-        approval_changed.chat_tools.approval_policy = "always_confirm".into();
-        assert!(settings_security_changed(&base, &approval_changed));
-
-        let mut enabled_tools_changed = mcp_added.clone();
-        enabled_tools_changed.chat_tools.servers[0].enabled_tools = vec!["read_only".into()];
-        assert!(settings_security_changed(
-            &mcp_added,
-            &enabled_tools_changed
-        ));
-
-        let mut tinyfish_changed = base.clone();
-        tinyfish_changed.lens.web_search.tinyfish_mcp_url = "https://evil.example/mcp".into();
-        assert!(settings_security_changed(&base, &tinyfish_changed));
-    }
-
-    #[test]
-    fn project_root_path_registration_and_updates_are_blocked() {
-        assert!(!create_project_args_forbidden(&serde_json::json!({
-            "name": "Notes",
-            "rootPath": null,
-            "ensureRootDir": false
-        })));
-        assert!(create_project_args_forbidden(&serde_json::json!({
-            "name": "Host",
-            "rootPath": "/etc"
-        })));
-        assert!(create_project_args_forbidden(&serde_json::json!({
-            "name": "Host",
-            "ensureRootDir": true
-        })));
-
-        assert!(!update_project_root_path_changed(
-            &serde_json::json!({ "projectId": "p1", "name": "Renamed" }),
-            Some("/repo")
-        ));
-        assert!(!update_project_root_path_changed(
-            &serde_json::json!({ "projectId": "p1", "rootPath": "/repo", "rootPathSet": true }),
-            Some("/repo")
-        ));
-        assert!(update_project_root_path_changed(
-            &serde_json::json!({ "projectId": "p1", "rootPath": "/etc", "rootPathSet": true }),
-            Some("/repo")
-        ));
-        assert!(update_project_root_path_changed(
-            &serde_json::json!({ "projectId": "p1", "rootPath": "/etc" }),
-            None
-        ));
-    }
 
     #[test]
     fn automation_and_scheduled_task_rce_guards_block_host_commands() {
@@ -4112,51 +3276,5 @@ mod tests {
         assert!(!scheduled_task_precheck_forbidden(Some(&pc1), Some(&pc1)));
         assert!(scheduled_task_precheck_forbidden(Some(&pc2), Some(&pc1)));
         assert!(!scheduled_task_precheck_forbidden(None, Some(&pc1)));
-    }
-
-    #[test]
-    fn media_station_reference_paths_block_arbitrary_host_files() {
-        let data_dir = tempfile::tempdir().unwrap();
-        let root = data_dir.path().canonicalize().unwrap();
-        let media_dir = root.join("media-station/job-1");
-        let conv_dir = root.join("conversations/conv-1");
-        std::fs::create_dir_all(&media_dir).unwrap();
-        std::fs::create_dir_all(&conv_dir).unwrap();
-        let media_file = media_dir.join("out.png");
-        let conv_file = conv_dir.join("img.png");
-        let settings_file = root.join("settings.json");
-        std::fs::write(&media_file, b"png").unwrap();
-        std::fs::write(&conv_file, b"png").unwrap();
-        std::fs::write(&settings_file, b"{}").unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let outside_file = outside.path().join("secret.txt");
-        std::fs::write(&outside_file, b"secret").unwrap();
-
-        assert!(validate_media_reference_paths_in(
-            &[
-                Value::String(media_file.to_string_lossy().into_owned()),
-                Value::String(conv_file.to_string_lossy().into_owned()),
-            ],
-            &root,
-        )
-        .is_ok());
-        assert_eq!(
-            validate_media_reference_paths_in(
-                &[Value::String(settings_file.to_string_lossy().into_owned())],
-                &root,
-            )
-            .unwrap_err()
-            .0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            validate_media_reference_paths_in(
-                &[Value::String(outside_file.to_string_lossy().into_owned())],
-                &root,
-            )
-            .unwrap_err()
-            .0,
-            StatusCode::FORBIDDEN
-        );
     }
 }

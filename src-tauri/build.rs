@@ -1,5 +1,5 @@
 #[cfg(not(feature = "desktop"))]
-#[path = "src/remote_web/embed.rs"]
+#[path = "../crates/kivio-remote/src/embed.rs"]
 mod embed;
 
 #[cfg(feature = "desktop")]

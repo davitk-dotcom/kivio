@@ -22,34 +22,16 @@ use uuid::Uuid;
 
 use super::storage::{ensure_private_dir, kivio_link_dir, read_private_json, write_private_json};
 
-pub const DPOP_TYP: &str = "dpop+jwt";
-pub const DPOP_ALG: &str = "ES256";
-pub const DPOP_MAX_CLOCK_SKEW_SECONDS: i64 = 300;
-
-pub const LINK_CHALLENGE_TYP: &str = "kivio-link-challenge+jwt";
-pub const LINK_PROOF_TYP: &str = "kivio-env-link+jwt";
-pub const MINT_REQUEST_TYP: &str = "kivio-cloud-mint+jwt";
-pub const MINT_RESPONSE_TYP: &str = "kivio-env-mint+jwt";
-pub const HEALTH_REQUEST_TYP: &str = "kivio-cloud-health+jwt";
-pub const HEALTH_RESPONSE_TYP: &str = "kivio-env-health+jwt";
-pub const ACTIVITY_PUBLISH_TYP: &str = "kivio-env-activity+jwt";
-pub const HOST_REQUEST_TYP: &str = "kivio-env-host-request+jwt";
-pub const TUNNEL_AUTH_TYP: &str = "kivio-env-tunnel-auth+jwt";
-pub const HOOK_DELIVERY_TYP: &str = "kivio-relay-hook-delivery+jwt";
+pub use kivio_link_proto::{
+    compute_dpop_ath as compute_dpop_access_token_hash, connect_device_verification_code,
+    env_issuer, host_request_address_digest as host_request_email_digest,
+    host_request_verification_code, normalize_relay_issuer, DpopPublicJwk, ACTIVITY_PUBLISH_TYP,
+    DPOP_ALG, DPOP_MAX_CLOCK_SKEW_SECONDS, DPOP_TYP, HEALTH_REQUEST_TYP, HEALTH_RESPONSE_TYP,
+    HOOK_DELIVERY_TYP, HOST_REQUEST_TYP, LINK_CHALLENGE_TYP, LINK_PROOF_TYP, MINT_REQUEST_TYP,
+    MINT_RESPONSE_TYP, TUNNEL_AUTH_TYP,
+};
 
 const ENVIRONMENT_SIGNING_KEY_FILE: &str = "environment_signing_key.json";
-const BASE64URL_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-const DEVICE_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-pub fn env_issuer(environment_id: &str) -> String {
-    format!("kivio-env:{environment_id}")
-}
-
-pub fn normalize_relay_issuer(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_owned()
-}
 
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
@@ -58,14 +40,6 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
             .zip(right)
             .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
             == 0
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct DpopPublicJwk {
-    pub kty: String,
-    pub crv: String,
-    pub x: String,
-    pub y: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -117,63 +91,6 @@ pub fn compute_dpop_jwk_thumbprint(jwk: &DpopPublicJwk) -> String {
     );
     let digest = Sha256::digest(canonical.as_bytes());
     URL_SAFE_NO_PAD.encode(digest)
-}
-
-pub fn compute_dpop_access_token_hash(token: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
-}
-
-/// Derives the 8-character `XXXX-XXXX` device approval code from a DPoP thumbprint:
-/// first 8 base64url chars mapped via `BASE64URL_ALPHABET.indexOf(c) % 32` into
-/// `"23456789ABCDEFGHJKLMNPQRSTUVWXYZ"`.
-pub fn connect_device_verification_code(thumbprint: &str) -> String {
-    let mut chars = String::with_capacity(9);
-    for (idx, byte) in thumbprint.bytes().take(8).enumerate() {
-        if idx == 4 {
-            chars.push('-');
-        }
-        let pos = BASE64URL_ALPHABET
-            .iter()
-            .position(|&b| b == byte)
-            .unwrap_or(0);
-        chars.push(DEVICE_CODE_ALPHABET[pos % 32] as char);
-    }
-    while chars.len() < 9 {
-        if chars.len() == 4 {
-            chars.push('-');
-        } else {
-            chars.push('2');
-        }
-    }
-    chars
-}
-
-/// Derives the 8-character `XXXX-XXXX` host request verification code:
-/// first 40 bits of `SHA256("kivio-host-request-code-v1:{request_id}:{host_key_thumbprint}")`
-/// encoded in Crockford base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`).
-pub fn host_request_verification_code(request_id: &str, host_key_thumbprint: &str) -> String {
-    let input = format!("kivio-host-request-code-v1:{request_id}:{host_key_thumbprint}");
-    let digest = Sha256::digest(input.as_bytes());
-    let bits: u64 = (u64::from(digest[0]) << 32)
-        | (u64::from(digest[1]) << 24)
-        | (u64::from(digest[2]) << 16)
-        | (u64::from(digest[3]) << 8)
-        | u64::from(digest[4]);
-    let mut out = String::with_capacity(9);
-    for i in 0..8 {
-        if i == 4 {
-            out.push('-');
-        }
-        let idx = ((bits >> (35 - i * 5)) & 0x1f) as usize;
-        out.push(CROCKFORD_ALPHABET[idx] as char);
-    }
-    out
-}
-
-pub fn host_request_email_digest(email: &str) -> String {
-    let normalized = email.trim().to_ascii_lowercase();
-    let input = format!("kivio-host-request-address-v1:{normalized}");
-    URL_SAFE_NO_PAD.encode(Sha256::digest(input.as_bytes()))
 }
 
 /// Normalizes a DPoP `htu` target URL by stripping `?query` and `#fragment` and

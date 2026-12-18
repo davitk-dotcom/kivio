@@ -273,9 +273,16 @@ fn outer_domains_do_not_reference_tauri_directly() {
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut violations = Vec::new();
-    for domain in ["im", "kivio_link", "remote_web", "external_agents"] {
+    let mut scan_roots = vec![
+        root.join("src-tauri/src/im"),
+        root.join("src-tauri/src/kivio_link"),
+        root.join("src-tauri/src/remote_web"),
+        root.join("src-tauri/src/external_agents"),
+        root.join("crates/kivio-remote/src"),
+    ];
+    for scan_root in scan_roots.drain(..) {
         let mut files = Vec::new();
-        collect_rs_files(&root.join("src-tauri/src").join(domain), &mut files);
+        collect_rs_files(&scan_root, &mut files);
         for file in files {
             let content = std::fs::read_to_string(&file).unwrap();
             let rel = file.strip_prefix(&root).unwrap().display().to_string();

@@ -14,14 +14,11 @@ pub(super) struct Request {
 }
 
 impl Request {
-    fn directories(&self, app: &AppHandle, developer: bool) -> Option<Vec<PathBuf>> {
+    fn directories(&self, backend: &dyn RemoteBackend, developer: bool) -> Option<Vec<PathBuf>> {
         if self.paths.len() > 16 || self.workdir.len() > 4096 {
             return None;
         }
-        let args = json!({"workdir": self.workdir});
-        let root = PathBuf::from(
-            development::checked_workdir(app, "dock_fs_list", &args, developer).ok()?,
-        );
+        let root = backend.resolve_workspace_workdir(&self.workdir, developer)?;
         let mut dirs = vec![root.clone()];
         for path in &self.paths {
             if path.len() > 4096
@@ -99,7 +96,7 @@ fn open(dirs: &[PathBuf]) -> Option<Arc<NativeWatch>> {
 }
 
 pub(super) fn subscribe(
-    app: AppHandle,
+    backend: Arc<dyn RemoteBackend>,
     developer: bool,
     request: Request,
 ) -> mpsc::Receiver<Value> {
@@ -109,13 +106,13 @@ pub(super) fn subscribe(
         let message = |state: &str| json!({"type":"workspace_activity", "id":id, "state":state});
         let run = async {
             let permit = OPENING.try_acquire().ok()?;
-            let (app, request, dirs, mut timestamps, native) =
+            let (backend, request, dirs, mut timestamps, native) =
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let dirs = request.directories(&app, developer)?;
+                    let dirs = request.directories(backend.as_ref(), developer)?;
                     let native = open(&dirs)?;
                     let timestamps = modified(&dirs)?;
-                    Some((app, request, dirs, timestamps, native))
+                    Some((backend, request, dirs, timestamps, native))
                 })
                 .await
                 .ok()??;
@@ -138,10 +135,10 @@ pub(super) fn subscribe(
                 if dirty && *changes.borrow_and_update() {
                     return None;
                 }
-                let app = app.clone();
+                let backend = Arc::clone(&backend);
                 let check = request.clone();
                 let (current, next) = tokio::task::spawn_blocking(move || {
-                    let current = check.directories(&app, developer)?;
+                    let current = check.directories(backend.as_ref(), developer)?;
                     let next = modified(&current)?;
                     Some((current, next))
                 })

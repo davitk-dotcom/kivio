@@ -71,7 +71,7 @@ impl LanMdnsAdvertiser {
             ("env_id", environment_id.to_owned()),
             ("label", truncate_utf8(label.trim(), 64)),
             ("os", os.to_owned()),
-            ("version", env!("CARGO_PKG_VERSION").to_owned()),
+            ("version", crate::KIVIO_APP_VERSION.to_owned()),
         ];
         if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
             props.push(("machine", m.to_owned()));

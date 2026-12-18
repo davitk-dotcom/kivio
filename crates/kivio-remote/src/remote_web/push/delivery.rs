@@ -1,7 +1,7 @@
 //! Durable, single-consumer delivery. The only routing value in SQLite is an
 //! opaque generation. It stops resolving immediately on rotation or revocation.
-use super::{crypto, enabled, Service};
-use crate::host::{async_runtime, AppHandle, Manager};
+use std::{sync::Arc, time::Duration};
+
 use chrono::Utc;
 use futures::{stream, StreamExt};
 use parking_lot::Mutex;
@@ -11,13 +11,14 @@ use reqwest::{
 };
 use rusqlite::{params, Connection};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
+
+use super::{crypto, PushService};
 
 const LIFETIME: i64 = 300_000;
 type Database = Arc<Mutex<Connection>>;
 
-pub(crate) fn init_queue(db: &Connection) -> rusqlite::Result<()> {
+pub fn init_queue(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "PRAGMA foreign_keys=ON;
          CREATE TABLE IF NOT EXISTS push_deliveries(
@@ -31,7 +32,7 @@ pub(crate) fn init_queue(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-pub(crate) fn enqueue(
+pub fn enqueue(
     db: &Connection,
     run: &str,
     interaction: &str,
@@ -129,7 +130,8 @@ fn finish(db: &Connection, job: &Job, outcome: Outcome, now: i64) -> rusqlite::R
         if next < job.created.saturating_add(LIFETIME) {
             db.execute(
                 "UPDATE push_deliveries SET due=?3,attempts=attempts+1 WHERE notice=?1 AND generation=?2",
-                params![job.id,job.generation,next])?;
+                params![job.id, job.generation, next],
+            )?;
             return Ok(());
         }
     }
@@ -147,15 +149,14 @@ fn message(environment: &str, job: &Job, zh: bool) -> Vec<u8> {
 }
 
 fn prepare(
-    app: &AppHandle,
+    service: &PushService,
     db: &Database,
     client: &Client,
     job: &Job,
 ) -> Result<reqwest::RequestBuilder, Outcome> {
-    let service = app.state::<Service>();
     let now = Utc::now().timestamp_millis();
     let ttl = job.created.saturating_add(LIFETIME).saturating_sub(now) / 1000;
-    if ttl <= 0 || ttl > LIFETIME / 1000 || !enabled(app) {
+    if ttl <= 0 || ttl > LIFETIME / 1000 || !service.host.notifications_enabled() {
         return Err(Outcome::Done);
     }
     let (secret, device) = {
@@ -172,9 +173,11 @@ fn prepare(
     {
         return Err(Outcome::Done);
     }
-    let visible = crate::chat::inbox::visible_titles(app, &[job.conversation.clone()].into())
+    let visible = service
+        .host
+        .conversation_is_visible(&job.conversation)
         .map_err(|_| Outcome::Retry(0))?;
-    if visible.is_empty() {
+    if !visible {
         return Err(Outcome::Done);
     }
     if sub.unified_push == Some(false) && job.kind == "completed" {
@@ -194,7 +197,7 @@ fn prepare(
         .map_err(|_| Outcome::Retry(0))?;
     if !queued
         || service.permit.check().is_err()
-        || !device.active(app)
+        || !device.active(&service.gateway)
         || !service
             .data
             .lock()
@@ -205,10 +208,8 @@ fn prepare(
         return Err(Outcome::Done);
     }
     if let Some(owner) = &sub.route_owner {
-        let gateway = app
-            .try_state::<Arc<super::RemoteWebGateway>>()
-            .ok_or(Outcome::Done)?;
-        return gateway
+        return service
+            .gateway
             .kivio_link()
             .connector()
             .mobile_notification(&sub.endpoint, owner, &job.id, &job.kind, ttl, &ciphertext)
@@ -234,11 +235,11 @@ fn prepare(
         .body(ciphertext))
 }
 
-async fn deliver(app: AppHandle, db: Database, client: Client, job: Job) {
+async fn deliver(service: Arc<PushService>, db: Database, client: Client, job: Job) {
     let request = {
-        let app = app.clone();
+        let service = Arc::clone(&service);
         let db = db.clone();
-        async_runtime::spawn_blocking(move || (prepare(&app, &db, &client, &job), job)).await
+        tokio::task::spawn_blocking(move || (prepare(&service, &db, &client, &job), job)).await
     };
     let Ok((request, job)) = request else { return };
     let outcome = match request {
@@ -248,8 +249,7 @@ async fn deliver(app: AppHandle, db: Database, client: Client, job: Job) {
         },
         Err(outcome) => outcome,
     };
-    let _ = async_runtime::spawn_blocking(move || {
-        let service = app.state::<Service>();
+    let _ = tokio::task::spawn_blocking(move || {
         if service.permit.check().is_err() {
             return;
         }
@@ -267,8 +267,7 @@ async fn deliver(app: AppHandle, db: Database, client: Client, job: Job) {
     .await;
 }
 
-pub(super) async fn worker(app: AppHandle, db: Database, client: Client) {
-    let service = app.state::<Service>();
+pub(super) async fn worker(service: Arc<PushService>, db: Database, client: Client) {
     let mut last_pruned = 0;
     loop {
         let now = Utc::now().timestamp_millis();
@@ -277,14 +276,13 @@ pub(super) async fn worker(app: AppHandle, db: Database, client: Client) {
             last_pruned = now;
         }
         let batch = {
-            let app = app.clone();
+            let service = Arc::clone(&service);
             let db = db.clone();
-            async_runtime::spawn_blocking(move || {
-                let service = app.state::<Service>();
+            tokio::task::spawn_blocking(move || {
                 service.permit.check().ok()?;
                 if prune {
                     let _ = service.edit(|file| {
-                        file.prune(now, |device| device.active(&app));
+                        file.prune(now, |device| device.active(&service.gateway));
                         Ok(())
                     });
                 }
@@ -301,13 +299,13 @@ pub(super) async fn worker(app: AppHandle, db: Database, client: Client) {
         let wait = next.map_or(60_000, |at| at.saturating_sub(now).clamp(250, 60_000));
         stream::iter(jobs)
             .for_each_concurrent(4, |job| {
-                deliver(app.clone(), db.clone(), client.clone(), job)
+                deliver(Arc::clone(&service), db.clone(), client.clone(), job)
             })
             .await;
         tokio::select! {
-            _=service.permit.wait_for_loss()=>break,
-            _=service.wake.notified()=>(),
-            _=tokio::time::sleep(Duration::from_millis(wait as u64))=>(),
+            _ = service.permit.wait_for_loss() => break,
+            _ = service.wake.notified() => (),
+            _ = tokio::time::sleep(Duration::from_millis(wait as u64)) => (),
         }
     }
 }

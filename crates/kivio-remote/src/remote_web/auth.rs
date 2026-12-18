@@ -14,7 +14,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::chat::storage::atomic_write_bytes;
+use kivio_host_core::storage::atomic_write_file;
 
 use super::types::{
     RemoteWebConfig, RemoteWebDeviceSession, RemoteWebNetworkInfo, RemoteWebPairingInfo,
@@ -119,7 +119,7 @@ fn validate_master_token(stored: &StoredAuth) -> Result<(), AuthError> {
 
 impl AuthStore {
     /// A desktop attached to a daemon must never create or reset its credentials.
-    pub(super) fn read_master_token(root: &Path) -> Result<String, AuthError> {
+    pub fn read_master_token(root: &Path) -> Result<String, AuthError> {
         let stored: StoredAuth = read_json(&root.join("auth.json"), true)?
             .ok_or_else(|| AuthError::Storage("Missing Remote Web auth file".into()))?;
         validate_master_token(&stored)?;
@@ -575,7 +575,7 @@ fn write_json(path: &Path, data: &impl Serialize, label: &str) -> Result<(), Aut
     let serialized =
         serde_json::to_vec(data).map_err(|_| AuthError::Storage(format!("Serialize {label}")))?;
     // The shared writer applies mode 0600 to the temporary inode before the atomic rename.
-    atomic_write_bytes(path, &serialized, label).map_err(AuthError::Storage)
+    atomic_write_file(path, &serialized, label).map_err(AuthError::Storage)
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {

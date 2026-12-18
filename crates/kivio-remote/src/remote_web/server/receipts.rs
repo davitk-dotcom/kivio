@@ -2,6 +2,8 @@
 //! changes alone cannot tell us whether a command took effect.
 use super::*;
 use crate::kivio_link::shell::{CommandAdmission, CommandTarget, ShellStateStore};
+use crate::remote_web::backend::ReceiptReconcileKind;
+use crate::remote_web::policy::{development_owner, DevelopmentCommand};
 use sha2::{Digest, Sha256};
 
 type RpcResult = Result<(RpcBody, Option<u64>, bool), ApiError>;
@@ -77,7 +79,7 @@ fn target_for(cmd: &str, args: &Map<String, Value>) -> Result<CommandTarget, Api
     Ok(target)
 }
 
-fn unavailable() -> ApiError {
+pub fn receipt_unavailable() -> ApiError {
     conflict("提交结果待确认，请刷新原设备核对执行状态。")
 }
 
@@ -94,17 +96,6 @@ impl TaskRunRef {
         Uuid::parse_str(ids.task_id.strip_prefix("sched_")?).ok()?;
         Uuid::parse_str(ids.id.strip_prefix("run_")?).ok()?;
         Some(ids)
-    }
-
-    fn reconcile(
-        self,
-        runs: Vec<crate::scheduled_tasks::types::TaskRun>,
-    ) -> Result<String, ApiError> {
-        let run = runs
-            .into_iter()
-            .find(|r| r.id == self.id && r.task_id == self.task_id)
-            .ok_or_else(unavailable)?;
-        serde_json::to_string(&run).map_err(|_| ApiError::internal())
     }
 }
 
@@ -155,7 +146,7 @@ fn compact_response(cmd: &str, text: Option<&str>) -> Option<String> {
 
 async fn replay(
     shell: &ShellStateStore,
-    app: Option<&AppHandle>,
+    backend: &dyn RemoteBackend,
     key: &str,
     cmd: &str,
     target: CommandTarget,
@@ -177,26 +168,20 @@ async fn replay(
         // Re-read the original host after a lost reply. Never journal a full
         // catalog or replay a package installation to reconstruct the result.
         if market_write(cmd) && stored.status == CommandReceiptStatus::Accepted {
-            let app = app.cloned().ok_or_else(unavailable)?;
-            let current = crate::market::market_snapshot(app)
-                .await
-                .map_err(|_| unavailable())?;
-            return Ok((RpcBody::Json(current.to_string()), sequence, true));
+            let current = backend
+                .reconcile_receipt(ReceiptReconcileKind::MarketSnapshot)
+                .await?;
+            return Ok((RpcBody::Json(current), sequence, true));
         }
         if let Some(body) = &stored.response_json {
             if cmd == "scheduled_task_run_now" {
-                let ids = TaskRunRef::parse(body).ok_or_else(unavailable)?;
-                let app = app.cloned().ok_or_else(unavailable)?;
-                let current = tokio::task::spawn_blocking(move || {
-                    use crate::host::Manager;
-                    let tasks = app
-                        .try_state::<crate::scheduled_tasks::ScheduledTasks>()
-                        .ok_or_else(unavailable)?;
-                    let runs = tasks.runs(&ids.task_id).map_err(|_| unavailable())?;
-                    ids.reconcile(runs)
-                })
-                .await
-                .map_err(|_| unavailable())??;
+                let ids = TaskRunRef::parse(body).ok_or_else(receipt_unavailable)?;
+                let current = backend
+                    .reconcile_receipt(ReceiptReconcileKind::ScheduledTaskRun {
+                        run_id: &ids.id,
+                        task_id: &ids.task_id,
+                    })
+                    .await?;
                 return Ok((RpcBody::Json(current), sequence, true));
             }
             return Ok((RpcBody::Json(body.clone()), sequence, true));
@@ -208,44 +193,20 @@ async fn replay(
         return Err(if receipt.is_some() {
             conflict("操作已受理，请在原设备查看最新状态，勿重复提交。")
         } else {
-            unavailable()
+            receipt_unavailable()
         });
     };
-    let app = app.ok_or_else(unavailable)?;
     let id = receipt
         .as_ref()
         .map_or(conversation_id, |r| r.aggregate_id.as_str());
-    let conversation = crate::chat::repository::repository(app)
-        .get(app, id)
-        .await
-        .map_err(|_| unavailable())?;
-    reconcile(id, target.message_id.as_deref(), sequence, conversation)
-}
-
-fn reconcile(
-    id: &str,
-    message_id: Option<&str>,
-    sequence: Option<u64>,
-    mut conversation: crate::chat::types::Conversation,
-) -> RpcResult {
-    if conversation.id != id {
-        return Err(unavailable());
-    }
-    if let Some(input) = message_id {
-        if !conversation
-            .messages
-            .iter()
-            .any(|m| m.id == input && m.role == "user")
-        {
-            return Err(unavailable());
-        }
-        if sequence.is_none() {
-            return Err(conflict("消息已保存，请在原对话确认执行状态，勿重复发送。"));
-        }
-    }
-    crate::chat::commands::catalog::strip_transcripts_for_frontend(&mut conversation);
-    let body = json!({"success": true, "conversation": conversation, "reconciled": true});
-    Ok((RpcBody::Json(body.to_string()), sequence, true))
+    let body = backend
+        .reconcile_receipt(ReceiptReconcileKind::Conversation {
+            conversation_id: id,
+            user_message_id: target.message_id.as_deref(),
+            has_sequence: sequence.is_some(),
+        })
+        .await?;
+    Ok((RpcBody::Json(body), sequence, true))
 }
 
 fn market_write(cmd: &str) -> bool {
@@ -255,8 +216,8 @@ fn market_write(cmd: &str) -> bool {
     )
 }
 
-pub(super) async fn dispatch<B: RemoteBackend>(
-    state: &ServerState<B>,
+pub(super) async fn dispatch(
+    state: &ServerState,
     session: &AuthenticatedEnvironmentSession,
     request: Rpc,
     lookup: bool,
@@ -266,9 +227,9 @@ pub(super) async fn dispatch<B: RemoteBackend>(
         mut args,
         command_id,
     } = request;
-    let development = development::Command::parse(&cmd);
+    let development = DevelopmentCommand::parse(&cmd);
     let allowed = if development.is_some() {
-        development::owner(session).is_some()
+        development_owner(session).is_some()
     } else if session.is_local_admin() {
         local_admin_rpc_allowed(&cmd)
     } else {
@@ -350,9 +311,9 @@ pub(super) async fn dispatch<B: RemoteBackend>(
             CommandAdmission::Conflict => {
                 return Err(conflict("Command ID reused with different arguments"))
             }
-            CommandAdmission::Unknown => return Err(unavailable()),
+            CommandAdmission::Unknown => return Err(receipt_unavailable()),
             CommandAdmission::Existing(stored) => {
-                return replay(shell, state.app.as_ref(), &scoped, &cmd, stored).await;
+                return replay(shell, state.backend.as_ref(), &scoped, &cmd, stored).await;
             }
         }
     } else if lookup {
@@ -368,7 +329,7 @@ pub(super) async fn dispatch<B: RemoteBackend>(
         .map_err(|_| ApiError::forbidden())?;
     let result = tokio::select! {
         result = state.backend.rpc(cmd.clone(), Value::Object(args.clone()), session, creation_id) => result,
-        _ = state.shutdown.cancelled() => return Err(unavailable()),
+        _ = state.shutdown.cancelled() => return Err(receipt_unavailable()),
     };
     state
         .gateway
@@ -400,7 +361,7 @@ pub(super) async fn dispatch<B: RemoteBackend>(
                 None,
                 mutation,
             )
-            .map_err(|_| unavailable())?;
+            .map_err(|_| receipt_unavailable())?;
         sequence = Some(receipt.result_sequence);
     } else if mutation && result.is_ok() {
         let deleted = cmd.contains("delete") || cmd.contains("remove");
@@ -440,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_task_receipt_recovers_only_the_admitted_run_without_storing_output() {
+    fn manual_task_receipt_recovers_only_the_admitted_run_ref_without_storing_output() {
         let run_id = format!("run_{}", Uuid::new_v4());
         let task_id = format!("sched_{}", Uuid::new_v4());
         let raw = json!({"id":run_id,"taskId":task_id, "status":"queued", "trigger":"manual",
@@ -450,50 +411,10 @@ mod tests {
             serde_json::from_str::<Value>(&receipt).unwrap(),
             json!({"id":run_id,"taskId":task_id})
         );
-        let mut run: crate::scheduled_tasks::types::TaskRun = serde_json::from_value(raw).unwrap();
-        let ids = || TaskRunRef::parse(&receipt).unwrap();
-        let mut other = run.clone();
-        other.id = format!("run_{}", Uuid::new_v4());
-        assert!(matches!(
-            ids().reconcile(vec![other.clone()]),
-            Err(ApiError(StatusCode::CONFLICT, _))
-        ));
-        run.status = crate::scheduled_tasks::types::RunStatus::Succeeded;
-        let recovered = ids().reconcile(vec![other, run]).ok().unwrap();
-        let current: Value = serde_json::from_str(&recovered).unwrap();
-        assert_eq!(current["id"], run_id);
-        assert_eq!(current["status"], "succeeded");
-    }
-
-    #[test]
-    fn reconcile_after_chat_body_commit_without_reexecuting_input() {
-        use crate::chat::storage::{read_conversation_file, write_conversation_file_at_path};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("conv_test.json");
-        let original = serde_json::from_value(json!({
-            "id":"conv_test","revision": 4,"title":"committed","provider_id":"provider",
-            "model":"model","created_at":1,"updated_at":2,
-            "messages":[{"id":"msg_test","role":"user","content":"hello","timestamp":1}]
-        }))
-        .unwrap();
-        write_conversation_file_at_path(&path, original).unwrap();
-        let saved = || read_conversation_file(&path, "conv_test").unwrap();
-        assert!(matches!(
-            reconcile("conv_test", None, None, saved()),
-            Ok((_, None, true))
-        ));
-        assert!(
-            matches!(reconcile("conv_test", Some("msg_test"), None, saved()),
-            Err(ApiError(StatusCode::CONFLICT, detail)) if detail.as_str().unwrap().contains("已保存"))
-        );
-        assert!(matches!(
-            reconcile("conv_test", Some("msg_test"), Some(9), saved()),
-            Ok((_, Some(9), true))
-        ));
-        assert!(reconcile("conv_test", Some("msg_other"), Some(9), saved()).is_err());
-        assert!(reconcile("conv_other", None, Some(9), saved()).is_err());
-        assert_eq!(saved().messages.len(), 1);
+        let parsed = TaskRunRef::parse(&receipt).unwrap();
+        assert_eq!(parsed.id, run_id);
+        assert_eq!(parsed.task_id, task_id);
+        assert!(TaskRunRef::parse(r#"{"id":"bad","taskId":"bad"}"#).is_none());
     }
 
     #[test]

@@ -4,7 +4,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::host::AppHandle;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{
@@ -18,6 +17,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use kivio_host_core::chat_protocol::ChatProtocolEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::net::TcpListener;
@@ -27,12 +27,10 @@ use tokio_util::task::TaskTracker;
 use tower_service::Service;
 use uuid::Uuid;
 
-use crate::chat::protocol::ChatProtocolEvent;
 use crate::kivio_link::auth::{
     AuthSessionMethod, AuthenticatedEnvironmentSession, OAuthExchangeError, OAuthTokenRequest,
     SUBJECT_BROWSER_COOKIE,
 };
-use crate::kivio_link::commands::emit_kivio_link_snapshot;
 use crate::kivio_link::environment::{
     sample_host_resources, ServerDirectEndpoint, DEFAULT_WS_ACK_WINDOW,
 };
@@ -49,10 +47,8 @@ use crate::kivio_link::tunnel::{
 };
 
 use super::auth::{AuthError, SESSION_TTL, WS_TICKET_TTL};
-use super::backend::{
-    allowed_asset, data_root, development, local_admin_rpc_allowed, rpc_allowed, ApiError,
-    RemoteBackend, RpcBody, Unlisten,
-};
+use super::backend::{ApiError, DevViteConfig, RemoteBackend, RpcBody, Unlisten};
+use super::policy::{allowed_asset, development_owner, local_admin_rpc_allowed, rpc_allowed};
 use super::RemoteWebGateway;
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -85,25 +81,19 @@ const SANDBOX_ASSET_CSP: &str = concat!(
 const FALLBACK_PAGE: &str = "<!doctype html><html><head><title>Kivio Remote Access</title></head>\
     <body><p>The Kivio frontend is unavailable on the host. Build the frontend before compiling the server.</p></body></html>";
 
-struct ServerState<B> {
+struct ServerState {
     gateway: Arc<RemoteWebGateway>,
-    backend: B,
+    backend: Arc<dyn RemoteBackend>,
     static_root: Option<PathBuf>,
-    app: Option<AppHandle>,
     local_addr: Option<SocketAddr>,
     host_name: String,
     shutdown: CancellationToken,
     sockets: TaskTracker,
-    #[cfg(all(debug_assertions, feature = "desktop"))]
-    vite: Option<reqwest::Client>,
+    vite: Option<(DevViteConfig, reqwest::Client)>,
 }
 
-fn router<B: RemoteBackend>(state: Arc<ServerState<B>>) -> Router {
-    let version = state
-        .app
-        .as_ref()
-        .map(AppHandle::package_version)
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
+fn router(state: Arc<ServerState>) -> Router {
+    let version = state.backend.package_version();
     let api = Router::new()
         .route(
             "/health",
@@ -111,37 +101,34 @@ fn router<B: RemoteBackend>(state: Arc<ServerState<B>>) -> Router {
                 Json(json!({ "ok": true, "protocolVersion": PROTOCOL_VERSION, "version": version }))
             }),
         )
-        .route("/descriptor", get(descriptor::<B>))
+        .route("/descriptor", get(descriptor))
         .route(
             "/bots/transfer",
-            post(paired_transfer::<B>).layer(DefaultBodyLimit::max(8192)),
+            post(paired_transfer).layer(DefaultBodyLimit::max(8192)),
         )
-        .route("/oauth/token", post(oauth_token::<B>))
-        .route("/auth/login", post(login::<B>))
-        .route("/auth/logout", post(logout::<B>))
-        .route("/auth/ws-ticket", post(issue_ticket::<B>))
+        .route("/oauth/token", post(oauth_token))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/ws-ticket", post(issue_ticket))
         .route(
             "/auth/me",
             get(|_: UnifiedAuth| async { StatusCode::NO_CONTENT }),
         )
-        .route("/host-resources", get(host_resources::<B>))
-        .route("/shell", get(http_shell_stream::<B>))
-        .route("/asset", get(private_file::<B>))
-        .route("/assets/{token}", get(signed_asset_exact::<B>))
-        .route(
-            "/assets/{token}/{*filename}",
-            get(signed_asset_with_tail::<B>),
-        )
-        .route("/preview", get(html_preview::<B>))
-        .route("/preview/signed/{token}", get(signed_html_preview::<B>))
-        .route("/preview/tunnel", get(preview_loopback_tunnel::<B>))
-        .route("/cloud/link-proof", post(cloud_link_proof::<B>))
-        .route("/cloud/health", post(cloud_health::<B>))
-        .route("/cloud/mint", post(cloud_mint::<B>))
+        .route("/host-resources", get(host_resources))
+        .route("/shell", get(http_shell_stream))
+        .route("/asset", get(private_file))
+        .route("/assets/{token}", get(signed_asset_exact))
+        .route("/assets/{token}/{*filename}", get(signed_asset_with_tail))
+        .route("/preview", get(html_preview))
+        .route("/preview/signed/{token}", get(signed_html_preview))
+        .route("/preview/tunnel", get(preview_loopback_tunnel))
+        .route("/cloud/link-proof", post(cloud_link_proof))
+        .route("/cloud/health", post(cloud_health))
+        .route("/cloud/mint", post(cloud_mint))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .route(
             "/rpc",
-            post(rpc::<B>).layer(DefaultBodyLimit::max(MAX_RPC_BYTES)),
+            post(rpc).layer(DefaultBodyLimit::max(MAX_RPC_BYTES)),
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn(protect_mutations));
@@ -149,43 +136,39 @@ fn router<B: RemoteBackend>(state: Arc<ServerState<B>>) -> Router {
     Router::new()
         .route(
             "/oauth/token",
-            post(oauth_token::<B>).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+            post(oauth_token).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
         )
         .nest("/api/v1", api)
-        .route("/ws/v1", get(upgrade::<B>))
-        .route("/peer/v1", any(forward_peer_root::<B>))
-        .route("/peer/v1/{*rest}", any(forward_peer_subpath::<B>))
-        .route("/hooks/{*rest}", any(forward_hooks::<B>))
-        .fallback(get(static_asset::<B>))
+        .route("/ws/v1", get(upgrade))
+        .route("/peer/v1", any(forward_peer_root))
+        .route("/peer/v1/{*rest}", any(forward_peer_subpath))
+        .route("/hooks/{*rest}", any(forward_hooks))
+        .fallback(get(static_asset))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
-            validate_host_and_cors::<B>,
+            validate_host_and_cors,
         ))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
-pub(super) async fn serve<B: RemoteBackend>(
+pub async fn serve(
     listener: TcpListener,
     gateway: Arc<RemoteWebGateway>,
-    backend: B,
+    backend: Arc<dyn RemoteBackend>,
     static_root: Option<PathBuf>,
-    app: Option<AppHandle>,
     shutdown: CancellationToken,
 ) {
     let sockets = TaskTracker::new();
-    #[cfg(all(debug_assertions, feature = "desktop"))]
-    let vite = app.as_ref().and_then(|app| {
-        if !app.is_desktop() {
-            return None;
-        }
-        reqwest::Client::builder()
+    let vite = backend.dev_vite_config().and_then(|cfg| {
+        let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_millis(250))
             .timeout(Duration::from_secs(15))
             .build()
-            .ok()
+            .ok()?;
+        Some((cfg, client))
     });
     let local_addr = listener.local_addr().ok();
     let host_name = super::auth::hostname().trim().to_ascii_lowercase();
@@ -194,12 +177,10 @@ pub(super) async fn serve<B: RemoteBackend>(
         gateway,
         backend,
         static_root,
-        app,
         local_addr,
         host_name,
         shutdown: shutdown.clone(),
         sockets: sockets.clone(),
-        #[cfg(all(debug_assertions, feature = "desktop"))]
         vite,
     }));
 
@@ -323,7 +304,7 @@ fn oauth_error_response(err: OAuthExchangeError) -> Response {
     }
 }
 
-fn is_trusted_tunnel_parts<B>(parts: &Parts, state: &ServerState<B>) -> bool {
+fn is_trusted_tunnel_parts(parts: &Parts, state: &ServerState) -> bool {
     if parts.extensions.get::<TrustedTunnelExtension>().is_some() {
         return true;
     }
@@ -334,7 +315,7 @@ fn is_trusted_tunnel_parts<B>(parts: &Parts, state: &ServerState<B>) -> bool {
         .is_some_and(|given| given == state.gateway.kivio_link().connector().internal_ws_secret())
 }
 
-fn is_trusted_tunnel_req<B>(req: &Request, state: &ServerState<B>) -> bool {
+fn is_trusted_tunnel_req(req: &Request, state: &ServerState) -> bool {
     if req.extensions().get::<TrustedTunnelExtension>().is_some() {
         return true;
     }
@@ -345,7 +326,7 @@ fn is_trusted_tunnel_req<B>(req: &Request, state: &ServerState<B>) -> bool {
 }
 
 /// Reconstructs the external request URL (without query/fragment) for RFC 9449 DPoP `htu`.
-fn reconstruct_external_url<B>(parts: &Parts, state: &ServerState<B>) -> String {
+fn reconstruct_external_url(parts: &Parts, state: &ServerState) -> String {
     let request_path = parts
         .extensions
         .get::<axum::extract::OriginalUri>()
@@ -598,8 +579,8 @@ fn attach_cors_headers(headers: &mut HeaderMap, request_origin: Option<&HeaderVa
     );
 }
 
-async fn validate_host_and_cors<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn validate_host_and_cors(
+    State(state): State<Arc<ServerState>>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -693,12 +674,12 @@ async fn security_headers(request: Request, next: Next) -> Response {
 
 struct CookieSession(Uuid);
 
-impl<B: RemoteBackend> FromRequestParts<Arc<ServerState<B>>> for CookieSession {
+impl FromRequestParts<Arc<ServerState>> for CookieSession {
     type Rejection = ApiError;
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &Arc<ServerState<B>>,
+        state: &Arc<ServerState>,
     ) -> Result<Self, ApiError> {
         let addr = parts
             .extensions
@@ -726,12 +707,12 @@ impl<B: RemoteBackend> FromRequestParts<Arc<ServerState<B>>> for CookieSession {
 
 struct UnifiedAuth(AuthenticatedEnvironmentSession);
 
-impl<B: RemoteBackend> FromRequestParts<Arc<ServerState<B>>> for UnifiedAuth {
+impl FromRequestParts<Arc<ServerState>> for UnifiedAuth {
     type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &Arc<ServerState<B>>,
+        state: &Arc<ServerState>,
     ) -> Result<Self, Response> {
         let addr = parts
             .extensions
@@ -778,8 +759,8 @@ impl<B: RemoteBackend> FromRequestParts<Arc<ServerState<B>>> for UnifiedAuth {
 
 // This endpoint accepts a task-bound proof, never cookies, arbitrary RPC
 // commands, or a user-selected return URL.
-async fn paired_transfer<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn paired_transfer(
+    State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
@@ -789,17 +770,16 @@ async fn paired_transfer<B: RemoteBackend>(
     {
         return Err(forbidden());
     }
-    let app = state.app.as_ref().ok_or_else(forbidden)?;
     state.gateway.check_ownership().map_err(|_| forbidden())?;
-    crate::bots::remote::paired::exchange(app, payload)
+    state
+        .backend
+        .paired_bot_transfer(payload)
         .await
         .map(Json)
         .map_err(|_| forbidden())
 }
 
-async fn descriptor<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
-) -> impl IntoResponse {
+async fn descriptor(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     let desc = state
         .gateway
         .kivio_link()
@@ -809,7 +789,7 @@ async fn descriptor<B: RemoteBackend>(
     ([(header::CACHE_CONTROL, "no-store")], Json(desc))
 }
 
-async fn host_resources<B: RemoteBackend>(_: UnifiedAuth) -> Result<impl IntoResponse, ApiError> {
+async fn host_resources(_: UnifiedAuth) -> Result<impl IntoResponse, ApiError> {
     let snap = tokio::task::spawn_blocking(sample_host_resources)
         .await
         .map_err(|_| ApiError::internal())?;
@@ -853,10 +833,7 @@ fn parse_oauth_token_body(
     }
 }
 
-async fn oauth_token<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
-    request: Request,
-) -> Response {
+async fn oauth_token(State(state): State<Arc<ServerState>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -898,7 +875,7 @@ async fn oauth_token<B: RemoteBackend>(
 
     match result {
         Ok(Ok(token_resp)) => {
-            state.gateway.notify_changed(state.app.as_ref());
+            state.gateway.notify_changed();
             let mut resp = (StatusCode::OK, Json(&token_resp)).into_response();
             if let Ok(v) = HeaderValue::from_str(&token_resp.server_time_ms.to_string()) {
                 resp.headers_mut()
@@ -908,10 +885,7 @@ async fn oauth_token<B: RemoteBackend>(
         }
         Ok(Err(err)) => {
             if matches!(err, OAuthExchangeError::ApprovalPending { .. }) {
-                if let Some(app) = &state.app {
-                    let snap = state.gateway.kivio_link().connector().snapshot();
-                    emit_kivio_link_snapshot(app, &snap);
-                }
+                state.gateway.kivio_link().connector().emit_snapshot();
             }
             oauth_error_response(err)
         }
@@ -926,8 +900,8 @@ struct Login {
     device_label: Option<String>,
 }
 
-async fn login<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn login(
+    State(state): State<Arc<ServerState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
@@ -954,7 +928,7 @@ async fn login<B: RemoteBackend>(
                 AuthError::InvalidCredential => unauthorized(),
                 _ => ApiError::internal(),
             })?;
-    state.gateway.notify_changed(state.app.as_ref());
+    state.gateway.notify_changed();
     Ok((
         [(
             header::SET_COOKIE,
@@ -968,8 +942,8 @@ async fn login<B: RemoteBackend>(
     ))
 }
 
-async fn logout<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn logout(
+    State(state): State<Arc<ServerState>>,
     UnifiedAuth(session): UnifiedAuth,
     uri: Uri,
     headers: HeaderMap,
@@ -981,7 +955,7 @@ async fn logout<B: RemoteBackend>(
         .await
         .map_err(|_| ApiError::internal())?
         .map_err(|_| ApiError::internal())?;
-    state.gateway.notify_changed(state.app.as_ref());
+    state.gateway.notify_changed();
     Ok((
         [(
             header::SET_COOKIE,
@@ -991,8 +965,8 @@ async fn logout<B: RemoteBackend>(
     ))
 }
 
-async fn issue_ticket<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn issue_ticket(
+    State(state): State<Arc<ServerState>>,
     UnifiedAuth(session): UnifiedAuth,
     _body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -1001,11 +975,10 @@ async fn issue_ticket<B: RemoteBackend>(
     if session.method == AuthSessionMethod::Cookie {
         let gateway = Arc::clone(&state.gateway);
         let sid = session.session_id;
-        let ticket =
-            tokio::task::spawn_blocking(move || gateway.auth.lock().issue_ws_ticket(sid, now))
-                .await
-                .map_err(|_| ApiError::internal())?
-                .ok_or_else(unauthorized)?;
+        let ticket = tokio::task::spawn_blocking(move || gateway.issue_cookie_ws_ticket(sid, now))
+            .await
+            .map_err(|_| ApiError::internal())?
+            .ok_or_else(unauthorized)?;
         return Ok(Json(json!({
             "ticket": ticket,
             "expiresAt": (now + WS_TICKET_TTL).timestamp_millis(),
@@ -1151,8 +1124,10 @@ fn classify_rpc_command_for_shell(
 mod receipts;
 mod workspace;
 
-async fn execute_rpc_with_receipts<B: RemoteBackend>(
-    state: &Arc<ServerState<B>>,
+pub use receipts::receipt_unavailable;
+
+async fn execute_rpc_with_receipts(
+    state: &Arc<ServerState>,
     session: &AuthenticatedEnvironmentSession,
     cmd: String,
     args: Map<String, Value>,
@@ -1189,7 +1164,7 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
         && args.get("bindToSessionKey").and_then(Value::as_bool) == Some(true)
     {
         // A route upgrade issues a full-scope grant. Never elevate a restricted key.
-        if development::owner(session).is_none() {
+        if development_owner(session).is_none() {
             return Err(ApiError::forbidden());
         }
         let Some(jkt) = session.proof_key_thumbprint.clone() else {
@@ -1236,8 +1211,8 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
     receipts::dispatch(state, session, request, lookup).await
 }
 
-async fn rpc<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn rpc(
+    State(state): State<Arc<ServerState>>,
     UnifiedAuth(session): UnifiedAuth,
     headers: HeaderMap,
     Json(request): Json<Rpc>,
@@ -1341,8 +1316,8 @@ struct ShellQuery {
     omit_older_settled: Option<bool>,
 }
 
-async fn http_shell_stream<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn http_shell_stream(
+    State(state): State<Arc<ServerState>>,
     _: UnifiedAuth,
     Query(query): Query<ShellQuery>,
 ) -> Result<Response, ApiError> {
@@ -1358,8 +1333,8 @@ struct ShellBootstrap {
     known_ids: HashSet<String>,
 }
 
-async fn shell_bootstrap<B: RemoteBackend>(
-    state: &ServerState<B>,
+async fn shell_bootstrap(
+    state: &ServerState,
     resume_from: Option<u64>,
     omit_idle: bool,
     omit_older: bool,
@@ -1413,31 +1388,18 @@ async fn shell_bootstrap<B: RemoteBackend>(
     })
 }
 
-fn allowed_workspace_roots(app: Option<&AppHandle>) -> Vec<PathBuf> {
-    let Some(app) = app else {
-        return Vec::new();
-    };
-    crate::chat::storage::get_projects(app)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|p| p.root_path)
-        .filter(|p| !p.trim().is_empty())
-        .map(PathBuf::from)
-        .collect()
-}
-
-async fn serve_resolved_signed_asset<B: RemoteBackend>(
-    state: &ServerState<B>,
+async fn serve_resolved_signed_asset(
+    state: &ServerState,
     token: &str,
     tail: Option<&str>,
 ) -> Result<Response, ApiError> {
-    let app_clone = state.app.clone();
+    let backend = Arc::clone(&state.backend);
     let gateway = Arc::clone(&state.gateway);
     let token_owned = token.to_owned();
     let tail_owned = tail.map(str::to_owned);
 
     let resolved = tokio::task::spawn_blocking(move || {
-        let roots = allowed_workspace_roots(app_clone.as_ref());
+        let roots = backend.allowed_workspace_roots();
         gateway.kivio_link().resolve_asset(
             &roots,
             &token_owned,
@@ -1483,22 +1445,22 @@ async fn serve_resolved_signed_asset<B: RemoteBackend>(
     Ok(resp)
 }
 
-async fn signed_asset_exact<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn signed_asset_exact(
+    State(state): State<Arc<ServerState>>,
     AxumPath(token): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     serve_resolved_signed_asset(&state, &token, None).await
 }
 
-async fn signed_asset_with_tail<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn signed_asset_with_tail(
+    State(state): State<Arc<ServerState>>,
     AxumPath((token, filename)): AxumPath<(String, String)>,
 ) -> Result<Response, ApiError> {
     serve_resolved_signed_asset(&state, &token, Some(&filename)).await
 }
 
-async fn cloud_link_proof<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn cloud_link_proof(
+    State(state): State<Arc<ServerState>>,
     UnifiedAuth(session): UnifiedAuth,
     Json(req): Json<CloudLinkProofRequest>,
 ) -> Result<Response, ApiError> {
@@ -1523,8 +1485,8 @@ async fn cloud_link_proof<B: RemoteBackend>(
     .into_response())
 }
 
-async fn cloud_health<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn cloud_health(
+    State(state): State<Arc<ServerState>>,
     Json(body): Json<CloudSignedProofBody>,
 ) -> Response {
     match state
@@ -1543,8 +1505,8 @@ async fn cloud_health<B: RemoteBackend>(
     }
 }
 
-async fn cloud_mint<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn cloud_mint(
+    State(state): State<Arc<ServerState>>,
     Json(body): Json<CloudSignedProofBody>,
 ) -> Response {
     match state
@@ -1572,8 +1534,8 @@ struct PreviewTunnelQuery {
     dpop: Option<String>,
 }
 
-async fn preview_loopback_tunnel<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn preview_loopback_tunnel(
+    State(state): State<Arc<ServerState>>,
     Query(query): Query<PreviewTunnelQuery>,
     ws: WebSocketUpgrade,
     request: Request,
@@ -1640,10 +1602,7 @@ async fn preview_loopback_tunnel<B: RemoteBackend>(
     }
 }
 
-async fn forward_peer_root<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
-    request: Request,
-) -> Response {
+async fn forward_peer_root(State(state): State<Arc<ServerState>>, request: Request) -> Response {
     let Some(mut peer_router) = state.gateway.peer_router() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1653,10 +1612,7 @@ async fn forward_peer_root<B: RemoteBackend>(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn forward_peer_subpath<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
-    request: Request,
-) -> Response {
+async fn forward_peer_subpath(State(state): State<Arc<ServerState>>, request: Request) -> Response {
     let Some(mut peer_router) = state.gateway.peer_router() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1666,10 +1622,7 @@ async fn forward_peer_subpath<B: RemoteBackend>(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn forward_hooks<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
-    request: Request,
-) -> Response {
+async fn forward_hooks(State(state): State<Arc<ServerState>>, request: Request) -> Response {
     let Some(mut hooks_router) = state.gateway.hooks_router() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1684,8 +1637,8 @@ struct AssetPath {
     path: String,
 }
 
-async fn private_file<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn private_file(
+    State(state): State<Arc<ServerState>>,
     _: UnifiedAuth,
     Query(query): Query<AssetPath>,
 ) -> Result<Response, ApiError> {
@@ -1696,8 +1649,8 @@ async fn private_file<B: RemoteBackend>(
     {
         return Err(ApiError::forbidden());
     }
-    let root = match &state.app {
-        Some(app) => data_root(app)?,
+    let root = match state.backend.data_root() {
+        Some(root) => root?,
         None => state
             .gateway
             .app_data_dir()
@@ -1742,21 +1695,18 @@ async fn private_file<B: RemoteBackend>(
         .into_response())
 }
 
-async fn html_preview<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn html_preview(
+    State(state): State<Arc<ServerState>>,
     _: UnifiedAuth,
     Query(query): Query<AssetPath>,
 ) -> Result<Response, ApiError> {
-    let app = state.app.clone().ok_or_else(ApiError::internal)?;
     let path =
         percent_encoding::utf8_percent_encode(&query.path, percent_encoding::NON_ALPHANUMERIC);
     let request = axum::http::Request::builder()
         .uri(format!("/{path}"))
         .body(Vec::new())
         .map_err(|_| ApiError::internal())?;
-    let response = tokio::task::spawn_blocking(move || crate::html_preview::serve(&app, request))
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let response = state.backend.serve_html_preview(request).await?;
     let (mut parts, body) = response.into_parts();
     parts.headers.append(
         header::CONTENT_SECURITY_POLICY,
@@ -1765,8 +1715,8 @@ async fn html_preview<B: RemoteBackend>(
     Ok(Response::from_parts(parts, Body::from(body)))
 }
 
-async fn signed_html_preview<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn signed_html_preview(
+    State(state): State<Arc<ServerState>>,
     AxumPath(token): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     let now_ms = Utc::now().timestamp_millis();
@@ -1775,16 +1725,13 @@ async fn signed_html_preview<B: RemoteBackend>(
         .kivio_link()
         .resolve_preview(&token, now_ms)
         .ok_or_else(ApiError::forbidden)?;
-    let app = state.app.clone().ok_or_else(ApiError::internal)?;
     let encoded_path =
         percent_encoding::utf8_percent_encode(&preview_path, percent_encoding::NON_ALPHANUMERIC);
     let request = axum::http::Request::builder()
         .uri(format!("/{encoded_path}"))
         .body(Vec::new())
         .map_err(|_| ApiError::internal())?;
-    let response = tokio::task::spawn_blocking(move || crate::html_preview::serve(&app, request))
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let response = state.backend.serve_html_preview(request).await?;
     let (mut parts, body) = response.into_parts();
     if parts.status == StatusCode::OK {
         parts.headers.insert(
@@ -1806,8 +1753,8 @@ struct Ticket {
     dpop: Option<String>,
 }
 
-async fn upgrade<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn upgrade(
+    State(state): State<Arc<ServerState>>,
     Query(query): Query<Ticket>,
     ws: WebSocketUpgrade,
     request: Request,
@@ -1838,10 +1785,9 @@ async fn upgrade<B: RemoteBackend>(
             }
             let gateway = Arc::clone(&state.gateway);
             let ticket = query.ticket;
-            let Ok(Some(cookie_sid)) = tokio::task::spawn_blocking(move || {
-                gateway.auth.lock().consume_ws_ticket(&ticket, now)
-            })
-            .await
+            let Ok(Some(cookie_sid)) =
+                tokio::task::spawn_blocking(move || gateway.consume_cookie_ws_ticket(&ticket, now))
+                    .await
             else {
                 return unauthorized().into_response();
             };
@@ -1963,19 +1909,16 @@ async fn send_frame(socket: &mut WebSocket, frame: ServerFrame<'_>) -> Result<()
     send_raw_text(socket, data).await
 }
 
-async fn run_socket<B: RemoteBackend>(
-    state: Arc<ServerState<B>>,
+async fn run_socket(
+    state: Arc<ServerState>,
     session: AuthenticatedEnvironmentSession,
     mut socket: WebSocket,
 ) {
     if state.shutdown.is_cancelled() {
         return;
     }
-    let events = state.gateway.events.subscribe();
-    let Some(mut connection) = state
-        .gateway
-        .register_connection(session.session_id, state.app.clone())
-    else {
+    let events = state.gateway.subscribe_protocol_events();
+    let Some(mut connection) = state.gateway.register_connection(session.session_id) else {
         close_socket(&mut socket, Some("session_revoked")).await;
         return;
     };
@@ -2062,9 +2005,9 @@ impl ShellSubscriptionState {
     }
 }
 
-async fn emit_live_shell_event<B: RemoteBackend>(
+async fn emit_live_shell_event(
     socket: &mut WebSocket,
-    state: &ServerState<B>,
+    state: &ServerState,
     sub: &mut ShellSubscriptionState,
     ev: &ShellStoredEvent,
 ) -> Result<(), ()> {
@@ -2116,9 +2059,9 @@ async fn emit_live_shell_event<B: RemoteBackend>(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn relay<B: RemoteBackend>(
+async fn relay(
     socket: &mut WebSocket,
-    state: &Arc<ServerState<B>>,
+    state: &Arc<ServerState>,
     session: &AuthenticatedEnvironmentSession,
     mut events: broadcast::Receiver<Arc<ChatProtocolEvent>>,
 ) -> Result<(), ()> {
@@ -2134,7 +2077,8 @@ async fn relay<B: RemoteBackend>(
             server_time_ms: now_ms,
             environment_id: desc_svc.environment_id(),
             ack_window: DEFAULT_WS_ACK_WINDOW,
-            workspace_watch: state.app.is_some() && session.has_full_environment_access(),
+            workspace_watch: state.backend.supports_workspace_watch()
+                && session.has_full_environment_access(),
             direct_endpoints,
         },
     )
@@ -2226,9 +2170,15 @@ async fn relay<B: RemoteBackend>(
                         "workspace_watch" => {
                             // Replacing or dropping this receiver releases this socket's lease.
                             workspace_rx = None;
-                            if let (Some(app), Ok(request)) = (&state.app, serde_json::from_value::<workspace::Request>(parsed.clone())) {
-                                if session.has_full_environment_access() {
-                                    workspace_rx = Some(workspace::subscribe(app.clone(), development::owner(session).is_some(), request));
+                            if state.backend.supports_workspace_watch() {
+                                if let Ok(request) = serde_json::from_value::<workspace::Request>(parsed.clone()) {
+                                    if session.has_full_environment_access() {
+                                        workspace_rx = Some(workspace::subscribe(
+                                            Arc::clone(&state.backend),
+                                            development_owner(session).is_some(),
+                                            request,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -2428,21 +2378,11 @@ async fn close_socket(socket: &mut WebSocket, revoked: Option<&'static str>) {
     .await;
 }
 
-pub(super) fn debug_dist() -> Option<PathBuf> {
-    #[cfg(all(debug_assertions, feature = "desktop"))]
-    return Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist"));
-    #[cfg(not(all(debug_assertions, feature = "desktop")))]
-    None
-}
-
-async fn static_asset<B: RemoteBackend>(
-    State(state): State<Arc<ServerState<B>>>,
+async fn static_asset(
+    State(state): State<Arc<ServerState>>,
     uri: Uri,
-    #[cfg(all(debug_assertions, feature = "desktop"))] headers: HeaderMap,
-    #[cfg(all(debug_assertions, feature = "desktop"))] upgrade: Result<
-        WebSocketUpgrade,
-        axum::extract::ws::rejection::WebSocketUpgradeRejection,
-    >,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Result<Response, StatusCode> {
     let path = percent_encoding::percent_decode_str(uri.path())
         .decode_utf8()
@@ -2457,8 +2397,7 @@ async fn static_asset<B: RemoteBackend>(
     ) {
         return Err(StatusCode::NOT_FOUND);
     }
-    #[cfg(all(debug_assertions, feature = "desktop"))]
-    if let Some(vite) = &state.vite {
+    if let Some((vite_cfg, vite_client)) = &state.vite {
         if let Ok(upgrade) = upgrade {
             if relative.is_empty()
                 && origin_matches_host(&headers)
@@ -2466,12 +2405,12 @@ async fn static_asset<B: RemoteBackend>(
                     .get(header::SEC_WEBSOCKET_PROTOCOL)
                     .is_some_and(|value| value == "vite-hmr")
             {
-                return vite_hmr(upgrade, uri, &state).await;
+                return vite_hmr(upgrade, uri, &vite_cfg.vite_addr, &state).await;
             }
             return Err(StatusCode::FORBIDDEN);
         }
-        if vite_path_allowed(relative).await {
-            if let Some(response) = proxy_vite(vite, &uri).await? {
+        if vite_path_allowed(&vite_cfg.project_root, relative).await {
+            if let Some(response) = proxy_vite(vite_client, &vite_cfg.vite_addr, &uri).await? {
                 return Ok(response);
             }
         }
@@ -2482,34 +2421,22 @@ async fn static_asset<B: RemoteBackend>(
     }
     let route = relative.is_empty() || Path::new(relative).extension().is_none();
     let relative = if route { "index.html" } else { relative };
-    if let Some(app) = state.app.as_ref().filter(|app| app.is_desktop()) {
-        if !crate::host::is_dev() || dist_file(&state, relative).await?.is_some() {
-            if let Some(asset) = app.desktop_asset(relative) {
-                let html = looks_like_html(&asset.bytes);
-                if !html || relative.ends_with(".html") {
-                    return frontend_response(
-                        asset.bytes,
-                        &asset.mime_type,
-                        false,
-                        relative == "index.html",
-                    );
-                }
-            }
-        }
-    }
-    if let Some(app) = &state.app {
-        if !app.is_desktop() {
-            let name = relative.to_owned();
-            let asset =
-                tokio::task::spawn_blocking(move || crate::host::embedded_frontend_asset(&name))
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if let Some(bytes) = asset {
-                let mime = mime_guess::from_path(relative).first_or_octet_stream();
-                return frontend_response(bytes, mime.as_ref(), false, relative == "index.html");
-            }
-        }
+    let has_dist_file = if state.backend.is_desktop_dev_host() {
+        dist_file(&state, relative).await?.is_some()
+    } else {
+        false
+    };
+    if let Some(asset) = state
+        .backend
+        .resolve_frontend_asset(relative, has_dist_file)
+        .await?
+    {
+        return frontend_response(
+            asset.bytes,
+            &asset.mime_type,
+            false,
+            relative == "index.html",
+        );
     }
     if let Some(path) = dist_file(&state, relative).await? {
         let mime = mime_guess::from_path(&path).first_or_octet_stream();
@@ -2524,10 +2451,7 @@ async fn static_asset<B: RemoteBackend>(
     Err(StatusCode::NOT_FOUND)
 }
 
-async fn dist_file<B>(
-    state: &ServerState<B>,
-    relative: &str,
-) -> Result<Option<PathBuf>, StatusCode> {
+async fn dist_file(state: &ServerState, relative: &str) -> Result<Option<PathBuf>, StatusCode> {
     let Some(root) = &state.static_root else {
         return Ok(None);
     };
@@ -2546,7 +2470,7 @@ async fn dist_file<B>(
         .then_some(path))
 }
 
-fn looks_like_html(bytes: &[u8]) -> bool {
+pub fn looks_like_html(bytes: &[u8]) -> bool {
     let prefix = bytes.get(..bytes.len().min(16)).unwrap_or_default();
     let prefix = String::from_utf8_lossy(prefix)
         .trim_start()
@@ -2579,11 +2503,9 @@ fn frontend_response(
     Ok(response)
 }
 
-#[cfg(all(debug_assertions, feature = "desktop"))]
-const VITE_ADDR: &str = "127.0.0.1:5713";
+pub const DEFAULT_VITE_ADDR: &str = "127.0.0.1:5713";
 
-#[cfg(all(debug_assertions, feature = "desktop"))]
-async fn vite_path_allowed(relative: &str) -> bool {
+async fn vite_path_allowed(project: &Path, relative: &str) -> bool {
     const ROOTS: &[&str] = &[
         "src",
         "extensions",
@@ -2591,9 +2513,6 @@ async fn vite_path_allowed(relative: &str) -> bool {
         "public",
         "src-tauri/resources/experts",
     ];
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repository root");
     if relative.is_empty() || relative == "index.html" || relative.starts_with("pdfjs/") {
         return true;
     }
@@ -2634,10 +2553,13 @@ async fn vite_path_allowed(relative: &str) -> bool {
     false
 }
 
-#[cfg(all(debug_assertions, feature = "desktop"))]
-async fn proxy_vite(client: &reqwest::Client, uri: &Uri) -> Result<Option<Response>, StatusCode> {
+async fn proxy_vite(
+    client: &reqwest::Client,
+    vite_addr: &str,
+    uri: &Uri,
+) -> Result<Option<Response>, StatusCode> {
     let url = format!(
-        "http://{VITE_ADDR}{}",
+        "http://{vite_addr}{}",
         uri.path_and_query().map_or("/", |path| path.as_str())
     );
     let response = match client.get(url).send().await {
@@ -2664,15 +2586,15 @@ async fn proxy_vite(client: &reqwest::Client, uri: &Uri) -> Result<Option<Respon
     frontend_response(bytes, &mime, true, index).map(Some)
 }
 
-#[cfg(all(debug_assertions, feature = "desktop"))]
-async fn vite_hmr<B>(
+async fn vite_hmr(
     upgrade: WebSocketUpgrade,
     uri: Uri,
-    state: &ServerState<B>,
+    vite_addr: &str,
+    state: &ServerState,
 ) -> Result<Response, StatusCode> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let path = uri.path_and_query().map_or("/", |path| path.as_str());
-    let mut request = format!("ws://{VITE_ADDR}{path}")
+    let mut request = format!("ws://{vite_addr}{path}")
         .into_client_request()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     request.headers_mut().insert(
@@ -2720,13 +2642,12 @@ async fn vite_hmr<B>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::protocol::{
+    use crate::remote_web::backend::{ApiResult, BoxFuture, EventHandler};
+    use futures::{SinkExt, StreamExt};
+    use kivio_host_core::chat_protocol::{
         ChatConversationEvent, ChatConversationEventEnvelope, ChatProtocolScope,
         CHAT_PROTOCOL_VERSION,
     };
-    use crate::host::Emitter;
-    use crate::remote_web::backend::{listen_event, ApiResult, EventHandler};
-    use futures::{SinkExt, StreamExt};
     use parking_lot::Mutex;
     use reqwest::{Client, RequestBuilder};
     use serde_json::Value;
@@ -2738,36 +2659,81 @@ mod tests {
     };
     use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+    #[derive(Default)]
+    struct MockEventBus {
+        next_id: u64,
+        listeners: HashMap<u64, (String, Arc<dyn Fn(Value) + Send + Sync>)>,
+    }
+
+    impl MockEventBus {
+        fn emit(&self, name: &str, payload: Value) {
+            let callbacks: Vec<_> = self
+                .listeners
+                .values()
+                .filter(|(event, _)| event == name)
+                .map(|(_, cb)| Arc::clone(cb))
+                .collect();
+            for cb in callbacks {
+                cb(payload.clone());
+            }
+        }
+    }
+
     struct MockRemoteBackend {
         calls: Arc<Mutex<Vec<(String, Value)>>>,
-        app: AppHandle,
+        events: Arc<Mutex<MockEventBus>>,
+        workspace_watch: bool,
+        allowed_roots: Arc<Mutex<Vec<PathBuf>>>,
     }
 
     impl RemoteBackend for MockRemoteBackend {
-        async fn rpc(
-            &self,
+        fn rpc<'a>(
+            &'a self,
             cmd: String,
             args: Value,
-            _session: &AuthenticatedEnvironmentSession,
+            _session: &'a AuthenticatedEnvironmentSession,
             _reserved_creation_id: Option<String>,
-        ) -> ApiResult<RpcBody> {
-            let fail = cmd == "chat_get_conversation";
-            let raw = cmd == "get_model_database" && args.get("catalog").is_none();
-            self.calls.lock().push((cmd, args.clone()));
-            if fail {
-                return Err(ApiError(
-                    StatusCode::BAD_REQUEST,
-                    json!({"kind": "not_found"}),
-                ));
-            }
-            if raw {
-                return Ok(RpcBody::Raw(vec![0, 127, 255]));
-            }
-            Ok(RpcBody::Json(args.to_string()))
+        ) -> BoxFuture<'a, ApiResult<RpcBody>> {
+            Box::pin(async move {
+                let fail = cmd == "chat_get_conversation";
+                let raw = cmd == "get_model_database" && args.get("catalog").is_none();
+                self.calls.lock().push((cmd, args.clone()));
+                if fail {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        json!({"kind": "not_found"}),
+                    ));
+                }
+                if raw {
+                    return Ok(RpcBody::Raw(vec![0, 127, 255]));
+                }
+                Ok(RpcBody::Json(args.to_string()))
+            })
         }
 
         fn listen(&self, event: &str, handler: EventHandler) -> Unlisten {
-            listen_event(&self.app, event, handler)
+            let mut bus = self.events.lock();
+            bus.next_id += 1;
+            let id = bus.next_id;
+            let cb: Arc<dyn Fn(Value) + Send + Sync> = Arc::from(handler);
+            bus.listeners.insert(id, (event.to_owned(), cb));
+            let events = Arc::clone(&self.events);
+            Box::new(move || {
+                events.lock().listeners.remove(&id);
+            })
+        }
+
+        fn supports_workspace_watch(&self) -> bool {
+            self.workspace_watch
+        }
+
+        fn resolve_workspace_workdir(&self, workdir: &str, _developer: bool) -> Option<PathBuf> {
+            let canonical = Path::new(workdir.trim()).canonicalize().ok()?;
+            let roots = self.allowed_roots.lock();
+            roots
+                .iter()
+                .any(|root| canonical.starts_with(root))
+                .then_some(canonical)
         }
     }
 
@@ -2777,7 +2743,8 @@ mod tests {
         gateway: Arc<RemoteWebGateway>,
         addr: SocketAddr,
         calls: Arc<Mutex<Vec<(String, Value)>>>,
-        app: AppHandle,
+        events: Arc<Mutex<MockEventBus>>,
+        allowed_roots: Arc<Mutex<Vec<PathBuf>>>,
         client: Client,
         shutdown: CancellationToken,
         task: tokio::task::JoinHandle<()>,
@@ -2786,33 +2753,38 @@ mod tests {
 
     impl Fixture {
         async fn start(static_root: Option<PathBuf>) -> Self {
-            Self::start_with_app(static_root, false).await
+            Self::start_with_workspace(static_root, false).await
         }
 
-        async fn start_with_app(static_root: Option<PathBuf>, with_app: bool) -> Self {
+        async fn start_with_workspace(static_root: Option<PathBuf>, workspace_watch: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let gateway = Arc::new(RemoteWebGateway::load(dir.path().join("remote_web")).unwrap());
-            let app = AppHandle::new(dir.path().to_owned());
+            let gateway =
+                Arc::new(RemoteWebGateway::load_isolated(dir.path().join("remote_web")).unwrap());
             let calls = Arc::new(Mutex::new(Vec::new()));
+            let events = Arc::new(Mutex::new(MockEventBus::default()));
+            let allowed_roots = Arc::new(Mutex::new(Vec::new()));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let shutdown = CancellationToken::new();
+            let backend: Arc<dyn RemoteBackend> = Arc::new(MockRemoteBackend {
+                calls: Arc::clone(&calls),
+                events: Arc::clone(&events),
+                workspace_watch,
+                allowed_roots: Arc::clone(&allowed_roots),
+            });
             let task = tokio::spawn(serve(
                 listener,
                 gateway.clone(),
-                MockRemoteBackend {
-                    calls: calls.clone(),
-                    app: app.clone(),
-                },
+                backend,
                 static_root,
-                with_app.then(|| app.clone()),
                 shutdown.clone(),
             ));
             Self {
                 gateway,
-                app,
                 addr,
                 calls,
+                events,
+                allowed_roots,
                 shutdown,
                 task,
                 _dir: dir,
@@ -2949,7 +2921,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.json::<Value>().await.unwrap(),
-            json!({ "ok": true, "protocolVersion": 1, "version": env!("CARGO_PKG_VERSION") })
+            json!({ "ok": true, "protocolVersion": 1, "version": crate::KIVIO_APP_VERSION })
         );
         assert_eq!(fixture.session("").await.status(), StatusCode::UNAUTHORIZED);
     }
@@ -3314,26 +3286,11 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_watch_is_scoped_to_the_socket_and_rechecks_access() {
-        use crate::chat::{
-            storage,
-            types::{ChatProject, ChatProjectIndex},
-        };
-        let fixture = Fixture::start_with_app(None, true).await;
+        let fixture = Fixture::start_with_workspace(None, true).await;
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("src")).unwrap();
-        let mut index = ChatProjectIndex {
-            projects: vec![ChatProject {
-                id: "p".into(),
-                name: "project".into(),
-                root_path: Some(root.to_string_lossy().into_owned()),
-                description: None,
-                color: None,
-                created_at: 0,
-                updated_at: 0,
-            }],
-        };
-        storage::save_project_index(&fixture.app, &index).unwrap();
+        fixture.allowed_roots.lock().push(root.clone());
         let token = fixture.device().await;
         async fn send(socket: &mut ClientSocket, data: Value) {
             socket
@@ -3378,8 +3335,7 @@ mod tests {
             frame(&mut one).await,
             json!({"type":"workspace_activity","id":3,"state":"unavailable"})
         );
-        index.projects.clear();
-        storage::save_project_index(&fixture.app, &index).unwrap();
+        fixture.allowed_roots.lock().clear();
         std::fs::write(root.join("src/next.txt"), "next").unwrap();
         assert_eq!(
             frame(&mut two).await,
@@ -3420,8 +3376,8 @@ mod tests {
         }
         send(&mut socket, json!({"type":"ping","ts":42})).await;
         assert_eq!(frame(&mut socket).await, json!({"type":"pong","ts":42}));
-        fixture.app.emit(denied, 0).unwrap();
-        fixture.app.emit(name, json!({"version": 7})).unwrap();
+        fixture.events.lock().emit(denied, json!(0));
+        fixture.events.lock().emit(name, json!({"version": 7}));
         assert_eq!(
             frame(&mut socket).await,
             json!({"type": "tauri_event", "event": name, "payload": {"version":7}})
@@ -3429,7 +3385,7 @@ mod tests {
         send(&mut socket, json!({"type":"unlisten", "event":name})).await;
         send(&mut socket, json!({"type":"ping","ts":43})).await;
         assert_eq!(frame(&mut socket).await, json!({"type":"pong","ts":43}));
-        fixture.app.emit(name, 0).unwrap();
+        fixture.events.lock().emit(name, json!(0));
         let event = ChatProtocolEvent::Conversation(ChatConversationEventEnvelope {
             protocol_version: CHAT_PROTOCOL_VERSION,
             scope: ChatProtocolScope::Conversation,
@@ -3571,11 +3527,14 @@ mod tests {
         .expect("listener still accepts connections after shutdown");
     }
 
-    #[cfg(all(debug_assertions, feature = "desktop"))]
     #[tokio::test]
     async fn vite_can_load_the_main_workbench_expert_modules() {
-        assert!(vite_path_allowed("src-tauri/resources/experts/acceptance.json").await);
-        assert!(!vite_path_allowed("src-tauri/Cargo.toml").await);
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repository root");
+        assert!(vite_path_allowed(project, "src-tauri/resources/experts/acceptance.json").await);
+        assert!(!vite_path_allowed(project, "src-tauri/Cargo.toml").await);
     }
 
     #[tokio::test]

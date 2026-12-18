@@ -58,7 +58,7 @@ pub async fn kivio_primary_local_info(app: AppHandle) -> Result<PrimaryLocalBoot
         .try_state::<Arc<RemoteWebGateway>>()
         .ok_or("Local host not ready")?;
     if !gateway.is_running() {
-        gateway.ensure_loopback_started(&app).await;
+        gateway.ensure_loopback_started().await;
     }
     Ok(gateway.primary_local_info().await)
 }
@@ -85,7 +85,7 @@ pub async fn kivio_link_host_update(
 ) -> Result<KivioLinkHostSnapshot, String> {
     // Ensure local router is attached (and listener reconciled if enabled)
     if config.enabled == Some(true) && !gateway.is_running() {
-        gateway.ensure_loopback_started(&app).await;
+        gateway.ensure_loopback_started().await;
     }
     let snap = gateway
         .kivio_link()
@@ -124,34 +124,34 @@ pub fn kivio_link_revoke_device(
     }
     let snap = gateway.kivio_link().connector().snapshot();
     emit_kivio_link_snapshot(&app, &snap);
-    gateway.emit_snapshot(&app);
+    gateway.emit_snapshot();
     Ok(snap)
 }
 
 pub async fn kivio_ssh_environments_list(
     client: State<'_, super::ClientTunnels>,
 ) -> Result<Vec<DesktopSshEnvironmentConnection>, String> {
-    Ok(client.ssh.list().await)
+    Ok(client.ssh().list().await)
 }
 
 pub async fn kivio_ssh_environment_connect(
     client: State<'_, super::ClientTunnels>,
     target: DesktopSshEnvironmentTarget,
 ) -> Result<DesktopSshEnvironmentConnection, String> {
-    client.ssh.connect(target).await
+    client.ssh().connect(target).await
 }
 
 pub async fn kivio_ssh_environment_disconnect(
     client: State<'_, super::ClientTunnels>,
     connection_id: String,
 ) -> Result<bool, String> {
-    Ok(client.ssh.disconnect(&connection_id).await)
+    Ok(client.ssh().disconnect(&connection_id).await)
 }
 
 pub fn kivio_preview_tunnels_list(
     client: State<'_, super::ClientTunnels>,
 ) -> Result<Vec<PreviewTunnelInfo>, String> {
-    Ok(client.preview.list())
+    Ok(client.preview().list())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,7 +169,7 @@ pub async fn kivio_preview_tunnel_open(
         Some(url) => url,
         None => {
             // Try matching an active Desktop SSH tunnel for `environment_id`!
-            let ssh_list = client.ssh.list().await;
+            let ssh_list = client.ssh().list().await;
             if let Some(ssh_conn) = ssh_list
                 .into_iter()
                 .find(|c| c.environment_id == environment_id)
@@ -194,12 +194,12 @@ pub async fn kivio_preview_tunnel_open(
     let use_socks5 = mode.as_deref() == Some("socks5") || remote_port.is_none();
     if use_socks5 {
         client
-            .preview
+            .preview()
             .open_socks5_tunnel(environment_id, local_port, dial)
             .await
     } else {
         client
-            .preview
+            .preview()
             .open_port_forward(
                 environment_id,
                 remote_port.unwrap_or(3000),
@@ -214,7 +214,7 @@ pub async fn kivio_preview_tunnel_close(
     client: State<'_, super::ClientTunnels>,
     tunnel_id: String,
 ) -> Result<bool, String> {
-    Ok(client.preview.close(&tunnel_id).await)
+    Ok(client.preview().close(&tunnel_id).await)
 }
 
 pub fn host_resources_snapshot() -> HostResourcesSnapshot {
@@ -234,12 +234,12 @@ pub async fn kivio_tailscale_status(
 }
 
 pub async fn kivio_tailscale_serve_set(
-    app: AppHandle,
+    _app: AppHandle,
     gateway: State<'_, Arc<RemoteWebGateway>>,
     enabled: bool,
 ) -> Result<TailscaleStatusInfo, String> {
     let port = if enabled {
-        gateway.ensure_stable_port_for_tailscale(&app).await?
+        gateway.ensure_stable_port_for_tailscale().await?
     } else {
         gateway.active_or_configured_port()
     };
@@ -253,7 +253,7 @@ pub async fn kivio_tailscale_serve_set(
         .kivio_link()
         .descriptor_service()
         .invalidate_tailscale_cache();
-    gateway.emit_snapshot(&app);
+    gateway.emit_snapshot();
     Ok(status)
 }
 

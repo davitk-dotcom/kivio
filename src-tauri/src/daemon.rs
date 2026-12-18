@@ -60,7 +60,7 @@ fn serve(
     install_runtime(app, settings, usage_dir);
     install_host_work(app, &app_data_dir, Some(&guard))?;
     let gateway = install_host_services(app, &app_data_dir, guard, "headless")?;
-    let bound = host::async_runtime::block_on(gateway.start_with_override_config(app, remote_cfg))
+    let bound = host::async_runtime::block_on(gateway.start_with_override_config(remote_cfg))
         .map_err(std::io::Error::other)?;
     extensions::resume(app.clone());
     start_host_workers(app);

@@ -44,7 +44,7 @@ pub const CLOUD_LINK_CONFIG_FILE: &str = "cloud_link.json";
 pub const UPDATE_RESTART_MARKER_FILE: &str = "update_restart.json";
 pub const RELAY_CLIENTS_DIR: &str = "relay-clients";
 pub const UPDATE_RESTART_TTL_MS: i64 = 60_000;
-pub const INITIAL_TUNNEL_STREAM_WINDOW: u32 = 262_144;
+pub const INITIAL_TUNNEL_STREAM_WINDOW: u32 = kivio_link_proto::DEFAULT_INITIAL_STREAM_WINDOW;
 const TUNNEL_HEARTBEAT: Duration = Duration::from_secs(25);
 const TUNNEL_IDLE_LIMIT: Duration = TUNNEL_HEARTBEAT.saturating_mul(3);
 const TUNNEL_HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
@@ -822,6 +822,7 @@ fn process_exists(_pid: u32) -> bool {
 }
 
 fn stop_orphan_process(client: &RecordedProcessIdentity) -> bool {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut state = compare_process(client);
     if state != ProcessMatch::Same {
         return state == ProcessMatch::Gone;
@@ -1030,6 +1031,10 @@ impl KivioLinkHostConnector {
         if let Some(listener) = listener {
             listener(self.snapshot());
         }
+    }
+
+    pub fn emit_snapshot(&self) {
+        self.notify_snapshot_changed();
     }
 
     pub fn signing_key(&self) -> &EnvironmentSigningKey {
@@ -1659,7 +1664,7 @@ impl KivioLinkHostConnector {
         let builder = if local {
             reqwest::Client::builder().no_proxy()
         } else {
-            crate::network_proxy::client_builder()
+            crate::network::http_client_builder()
         }
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
@@ -1677,7 +1682,10 @@ impl KivioLinkHostConnector {
     /// Publishes a strictly redacted `AgentAwareness` status update (`running` / `waiting_for_approval` /
     /// `waiting_for_input` / `completed` / `failed` / `null`) signed with `ACTIVITY_PUBLISH_TYP`.
     /// Zero prompts, code, tool parameters, or raw error messages ever leave the host!
-    pub fn observe_protocol_for_awareness(&self, event: &crate::chat::protocol::ChatProtocolEvent) {
+    pub fn observe_protocol_for_awareness(
+        &self,
+        event: &kivio_host_core::chat_protocol::ChatProtocolEvent,
+    ) {
         let cfg = self.config.lock().clone();
         if !cfg.enabled || !cfg.notifications_enabled {
             return;
@@ -1694,8 +1702,8 @@ impl KivioLinkHostConnector {
         let env_id = self.descriptor_service.environment_id().to_owned();
         let host_label = cfg.label.clone().unwrap_or_else(|| "Kivio Host".into());
         let (thread_id, state_val): (String, Option<Value>) = match event {
-            crate::chat::protocol::ChatProtocolEvent::Run(env) => {
-                use crate::chat::protocol::ChatRunEvent;
+            kivio_host_core::chat_protocol::ChatProtocolEvent::Run(env) => {
+                use kivio_host_core::chat_protocol::ChatRunEvent;
                 let phase_headline_detail: Option<(&str, &str, Option<&str>)> = match &env.event {
                     ChatRunEvent::RunStarted { .. } => Some(("running", "Agent running", None)),
                     ChatRunEvent::ToolApprovalRequested { .. }
@@ -2008,7 +2016,7 @@ impl KivioLinkHostConnector {
         // the correct environment or negotiated the response window.
         let (ws_sink, mut ws_source, generation, initial) =
             tokio::time::timeout(TUNNEL_HANDSHAKE_LIMIT, async {
-                let (socket, _) = crate::network_proxy::connect_websocket(request)
+                let (socket, _) = crate::network::connect_websocket(request)
                     .await
                     .map_err(|err| format!("tunnel connect failed: {err}"))?;
                 let (mut sink, mut source) = socket.split();
@@ -2667,7 +2675,7 @@ fn build_relay_http_client(base_url: &str, timeout: Duration) -> Result<reqwest:
     let builder = if is_loopback {
         reqwest::Client::builder().no_proxy()
     } else {
-        crate::network_proxy::client_builder()
+        crate::network::http_client_builder()
     }
     .timeout(timeout);
     builder
@@ -3070,7 +3078,7 @@ mod tests {
             })
             .unwrap();
 
-        use crate::chat::protocol::{
+        use kivio_host_core::chat_protocol::{
             ChatProtocolEvent, ChatProtocolScope, ChatRunEvent, ChatRunEventEnvelope,
             CHAT_PROTOCOL_VERSION,
         };
