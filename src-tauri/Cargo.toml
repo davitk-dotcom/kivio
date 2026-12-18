@@ -325,22 +325,26 @@ tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 # 测试用：构造 reqwest::Response（不走网络）以驱动 retry/failover 单测。与 reqwest 传递依赖同版本。
 http = { workspace = true }
 
-# 主 crate 开发期关闭优化以加快增量编译（build.rs 已在 Windows MSVC 注入 8MB 线程栈）；
-# 依赖库通过下方 package."*" 保持 opt-level = 3。
+# 主 crate 开发期关闭优化并仅保留行号表以加快增量编译与链接（build.rs 已在 Windows MSVC 注入 8MB 线程栈）；
+# 依赖库通过下方 package."*" 保持 opt-level = 3 且关闭调试符号，避免数百 MB PDB 拖慢每次链接。
 [profile.dev]
 opt-level = 0
+debug = "line-tables-only"
 
-# 依赖库保持 opt-level 3。
+# 依赖库保持 opt-level 3、无调试符号。
 # 解决 `npm run dev` 下 Lens / 快速翻译冻结帧截图慢的问题：image/png/xcap 这类纯 CPU 的
 # 图像编码在未优化的 debug 依赖里慢几十倍（整屏 PNG 编码可达数秒）。优化依赖后接近 release。
 # 仅影响 dev 体验，不改变 release 安装包的产物。首次构建会因依赖按优化重编一次而变慢。
 [profile.dev.package."*"]
 opt-level = 3
+debug = 0
 
 # Windows 下 libtest 默认以 2MB 栈创建测试线程（覆盖 PE /STACK 头），未优化的深层嵌套
-# #[tokio::test] Future 状态机会触发栈溢出；test profile 保持 opt-level = 1 收敛栈帧，dev 维持 0。
+# #[tokio::test] Future 状态机会触发栈溢出；test profile 保持 opt-level = 1 收敛栈帧，
+# 调试信息同样收口为行号表（兼顾堆栈定位与编译/链接速度），dev 维持 opt-level = 0。
 [profile.test]
 opt-level = 1
+debug = "line-tables-only"
 
 # release 产物优化：缩小二进制、加快冷启动 mmap。纯产物层优化，不改运行时行为。
 # strip 去符号表（实测省 ~8%）；lto="thin" + codegen-units=8 在保持跨 crate 内联去冗余的同时
