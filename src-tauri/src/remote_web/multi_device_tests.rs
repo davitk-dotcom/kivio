@@ -296,7 +296,7 @@ async fn descriptor_and_host_resources_over_http_and_local_admin_rpc() {
     assert!(resources["cpuCount"].as_u64().unwrap() >= 1);
     assert!(resources["totalMemoryBytes"].as_u64().unwrap() > 0);
 
-    // 3. Local admin Bearer can invoke local_admin_rpc_allowed commands without Origin/cookie CSRF
+    // 3. Local admin Bearer can invoke LocalAdminOnly RPC commands without Origin/cookie CSRF
     let admin_rpc = h
         .client
         .post(format!("{}/api/v1/rpc", h.base_url()))
@@ -1718,15 +1718,25 @@ async fn server_owner_lock_persisted_runtime_and_desktop_primary_local_daemon_re
         now,
     );
     assert!(check(&prior, "POST", &rpc_url, "127.0.0.1", now).is_err());
-    assert!(!super::policy::local_admin_rpc_allowed(
-        "remote_web_reveal_master_token"
-    ));
-    assert!(!super::policy::local_admin_rpc_allowed(
-        "remote_web_copy_master_token"
-    ));
-    assert!(!super::policy::local_admin_rpc_allowed(
-        "kivio_primary_local_proof"
-    ));
+    let admin_session = crate::kivio_link::auth::AuthenticatedEnvironmentSession {
+        session_id: Uuid::new_v4(),
+        subject: crate::kivio_link::auth::SUBJECT_ADMIN_BOOTSTRAP.into(),
+        scopes: vec!["environment:full".into(), "access:write".into()],
+        method: crate::kivio_link::auth::AuthSessionMethod::LocalAdminBearer,
+        proof_key_thumbprint: None,
+        expires_at_ms: None,
+    };
+    assert!(
+        super::policy::authorize_rpc_command("remote_web_reveal_master_token", &admin_session,)
+            .is_err()
+    );
+    assert!(
+        super::policy::authorize_rpc_command("remote_web_copy_master_token", &admin_session,)
+            .is_err()
+    );
+    assert!(
+        super::policy::authorize_rpc_command("kivio_primary_local_proof", &admin_session,).is_err()
+    );
 
     let rpc_resp = h
         .client

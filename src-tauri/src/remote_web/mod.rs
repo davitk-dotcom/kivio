@@ -359,3 +359,5 @@ pub(crate) fn record_shell_bot_deleted(app: &AppHandle, bot_id: &str) {
 
 #[cfg(test)]
 mod multi_device_tests;
+#[cfg(test)]
+mod policy_matrix_tests;

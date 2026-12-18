@@ -22,11 +22,12 @@ pub(super) use kivio_remote::remote_web::backend::{
     resolve_changes, ApiError, ApiResult, BoxFuture, EventHandler, RemoteBackend, RpcBody, Unlisten,
 };
 use kivio_remote::remote_web::policy::{
-    allowed_asset, bot_watch_path_allowed, canonical_file, create_project_args_forbidden,
-    development_owner, has_native_channel_arg, is_host_privileged_automation_node,
-    scheduled_task_precheck_forbidden_raw, settings_security_changed,
-    update_project_root_path_changed, validate_im_channel_json, validate_media_reference_paths_in,
-    validate_pasted_paths, DevelopmentCommand,
+    allowed_asset, authorize_rpc_command, bot_watch_path_allowed, canonical_file,
+    has_native_channel_arg, is_host_privileged_automation_node,
+    scheduled_task_precheck_forbidden_raw, validate_create_project_args_for_tier,
+    validate_im_channel_json_for_tier, validate_media_reference_paths_in, validate_pasted_paths,
+    validate_settings_change, validate_update_project_args_for_tier, DevelopmentCommand,
+    SessionTier,
 };
 use kivio_remote::remote_web::server::receipt_unavailable;
 
@@ -74,30 +75,16 @@ impl RemoteBackend for HostBackend {
     ) -> BoxFuture<'a, ApiResult<RpcBody>> {
         Box::pin(async move {
             if has_native_channel_arg(&args) {
-                return Err(ApiError::forbidden());
+                return Err(ApiError::policy_denied(
+                    "Native IPC channel arguments are not permitted in Remote Web",
+                ));
             }
+            authorize_rpc_command(&cmd, session)?;
 
             let app = self.0.clone();
-            if matches!(
-                cmd.as_str(),
-                "device_notifications"
-                    | "device_notifications_read"
-                    | "bots_transfer_host"
-                    | "chat_stop_run"
-                    | "chat_consent_run"
-                    | "mobile_catalog"
-                    | "bot_groups"
-                    | "bot_group_post"
-                    | "automation_cancel_run"
-            ) && !session.has_full_environment_access()
-            {
-                return Err(ApiError::forbidden());
-            }
-            if cmd == "bots_transfer_return" && !session.has_write_access() {
-                return Err(ApiError::forbidden());
-            }
+            let tier = SessionTier::from_session(session);
             if cmd == "bots_transfer_host" {
-                let caller = (!session.is_local_admin()).then_some(session.session_id);
+                let caller = (tier != SessionTier::LocalAdmin).then_some(session.session_id);
                 return ok_result(
                     crate::bots::remote::workbench::execute(
                         &app,
@@ -111,14 +98,13 @@ impl RemoteBackend for HostBackend {
                 cmd.as_str(),
                 "device_push_key" | "device_push_subscribe" | "device_push_unsubscribe"
             ) {
-                if !session.has_full_environment_access() || session.is_local_admin() {
-                    return Err(ApiError::forbidden());
-                }
                 if args["nativeUnifiedPush"].as_bool() == Some(true)
                     && (session.subject != crate::kivio_link::auth::SUBJECT_CLOUD_CONNECT
                         || session.proof_key_thumbprint.is_none())
                 {
-                    return Err(ApiError::forbidden());
+                    return Err(ApiError::policy_denied(
+                        "Native UnifiedPush registration requires a verified Kivio Link device session",
+                    ));
                 }
                 let caller = session.session_id.to_string();
                 let owner = session.proof_key_thumbprint.clone();
@@ -133,12 +119,11 @@ impl RemoteBackend for HostBackend {
             if let Some(command) = DevelopmentCommand::parse(&cmd) {
                 return development::dispatch(command, app, session, &cmd, args).await;
             }
-            if !session.is_local_admin() {
+            if tier != SessionTier::LocalAdmin {
                 let app_check = app.clone();
                 let cmd_check = cmd.clone();
                 let args_check = args.clone();
-                let developer = development_owner(session).is_some();
-                run_blocking(move || validate_args(&app_check, &cmd_check, &args_check, developer))
+                run_blocking(move || validate_args(&app_check, &cmd_check, &args_check, tier))
                     .await?;
             }
 
@@ -147,7 +132,7 @@ impl RemoteBackend for HostBackend {
                 if let Some(handler_fut) = gateway.try_dispatch_extension_rpc(&cmd, &args) {
                     return match handler_fut.await {
                         Ok(val) => ok_body(val),
-                        Err(err) => Err(ApiError(StatusCode::BAD_REQUEST, Value::String(err))),
+                        Err(err) => Err(ApiError::new(StatusCode::BAD_REQUEST, Value::String(err))),
                     };
                 }
             }
@@ -332,7 +317,7 @@ impl RemoteBackend for HostBackend {
                             return Err(receipt_unavailable());
                         }
                         if !has_sequence {
-                            return Err(ApiError(
+                            return Err(ApiError::new(
                                 StatusCode::CONFLICT,
                                 Value::String(
                                     "消息已保存，请在原对话确认执行状态，勿重复发送。".into(),
@@ -507,9 +492,9 @@ async fn dispatch_direct_rust_command(
                 let outcome =
                     crate::chat::commands::interaction::stop_matching_run(&app, &conversation, run)
                         .await
-                        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.into()))?
+                        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?
                         .ok_or_else(|| {
-                            ApiError(StatusCode::CONFLICT, "Run already finished".into())
+                            ApiError::new(StatusCode::CONFLICT, "Run already finished")
                         })?;
                 if let Some(warning) = outcome.warning {
                     return ok_body(json!({"success": true, "warning": warning}));
@@ -519,7 +504,7 @@ async fn dispatch_direct_rust_command(
                 state
                     .chat_interactions()
                     .respond_matching_consent(&conversation, &run, granted)
-                    .map_err(|e| ApiError(StatusCode::CONFLICT, e.into()))?;
+                    .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
                 crate::chat::protocol::resolve_session_consent(&app, &run);
             }
             ok_body(json!({"success": true}))
@@ -1897,7 +1882,9 @@ async fn dispatch_direct_rust_command(
                     })
             };
             if !allowed {
-                return Err(ApiError::forbidden());
+                return Err(ApiError::policy_denied(
+                    "MCP server is disabled or ineligible for runtime tool inspection",
+                ));
             }
             ok_result(
                 crate::mcp::registry::chat_mcp_list_tool_defs(app.clone(), state, server_id).await,
@@ -2809,7 +2796,7 @@ async fn dispatch_direct_rust_command(
         )
         .await
         .map(RpcBody::Raw)
-        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.into())),
+        .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error)),
         "media_station_reference" => ok_result(
             crate::chat::media_station::media_station_reference(
                 app,
@@ -2842,12 +2829,14 @@ async fn dispatch_direct_rust_command(
         "kivio_peer_settings"
         | "kivio_peer_client_pairing"
         | "kivio_peer_thread_relay"
-        | "kivio_peer_handoff" => Err(ApiError(
+        | "kivio_peer_handoff" => Err(ApiError::new(
             StatusCode::NOT_IMPLEMENTED,
-            format!("Peer extension command `{cmd}` is not registered on this host").into(),
+            format!("Peer extension command `{cmd}` is not registered on this host"),
         )),
 
-        _ => Err(ApiError::forbidden()),
+        _ => Err(ApiError::policy_denied(format!(
+            "Command `{cmd}` is not dispatched over Remote Web RPC"
+        ))),
     }
 }
 
@@ -2935,7 +2924,12 @@ fn scheduled_task_precheck_forbidden(
     )
 }
 
-fn validate_im_channel(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
+fn validate_im_channel(
+    app: &AppHandle,
+    cmd: &str,
+    args: &Value,
+    tier: SessionTier,
+) -> ApiResult<()> {
     let input = match cmd {
         "im_create_channel" => &args["input"],
         "im_update_channel" => &args["patch"],
@@ -2954,20 +2948,21 @@ fn validate_im_channel(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()
             app.state::<crate::im::ImGateway>()
                 .store
                 .get_channel(id)
-                .map_err(|_| ApiError::forbidden())
+                .map_err(|_| ApiError::policy_denied("Unable to inspect stored IM channel"))
         })
         .transpose()?
         .flatten()
     } else {
         None
     };
-    validate_im_channel_json(
+    validate_im_channel_json_for_tier(
         cmd,
         input,
         existing.as_ref().map(|c| c.platform.as_str()),
         existing
             .as_ref()
             .and_then(|c| c.platform_options.server_url.as_deref()),
+        tier,
     )
 }
 
@@ -2980,7 +2975,9 @@ fn validate_file_watch(
 
     let path = Path::new(path.trim());
     if !path.is_absolute() {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::policy_denied(
+            "File watch path must be an absolute path",
+        ));
     }
     let resolved = match path.canonicalize() {
         Ok(path) => path,
@@ -2989,22 +2986,33 @@ fn validate_file_watch(
         {
             let parent = path
                 .parent()
-                .ok_or_else(ApiError::forbidden)?
+                .ok_or_else(|| ApiError::policy_denied("File watch path has no parent directory"))?
                 .canonicalize()
-                .map_err(|_| ApiError::forbidden())?;
-            parent.join(path.file_name().ok_or_else(ApiError::forbidden)?)
+                .map_err(|_| {
+                    ApiError::policy_denied("File watch parent directory cannot be resolved")
+                })?;
+            parent.join(
+                path.file_name()
+                    .ok_or_else(|| ApiError::policy_denied("File watch path has no file name"))?,
+            )
         }
-        Err(_) => return Err(ApiError::forbidden()),
+        Err(_) => {
+            return Err(ApiError::policy_denied(
+                "File watch path cannot be resolved",
+            ))
+        }
     };
     let directory = if resolved.is_dir() {
         &resolved
     } else {
-        resolved.parent().ok_or_else(ApiError::forbidden)?
+        resolved
+            .parent()
+            .ok_or_else(|| ApiError::policy_denied("File watch directory cannot be resolved"))?
     };
     let data = data_root(app)?;
     if let TaskTarget::Conversation { conversation_id } = target {
         let conversation = crate::chat::storage::load_conversation(app, conversation_id)
-            .map_err(|_| ApiError::forbidden())?;
+            .map_err(|_| ApiError::policy_denied("Target conversation cannot be loaded"))?;
         if let Some(home) = conversation
             .bot_id
             .as_deref()
@@ -3017,48 +3025,57 @@ fn validate_file_watch(
         }
     }
     if directory.starts_with(&data) || data.starts_with(directory) {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::policy_denied(
+            "File watch path cannot reside inside or enclose Kivio's application data directory",
+        ));
     }
-    let projects = crate::chat::storage::get_projects(app).map_err(|_| ApiError::forbidden())?;
+    let projects = crate::chat::storage::get_projects(app)
+        .map_err(|_| ApiError::policy_denied("Registered projects unavailable for watch check"))?;
     projects
         .into_iter()
         .filter_map(|project| project.root_path)
         .filter_map(|root| Path::new(&root).canonicalize().ok())
         .any(|root| directory.starts_with(root))
         .then_some(())
-        .ok_or_else(ApiError::forbidden)
+        .ok_or_else(|| {
+            ApiError::policy_denied("File watch path must stay inside a registered project")
+        })
 }
 
-fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> ApiResult<()> {
+fn validate_args(app: &AppHandle, cmd: &str, args: &Value, tier: SessionTier) -> ApiResult<()> {
     if has_native_channel_arg(args) {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::policy_denied(
+            "Native IPC channel arguments are not permitted in Remote Web",
+        ));
+    }
+    if tier == SessionTier::LocalAdmin {
+        return Ok(());
     }
 
-    validate_im_channel(app, cmd, args)?;
+    validate_im_channel(app, cmd, args, tier)?;
 
     if cmd == "save_settings" {
         let previous = app.state::<crate::state::AppState>();
         let current = crate::settings::sanitize_settings(previous.settings_read().clone());
         let next: crate::settings::Settings = serde_json::from_value(args["settings"].clone())
-            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid settings".into()))?;
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid settings"))?;
         let next = crate::settings::sanitize_settings(next);
-        if current.launch_at_startup != next.launch_at_startup
-            || crate::settings::hotkey_bindings_changed(&current, &next)
-            || settings_security_changed(&current, &next)
-        {
-            return Err(ApiError::forbidden());
-        }
+        let root = data_root(app)?;
+        validate_settings_change(&current, &next, tier, &root)?;
     }
 
-    if cmd == "chat_create_project" && create_project_args_forbidden(args) {
-        return Err(ApiError::forbidden());
+    if cmd == "chat_create_project" {
+        let root = data_root(app)?;
+        validate_create_project_args_for_tier(args, tier, &root)?;
     }
 
     if cmd == "chat_fork_conversation"
         && opt_arg::<bool>(args, "createWorktree", "create_worktree")?.unwrap_or(false)
     {
-        if !developer {
-            return Err(ApiError::forbidden());
+        if !tier.is_full_device_or_admin() {
+            return Err(ApiError::requires_full_device(
+                "Creating a git worktree while forking a conversation requires a verified full-device session",
+            ));
         }
         let conversation_id: String = req_arg(args, "conversationId", "conversation_id")?;
         let repository: Option<String> =
@@ -3083,70 +3100,82 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> A
                 .get("projectId")
                 .or_else(|| args.get("project_id"))
                 .and_then(Value::as_str)
-                .ok_or_else(ApiError::forbidden)?;
+                .ok_or_else(|| ApiError::policy_denied("Missing projectId for project update"))?;
             let existing = crate::chat::storage::find_project_by_id(app, project_id)
-                .map_err(|_| ApiError::forbidden())?;
-            if update_project_root_path_changed(args, existing.root_path.as_deref()) {
-                return Err(ApiError::forbidden());
-            }
+                .map_err(|_| ApiError::policy_denied("Project not found"))?;
+            let root = data_root(app)?;
+            validate_update_project_args_for_tier(
+                args,
+                existing.root_path.as_deref(),
+                tier,
+                &root,
+            )?;
         }
     }
 
-    if cmd == "automation_save" {
+    if cmd == "automation_save" && !tier.is_full_device_or_admin() {
         let next: crate::automation::Automation =
             serde_json::from_value(args["automation"].clone())
-                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid automation".into()))?;
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid automation"))?;
         let existing = (!next.id.trim().is_empty())
             .then(|| load_existing_automation(app, &next.id))
             .flatten();
         if automation_save_has_forbidden_nodes(&next, existing.as_ref()) {
-            return Err(ApiError::forbidden());
+            return Err(ApiError::requires_full_device(
+                "Creating or modifying host command, file, or clipboard automation nodes requires a verified full-device session",
+            ));
         }
     }
 
-    if cmd == "automation_test_node" {
+    if cmd == "automation_test_node" && !tier.is_full_device_or_admin() {
         let id = args
             .get("id")
             .and_then(Value::as_str)
-            .ok_or_else(ApiError::forbidden)?;
+            .ok_or_else(|| ApiError::policy_denied("Missing automation id"))?;
         let node_id = args
             .get("nodeId")
             .or_else(|| args.get("node_id"))
             .and_then(Value::as_str)
-            .ok_or_else(ApiError::forbidden)?;
+            .ok_or_else(|| ApiError::policy_denied("Missing automation nodeId"))?;
         let automation = load_existing_automation(app, id)
-            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "Automation not found".into()))?;
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Automation not found"))?;
         if automation
             .nodes
             .iter()
             .find(|node| node.id == node_id)
             .is_some_and(|node| is_host_privileged_automation_node(&node.node_type))
         {
-            return Err(ApiError::forbidden());
+            return Err(ApiError::requires_full_device(
+                "Testing host command, file, or clipboard automation nodes requires a verified full-device session",
+            ));
         }
     }
 
     if cmd == "scheduled_task_save" {
         let next: crate::scheduled_tasks::types::ScheduledTaskInput =
             serde_json::from_value(args["task"].clone())
-                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid scheduled task".into()))?;
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid scheduled task"))?;
         use crate::scheduled_tasks::types::{ScheduleRule, TaskTarget};
-        let existing = next
-            .id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .and_then(|id| crate::scheduled_tasks::service(app).get(id).ok());
-        if scheduled_task_precheck_forbidden(
-            next.precheck.as_ref(),
-            existing.as_ref().and_then(|task| task.precheck.as_ref()),
-        ) || (next
-            .precheck
-            .as_ref()
-            .is_some_and(|pc| !pc.command.trim().is_empty())
-            && !matches!(&next.target, TaskTarget::Conversation { conversation_id }
-                if existing.as_ref().is_some_and(|task| task.conversation_id == *conversation_id)))
-        {
-            return Err(ApiError::forbidden());
+        if !tier.is_full_device_or_admin() {
+            let existing = next
+                .id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .and_then(|id| crate::scheduled_tasks::service(app).get(id).ok());
+            if scheduled_task_precheck_forbidden(
+                next.precheck.as_ref(),
+                existing.as_ref().and_then(|task| task.precheck.as_ref()),
+            ) || (next
+                .precheck
+                .as_ref()
+                .is_some_and(|pc| !pc.command.trim().is_empty())
+                && !matches!(&next.target, TaskTarget::Conversation { conversation_id }
+                    if existing.as_ref().is_some_and(|task| task.conversation_id == *conversation_id)))
+            {
+                return Err(ApiError::requires_full_device(
+                    "Configuring or modifying a scheduled task shell precheck requires a verified full-device session",
+                ));
+            }
         }
         if let ScheduleRule::FileWatch { path, .. } = &next.schedule {
             validate_file_watch(app, path, &next.target)?;
@@ -3173,7 +3202,9 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> A
     }
 
     if cmd == "chat_inspect_attachment_paths" {
-        let paths = args["paths"].as_array().ok_or_else(ApiError::forbidden)?;
+        let paths = args["paths"]
+            .as_array()
+            .ok_or_else(|| ApiError::policy_denied("Attachment paths must be an array"))?;
         validate_pasted_paths(paths)?;
     }
 
@@ -3186,21 +3217,27 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> A
     }
 
     if cmd == "chat_read_attachment" {
-        let path = args["path"].as_str().ok_or_else(ApiError::forbidden)?;
+        let path = args["path"]
+            .as_str()
+            .ok_or_else(|| ApiError::policy_denied("Attachment path must be a string"))?;
         let path = if args["workspaceRelative"].as_bool() == Some(true) {
-            return Err(ApiError::forbidden());
+            return Err(ApiError::policy_denied(
+                "Workspace-relative attachment reads are not permitted in Remote Web",
+            ));
         } else {
             crate::chat::attachments::resolve_attachment_file_path(
                 app,
                 args["conversationId"].as_str(),
                 path,
             )
-            .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.into()))?
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?
         };
         let root = data_root(app)?;
         let path = canonical_file(&path)?;
         if !path.strip_prefix(&root).is_ok_and(allowed_asset) {
-            return Err(ApiError::forbidden());
+            return Err(ApiError::policy_denied(
+                "Attachment path is outside permitted asset directories",
+            ));
         }
     }
 
@@ -3208,7 +3245,7 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, developer: bool) -> A
         && cmd != "dock_resolve_cwd"
         && !(cmd == "dock_pr_links" && args["workdir"].is_null())
     {
-        development::checked_workdir(app, cmd, args, developer)?;
+        development::checked_workdir(app, cmd, args, tier.is_full_device_or_admin())?;
     }
     Ok(())
 }

@@ -4,7 +4,9 @@ use std::path::Component;
 
 use super::*;
 use crate::dock::{fs, git, pull_requests, terminal};
-use kivio_remote::remote_web::policy::{development_owner as owner, DevelopmentCommand as Command};
+use kivio_remote::remote_web::policy::{
+    development_owner as owner, DevelopmentCommand as Command, SessionTier,
+};
 
 pub(super) async fn dispatch(
     command: Command,
@@ -14,7 +16,17 @@ pub(super) async fn dispatch(
     args: Value,
 ) -> ApiResult<RpcBody> {
     use Command::*;
-    let owner = owner(session).ok_or_else(ApiError::forbidden)?;
+    let tier = SessionTier::from_session(session);
+    let owner = if tier.is_full_device_or_admin() {
+        owner(session)
+    } else {
+        None
+    }
+    .ok_or_else(|| {
+        ApiError::requires_full_device(format!(
+            "Command `{cmd}` requires a verified full-device session"
+        ))
+    })?;
     let check = app.clone();
     let name = cmd.to_owned();
     let (wd, args) = run_blocking(move || {
@@ -138,7 +150,9 @@ pub(super) async fn dispatch(
         | DockTerminalClose => {
             let service = app
                 .try_state::<Arc<terminal::TerminalService>>()
-                .ok_or_else(ApiError::forbidden)?
+                .ok_or_else(|| {
+                    ApiError::policy_denied("Terminal service is unavailable on this host")
+                })?
                 .inner()
                 .clone();
             let mut args = args;
@@ -154,11 +168,12 @@ pub(super) async fn capabilities(
     args: Value,
 ) -> ApiResult<RpcBody> {
     let terminal = app.try_state::<Arc<terminal::TerminalService>>().is_some();
-    let granted = owner(session).is_some()
+    let granted = SessionTier::from_session(session).is_full_device_or_admin()
+        && owner(session).is_some()
         && run_blocking(
             move || match checked_workdir(&app, "dock_capabilities", &args, true) {
                 Ok(_) => Ok(true),
-                Err(ApiError(StatusCode::FORBIDDEN, _)) => Ok(false),
+                Err(err) if err.status == StatusCode::FORBIDDEN => Ok(false),
                 Err(err) => Err(err),
             },
         )
@@ -211,25 +226,33 @@ pub(in crate::remote_web) fn checked_workdir(
     // Never substitute a client-supplied workdir.
     let raw: String = if cmd == "chat_create_conversation_worktree" {
         let id: String = req_arg(args, "conversationId", "conversation_id")?;
-        let conversation =
-            storage::load_conversation(app, &id).map_err(|_| ApiError::forbidden())?;
+        let conversation = storage::load_conversation(app, &id).map_err(|_| {
+            ApiError::policy_denied("Conversation not found for worktree operation")
+        })?;
         let root = storage::resolve_conversation_project(app, &conversation)
-            .map_err(|_| ApiError::forbidden())?
+            .map_err(|_| ApiError::policy_denied("Failed to resolve conversation project"))?
             .and_then(|project| project.root_path)
-            .ok_or_else(ApiError::forbidden)?;
+            .ok_or_else(|| {
+                ApiError::policy_denied("Conversation is not bound to a registered project root")
+            })?;
         let repository: Option<String> = opt_arg(args, "repository", "repository")?;
-        git::worktree_repository(&root, repository.as_deref()).map_err(|_| ApiError::forbidden())?
+        git::worktree_repository(&root, repository.as_deref())
+            .map_err(|_| ApiError::policy_denied("Worktree repository is outside project root"))?
     } else {
         req_arg(args, "workdir", "workdir")?
     };
     let workdir = Path::new(raw.trim());
     if !workdir.is_absolute() {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::policy_denied("Workdir must be an absolute path"));
     }
-    let workdir = workdir.canonicalize().map_err(|_| ApiError::forbidden())?;
+    let workdir = workdir
+        .canonicalize()
+        .map_err(|_| ApiError::policy_denied("Workdir does not exist or cannot be resolved"))?;
     let data = data_root(app)?;
     if !workdir.is_dir() || workdir.starts_with(&data) || data.starts_with(&workdir) {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::policy_denied(
+            "Workdir cannot reside inside or enclose Kivio's application data directory",
+        ));
     }
     let roots: Vec<_> = storage::load_project_index(app)
         .map_err(|_| ApiError::internal())?
@@ -247,20 +270,28 @@ pub(in crate::remote_web) fn checked_workdir(
                 .then(|| linked_checkout(&workdir, &roots))
                 .flatten()
         })
-        .ok_or_else(ApiError::forbidden)?;
-    let wd = workdir.to_str().ok_or_else(ApiError::forbidden)?;
+        .ok_or_else(|| {
+            ApiError::policy_denied("Workdir is outside registered project directories")
+        })?;
+    let wd = workdir
+        .to_str()
+        .ok_or_else(|| ApiError::policy_denied("Workdir path is not valid UTF-8"))?;
     let git_operation =
         cmd.starts_with("dock_git_") || cmd.starts_with("dock_pr_") || cmd.starts_with("chat_");
     // Git searches parent directories. A registered subfolder cannot confer
     // access to its enclosing repository (notably stage/discard-all).
     let mut path_base = workdir.clone();
     if git_operation && Command::parse(cmd).is_some() {
-        if let Some(repo) = git::discover_repo(wd).map_err(|_| ApiError::forbidden())? {
-            path_base = Path::new(&repo)
-                .canonicalize()
-                .map_err(|_| ApiError::forbidden())?;
+        if let Some(repo) = git::discover_repo(wd)
+            .map_err(|_| ApiError::policy_denied("Failed to inspect Git repository boundary"))?
+        {
+            path_base = Path::new(&repo).canonicalize().map_err(|_| {
+                ApiError::policy_denied("Git repository root could not be resolved")
+            })?;
             if !path_base.starts_with(&allowed) || data.starts_with(&path_base) {
-                return Err(ApiError::forbidden());
+                return Err(ApiError::policy_denied(
+                    "Git repository root escapes registered project directory",
+                ));
             }
         }
     }
@@ -282,7 +313,9 @@ pub(in crate::remote_web) fn checked_workdir(
                 .components()
                 .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
             {
-                return Err(ApiError::forbidden());
+                return Err(ApiError::policy_denied(
+                    "Path escapes registered workspace directory",
+                ));
             }
             let target = path_base.join(relative);
             // For a new entry check its nearest existing parent as well.
@@ -294,7 +327,9 @@ pub(in crate::remote_web) fn checked_workdir(
                     .canonicalize()
                     .is_ok_and(|path| path.starts_with(&path_base))
                 {
-                    return Err(ApiError::forbidden());
+                    return Err(ApiError::policy_denied(
+                        "Path symlink escapes registered workspace directory",
+                    ));
                 }
             }
         }
