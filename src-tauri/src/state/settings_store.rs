@@ -137,8 +137,7 @@ pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), Stri
     let previous_settings = previous
         .get("settings")
         .cloned()
-        .map(decode_stored_settings)
-        .transpose()?
+        .and_then(|value| decode_stored_settings(value).ok())
         .map(sanitize_settings)
         .unwrap_or_default();
     let mut next = previous.clone();
@@ -512,5 +511,47 @@ mod tests {
                 decode_stored_settings(serde_json::to_value(persisted).unwrap()).unwrap();
             assert_eq!(effective_retry_attempts(&reopened), 11);
         }
+    }
+
+    #[test]
+    fn persist_settings_recovers_from_non_object_stored_settings_without_leaking_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(dir.path().to_path_buf());
+        let path = dir.path().join(SETTINGS_STORE);
+        std::fs::write(&path, r#"{"settings":"corrupt"}"#).unwrap();
+
+        // load_settings falls back to defaults instead of crashing.
+        let loaded = load_settings(&app);
+        assert_eq!(loaded.theme, Settings::default().theme);
+
+        // First persist must back up the incompatible payload once and repair settings.json.
+        let mut updated = loaded;
+        updated.theme = "dark".into();
+        persist_settings(&app, &updated).expect("persist_settings should recover non-object store");
+        assert_eq!(load_settings(&app).theme, "dark");
+
+        let recovery_count = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings-recovery-")
+                })
+                .count()
+        };
+        assert_eq!(recovery_count(), 1, "expected exactly one recovery backup");
+
+        // Second persist must not create additional recovery backups.
+        updated.theme = "light".into();
+        persist_settings(&app, &updated).expect("subsequent persist should succeed cleanly");
+        assert_eq!(load_settings(&app).theme, "light");
+        assert_eq!(
+            recovery_count(),
+            1,
+            "repaired settings.json must not trigger more recovery backups"
+        );
     }
 }
