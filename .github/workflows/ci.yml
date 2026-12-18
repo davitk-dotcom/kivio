@@ -204,7 +204,7 @@ jobs:
       - id: sidecar
         run: npm run build:swift
       - name: Rust workspace crate tests
-        run: cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml -p kivio-providers -p kivio-chat-core -p kivio-im -p kivio-remote -p kivio-external-agents
+        run: cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml -p kivio-providers -p kivio-chat-core -p kivio-tools -p kivio-work -p kivio-im -p kivio-remote -p kivio-external-agents
       - name: Rust core lib tests
         run: cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --lib
       - name: Rust bin & integration tests

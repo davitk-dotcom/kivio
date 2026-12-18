@@ -1,11 +1,15 @@
 //! Awaited workflow hooks. Legacy `hooks.rs` remains an observational channel.
 //! Input follows Claude/Codex event envelopes; decisions never bypass host approval.
 use crate::chat::agent::history::RuntimeMessage;
+#[cfg(test)]
+use kivio_tools::plugins::workflow_hooks::{compatible_input, native_input};
 pub use kivio_tools::plugins::workflow_hooks::{
-    expand, parse, parse_output, Handler, Hook, Outcome, Runtime, EVENTS,
+    expand, parse, parse_output, Handler, Hook, Outcome, Runtime, EVENTS, OUTPUT_LIMIT,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::time::Duration;
 
 type SessionCell = std::sync::Arc<tokio::sync::Mutex<Option<Vec<String>>>>;
 fn session_cell(runtime: &Runtime, session: &str) -> SessionCell {

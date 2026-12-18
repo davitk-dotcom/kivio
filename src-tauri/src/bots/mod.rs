@@ -349,9 +349,10 @@ pub(crate) mod routing {
 
 pub mod items {
     use super::store::{now_secs, BotStore};
-    use super::types::{BotItem, BotItemLinkKind, BotItemStatus};
+    use super::types::{BotItem, BotItemLinkKind};
     use crate::host::{AppHandle, Manager};
     use rusqlite::params;
+    use serde_json::{json, Value};
     use std::sync::OnceLock;
 
     pub use kivio_work::bots::items::*;
@@ -684,15 +685,17 @@ pub mod items {
 
 pub mod tidy_up {
     use crate::chat::model::{
-        complete_text_with_timeout, resolve_chat_model_selection, ModelTextCompletionRequest,
+        generate_request_from_openai_messages, generate_via_stream_collect, GenerateOptions,
+        GenerateRequestContext,
     };
     use crate::chat::model_metadata::chat_max_output_tokens_on_wire;
     use crate::host::{AppHandle, Manager};
     use crate::state::AppState;
     use serde_json::json;
+    use std::fs;
     use std::time::Duration;
 
-    use super::memory::read_memory_file;
+    use super::memory::parse_memory_document;
     use super::store::now_secs;
     use super::types::BotUpdateInput;
 
@@ -1783,7 +1786,7 @@ pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(),
     crate::im::on_bot_deleted(app, bot_id);
     bots.memory_turns.evict_bot(bot_id);
     bots.context_cache.evict_conversations(&roots);
-    bots.home_locks.lock().remove(bot_id);
+    bots.evict_home_lock(bot_id);
     crate::remote_web::record_shell_bot_deleted(app, bot_id);
     emit_changed(app);
     drop(retirements);

@@ -1,6 +1,6 @@
 //! Thin `src-tauri` host bridge for `kivio_work::bots::remote`.
 
-use super::{peer, routing, store::BotStore, tools::BotSendCallArgs};
+use super::{peer, routing, store::now_secs, tools::BotSendCallArgs};
 use crate::{
     app_mcp::peers::{infer_caller_mode_limit, post_persistent_peer_action, Action},
     chat::{
@@ -12,13 +12,13 @@ use crate::{
         self, ensure_service, AuthenticatedIncomingLink, LinkedSenderThread, PeerAccessLevel,
     },
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub use kivio_work::bots::remote::{
-    digest, eligible, is_origin, is_remote_message, message_id, pending, reserve, update_receipt,
-    validate, Pending, Request,
+    digest, eligible, is_remote_message, message_id, pending, reserve, update_receipt, validate,
+    Pending, Request,
 };
 
 fn authorize(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
@@ -292,7 +292,7 @@ async fn receive_request(
         });
     };
     validate(&to, &purpose, &subject, &body)?;
-    let _lock = bots.peer_send_lock.lock().await;
+    let _lock = bots.lock_peer_send().await;
     active()?;
     // The operation key belongs to this authenticated source and request.
     // An acknowledgement lost after commit cannot cause a second queue entry.
@@ -500,18 +500,19 @@ pub(super) fn watch_replies(app: AppHandle) {
 }
 
 pub(crate) mod paired {
-    use super::{digest, workbench::Route, Request};
+    use super::{
+        digest,
+        workbench::{self, Route},
+        Request,
+    };
     use crate::{
-        bots::{
-            service,
-            store::{now_secs, BotStore},
-        },
+        bots::{service, store::now_secs},
         host::{AppHandle, Manager},
-        kivio_link::crypto::EnvironmentSigningKey,
+        kivio_link::crypto::{decode_pem_or_b64_ed25519_public_key, EnvironmentSigningKey},
         peer_handoff::ensure_service,
         remote_web::{full_session_active, RemoteWebGateway},
     };
-    use rusqlite::{params, OptionalExtension};
+    use rusqlite::params;
     use serde_json::{json, Value};
     use std::{sync::Arc, time::Duration};
     use uuid::Uuid;
@@ -765,16 +766,13 @@ pub(crate) mod paired {
 }
 
 pub(crate) mod workbench {
-    use super::{
-        authorize, digest, dispatch_once, eligible, message_id, paired, reserve, validate, Request,
-    };
+    use super::{authorize, dispatch_once, eligible, paired, validate};
     use crate::{
-        bots::{peer, service, store::BotStore},
-        chat::storage::load_conversation,
+        bots::service,
+        chat::{storage::load_conversation, Conversation},
         host::AppHandle,
         peer_handoff::ensure_service,
     };
-    use rusqlite::params;
     use serde_json::{json, Value};
     use uuid::Uuid;
 

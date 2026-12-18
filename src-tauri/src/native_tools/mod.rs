@@ -10,13 +10,15 @@ use crate::settings::{ChatNativeToolsConfig, ModelProvider, Settings};
 use crate::state::AppState;
 
 pub(crate) use kivio_tools::native_tools::background_registry;
+#[cfg(target_os = "windows")]
+pub use kivio_tools::native_tools::find_git_bash;
 pub(crate) use kivio_tools::native_tools::lsp;
 pub use kivio_tools::native_tools::{
     apply_plugin_bin_path, bash_foreground_timeout_ms, build_delivery_artifact_for_path,
     build_shell_command, cleanup_stale_sandbox_exports, conversation_workspace_directory,
-    default_working_directory, edit_file, export_sandbox_artifacts, find_git_bash,
-    format_export_error, format_exported_paths, glob_files, html_to_text, kill_process_group,
-    legacy_outputs_dir, list_dir, merge_directory_without_overwrite, ordinary_workspace_directory,
+    default_working_directory, edit_file, export_sandbox_artifacts, format_export_error,
+    format_exported_paths, glob_files, html_to_text, kill_process_group, legacy_outputs_dir,
+    list_dir, merge_directory_without_overwrite, ordinary_workspace_directory,
     path_under_directory, preflight_directory_merge, read_file, read_file_summary,
     read_text_content, remove_sandbox_exports_for_conversation, resolve_read_path,
     resolve_sandbox_export_file_path, resolve_tool_existing_dir, resolve_tool_read_path,
@@ -212,6 +214,8 @@ impl kivio_tools::SettingsMcpHost for AppSettingsMcpHost {
     ) -> Result<Settings, String> {
         let state = self.app.state::<AppState>();
         crate::state::update_settings(&self.app, &state, change)
+            .map(|snapshot| snapshot.settings)
+            .map_err(|err| err.to_string())
     }
 
     fn mcp_disconnect_server<'a>(
@@ -300,7 +304,7 @@ impl kivio_tools::SettingsMcpHost for AppSettingsMcpHost {
             #[allow(deprecated)]
             self.app
                 .desktop()
-                .ok_or_else(|| "Desktop handle unavailable".to_string())?
+                .map_err(|err| err.to_string())?
                 .shell()
                 .open(url, None)
                 .map_err(|err| err.to_string())

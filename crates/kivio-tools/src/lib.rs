@@ -12,4 +12,7 @@ pub mod proc;
 pub mod self_config;
 pub mod skills;
 
-pub use host::{install_host, McpEventSink, NativeToolMeta, SettingsMcpHost, ToolsHost};
+pub use host::{
+    install_host, McpEventSink, NativeToolMeta, SecretRedactor, SettingsMcpHost, ShellToolRuntime,
+    ToolsHost,
+};

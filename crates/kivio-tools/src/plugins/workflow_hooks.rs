@@ -13,7 +13,7 @@ pub const EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
 ];
-const OUTPUT_LIMIT: usize = 64 * 1024;
+pub const OUTPUT_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Handler {
@@ -437,7 +437,7 @@ impl Runtime {
     }
 }
 
-fn compatible_input(input: &Value) -> Value {
+pub fn compatible_input(input: &Value) -> Value {
     let mut out = input.clone();
     let tool = input.get("tool_name").and_then(Value::as_str).unwrap_or("");
     let alias = match tool {
@@ -469,7 +469,7 @@ fn compatible_input(input: &Value) -> Value {
     out
 }
 
-fn native_input(original: &Value, mut updated: Value) -> Value {
+pub fn native_input(original: &Value, mut updated: Value) -> Value {
     if matches!(
         original["tool_name"].as_str(),
         Some("read" | "write" | "edit")

@@ -279,6 +279,8 @@ fn outer_domains_do_not_reference_tauri_directly() {
         root.join("src-tauri/src/external_agents"),
         root.join("crates/kivio-providers/src"),
         root.join("crates/kivio-chat-core/src"),
+        root.join("crates/kivio-tools/src"),
+        root.join("crates/kivio-work/src"),
         root.join("crates/kivio-im/src"),
         root.join("crates/kivio-remote/src"),
         root.join("crates/kivio-external-agents/src"),

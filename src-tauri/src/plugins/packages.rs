@@ -9,11 +9,22 @@ use crate::state::AppState;
 #[cfg(test)]
 pub(crate) use kivio_tools::plugins::packages::TestPackagesRoot;
 pub use kivio_tools::plugins::packages::{
-    active, component_markdown, contained, details, discover_active, expand_skill_body,
-    hook_runtime, import_catalog_package, installed_cli_bin_dir, list, managed_cli_bin_dir,
-    markdown_files, owner_enabled, preserve_catalog_data, resolve, Package, PackageMarketplace,
-    Resolved,
+    active, component_markdown, contained, discover_active, expand_skill_body, hook_runtime,
+    import_catalog_package, installed_cli_bin_dir, list, managed_cli_bin_dir, markdown_files,
+    owner_enabled, preserve_catalog_data, resolve, Package, PackageMarketplace, Resolved,
 };
+
+pub mod details {
+    pub use kivio_tools::plugins::packages::details::{
+        describe_bundled, describe_installed, describe_source, Details, Group, Item,
+    };
+
+    #[cfg_attr(feature = "desktop", tauri::command)]
+    pub async fn plugin_packages_describe(id: String) -> Result<Details, String> {
+        crate::native_tools::ensure_host_installed();
+        kivio_tools::plugins::packages::details::plugin_packages_describe(id).await
+    }
+}
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_list() -> Result<Vec<Package>, String> {

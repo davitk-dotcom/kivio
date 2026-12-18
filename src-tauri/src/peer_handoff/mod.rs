@@ -19,7 +19,12 @@ use uuid::Uuid;
 use crate::host::{AppHandle, Emitter, Manager};
 
 pub use kivio_work::peer_handoff::*;
-pub use kivio_work::peer_handoff::{git, handoff, relay, store};
+pub use kivio_work::peer_handoff::{git, handoff, store};
+
+pub mod relay {
+    pub use super::AppThreadReadBackend;
+    pub use kivio_work::peer_handoff::relay::*;
+}
 
 // ============================================================================
 // AppHandle-backed ThreadReadBackend

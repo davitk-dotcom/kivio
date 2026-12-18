@@ -178,6 +178,10 @@ impl Bots {
             .clone()
     }
 
+    pub fn evict_home_lock(&self, bot_id: &str) {
+        self.home_locks.lock().remove(bot_id);
+    }
+
     pub async fn lock_peer_send(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.peer_send_lock.lock().await
     }

@@ -240,14 +240,14 @@ pub(crate) async fn bot_dm_retry(
     message_id: String,
 ) -> Result<(), String> {
     let bots = service(&app);
-    let _lock = bots.peer_send_lock.lock().await;
+    let _lock = bots.lock_peer_send().await;
     let m = participant_message(&app, &bot_id, &message_id)?;
     if m.delivery == DirectDelivery::Failed {
         app.state::<crate::chat::orchestration_queue::OrchestrationQueue>()
             .release_finished_direct_attempt(&message_id)?;
         bots.store.direct_retry(&message_id, m.binding_version)?;
         super::direct::changed(&app, &message_id);
-        bots.peer_mail_changed.notify_one();
+        bots.notify_peer_mail_changed();
     } else if m.delivery == DirectDelivery::Delivered && !m.has_reply {
         super::direct::retry_delivered(&app, &m).await?;
     }
@@ -263,7 +263,7 @@ pub(crate) async fn bot_dm_rebind(
     binding_version: i64,
 ) -> Result<(), String> {
     let bots = service(&app);
-    let _lock = bots.peer_send_lock.lock().await;
+    let _lock = bots.lock_peer_send().await;
     let m = participant_message(&app, &bot_id, &message_id)?;
     if m.target_conversation_id == conversation_id && m.binding_version > binding_version {
         return Ok(());
@@ -304,7 +304,7 @@ pub(crate) async fn bot_dm_rebind(
         return Err("接收话题已变更，请刷新往来后重试".into());
     }
     super::direct::changed(&app, &message_id);
-    bots.peer_mail_changed.notify_one();
+    bots.notify_peer_mail_changed();
     Ok(())
 }
 

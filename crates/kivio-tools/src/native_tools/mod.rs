@@ -21,6 +21,8 @@ pub use sandbox_exports::{
     remove_sandbox_exports_for_conversation, resolve_sandbox_export_file_path,
     SandboxExportContext,
 };
+#[cfg(target_os = "windows")]
+pub use shell::find_git_bash;
 pub use shell::{
     apply_plugin_bin_path, bash_foreground_timeout_ms, bash_output, bash_output_with_outcome,
     build_shell_command, kill_background, kill_process_group, list_background,

@@ -34,6 +34,8 @@ pub(crate) fn load_runtime_settings(
     network_proxy::install(&settings.network_proxy);
     crate::provider_oauth::ensure_host_installed();
     chat::storage::ensure_host_installed();
+    crate::native_tools::ensure_host_installed();
+    bots::ensure_host_installed();
     external_agents::ensure_host_installed();
     external_agents::overrides::sync_from_settings(&settings);
     if let Some(owner) = owner {

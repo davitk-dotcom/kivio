@@ -12,6 +12,6 @@ pub mod bots;
 pub mod host;
 pub mod peer_handoff;
 pub mod scheduled_tasks;
-pub(crate) mod util;
+pub mod util;
 
 pub use host::{install_host, WorkHost};

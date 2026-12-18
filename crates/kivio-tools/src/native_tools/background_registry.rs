@@ -82,7 +82,7 @@ impl BackgroundCommandRegistry {
         self.changed
             .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn register(&self, job: BackgroundCommand) {
         let owner = job.conversation_id.clone();
         self.start(owner.as_deref(), || Ok((job, ()))).unwrap();

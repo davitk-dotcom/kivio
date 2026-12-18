@@ -1,6 +1,7 @@
 //! Thin `src-tauri` host bridge & delivery worker for `kivio_work::bots::peer`.
 
 use crate::host::{AppHandle, Emitter, Manager};
+use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 
 use crate::chat::orchestration::BOT_EVENT_OWNER;
@@ -378,7 +379,7 @@ pub fn spawn_delivery_worker(app: AppHandle) {
             } else {
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-                    _ = bots.peer_mail_changed.notified() => {}
+                    _ = bots.wait_peer_mail_changed() => {}
                 }
             }
         }
