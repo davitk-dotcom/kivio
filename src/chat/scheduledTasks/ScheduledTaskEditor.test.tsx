@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { RemoteHttpError } from '../../api/environmentContracts'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { ScheduledTask } from '../../api/scheduledTaskContracts'
@@ -376,5 +377,31 @@ describe('ScheduledTaskEditor', () => {
       thinkingLevelOverride: 'low',
       silentOnNoChange: true,
     })))
+  })
+
+  it('surfaces structured requires_full_device 403 cleanly without sticking saving state', async () => {
+    const policyErr = new RemoteHttpError(
+      403,
+      'Configuring shell precheck requires a verified full-device session',
+      {
+        code: 'requires_full_device',
+        requiredTier: 'owner_full_device',
+        rawMessage: 'Configuring shell precheck requires a verified full-device session',
+      },
+    )
+    vi.mocked(api.scheduledTaskSave).mockRejectedValueOnce(policyErr)
+    render(<ScheduledTaskEditor task={null} onClose={() => undefined} onSaved={() => undefined} />)
+    fireEvent.change(screen.getByRole('textbox', { name: '名称' }), { target: { value: 'Precheck task' } })
+    fireEvent.change(screen.getByRole('textbox', { name: '要让 AI 做什么' }), { target: { value: 'Run check' } })
+    fireEvent.change(screen.getByLabelText('前置预检命令（可选）'), { target: { value: 'git status' } })
+    await ready()
+
+    const saveBtn = screen.getByRole('button', { name: '保存' })
+    fireEvent.click(saveBtn)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe(policyErr.message)
+    expect(alert.textContent).not.toContain('RemoteHttpError:')
+    expect(saveBtn).not.toBeDisabled()
   })
 })

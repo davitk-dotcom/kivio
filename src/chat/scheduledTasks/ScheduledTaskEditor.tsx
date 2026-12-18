@@ -1,3 +1,4 @@
+import { canUseHostDialogs } from '../../api/environmentIpc'
 import { environmentView } from '../../api/environmentView'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
@@ -59,6 +60,10 @@ import {
   weekdayLabels,
   type ScheduledTaskTemplate,
 } from './scheduleSummary'
+
+function formatTaskError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
 
 function parsePatternList(raw: string): string[] {
   const seen = new Set<string>()
@@ -179,7 +184,7 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
       try {
         const items = await api.scheduledTaskRuns(taskId)
         if (!disposed && current === generation) { setRuns(items); setError('') }
-      } catch (err) { if (!disposed && current === generation) setError(String(err)) }
+      } catch (err) { if (!disposed && current === generation) setError(formatTaskError(err)) }
     }
     void reload()
     const listener = api.onScheduledTasksChanged(event => { if (event.taskId === taskId) void reload() })
@@ -194,14 +199,14 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
     try {
       await api.scheduledTaskRunDelete(taskId, run.id)
       setRuns(items => items?.filter(item => item.id !== run.id) ?? null)
-    } catch (err) { setError(String(err)) }
+    } catch (err) { setError(formatTaskError(err)) }
     finally { setBusyRunId(null) }
   }
   const cancel = async (run: ScheduledTaskRun) => {
     setBusyRunId(run.id)
     try {
       await api.scheduledTaskCancelRun(taskId, run.id)
-    } catch (err) { setError(String(err)) }
+    } catch (err) { setError(formatTaskError(err)) }
     finally { setBusyRunId(null) }
   }
   return <div className="kv-task-dialog-body custom-scrollbar">
@@ -424,7 +429,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   useEffect(() => {
     let cancelled = false
     void chatApi.getProjects().then(items => { if (!cancelled) setProjects(items) })
-      .catch(err => { if (!cancelled) setError(String(err)) })
+      .catch(err => { if (!cancelled) setError(formatTaskError(err)) })
     return () => { cancelled = true }
   }, [])
 
@@ -435,7 +440,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
       .then(([conversation]) => {
         if (!cancelled) setSelectedConversation(conversation ?? { id: conversationId, title: t.chatSchedulesDeletedConversation, updated_at: 0 })
       })
-      .catch(err => { if (!cancelled) setError(String(err)) })
+      .catch(err => { if (!cancelled) setError(formatTaskError(err)) })
     return () => { cancelled = true }
   }, [conversationId, t.chatSchedulesDeletedConversation])
 
@@ -444,7 +449,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     const timer = window.setTimeout(() => {
       void api.scheduledTaskPreview(schedule)
         .then(times => { if (!cancelled) setPreview({ schedule, times, error: '' }) })
-        .catch(err => { if (!cancelled) setPreview({ schedule, times: [], error: String(err) }) })
+        .catch(err => { if (!cancelled) setPreview({ schedule, times: [], error: formatTaskError(err) }) })
     }, 300)
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [schedule])
@@ -459,7 +464,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
         ? chatApi.searchConversations(query, 20)
         : chatApi.getConversations(0, 20)
       void search.then(items => { if (!cancelled) setResults({ query, items }) })
-        .catch(err => { if (!cancelled) setSearchError(String(err)) })
+        .catch(err => { if (!cancelled) setSearchError(formatTaskError(err)) })
     }, 300)
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [query, showConversationSearch])
@@ -512,7 +517,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
       })
       if (run) await api.scheduledTaskRunNow(saved.id)
       if (view === environmentView()) onSaved()
-    } catch (err) { setError(String(err)) }
+    } catch (err) { setError(formatTaskError(err)) }
     finally { setSaving(false) }
   }
   const weekdayNames = weekdayLabels(t)
@@ -550,7 +555,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
         setSchedule({ ...schedule, path: selected.trim() })
       }
     } catch (err) {
-      notifyError(String(err))
+      notifyError(formatTaskError(err))
     }
   }
   const updateWebhookFilters = (nextFilters: WebhookFilter[]) => {
@@ -970,7 +975,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                               aria-label={t.chatSchedulesFileWatchPath}
                             />
                           </div>
-                          {!isRemoteWebSession() && <Button size="sm" variant="ghost" onClick={() => { void pickWatchFolder() }}>
+                          {!isRemoteWebSession() && canUseHostDialogs() && <Button size="sm" variant="ghost" onClick={() => { void pickWatchFolder() }}>
                             <FolderOpen size={13.5} strokeWidth={1.75} />
                             {t.chatSchedulesFileWatchBrowse}
                           </Button>}
