@@ -607,6 +607,7 @@ describe('Remote Web Tauri bridge', () => {
     const frameListeners = new Set<(frame: Record<string, unknown>) => void>()
     let currentSession: {
       environmentId: string
+      httpBaseUrl: string
       sessionTier: 'scoped'
       hostPhysicalTools: boolean
       invokeRpc: ReturnType<typeof vi.fn>
@@ -614,6 +615,7 @@ describe('Remote Web Tauri bridge', () => {
       subscribeFrames: (fn: (frame: Record<string, unknown>) => void) => () => void
     } | null = {
       environmentId: 'env-scoped',
+      httpBaseUrl: 'https://example.test',
       sessionTier: 'scoped',
       hostPhysicalTools: false,
       invokeRpc: vi.fn(),
