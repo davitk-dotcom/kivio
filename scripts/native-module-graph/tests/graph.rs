@@ -280,6 +280,7 @@ fn outer_domains_do_not_reference_tauri_directly() {
         root.join("src-tauri/src/external_agents"),
         root.join("crates/kivio-im/src"),
         root.join("crates/kivio-remote/src"),
+        root.join("crates/kivio-external-agents/src"),
     ];
     for scan_root in scan_roots.drain(..) {
         let mut files = Vec::new();

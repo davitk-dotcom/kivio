@@ -261,6 +261,7 @@ pub(crate) async fn execute_turn(
     run: &crate::chat::commands::external_reply::ExternalRun<'_>,
     lease: &Arc<SessionLease>,
 ) -> Result<ExternalTurnOutput, String> {
+    super::ensure_host_installed();
     let run_generation = run.generation();
     let run_id = run.run_id();
     let reply_started_at = Instant::now();
@@ -2167,14 +2168,14 @@ where
         pi_regenerate.filter(|_| matches!(protocol, StreamFormat::PiRpc))
     {
         let chat_credential = if !crate::external_agents::wsl::is_wsl_target(resolved_bin) {
-            Some(
+            Some(super::host_bridge::wrap_mcp_credential(
                 crate::app_mcp::issue_chat_credential(
                     app,
                     conversation_id,
                     crate::app_mcp::ChatMcpClient::Standard,
                 )
                 .await?,
-            )
+            ))
         } else {
             None
         };
@@ -3537,8 +3538,7 @@ where
         }
     }
     let mut mcp_questions = control
-        .gemini_questions
-        .as_ref()
+        .gemini_questions::<crate::app_mcp::gemini_questions::GeminiQuestions>()
         .zip(approvals)
         .map(|(questions, _)| questions.begin_turn());
     let mut mcp_answers = FuturesUnordered::new();
@@ -3582,7 +3582,7 @@ where
     let mut handle_event = |mut event,
                             resolved: &mut std::collections::HashSet<String>,
                             receipts: &mut QuestionReceipts| {
-        if control.gemini_questions.is_some() {
+        if control.has_gemini_questions() {
             if let Some((id, card)) = receipts.observe(&mut event) {
                 if let Some(host) = approvals {
                     state
@@ -4137,16 +4137,7 @@ impl ApprovalHost<'_> {
     }
 }
 
-pub(super) fn persistent_protocol_tag(protocol: StreamFormat) -> &'static str {
-    match protocol {
-        StreamFormat::ClaudeStreamJson => "claude_stream_json",
-        StreamFormat::CodexAppServer => "codex_app_server",
-        StreamFormat::AcpJsonRpc => "acp_json_rpc",
-        StreamFormat::PiRpc => "pi_rpc",
-        StreamFormat::DshJsonRpc => "dsh_json_rpc",
-        StreamFormat::AntigravityAcp => "antigravity_acp",
-    }
-}
+pub(super) use kivio_external_agents::protocol_helpers::persistent_protocol_tag;
 
 /// 一次「建立常驻会话」的产物。
 ///
@@ -4158,7 +4149,7 @@ struct PersistentConnection {
     native_id: String,
     resumed: bool,
     child_pid: Option<u32>,
-    chat_credential: Option<crate::app_mcp::McpCredential>,
+    chat_credential: Option<kivio_external_agents::McpCredentialHandle>,
 }
 
 impl PersistentConnection {
@@ -4770,7 +4761,9 @@ async fn connect_persistent_session(
                     None if protocol == StreamFormat::DshJsonRpc => ChatMcpClient::Dsh,
                     None => ChatMcpClient::Standard,
                 };
-                Some(crate::app_mcp::issue_chat_credential(app, conversation_id, client).await?)
+                Some(super::host_bridge::wrap_mcp_credential(
+                    crate::app_mcp::issue_chat_credential(app, conversation_id, client).await?,
+                ))
             } else {
                 None
             };
@@ -4968,7 +4961,7 @@ async fn connect_persistent_session(
                     let child_pid = session.child_pid();
                     let supports_load = session.supports_load;
                     let mut control = spawn_acp_session_actor(session);
-                    control.gemini_questions = gemini_questions;
+                    control.set_gemini_questions(gemini_questions);
                     Ok(PersistentConnection {
                         supports_load,
                         control,
@@ -6215,46 +6208,7 @@ fn merge_result_object(
     }
 }
 
-pub(crate) fn is_qualified_html_render_name(tool_name: &str) -> bool {
-    let server = crate::app_mcp::SERVER_NAME;
-    let underscored = server.replace('-', "_");
-    // Keep old names readable in persisted CLI history and accept OpenCode's single-underscore
-    // (`Kivio-server_html_render`) and hyphen-normalized (`Kivio_server*`) server prefixes.
-    [
-        format!("mcp__{server}__html_render"),
-        format!("mcp_{server}_html_render"),
-        format!("{server}.html_render"),
-        format!("{server}/html_render"),
-        format!("{server}__html_render"),
-        format!("{server}_html_render"),
-        format!("mcp__{underscored}__html_render"),
-        format!("mcp_{underscored}_html_render"),
-        format!("{underscored}.html_render"),
-        format!("{underscored}/html_render"),
-        format!("{underscored}__html_render"),
-        format!("{underscored}_html_render"),
-        "mcp__kivio__html_render".to_string(),
-        "kivio.html_render".to_string(),
-        "kivio/html_render".to_string(),
-        "kivio__html_render".to_string(),
-    ]
-    .iter()
-    .any(|name| {
-        tool_name
-            .match_indices(name.as_str())
-            .any(|(start, matched)| {
-                let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-                !tool_name[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(is_name_char)
-                    && !tool_name[start + matched.len()..]
-                        .chars()
-                        .next()
-                        .is_some_and(is_name_char)
-            })
-    })
-}
+pub(crate) use kivio_external_agents::protocol_helpers::is_qualified_html_render_name;
 
 fn grok_use_tool_name(input: &serde_json::Value) -> Option<&str> {
     let grok = &input["_meta"]["x.ai/tool"];
@@ -6935,15 +6889,7 @@ fn merge_cli_usage(previous: Option<&ModelUsage>, mut incoming: ModelUsage) -> M
     incoming
 }
 
-/// 计费用量是否全零；独立的 context_tokens 快照不参与计费字段合并。
-pub(crate) fn usage_tokens_all_zero(usage: &ModelUsage) -> bool {
-    usage.input_tokens.unwrap_or(0) == 0
-        && usage.output_tokens.unwrap_or(0) == 0
-        && usage.total_tokens.unwrap_or(0) == 0
-        && usage.cached_input_tokens.unwrap_or(0) == 0
-        && usage.cache_creation_input_tokens.unwrap_or(0) == 0
-        && usage.reasoning_tokens.unwrap_or(0) == 0
-}
+pub(crate) use kivio_external_agents::protocol_helpers::usage_tokens_all_zero;
 
 fn truncate_for_preview(value: &str, max_chars: usize) -> String {
     let mut out: String = value.chars().take(max_chars).collect();

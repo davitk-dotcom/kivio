@@ -186,7 +186,7 @@ fn with_acp_peer_at(mode: &str, directory: &Path, test: impl FnOnce(&AppHandle, 
         std::env::set_var("DSH_HOME", directory.join("dsh-home"));
         std::fs::copy(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src/external_agents/fixtures/scheduled_cli_peer.py"),
+                .join("../crates/kivio-external-agents/src/fixtures/scheduled_cli_peer.py"),
             directory.join("scheduled_cli_peer.py"),
         )
         .unwrap();

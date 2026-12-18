@@ -4035,6 +4035,7 @@ dependencies = [
  "jsonwebtoken",
  "keyring",
  "kivio-agent-sdk",
+ "kivio-external-agents",
  "kivio-host-core",
  "kivio-im",
  "kivio-remote",
@@ -4130,6 +4131,42 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "kivio-external-agents"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "core-foundation 0.10.1",
+ "directories",
+ "futures",
+ "json5",
+ "jsonc-parser",
+ "kivio-agent-sdk",
+ "kivio-host-core",
+ "libc",
+ "parking_lot",
+ "portable-pty",
+ "process-wrap",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.2",
+ "ts-rs",
+ "url",
+ "uuid",
+ "windows 0.61.3",
+ "yaml-edit",
 ]
 
 [[package]]

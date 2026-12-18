@@ -114,6 +114,7 @@ pub(crate) fn commit_settings(
 
 pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     kivio_host_core::model_database::init_data_dir_resolver(crate::app_data::app_data_dir);
+    crate::external_agents::ensure_host_installed();
     let (canonical, to_persist) = settings_for_persistence(settings);
     let path = app
         .path()
@@ -194,6 +195,7 @@ pub fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), Stri
 /// 旧目录迁移只在持锁宿主启动时执行。桌面客户端和普通读取不得触发整目录复制。
 pub fn load_settings(app: &AppHandle) -> Settings {
     kivio_host_core::model_database::init_data_dir_resolver(crate::app_data::app_data_dir);
+    crate::external_agents::ensure_host_installed();
     let settings = app
         .path()
         .app_data_dir()

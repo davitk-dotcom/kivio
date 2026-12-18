@@ -42,14 +42,22 @@ fn message(id: &str, role: &str, text: &str) -> ChatMessage {
 }
 
 fn history() -> Vec<crate::external_agents::import_history::ImportedMessage> {
-    vec![
-        message("user_a", "user", "prefix A"),
-        message("answer_a", "assistant", "answer A"),
+    [
+        ("user_a", "user", "prefix A"),
+        ("answer_a", "assistant", "answer A"),
     ]
     .into_iter()
     .map(
-        |message| crate::external_agents::import_history::ImportedMessage {
-            message,
+        |(id, role, content)| crate::external_agents::import_history::ImportedMessage {
+            message: crate::external_agents::import_history::ImportedChatMessage {
+                id: id.into(),
+                role: role.into(),
+                content: content.into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                segments: Vec::new(),
+                timestamp: 1,
+            },
             images: vec![],
         },
     )

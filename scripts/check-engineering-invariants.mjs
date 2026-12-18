@@ -295,16 +295,21 @@ export function checkNoNewKeyringUsage(root) {
 // CLI adapters own transport and native sessions. Chat commits a turn once.
 export function checkChatExecutionOwnership(root) {
   const violations = []
-  const adapters = path.join(root, 'src-tauri/src/external_agents')
-  for (const file of walkFiles(adapters, (name) => name.endsWith('.rs') && !/(^|_)tests\.rs$/.test(name))) {
-    const source = stripJsComments(fs.readFileSync(file, 'utf8'))
-    for (const match of source.matchAll(/\b(?:ChatReplyGuard|RegisteredRunGuard|register_reply_run|finish_reply_generation|push_assistant_message|finish_run|register_run)\b/g)) {
-      violations.push({
-        kind: 'chat_turn_ownership',
-        file: relPath(root, file),
-        line: source.slice(0, match.index).split('\n').length,
-        detail: `Move ${match[0]} into Chat. Return the CLI result through the Chat execution entry point.`,
-      })
+  const adapterDirs = [
+    path.join(root, 'src-tauri/src/external_agents'),
+    path.join(root, 'crates/kivio-external-agents/src'),
+  ]
+  for (const adapters of adapterDirs) {
+    for (const file of walkFiles(adapters, (name) => name.endsWith('.rs') && !/(^|_)tests\.rs$/.test(name))) {
+      const source = stripJsComments(fs.readFileSync(file, 'utf8'))
+      for (const match of source.matchAll(/\b(?:ChatReplyGuard|RegisteredRunGuard|register_reply_run|finish_reply_generation|push_assistant_message|finish_run|register_run)\b/g)) {
+        violations.push({
+          kind: 'chat_turn_ownership',
+          file: relPath(root, file),
+          line: source.slice(0, match.index).split('\n').length,
+          detail: `Move ${match[0]} into Chat. Return the CLI result through the Chat execution entry point.`,
+        })
+      }
     }
   }
   return violations
