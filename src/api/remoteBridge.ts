@@ -14,6 +14,7 @@ import {
 } from './environmentContracts'
 import { copyToClipboard } from '../utils/clipboard'
 import {
+  environmentCapabilities,
   environmentView,
   requireCurrentView,
   selectEnvironmentView,
@@ -722,9 +723,11 @@ export function installRemoteTauriBridge({
 
   function syncBoundSession() {
     if (!sessionSource || disposed || lifetime.signal.aborted) return
+    const owner = sessionSource.getEditorOwner()
     const next = sessionSource.getEditorSession()
-    selectEnvironmentView(sessionSource.getEditorOwner(), false, next, {
-      sessionTier: next?.sessionTier ?? 'owner_full_device',
+    const sameRemoteEnv = environmentView().environmentId === owner && !environmentView().primaryLocal
+    selectEnvironmentView(owner, false, next, {
+      sessionTier: next?.sessionTier ?? (sameRemoteEnv ? environmentCapabilities().sessionTier : 'owner_full_device'),
       hostPhysicalTools: next?.hostPhysicalTools ?? false,
     })
     if (next === attachedSession) return

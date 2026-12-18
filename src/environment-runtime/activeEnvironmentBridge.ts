@@ -16,6 +16,7 @@ import {
   type EditorSessionSource,
 } from '../api/remoteBridge'
 import {
+  environmentCapabilities,
   environmentView,
   requireCurrentView,
   selectEnvironmentView,
@@ -559,11 +560,18 @@ export function installDesktopMultiEnvironmentBridge(
     const isLocal = registry.isEmbeddedPrimaryLocal(currentEnvId)
     const primaryLocal = snap.primaryLocalEnvironmentId === currentEnvId
     const nextSession = isLocal ? null : sessionSource.getEditorSession()
+    const sameNonEmbeddedEnv = !isLocal
+      && environmentView().environmentId === currentEnvId
+      && environmentView().primaryLocal === primaryLocal
     const nextCapabilities = isLocal
       ? { sessionTier: 'local_admin' as const, hostPhysicalTools: true }
       : {
-          sessionTier: nextSession?.sessionTier ?? (primaryLocal ? 'local_admin' as const : 'owner_full_device' as const),
-          hostPhysicalTools: nextSession?.hostPhysicalTools ?? false,
+          sessionTier: nextSession?.sessionTier
+            ?? (sameNonEmbeddedEnv
+              ? environmentCapabilities().sessionTier
+              : primaryLocal ? 'local_admin' as const : 'owner_full_device' as const),
+          hostPhysicalTools: nextSession?.hostPhysicalTools
+            ?? (sameNonEmbeddedEnv ? environmentCapabilities().hostPhysicalTools : false),
         }
     selectEnvironmentView(currentEnvId, primaryLocal, isLocal ? registry : nextSession, nextCapabilities)
 

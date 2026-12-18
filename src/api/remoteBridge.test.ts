@@ -600,6 +600,62 @@ describe('Remote Web Tauri bridge', () => {
     })
   })
 
+  it('preserves restricted sessionTier across WebSocket reconnects on sessionSource bridge', () => {
+    const onStatusChange = vi.fn()
+    const onRevoked = vi.fn()
+    const listeners = new Set<() => void>()
+    const frameListeners = new Set<(frame: Record<string, unknown>) => void>()
+    let currentSession: {
+      environmentId: string
+      sessionTier: 'scoped'
+      hostPhysicalTools: boolean
+      invokeRpc: ReturnType<typeof vi.fn>
+      sendFrame: ReturnType<typeof vi.fn>
+      subscribeFrames: (fn: (frame: Record<string, unknown>) => void) => () => void
+    } | null = {
+      environmentId: 'env-scoped',
+      sessionTier: 'scoped',
+      hostPhysicalTools: false,
+      invokeRpc: vi.fn(),
+      sendFrame: vi.fn(),
+      subscribeFrames(fn) {
+        frameListeners.add(fn)
+        return () => { frameListeners.delete(fn) }
+      },
+    }
+    const notify = () => { for (const fn of listeners) fn() }
+
+    dispose = installRemoteTauriBridge({
+      onStatusChange,
+      onRevoked,
+      sessionSource: {
+        getEditorOwner: () => 'env-scoped',
+        getEditorSession: () => currentSession,
+        waitForEditorSession: async () => currentSession!,
+        subscribeEditorSession(fn) {
+          listeners.add(fn)
+          return () => { listeners.delete(fn) }
+        },
+        resolveAssetUrl: () => null,
+      },
+    })
+
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'scoped',
+      hostPhysicalTools: false,
+    })
+
+    // Simulate transient WS drop (reconnecting) on the same environment:
+    // tier must stay 'scoped' instead of temporarily escalating to 'owner_full_device'.
+    currentSession = null
+    notify()
+    expect(onStatusChange).toHaveBeenLastCalledWith('reconnecting')
+    expect(environmentCapabilities()).toEqual({
+      sessionTier: 'scoped',
+      hostPhysicalTools: false,
+    })
+  })
+
   it('keeps read-only RPC commands free of mutation command IDs while preserving write receipts', () => {
     for (const cmd of [
       'dock_fs_page',
