@@ -4068,6 +4068,7 @@ dependencies = [
  "kivio-providers",
  "kivio-remote",
  "kivio-tools",
+ "kivio-work",
  "libc",
  "lopdf",
  "mdns-sd",
@@ -4437,6 +4438,43 @@ dependencies = [
  "wait-timeout",
  "windows 0.61.3",
  "zip",
+]
+
+[[package]]
+name = "kivio-work"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "croner",
+ "directories",
+ "futures",
+ "http",
+ "kivio-chat-core",
+ "kivio-external-agents",
+ "kivio-host-core",
+ "kivio-remote",
+ "libc",
+ "notify",
+ "parking_lot",
+ "percent-encoding",
+ "rand 0.8.5",
+ "regex",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "unicode-normalization",
+ "url",
+ "uuid",
 ]
 
 [[package]]

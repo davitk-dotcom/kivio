@@ -1,13 +1,6 @@
-//! Bot-to-Bot requests over persistent links or a single authorized task. The destination owns
-//! execution and reply text. After settlement the source keeps only receipt metadata.
-pub(crate) mod paired;
-pub(crate) mod workbench;
+//! Thin `src-tauri` host bridge for `kivio_work::bots::remote`.
 
-use super::{
-    peer, routing,
-    store::{now_secs, BotStore},
-    tools::BotSendCallArgs,
-};
+use super::{peer, routing, store::BotStore, tools::BotSendCallArgs};
 use crate::{
     app_mcp::peers::{infer_caller_mode_limit, post_persistent_peer_action, Action},
     chat::{
@@ -20,66 +13,13 @@ use crate::{
     },
 };
 use rusqlite::{params, OptionalExtension};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Request {
-    Directory,
-    Send {
-        operation: String,
-        to: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        expected_home: Option<String>,
-        purpose: String,
-        subject: String,
-        body: String,
-    },
-    Status {
-        operation: String,
-    },
-}
-
-fn digest(parts: &[&str]) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(parts).expect("strings serialize"))
-    )
-}
-
-// Chat accepts host-issued msg_peer_<UUID> only. Local mail uses random v4
-// IDs. Use custom v8 UUIDs for deterministic, loop-detectable remote mail.
-fn message_id(parts: &[&str]) -> String {
-    let digest = Sha256::digest(serde_json::to_vec(parts).expect("strings serialize"));
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    let uuid = uuid::Builder::from_bytes(bytes)
-        .with_variant(uuid::Variant::RFC4122)
-        .with_version(uuid::Version::Custom)
-        .into_uuid();
-    format!("msg_peer_{uuid}")
-}
-
-pub(crate) fn is_remote_message(id: &str) -> bool {
-    id.strip_prefix("msg_peer_")
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .is_some_and(|id| id.get_version_num() == 8)
-}
-
-pub(super) fn is_origin(id: &str) -> bool {
-    id.strip_prefix("remote_bot:")
-        .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn eligible(link: &peer_handoff::PeerLinkRecord) -> bool {
-    link.access == PeerAccessLevel::FullAccess
-        && link.repeatable_task.is_none()
-        && peer_handoff::parse_rfc3339_ms(&link.expires_at)
-            .is_some_and(|expiry| expiry > chrono::Utc::now().timestamp_millis())
-}
+pub use kivio_work::bots::remote::{
+    digest, eligible, is_origin, is_remote_message, message_id, pending, reserve, update_receipt,
+    validate, Pending, Request,
+};
 
 fn authorize(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
     let bot = thread.bot_id.as_deref().ok_or("跨设备发信需要 Bot 会话")?;
@@ -268,20 +208,6 @@ async fn dispatch_once(
     })
 }
 
-fn validate(to: &str, purpose: &str, subject: &str, body: &str) -> Result<(), String> {
-    if !matches!(purpose, "question" | "handoff")
-        || to.trim().is_empty()
-        || to.len() > 256
-        || subject.trim().is_empty()
-        || subject.chars().count() > 200
-        || body.trim().is_empty()
-        || body.len() > 32 * 1024
-    {
-        return Err("无效的跨设备请求".into());
-    }
-    Ok(())
-}
-
 pub(crate) async fn receive(
     app: &AppHandle,
     link: &AuthenticatedIncomingLink,
@@ -409,75 +335,8 @@ async fn receive_request(
     }
     active()?;
     peer::record_peer_request(store, &id, &origin, home, &admitted)?;
-    bots.peer_mail_changed.notify_one();
+    bots.notify_peer_mail_changed();
     Ok(json!({"phase":"queued"}))
-}
-
-fn reserve(
-    conn: &rusqlite::Connection,
-    operation: &str,
-    fingerprint: &str,
-    env: Uuid,
-    linked_at: &str,
-    thread: &str,
-    bot: &str,
-    phase: &str,
-) -> Result<(bool, String), String> {
-    let now = now_secs();
-    let fresh = conn.execute("INSERT OR IGNORE INTO bot_remote_receipts
-            (operation,fingerprint,environment,linked_at,conversation,bot,phase,next_check,created_at)
-            VALUES (?1,?2,?3,?4,?5,?6,?9,?7,?8)",
-            params![operation, fingerprint, env.to_string(), linked_at, thread, bot, now+2, now,phase],
-        ).map_err(|e| e.to_string())? > 0;
-    let phase = conn
-        .query_row(
-            "SELECT phase FROM bot_remote_receipts WHERE operation=?1 AND fingerprint=?2",
-            params![operation, fingerprint],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or("operation_key 已用于不同的协作请求")?;
-    Ok((fresh, phase))
-}
-
-struct Pending {
-    operation: String,
-    environment: String,
-    linked_at: String,
-    thread: String,
-    bot: String,
-    created: i64,
-    phase: String,
-    workbench: bool,
-}
-fn pending(store: &BotStore) -> Result<Vec<Pending>, String> {
-    store.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT operation,environment,linked_at,conversation,bot,created_at,phase,
-                    EXISTS(SELECT 1 FROM bot_workbench_transfers w WHERE w.operation = r.operation)
-             FROM bot_remote_receipts r WHERE phase IN ('ready','pending','accepted','queued','failed_queued') AND next_check<=?1
-             ORDER BY next_check LIMIT 8",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([now_secs()], |r| {
-                Ok(Pending {
-                    operation: r.get(0)?,
-                    environment: r.get(1)?,
-                    linked_at: r.get(2)?,
-                    thread: r.get(3)?,
-                    bot: r.get(4)?,
-                    created: r.get(5)?,
-                    phase: r.get(6)?,
-                    workbench: r.get(7)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
-    })
 }
 
 async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String> {
@@ -528,7 +387,7 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     let route = paired::outgoing(&super::service(app).store, &item.operation)?;
     let still_linked = || {
         if let Some(route) = &route {
-            return route.binding == item.linked_at && route.active(app);
+            return route.binding == item.linked_at && paired::outgoing_active(route, app);
         }
         svc.store()
             .get_outgoing(env)
@@ -546,7 +405,7 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
         if authorize(app, &thread)? != item.bot {
             return Ok("detached");
         }
-        route.poll(app, env, &item.operation).await?
+        paired::poll(route, app, env, &item.operation).await?
     } else {
         post(
             app,
@@ -612,26 +471,6 @@ async fn settle(app: &AppHandle, item: &Pending) -> Result<&'static str, String>
     })
 }
 
-fn update_receipt(store: &BotStore, item: &Pending, outcome: Option<&str>) -> Result<(), String> {
-    let now = now_secs();
-    let delay = if matches!(outcome.unwrap_or(&item.phase), "queued" | "failed_queued") {
-        2
-    } else if outcome.is_none() || now - item.created > 120 {
-        15
-    } else {
-        3
-    };
-    store.with_conn(|c| {
-        c.execute(
-            "UPDATE bot_remote_receipts SET phase=COALESCE(?1,phase),next_check=?2
-             WHERE operation=?3 AND phase=?4",
-            params![outcome, now + delay, item.operation, item.phase],
-        )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-    })
-}
-
 pub(super) fn watch_replies(app: AppHandle) {
     crate::host::async_runtime::spawn(async move {
         let Some(bots) = super::try_service(&app) else {
@@ -658,4 +497,385 @@ pub(super) fn watch_replies(app: AppHandle) {
             }
         }
     });
+}
+
+pub(crate) mod paired {
+    use super::{digest, workbench::Route, Request};
+    use crate::{
+        bots::{
+            service,
+            store::{now_secs, BotStore},
+        },
+        host::{AppHandle, Manager},
+        kivio_link::crypto::EnvironmentSigningKey,
+        peer_handoff::ensure_service,
+        remote_web::{full_session_active, RemoteWebGateway},
+    };
+    use rusqlite::{params, OptionalExtension};
+    use serde_json::{json, Value};
+    use std::{sync::Arc, time::Duration};
+    use uuid::Uuid;
+
+    pub use kivio_work::bots::remote::paired::*;
+
+    fn identity(app: &AppHandle) -> Result<(Uuid, EnvironmentSigningKey), String> {
+        let gateway = app.try_state::<Arc<RemoteWebGateway>>().ok_or(DENIED)?;
+        Ok((
+            ensure_service(app)?.store().environment_id(),
+            gateway.kivio_link().connector().signing_key().clone(),
+        ))
+    }
+
+    pub(super) fn identify(app: &AppHandle) -> Result<Value, String> {
+        let (env, key) = identity(app)?;
+        Ok(json!({"status":"paired","sourceEnvironmentId":env,"sourceKey":key.public_key_pem()}))
+    }
+
+    fn valid(app: &AppHandle, session: Option<Uuid>, expires: i64) -> bool {
+        now_secs() < expires && session.is_none_or(|id| full_session_active(app, id))
+    }
+
+    pub(super) fn prepare(
+        app: &AppHandle,
+        route: &Route,
+        session: Option<Uuid>,
+        source: Uuid,
+        source_key: &str,
+        url: &str,
+        body: &str,
+    ) -> Result<Value, String> {
+        let (env, key) = identity(app)?;
+        let base = origin(url)?;
+        let store = &service(app).store;
+        if env != route.environment_id
+            || source == env
+            || !workbench::same_home(store, &route.to_bot_id, &route.to_home_conversation_id)
+            || source_key.len() > 512
+            || decode_pem_or_b64_ed25519_public_key(source_key).is_err()
+        {
+            return Err(DENIED.into());
+        }
+        let target_key = key.public_key_pem();
+        let hash = binding(route, source, source_key, target_key, &base, body);
+        let operation = route.operation();
+        let expiry = now_secs() + TTL;
+        let expires=store.with_conn(|db|{
+        db.execute("INSERT INTO bot_transfer_grants(operation,binding,source_environment,source_key_hash,target_bot,target_home,purpose,session_id,expires_at,original_body)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(operation) DO NOTHING",
+            params![operation,hash,source.to_string(),digest(&[source_key]),route.to_bot_id,route.to_home_conversation_id,route.purpose,session.map(|s|s.to_string()),expiry,body])
+            .map_err(|e|e.to_string())?;
+        db.query_row("SELECT expires_at FROM bot_transfer_grants WHERE operation=?1 AND binding=?2 AND session_id IS ?3",
+            params![operation,hash,session.map(|s|s.to_string())], |r|r.get(0)).map_err(|_|DENIED.into())
+    })?;
+        if !valid(app, session, expires) {
+            return Err(DENIED.into());
+        }
+        let proof = signed(
+            &key,
+            INTRO,
+            env,
+            source,
+            &operation,
+            json!({"binding":hash,"expires":expires}),
+        )?;
+        Ok(json!({"targetKey":target_key,"proof":proof}))
+    }
+
+    pub(super) fn authorize_route(
+        app: &AppHandle,
+        route: &Route,
+        session: Option<Uuid>,
+        body: &str,
+        proof: Proof,
+    ) -> Result<Outgoing, String> {
+        let (source, key) = identity(app)?;
+        let base = origin(&proof.base_url)?;
+        let hash = binding(
+            route,
+            source,
+            key.public_key_pem(),
+            &proof.target_key,
+            &base,
+            body,
+        );
+        let (signed, id) = verify(
+            &proof.proof,
+            &proof.target_key,
+            INTRO,
+            route.environment_id,
+            source,
+        )?;
+        let expires = signed["expires"].as_i64().ok_or(DENIED)?;
+        if id != route.operation()
+            || signed["binding"] != hash
+            || expires > now_secs() + TTL + 30
+            || !valid(app, session, expires)
+        {
+            return Err(DENIED.into());
+        }
+        Ok(Outgoing {
+            origin: base,
+            key_hash: digest(&[&proof.target_key]),
+            binding: hash,
+            session,
+            expires,
+        })
+    }
+
+    pub(super) fn outgoing_active(out: &Outgoing, app: &AppHandle) -> bool {
+        valid(app, out.session, out.expires)
+    }
+
+    pub(super) async fn poll(
+        out: &Outgoing,
+        app: &AppHandle,
+        target: Uuid,
+        operation: &str,
+    ) -> Result<Value, String> {
+        let (source, key) = identity(app)?;
+        let base = origin(&out.origin)?;
+        let (private, public) = ephemeral()?;
+        let nonce = Uuid::new_v4().to_string();
+        let proof = signed(
+            &key,
+            POLL,
+            source,
+            target,
+            &nonce,
+            json!({"binding":out.binding,"ephemeral":public}),
+        )?;
+        let mut response = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| DENIED)?
+            .post(format!("{base}/api/v1/bots/transfer"))
+            .header("x-remote-client", "1")
+            .header("Origin", &base)
+            .json(&json!({"operation":operation,"proof":proof,"sourceKey":key.public_key_pem()}))
+            .send()
+            .await
+            .map_err(|_| "Task destination offline")?;
+        if !response.status().is_success() {
+            return Err(DENIED.into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| DENIED)? {
+            if bytes.len() + chunk.len() > 512 * 1024 {
+                return Err(DENIED.into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| DENIED)?;
+        let target_key = reply["targetKey"].as_str().ok_or(DENIED)?;
+        if digest(&[target_key]) != out.key_hash {
+            return Err(DENIED.into());
+        }
+        let (payload, id) = verify(
+            reply["proof"].as_str().ok_or(DENIED)?,
+            target_key,
+            RESULT,
+            target,
+            source,
+        )?;
+        if id != nonce {
+            return Err(DENIED.into());
+        }
+        open(private, &payload, &nonce)
+    }
+
+    pub(crate) async fn exchange(app: &AppHandle, payload: Value) -> Result<Value, String> {
+        let op = payload["operation"]
+            .as_str()
+            .filter(|s| s.len() == 64)
+            .ok_or(DENIED)?;
+        let key = payload["sourceKey"].as_str().ok_or(DENIED)?;
+        let bots = service(app);
+        let grant=bots.store.with_conn(|db|{
+        db.query_row("SELECT binding,source_environment,source_key_hash,target_bot,target_home,purpose,session_id,expires_at,original_body,closed_reason
+            FROM bot_transfer_grants WHERE operation=?1",[op],|r|Ok(Grant{
+                binding:r.get(0)?,source:r.get(1)?,key_hash:r.get(2)?,bot:r.get(3)?,home:r.get(4)?,
+                purpose:r.get(5)?,session_id:r.get(6)?,expires:r.get(7)?,body:r.get(8)?,closed_reason:r.get(9)?,
+            })).map_err(|_|DENIED.to_owned())
+    })?;
+        if grant.key_hash != digest(&[key]) {
+            return Err(DENIED.into());
+        }
+        let (target, signer) = identity(app)?;
+        let source = grant.source.parse().map_err(|_| DENIED)?;
+        let (request, nonce) = verify(
+            payload["proof"].as_str().ok_or(DENIED)?,
+            key,
+            POLL,
+            source,
+            target,
+        )?;
+        if request["binding"] != grant.binding {
+            return Err(DENIED.into());
+        }
+        let other = request["ephemeral"].as_str().ok_or(DENIED)?;
+        let session = session(grant.session_id)?;
+        let active = || {
+            valid(app, session, grant.expires)
+                .then_some(())
+                .ok_or(DENIED)
+        };
+        let result = if active().is_err() {
+            json!({"phase":"revoked"})
+        } else if let Some(reason) = grant.closed_reason {
+            json!({"phase":reason})
+        } else {
+            let origin = format!("remote_bot:{}", grant.binding);
+            let intent = match grant.body {
+                Some(body) => Request::Send {
+                    operation: op.to_owned(),
+                    to: grant.bot,
+                    expected_home: Some(grant.home),
+                    purpose: grant.purpose,
+                    subject: workbench::SUBJECT.into(),
+                    body,
+                },
+                None => Request::Status {
+                    operation: op.to_owned(),
+                },
+            };
+            super::receive_request(app, origin, "用户转交", op.to_owned(), intent, active).await?
+        };
+        // Mail is committed first. A crash here is safe because the recipient
+        // derives one immutable message ID before accepting a request.
+        if let Some(phase @ ("queued" | "detached" | "revoked")) = result["phase"].as_str() {
+            // A lost acknowledgement after detachment must replay the same refusal.
+            // Recreating a topic cannot release its predecessor's staged request.
+            let reason = (phase != "queued").then_some(phase);
+            bots.store.with_conn(|db| {
+                db.execute(
+                    "UPDATE bot_transfer_grants SET original_body=NULL,closed_reason=?2
+                 WHERE operation=?1 AND original_body IS NOT NULL",
+                    params![op, reason],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })?;
+        }
+        let sealed = seal(other, &result, &nonce)?;
+        let proof = signed(&signer, RESULT, target, source, &nonce, sealed)?;
+        Ok(json!({"proof":proof,"targetKey":signer.public_key_pem()}))
+    }
+}
+
+pub(crate) mod workbench {
+    use super::{
+        authorize, digest, dispatch_once, eligible, message_id, paired, reserve, validate, Request,
+    };
+    use crate::{
+        bots::{peer, service, store::BotStore},
+        chat::storage::load_conversation,
+        host::AppHandle,
+        peer_handoff::ensure_service,
+    };
+    use rusqlite::params;
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    pub use kivio_work::bots::remote::workbench::*;
+
+    pub(crate) async fn execute(
+        app: &AppHandle,
+        input: HostTransferInput,
+        session: Option<Uuid>,
+    ) -> Result<Value, String> {
+        let bots = service(app);
+        let store = &bots.store;
+        let (route, submission, base_url) = match input {
+            HostTransferInput::List => return Ok(json!({"items":receipts(store, None)?})),
+            HostTransferInput::Status(route) => return lookup(store, &route),
+            HostTransferInput::Check { route, base_url } => (route, None, base_url),
+            HostTransferInput::Prepare {
+                route,
+                source_environment_id,
+                source_key,
+                base_url,
+                body,
+            } => {
+                validate(&route.to_bot_id, &route.purpose, SUBJECT, &body)?;
+                return paired::prepare(
+                    app,
+                    &route,
+                    session,
+                    source_environment_id,
+                    &source_key,
+                    &base_url,
+                    &body,
+                );
+            }
+            HostTransferInput::Send {
+                route,
+                body,
+                paired,
+            } => (route, Some((body, paired)), None),
+        };
+        let svc = ensure_service(app)?;
+        let env = route.environment_id;
+        if env == svc.store().environment_id() || route.to_home_conversation_id.trim().is_empty() {
+            return Err("Invalid host transfer target".into());
+        }
+        if !same_home(store, &route.bot_id, &route.home_conversation_id) {
+            return Err("Source Bot home changed".into());
+        }
+        let thread = load_conversation(app, &route.home_conversation_id)?;
+        let link = svc.store().get_outgoing(env).filter(eligible);
+        let authorized = authorize(app, &thread).is_ok_and(|bot| bot == route.bot_id);
+        let Some((body, proof)) = submission else {
+            if authorized && link.is_some() {
+                return Ok(json!({"status":"available"}));
+            }
+            if authorized
+                && base_url
+                    .as_deref()
+                    .is_some_and(|url| paired::origin(url).is_ok())
+            {
+                return paired::identify(app);
+            }
+            return Ok(json!({"status":"unavailable"}));
+        };
+        if !authorized {
+            return Err("Host transfer unavailable".into());
+        }
+        validate(&route.to_bot_id, &route.purpose, SUBJECT, &body)?;
+        if let Some(proof) = proof {
+            let outbound = paired::authorize_route(app, &route, session, &body, proof)?;
+            // The first signed poll consumes this exact pre-authorized work item.
+            // A crash before the first poll or an interrupted RPC needs no client retry.
+            stage(store, &route, &outbound.binding, &body, Some(&outbound))?;
+            return lookup(store, &route);
+        }
+        let link = link.ok_or("Host transfer unavailable")?;
+        if stage(store, &route, &link.linked_at, &body, None)? {
+            // The watcher also claims ready rows after a restart or an abandoned RPC.
+            // A concurrent replay only reads the existing receipt.
+            // The task outlives a cancelled WebSocket/HTTP request.
+            let host = app.clone();
+            let operation = route.operation();
+            crate::host::async_runtime::spawn(async move {
+                dispatch(&host, &thread, env, &operation).await
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        lookup(store, &route)
+    }
+
+    pub(super) async fn dispatch(
+        app: &AppHandle,
+        thread: &Conversation,
+        env: Uuid,
+        operation: &str,
+    ) -> Result<(), String> {
+        authorize(app, thread)?;
+        if let Some(request) = claim(&service(app).store, operation)? {
+            dispatch_once(app, thread, env, operation, request).await?;
+        }
+        Ok(())
+    }
 }
