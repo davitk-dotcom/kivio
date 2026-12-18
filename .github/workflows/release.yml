@@ -200,6 +200,13 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust release dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: release-v1
+          cache-workspace-crates: true
+
       - name: Install frontend dependencies
         run: npm ci
 

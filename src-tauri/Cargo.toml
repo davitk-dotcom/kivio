@@ -343,13 +343,13 @@ opt-level = 3
 opt-level = 1
 
 # release 产物优化：缩小二进制、加快冷启动 mmap。纯产物层优化，不改运行时行为。
-# strip 去符号表（实测省 ~8%）；lto="thin" + codegen-units=1 跨 crate 内联去冗余；
-# opt-level="s" 偏体积。panic 仍保持默认 unwind —— 不设 "abort"，因为 macOS overlay 走
-# catch_unwind / ObjC 异常拦截（见 lib.rs），abort 会破坏其 unwind 语义。
+# strip 去符号表（实测省 ~8%）；lto="thin" + codegen-units=8 在保持跨 crate 内联去冗余的同时
+# 允许并行代码生成；opt-level="s" 偏体积。panic 仍保持默认 unwind —— 不设 "abort"，因为 macOS
+# overlay 走 catch_unwind / ObjC 异常拦截（见 lib.rs），abort 会破坏其 unwind 语义。
 [profile.release]
 strip = true
 lto = "thin"
-codegen-units = 1
+codegen-units = 8
 opt-level = "s"
 
 # Keep the server and the desktop executable in separate output directories.
