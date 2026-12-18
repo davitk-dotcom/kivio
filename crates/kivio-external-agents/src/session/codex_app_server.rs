@@ -9597,7 +9597,8 @@ mod tests {
 
         let (commands, mut control) = mpsc::channel(8);
         let _keep = commands.clone();
-        let (events, _output) = mpsc::channel(32);
+        #[cfg_attr(windows, allow(unused_variables, unused_mut))]
+        let (events, mut output) = mpsc::channel(32);
 
         // Turn 1: queue Cancel before turn/started arrives; must wait for turn_1, send
         // turn/interrupt, decline srv_perm_1, drain turn/completed, and return "cancelled".

@@ -526,8 +526,11 @@ struct HostMatrixHarness {
 impl HostMatrixHarness {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().join("data");
-        let safe_root = dir.path().join("workspaces");
+        let base_dir = std::fs::canonicalize(dir.path())
+            .map(crate::utils::strip_windows_verbatim_prefix)
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        let data_dir = base_dir.join("data");
+        let safe_root = base_dir.join("workspaces");
         let registered_repo = safe_root.join("registered-project");
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::create_dir_all(&registered_repo).unwrap();
@@ -995,9 +998,12 @@ async fn dual_tier_matrix_projects_and_settings() {
         )
         .await;
     assert_eq!(owner_updated.0, StatusCode::OK, "{:?}", owner_updated.1);
+    let expected_safe_dir_b = std::fs::canonicalize(&safe_dir_b)
+        .map(crate::utils::strip_windows_verbatim_prefix)
+        .unwrap_or_else(|_| safe_dir_b.clone());
     assert_eq!(
         owner_updated.1["project"]["root_path"].as_str(),
-        Some(safe_dir_b.to_string_lossy().as_ref())
+        Some(expected_safe_dir_b.to_string_lossy().as_ref())
     );
 
     // OwnerFullDevice: app_data_dir(), subdir, enclosing parent, relative, and traversal -> 403 policy_denied
