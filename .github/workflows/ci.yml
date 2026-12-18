@@ -187,6 +187,7 @@ jobs:
         run: npm run build:swift
       - name: Rust tests
         run: |
+          cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml -p kivio-im -p kivio-remote -p kivio-external-agents
           cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --lib
           cargo test --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --bins --tests
       - name: Antigravity recovery across desktop restarts
@@ -197,4 +198,4 @@ jobs:
           python3 scripts/probe-antigravity-recovery.py src-tauri/target/debug/kivio
       - name: Rust Clippy
         if: ${{ !cancelled() && steps.sidecar.outcome == 'success' }}
-        run: cargo clippy --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --all-targets
+        run: cargo clippy --locked --config profile.dev.package.kivio.debug=1 --config profile.test.package.kivio.debug=1 --manifest-path src-tauri/Cargo.toml --workspace --all-targets

@@ -23,12 +23,12 @@ reqwest = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-std", "io-util", "net", "rt-multi-thread", "fs", "signal"] }
 tokio-util = { workspace = true, features = ["codec", "io"] }
 futures = { workspace = true }
-regex = "1"
+regex = { workspace = true }
 tempfile = { workspace = true }
 directories = { workspace = true }
 base64 = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
-sha2 = "0.10"
+sha2 = { workspace = true }
 url = { workspace = true }
 rusqlite = { workspace = true }
 process-wrap = { version = "10.0.1", features = ["tokio1"] }
@@ -37,7 +37,7 @@ process-wrap = { version = "10.0.1", features = ["tokio1"] }
 core-foundation = "0.10"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 portable-pty = "0.8"
