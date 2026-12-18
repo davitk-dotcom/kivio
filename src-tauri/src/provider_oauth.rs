@@ -185,6 +185,10 @@ impl ProvidersHost for KivioProvidersHost {
         #[cfg(not(all(debug_assertions, target_os = "windows")))]
         let _ = label;
     }
+
+    fn spawn_task(&self, fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
+        crate::host::async_runtime::spawn(fut);
+    }
 }
 
 /// Registers Kivio's host implementation once per process. Idempotent and lock-free after init.

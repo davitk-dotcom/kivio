@@ -965,14 +965,22 @@ fn spawn_official_skill_sync(plugin_id: &str) {
     if !claim_official_skill_sync(catalog.id) {
         return;
     }
+    struct OfficialSkillSyncGuard(&'static str);
+    impl Drop for OfficialSkillSyncGuard {
+        fn drop(&mut self) {
+            release_official_skill_sync(self.0);
+        }
+    }
+
     let plugin_id = catalog.id;
-    tokio::spawn(async move {
+    let guard = OfficialSkillSyncGuard(plugin_id);
+    crate::host::host().spawn_task(Box::pin(async move {
+        let _guard = guard;
         let result = ensure_official_skills(catalog, &bin).await;
-        release_official_skill_sync(plugin_id);
         if let Err(err) = result {
             eprintln!("[plugins] official skills {plugin_id}: {err}");
         }
-    });
+    }));
 }
 
 /// 官方一键安装器只装二进制；启用 / 列表 / 安装后后台补跑 `skills install`。

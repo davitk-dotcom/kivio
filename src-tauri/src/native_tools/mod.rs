@@ -171,6 +171,10 @@ impl kivio_tools::ToolsHost for KivioToolsHost {
     fn is_desktop_runtime(&self) -> bool {
         DESKTOP_RUNTIME.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    fn spawn_task(&self, fut: kivio_tools::host::BoxFuture<'static, ()>) {
+        crate::host::async_runtime::spawn(fut);
+    }
 }
 
 static DESKTOP_RUNTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

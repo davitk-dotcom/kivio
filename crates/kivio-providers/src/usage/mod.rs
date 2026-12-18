@@ -730,7 +730,7 @@ pub fn start_price_refresh(
     if usage_ledger.price_refresh.set(sender).is_err() {
         return;
     }
-    tokio::spawn(async move {
+    crate::host::host().spawn_task(Box::pin(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_regular = std::time::Instant::now();
@@ -781,7 +781,7 @@ pub fn start_price_refresh(
                 }
             }
         }
-    });
+    }));
 }
 
 pub async fn sync_cli_usage(

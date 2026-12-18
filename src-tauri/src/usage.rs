@@ -88,6 +88,7 @@ pub(crate) fn summarize_bot_usage(
 }
 
 pub(crate) fn start_price_refresh(app: AppHandle) {
+    crate::provider_oauth::ensure_host_installed();
     let state = app.state::<AppState>();
     let dir = state.usage_dir.clone();
     let app_for_read = app.clone();
@@ -149,4 +150,55 @@ pub async fn usage_clear(app: AppHandle) -> Result<(), String> {
     })
     .await
     .map_err(|error| format!("usage_clear failed: {error}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test: desktop `setup` runs synchronously on the OS main thread without
+    /// entering a Tokio runtime. `start_price_refresh` and `ToolsHost::spawn_task` must
+    /// route through `crate::host::async_runtime::spawn` rather than bare `tokio::spawn`.
+    #[test]
+    fn host_spawn_tasks_work_from_non_tokio_os_thread() {
+        let handle = std::thread::spawn(|| {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "test thread must not be inside a Tokio runtime"
+            );
+            crate::provider_oauth::ensure_host_installed();
+            crate::native_tools::ensure_host_installed();
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = UsageLedger::default();
+            kivio_providers::usage::start_price_refresh(
+                dir.path().to_path_buf(),
+                &ledger,
+                Vec::new,
+            );
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            kivio_providers::host::host().spawn_task(Box::pin(async move {
+                let _ = tx.send("providers-ok");
+            }));
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("ProvidersHost::spawn_task ran on host async runtime"),
+                "providers-ok"
+            );
+
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            kivio_tools::host::host().spawn_task(Box::pin(async move {
+                let _ = tx2.send("tools-ok");
+            }));
+            assert_eq!(
+                rx2.recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("ToolsHost::spawn_task ran on host async runtime"),
+                "tools-ok"
+            );
+        });
+        handle
+            .join()
+            .expect("sync startup thread must not panic with missing Tokio reactor");
+    }
 }

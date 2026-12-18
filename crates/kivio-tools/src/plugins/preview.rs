@@ -109,7 +109,7 @@ pub fn note_after_officecli_tool(
     };
 
     let path_for_task = path.clone();
-    tokio::spawn(async move {
+    crate::host::host().spawn_task(Box::pin(async move {
         tokio::time::sleep(Duration::from_millis(PREVIEW_DEBOUNCE_MS)).await;
         {
             let guard = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,7 +143,7 @@ pub fn note_after_officecli_tool(
         if let Err(err) = finalize_html_preview(&out, gen).await {
             eprintln!("[plugins/preview] finalize failed: {err}");
         }
-    });
+    }));
 
     let target = {
         let guard = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());

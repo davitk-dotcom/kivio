@@ -332,6 +332,17 @@ pub trait ToolsHost: Send + Sync + 'static {
     fn is_desktop_runtime(&self) -> bool {
         false
     }
+
+    /// Spawns a detached background async task on the host's async runtime.
+    ///
+    /// Embedding hosts (`src-tauri`) override this with `crate::host::async_runtime::spawn`
+    /// so synchronous IPC handlers (e.g. `plugins_list_cached`) never panic when invoked
+    /// outside an entered Tokio runtime.
+    fn spawn_task(&self, fut: BoxFuture<'static, ()>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        }
+    }
 }
 
 struct DefaultToolsHost;

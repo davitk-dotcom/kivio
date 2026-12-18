@@ -2,8 +2,10 @@
 //! (`AppState`, `AppHandle`, desktop browser opener, legacy credential migration, and MCP pool).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -71,6 +73,17 @@ pub trait ProvidersHost: Send + Sync + 'static {
 
     /// Optional stack probe hook for Windows debug diagnostics.
     fn probe_log_stack(&self, _label: &str) {}
+
+    /// Spawns a detached background async task on the host's async runtime.
+    ///
+    /// Embedding hosts (`src-tauri`) override this with `crate::host::async_runtime::spawn`
+    /// so synchronous startup hooks (e.g. desktop `setup` on the OS main thread) never panic
+    /// with `there is no reactor running`.
+    fn spawn_task(&self, fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        }
+    }
 }
 
 struct DefaultProvidersHost;
