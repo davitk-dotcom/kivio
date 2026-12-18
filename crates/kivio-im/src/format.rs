@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use rand::Rng;
 
-use crate::bots::connector::SILENT_NO_REPLY_TOKEN;
-use crate::chat::commands::DIRECT_IMAGE_GENERATION_PENDING;
+use crate::media::{
+    is_valid_artifact_id, should_suppress_outbound_reply, DIRECT_IMAGE_GENERATION_PENDING,
+    SILENT_NO_REPLY_TOKEN,
+};
 
 use super::types::{ImChannelConfig, ImInboundMessage, ImPlatform};
 
@@ -150,7 +152,7 @@ fn sanitize_prompt_metadata(text: &str) -> String {
 
 /// Reuses the canonical `NO_REPLY` silence protocol from `bots::connector`.
 pub fn should_suppress_outbound(reply_text: &str) -> bool {
-    crate::bots::connector::should_suppress_outbound_reply(reply_text)
+    should_suppress_outbound_reply(reply_text)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -813,7 +815,7 @@ fn path_has_drive(url: &str) -> bool {
     matches!(url.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
 }
 
-pub(crate) struct ReplyFileLink<'a> {
+pub struct ReplyFileLink<'a> {
     range: std::ops::Range<usize>,
     label: &'a str,
     destination: FileDestination<'a>,
@@ -825,7 +827,7 @@ enum FileDestination<'a> {
 }
 
 impl ReplyFileLink<'_> {
-    pub(crate) fn matches(&self, id: Option<&str>, path: Option<&str>) -> bool {
+    pub fn matches(&self, id: Option<&str>, path: Option<&str>) -> bool {
         match &self.destination {
             FileDestination::Id(expected) => Some(*expected) == id,
             FileDestination::Path(expected) => {
@@ -837,7 +839,7 @@ impl ReplyFileLink<'_> {
 
 /// Parse links once per pass with the same Markdown rules for selection and
 /// rendering. Paths are comparison keys only. They never authorize file I/O.
-pub(crate) fn reply_file_links(text: &str) -> Vec<ReplyFileLink<'_>> {
+pub fn reply_file_links(text: &str) -> Vec<ReplyFileLink<'_>> {
     if !text.contains("](") {
         return Vec::new();
     }
@@ -867,8 +869,7 @@ pub(crate) fn reply_file_links(text: &str) -> Vec<ReplyFileLink<'_>> {
             if let Some((_, label, url, rest)) = inline_link(line) {
                 let destination = if let Some(raw) = url.strip_prefix("artifact:") {
                     let id = raw.strip_prefix("//").unwrap_or(raw);
-                    crate::chat::artifacts::is_valid_artifact_id(id)
-                        .then_some(FileDestination::Id(id))
+                    is_valid_artifact_id(id).then_some(FileDestination::Id(id))
                 } else if url.starts_with("file:") {
                     url::Url::parse(url)
                         .ok()
@@ -903,9 +904,9 @@ pub(crate) fn reply_file_links(text: &str) -> Vec<ReplyFileLink<'_>> {
     links
 }
 
-pub(crate) fn attachment_reply_text(
+pub fn attachment_reply_text(
     text: &str,
-    artifacts: &[crate::mcp::types::ChatToolArtifact],
+    artifacts: &[kivio_agent_sdk::model::types::ModelArtifact],
 ) -> String {
     if text.trim() == DIRECT_IMAGE_GENERATION_PENDING
         || artifacts.iter().any(|a| text.trim() == a.name)
@@ -1354,7 +1355,7 @@ pub(super) fn render_inline(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::im::types::ImPlatform;
+    use crate::types::ImPlatform;
 
     #[test]
     fn split_markdown_preserves_code_fences() {

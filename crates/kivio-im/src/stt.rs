@@ -8,8 +8,9 @@ use futures::{stream, StreamExt};
 use reqwest::{multipart, Client, Url};
 use serde::Deserialize;
 
-use crate::settings::{ModelProvider, ProviderApiFormat};
-use crate::state::AppState;
+use kivio_host_core::settings::{ModelProvider, ProviderApiFormat};
+
+use crate::host::ImBotHost;
 
 use super::adapters::{read_local_media, IM_MAX_ATTACHMENT_BYTES};
 use super::types::{ImInboundAttachment, ImPlatformOptions};
@@ -74,7 +75,7 @@ fn transcription_provider(providers: &[ModelProvider]) -> Option<(&ModelProvider
 }
 
 pub(super) async fn append_transcripts(
-    state: &AppState,
+    host: &dyn ImBotHost,
     options: &ImPlatformOptions,
     attachments: &[ImInboundAttachment],
     text: &mut String,
@@ -82,13 +83,12 @@ pub(super) async fn append_transcripts(
     if !options.effective_stt_enabled() || !attachments.iter().any(is_audio) {
         return;
     }
-    let (http, url, key) = {
-        let settings = state.settings_read();
-        let Some((provider, url, key)) = transcription_provider(&settings.providers) else {
-            return;
-        };
-        (state.client_for(provider), url, key.to_owned())
+    let providers = host.stt_providers();
+    let Some((provider, url, key)) = transcription_provider(&providers) else {
+        return;
     };
+    let http = host.http_client_for_provider(provider);
+    let key = key.to_owned();
 
     let model = options.effective_stt_model();
     let requests: Vec<_> = attachments
@@ -281,13 +281,14 @@ async fn transcribe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{ProviderProxyMode, Settings};
+    use crate::host::test_support::MockImBotHost;
     use axum::{
         body::Bytes,
         http::{HeaderMap, StatusCode},
         routing::post,
         Json, Router,
     };
+    use kivio_host_core::settings::ProviderProxyMode;
     use serde_json::json;
 
     fn attachment(dir: &Path, name: &str, mime: Option<&str>) -> ImInboundAttachment {
@@ -309,14 +310,8 @@ mod tests {
         provider
     }
 
-    fn state(dir: &Path, providers: Vec<ModelProvider>) -> AppState {
-        AppState::new_headless(
-            Settings {
-                providers,
-                ..Settings::default()
-            },
-            dir.join("usage"),
-        )
+    fn host_with_providers(providers: Vec<ModelProvider>) -> MockImBotHost {
+        MockImBotHost::with_providers(providers)
     }
 
     #[test]
@@ -392,7 +387,7 @@ mod tests {
             .join("v1/")
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path(), vec![provider(&url)]);
+        let host = host_with_providers(vec![provider(&url)]);
         let voice = attachment(dir.path(), "voice.ogg", Some("audio/ogg"));
         std::fs::write(&voice.local_path, b"OggS-test-audio").unwrap();
         let options = ImPlatformOptions {
@@ -415,7 +410,7 @@ mod tests {
             ),
         ] {
             let mut text = original.to_owned();
-            append_transcripts(&state, &options, std::slice::from_ref(&voice), &mut text).await;
+            append_transcripts(&host, &options, std::slice::from_ref(&voice), &mut text).await;
             assert_eq!(text, expected);
             let request = requests.try_recv().unwrap();
             assert!(request.contains("name=\"file\"; filename=\"voice.ogg\""));
@@ -455,14 +450,14 @@ mod tests {
         let mut text = "existing text".to_owned();
 
         append_transcripts(
-            &state(dir.path(), vec![unavailable, no_key, incompatible]),
+            &host_with_providers(vec![unavailable, no_key, incompatible]),
             &ImPlatformOptions::default(),
             std::slice::from_ref(&voice),
             &mut text,
         )
         .await;
         append_transcripts(
-            &state(dir.path(), vec![provider(&url)]),
+            &host_with_providers(vec![provider(&url)]),
             &ImPlatformOptions {
                 stt_enabled: Some(false),
                 ..Default::default()
@@ -502,13 +497,13 @@ mod tests {
         );
         let url = super::super::adapters::mock_http(server).await;
         let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path(), vec![provider(&url)]);
+        let host = host_with_providers(vec![provider(&url)]);
         let voice = attachment(dir.path(), "voice.wav", None);
         std::fs::write(&voice.local_path, b"wave-data").unwrap();
         for original in ["existing text", ""] {
             let mut text = original.to_owned();
             append_transcripts(
-                &state,
+                &host,
                 &ImPlatformOptions::default(),
                 std::slice::from_ref(&voice),
                 &mut text,
@@ -539,12 +534,12 @@ mod tests {
             .join("v1/")
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path(), vec![provider(&url)]);
+        let host = host_with_providers(vec![provider(&url)]);
         let voice = attachment(dir.path(), "voice.wav", Some("not a valid/mime\r\n"));
         std::fs::write(&voice.local_path, b"wave-data").unwrap();
         let mut text = String::new();
         append_transcripts(
-            &state,
+            &host,
             &ImPlatformOptions::default(),
             std::slice::from_ref(&voice),
             &mut text,

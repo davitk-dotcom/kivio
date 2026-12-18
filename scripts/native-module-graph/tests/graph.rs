@@ -278,6 +278,7 @@ fn outer_domains_do_not_reference_tauri_directly() {
         root.join("src-tauri/src/kivio_link"),
         root.join("src-tauri/src/remote_web"),
         root.join("src-tauri/src/external_agents"),
+        root.join("crates/kivio-im/src"),
         root.join("crates/kivio-remote/src"),
     ];
     for scan_root in scan_roots.drain(..) {

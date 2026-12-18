@@ -112,8 +112,12 @@ pub fn spawn(
         identity: OnceCell::new(),
     });
     let inbound = Arc::clone(&client);
-    crate::host::async_runtime::spawn(async move {
-        reconnect_websocket(&events, cancel, || inbound.connect(&ctx.config.id, &events)).await;
+    let host = Arc::clone(&ctx.host);
+    host.runtime_handle().spawn(async move {
+        reconnect_websocket(&events, cancel, || {
+            inbound.connect(host.as_ref(), &ctx.config.id, &events)
+        })
+        .await;
     });
     Ok(client)
 }
@@ -127,6 +131,7 @@ impl Mattermost {
 
     async fn connect(
         &self,
+        host: &dyn crate::host::ImBotHost,
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
@@ -135,7 +140,7 @@ impl Mattermost {
         let ws_scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(ws_scheme)
             .map_err(|_| "无效的 Mattermost WebSocket 地址")?;
-        let socket = ws::connect_ws(url.as_str()).await?;
+        let socket = ws::connect_ws(host, url.as_str()).await?;
         self.drive_socket(socket, user, channel_id, events).await
     }
 
@@ -516,7 +521,7 @@ impl ImOutboundClient for Mattermost {
 
 #[cfg(test)]
 mod tests {
-    const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+    const PNG: &[u8] = include_bytes!("../../../../src-tauri/icons/32x32.png");
 
     use axum::{
         body::to_bytes,

@@ -27,10 +27,11 @@ use super::{
     platform_https_url, read_local_media, read_response_bytes_limited, save_inbound_file,
     ws::{backoff_delay, connect_wss, WsStream},
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
-    IM_MAX_ATTACHMENT_BYTES, UNREDIRECTED_HTTP,
+    IM_MAX_ATTACHMENT_BYTES,
 };
-use crate::im::format::{flatten_markdown_tables, split_markdown_chunks};
-use crate::im::types::{
+use crate::format::{flatten_markdown_tables, split_markdown_chunks};
+use crate::host::ImBotHost;
+use crate::types::{
     ImApprovalAction, ImChannelSecrets, ImChannelStatus, ImInboundAttachment, ImInboundMessage,
     ImOutboundTarget, ImPendingAttachment, ImPlatform, ImTestResult,
 };
@@ -73,10 +74,22 @@ fn new_req_id(prefix: &str) -> String {
 
 #[derive(Default)]
 struct WecomOutbound {
+    unredirected_http: Option<reqwest::Client>,
     tx_slot: RwLock<Option<mpsc::UnboundedSender<String>>>,
     command_lock: tokio::sync::Mutex<()>,
     passive_requests: Mutex<PassiveRequests>,
     pending_acks: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+}
+
+impl WecomOutbound {
+    fn unredirected_http(&self) -> reqwest::Client {
+        self.unredirected_http.clone().unwrap_or_else(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("build WeCom unredirected HTTP client")
+        })
+    }
 }
 
 // Cancellation must release the receipt slot even before a timeout.
@@ -408,8 +421,8 @@ impl ImOutboundClient for WecomOutbound {
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
             let url = validate_wecom_attachment_url(&pending.url_or_key)?;
-            let resp = UNREDIRECTED_HTTP
-                .get()
+            let resp = self
+                .unredirected_http()
                 .get(url)
                 .timeout(Duration::from_secs(30))
                 .send()
@@ -673,11 +686,11 @@ async fn subscribe(stream: &mut WsStream, bot_id: &str, secret: &str) -> Result<
     .map_err(|_| "企业微信订阅响应超时".to_string())?
 }
 
-pub async fn test_connection(secrets: &ImChannelSecrets) -> ImTestResult {
+pub async fn test_connection(host: &dyn ImBotHost, secrets: &ImChannelSecrets) -> ImTestResult {
     let bot_id = secrets.bot_id.as_deref().unwrap_or("").trim();
     let secret = secrets.secret.as_deref().unwrap_or("").trim();
     let result = async {
-        let mut stream = connect_wss(WECOM_WSS_URL).await?;
+        let mut stream = connect_wss(host, WECOM_WSS_URL).await?;
         let res = subscribe(&mut stream, bot_id, secret).await;
         // 企微单个 Bot 仅允许一条活跃长连接：测试完立刻发 Close 释放名额，避免随后建真实连接撞车。
         let _ = stream.close(None).await;
@@ -717,11 +730,15 @@ pub fn spawn(
         .unwrap_or("")
         .trim()
         .to_string();
-    let outbound = Arc::new(WecomOutbound::default());
+    let host = ctx.host;
+    let outbound = Arc::new(WecomOutbound {
+        unredirected_http: Some(host.unredirected_http_client()),
+        ..WecomOutbound::default()
+    });
     let channel_id = ctx.config.id.clone();
     let runner_out = Arc::clone(&outbound);
 
-    crate::host::async_runtime::spawn(async move {
+    host.runtime_handle().spawn(async move {
         let mut attempt = 0u32;
         loop {
             if cancel.is_cancelled() {
@@ -738,6 +755,7 @@ pub fn spawn(
                 reconnect_attempt: attempt,
             });
             let res = run_wecom_session(
+                host.as_ref(),
                 &channel_id,
                 &bot_id,
                 &secret,
@@ -779,6 +797,7 @@ pub fn spawn(
 }
 
 async fn run_wecom_session(
+    host: &dyn ImBotHost,
     channel_id: &str,
     bot_id: &str,
     secret: &str,
@@ -790,7 +809,7 @@ async fn run_wecom_session(
     let mut ws_stream = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
         result = async {
-            let mut stream = connect_wss(WECOM_WSS_URL).await?;
+            let mut stream = connect_wss(host, WECOM_WSS_URL).await?;
             subscribe(&mut stream, bot_id, secret).await?;
             Ok::<_, String>(stream)
         } => result?,

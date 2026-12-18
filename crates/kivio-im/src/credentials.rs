@@ -70,7 +70,7 @@ pub fn save_secrets(
     ensure_credentials_dir(root)?;
     let path = credential_path(root, credential_ref)?;
     let serialized = serde_json::to_vec(secrets).map_err(|e| format!("序列化渠道凭据失败: {e}"))?;
-    crate::chat::storage::atomic_write_bytes(&path, &serialized, "IM channel credentials")
+    kivio_host_core::storage::atomic_write_file(&path, &serialized, "IM channel credentials")
         .map_err(|e| format!("保存渠道凭据到本机私有目录失败: {e}"))?;
     #[cfg(unix)]
     {

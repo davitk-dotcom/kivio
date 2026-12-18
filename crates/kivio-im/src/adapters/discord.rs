@@ -23,8 +23,9 @@ use super::{
     fatal_channel_error, platform_https_url, read_local_media, read_response_bytes_limited,
     reconnect_websocket, save_pending_attachment, send_with_rate_limit_retry, ws, AdapterEvent,
     BoxFuture, ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES,
-    IM_MEDIA_DOWNLOAD_TIMEOUT, IM_MEDIA_UPLOAD_TIMEOUT, UNREDIRECTED_HTTP,
+    IM_MEDIA_DOWNLOAD_TIMEOUT, IM_MEDIA_UPLOAD_TIMEOUT,
 };
+use crate::host::ImBotHost;
 
 const API_BASE: &str = "https://discord.com/api/v10";
 const GATEWAY_URL: &str = "wss://gateway.discord.gg";
@@ -42,15 +43,17 @@ struct ResumeState {
 
 struct DiscordOutbound {
     http: Client,
+    unredirected_http: Client,
     api_base: Url,
     token: String,
     resume_state: SyncMutex<Option<ResumeState>>,
 }
 
 impl DiscordOutbound {
-    fn new(http: Client, secrets: &ImChannelSecrets) -> Self {
+    fn new(http: Client, unredirected_http: Client, secrets: &ImChannelSecrets) -> Self {
         Self {
             http,
+            unredirected_http,
             api_base: Url::parse(API_BASE).expect("valid Discord API base URL"),
             token: secrets
                 .bot_token
@@ -115,6 +118,7 @@ impl DiscordOutbound {
 
     async fn connect(
         &self,
+        host: &dyn ImBotHost,
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
@@ -128,7 +132,7 @@ impl DiscordOutbound {
             Some(url) => url,
             None => self.gateway_url().await?,
         };
-        let mut socket = match ws::connect_wss(url.as_str()).await {
+        let mut socket = match ws::connect_wss(host, url.as_str()).await {
             Ok(socket) => socket,
             Err(err) => {
                 // 若 resume_gateway_url 连接失败，下次退回标准 gateway_url。
@@ -476,20 +480,19 @@ impl ImOutboundClient for DiscordOutbound {
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
             let url = attachment_url(&pending.url_or_key).ok_or("Discord 附件地址无效")?;
-            download_cdn_file(url, pending, inbox_dir).await
+            download_cdn_file(&self.unredirected_http, url, pending, inbox_dir).await
         })
     }
 }
 
 async fn download_cdn_file(
+    http: &Client,
     url: Url,
     pending: &ImPendingAttachment,
     inbox_dir: &Path,
 ) -> Result<Option<ImInboundAttachment>, String> {
     let response = discord_response(
-        UNREDIRECTED_HTTP
-            .get()
-            .get(url)
+        http.get(url)
             .header("User-Agent", DISCORD_USER_AGENT)
             .timeout(IM_MEDIA_DOWNLOAD_TIMEOUT),
     )
@@ -748,24 +751,32 @@ pub(super) fn spawn(
     events: mpsc::UnboundedSender<AdapterEvent>,
     cancel: CancellationToken,
 ) -> Arc<dyn ImOutboundClient> {
-    let outbound = Arc::new(DiscordOutbound::new(ctx.http, &ctx.secrets));
+    let host = Arc::clone(&ctx.host);
+    let outbound = Arc::new(DiscordOutbound::new(
+        ctx.http,
+        host.unredirected_http_client(),
+        &ctx.secrets,
+    ));
     let runtime = Arc::clone(&outbound);
     let channel_id = ctx.config.id;
-    crate::host::async_runtime::spawn(async move {
-        reconnect_websocket(&events, cancel, || runtime.connect(&channel_id, &events)).await;
+    host.runtime_handle().spawn(async move {
+        reconnect_websocket(&events, cancel, || {
+            runtime.connect(host.as_ref(), &channel_id, &events)
+        })
+        .await;
     });
     outbound
 }
 
 pub(super) async fn test_connection(http: &Client, secrets: &ImChannelSecrets) -> ImTestResult {
-    DiscordOutbound::new(http.clone(), secrets)
+    DiscordOutbound::new(http.clone(), http.clone(), secrets)
         .test_connection()
         .await
 }
 
 #[cfg(test)]
 mod tests {
-    const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+    const PNG: &[u8] = include_bytes!("../../../../src-tauri/icons/32x32.png");
 
     use super::*;
     use axum::{
@@ -781,6 +792,7 @@ mod tests {
     fn mock_client() -> DiscordOutbound {
         DiscordOutbound::new(
             Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets {
                 bot_token: Some("test-token".into()),
                 ..Default::default()
@@ -939,18 +951,26 @@ mod tests {
         for (pending, name, bytes) in [(image, "画稿.png", PNG), (pdf, "second.pdf", b"%PDF-1.4\n")]
         {
             let cdn = attachment_url(&pending.url_or_key).unwrap();
-            let saved = download_cdn_file(base.join(cdn.path()).unwrap(), pending, dir.path())
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = download_cdn_file(
+                &super::super::test_unredirected_http(),
+                base.join(cdn.path()).unwrap(),
+                pending,
+                dir.path(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(saved.file_name, name);
             assert_eq!(std::fs::read(saved.local_path).unwrap(), bytes);
         }
-        assert!(
-            download_cdn_file(base.join("empty").unwrap(), empty, dir.path())
-                .await
-                .is_err()
-        );
+        assert!(download_cdn_file(
+            &super::super::test_unredirected_http(),
+            base.join("empty").unwrap(),
+            empty,
+            dir.path(),
+        )
+        .await
+        .is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 

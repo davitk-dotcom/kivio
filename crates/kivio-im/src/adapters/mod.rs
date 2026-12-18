@@ -121,7 +121,7 @@ pub(super) fn media_name_and_type(
     bytes: &[u8],
 ) -> (String, Option<String>) {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let mut file_name = crate::chat::attachments::sanitize_attachment_name(base);
+    let mut file_name = crate::media::sanitize_attachment_name(base);
     let actual = detected_media_mime(bytes);
     let named = mime_guess::from_path(&file_name).first_raw();
     let declared = declared
@@ -322,6 +322,7 @@ pub struct ChannelRuntimeContext {
     pub http: reqwest::Client,
     pub inbox_dir: PathBuf,
     pub initial_cursor: Option<String>,
+    pub host: Arc<dyn crate::host::ImBotHost>,
 }
 
 /// Spawn the platform's inbound transport loop and return its outbound client.
@@ -357,7 +358,7 @@ pub fn spawn_adapter(
 
 /// Active credential & connectivity test without persisting a running loop.
 pub async fn test_connection(
-    http: &reqwest::Client,
+    host: &dyn crate::host::ImBotHost,
     platform: ImPlatform,
     secrets: &ImChannelSecrets,
     options: &super::types::ImPlatformOptions,
@@ -368,20 +369,21 @@ pub async fn test_connection(
     {
         return connection_test_result(Err(error));
     }
+    let http = host.http_client();
     match platform {
-        ImPlatform::Telegram => telegram::test_connection(http, secrets).await,
-        ImPlatform::Feishu => feishu::test_connection(http, secrets, options).await,
-        ImPlatform::Wecom => wecom::test_connection(secrets).await,
-        ImPlatform::Wechat => wechat::test_connection(http, secrets, options).await,
-        ImPlatform::Qq => qq::test_connection(http, secrets, options).await,
-        ImPlatform::Dingtalk => dingtalk::test_connection(http, secrets).await,
-        ImPlatform::Discord => discord::test_connection(http, secrets).await,
-        ImPlatform::Slack => slack::test_connection(http, secrets).await,
-        ImPlatform::Onebot => onebot::test_connection(options, secrets).await,
-        ImPlatform::Kook => kook::test_connection(http, secrets).await,
-        ImPlatform::Mattermost => mattermost::test_connection(http, secrets, options).await,
-        ImPlatform::Matrix => matrix::test_connection(http, secrets, options).await,
-        ImPlatform::Imessage => imessage::test_connection(options).await,
+        ImPlatform::Telegram => telegram::test_connection(&http, secrets).await,
+        ImPlatform::Feishu => feishu::test_connection(&http, secrets, options).await,
+        ImPlatform::Wecom => wecom::test_connection(host, secrets).await,
+        ImPlatform::Wechat => wechat::test_connection(&http, secrets, options).await,
+        ImPlatform::Qq => qq::test_connection(&http, secrets, options).await,
+        ImPlatform::Dingtalk => dingtalk::test_connection(&http, secrets).await,
+        ImPlatform::Discord => discord::test_connection(&http, secrets).await,
+        ImPlatform::Slack => slack::test_connection(&http, secrets).await,
+        ImPlatform::Onebot => onebot::test_connection(host, options, secrets).await,
+        ImPlatform::Kook => kook::test_connection(&http, secrets).await,
+        ImPlatform::Mattermost => mattermost::test_connection(&http, secrets, options).await,
+        ImPlatform::Matrix => matrix::test_connection(&http, secrets, options).await,
+        ImPlatform::Imessage => imessage::test_connection(options, host.product_name()).await,
     }
 }
 
@@ -653,18 +655,14 @@ pub(super) async fn save_inbound_file(
     })
 }
 
-/// Platform-supplied download and webhook URLs must stay on their validated host.
-static UNREDIRECTED_HTTP: crate::network_proxy::SharedHttp =
-    crate::network_proxy::SharedHttp::live(|| {
-        let builder = crate::network_proxy::client_builder();
-        // Local HTTP fixtures must reach loopback even under a system proxy.
-        #[cfg(test)]
-        let builder = builder.no_proxy();
-        builder
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("build IM HTTP client without redirects")
-    });
+#[cfg(test)]
+pub(super) fn test_unredirected_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build test IM HTTP client without redirects")
+}
 
 fn platform_https_url(raw: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(raw).ok()?;
@@ -793,8 +791,6 @@ mod tests {
 
     #[tokio::test]
     async fn downloaded_images_reach_chat_as_the_actual_format_including_unnamed_files() {
-        use crate::chat::attachments::{inspect_attachment_sources, read_attachment_as_data_url};
-        use base64::Engine;
         let inbox = tempfile::tempdir().unwrap();
         for (format, name, expected) in [
             (image::ImageFormat::Png, "../组图 1.bin", "组图 1.png"),
@@ -818,16 +814,11 @@ mod tests {
             assert_eq!(saved.mime_type.as_deref(), Some(format.to_mime_type()));
             assert_eq!(path.parent(), Some(inbox.path()));
             assert!(saved.local_path.ends_with(expected));
-            let inspected = inspect_attachment_sources([&saved.local_path]);
-            assert_eq!(inspected[0].attachment_type, "image");
             assert_eq!(
-                read_attachment_as_data_url(path).unwrap(),
-                format!(
-                    "data:{};base64,{}",
-                    format.to_mime_type(),
-                    base64::engine::general_purpose::STANDARD.encode(&bytes)
-                )
+                crate::media::mime_type_for_attachment(&saved.file_name),
+                format.to_mime_type()
             );
+            assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
         }
     }
 
@@ -944,7 +935,7 @@ mod tests {
             }),
         ))
         .await;
-        let response = UNREDIRECTED_HTTP.get().get(url).send().await.unwrap();
+        let response = test_unredirected_http().get(url).send().await.unwrap();
         assert!(read_response_bytes_limited(response, 12).await.is_err());
     }
 
@@ -962,8 +953,7 @@ mod tests {
         ))
         .await;
         for cap in [5, 6] {
-            let response = UNREDIRECTED_HTTP
-                .get()
+            let response = test_unredirected_http()
                 .get(url.clone())
                 .send()
                 .await
@@ -1117,5 +1107,6 @@ fn test_runtime_context(
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         inbox_dir,
         initial_cursor: None,
+        host: Arc::new(crate::host::test_support::MockImBotHost::default()),
     }
 }

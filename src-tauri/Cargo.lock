@@ -4036,6 +4036,7 @@ dependencies = [
  "keyring",
  "kivio-agent-sdk",
  "kivio-host-core",
+ "kivio-im",
  "kivio-remote",
  "libc",
  "lopdf",
@@ -4151,6 +4152,46 @@ dependencies = [
  "ts-rs",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "kivio-im"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "http",
+ "image",
+ "kivio-agent-sdk",
+ "kivio-host-core",
+ "libc",
+ "mime_guess",
+ "parking_lot",
+ "percent-encoding",
+ "prost",
+ "qrcode",
+ "rand 0.8.5",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

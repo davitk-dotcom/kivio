@@ -28,8 +28,8 @@ use super::{
     ws::backoff_delay, AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient,
     IM_MAX_ATTACHMENT_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT, IM_MEDIA_UPLOAD_TIMEOUT,
 };
-use crate::im::format::{markdown_to_plain_text, render_qr_svg, split_markdown_chunks};
-use crate::im::types::{
+use crate::format::{markdown_to_plain_text, render_qr_svg, split_markdown_chunks};
+use crate::types::{
     ImChannelSecrets, ImChannelStatus, ImInboundAttachment, ImInboundMessage, ImOutboundTarget,
     ImPendingAttachment, ImPlatform, ImPlatformOptions, ImQrPollResult, ImQrStartResult,
     ImTestResult,
@@ -835,9 +835,12 @@ pub fn spawn(
         .trim()
         .to_string();
 
+    let runtime = ctx.host.runtime_handle();
     let outbound = Arc::new(WechatOutbound {
         http: ctx.http,
-        cdn_http: crate::network_proxy::client_builder()
+        cdn_http: ctx
+            .host
+            .http_client_builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -853,7 +856,7 @@ pub fn spawn(
     let initial_cursor = ctx.initial_cursor.unwrap_or_default();
     let runner_out = Arc::clone(&outbound);
 
-    crate::host::async_runtime::spawn(async move {
+    runtime.spawn(async move {
         run_wechat_polling(
             &runner_out,
             &channel_id,

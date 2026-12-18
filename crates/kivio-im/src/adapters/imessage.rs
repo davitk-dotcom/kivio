@@ -43,8 +43,8 @@ mod native {
     const ECHO_CAPACITY: usize = 64;
     const DISK_ACCESS: &str = "无法打开「信息」数据库。请先登录「信息」，在「完全磁盘访问权限」中添加并开启当前使用的 Kivio 应用，然后退出并重新打开它。";
 
-    fn automation_denied() -> String {
-        format!("未获授权。请在「隐私与安全性 → 自动化」中展开 {}，开启「信息」后重试。若没有此项，请确认使用的是新版应用且系统允许自动化。", crate::app_data::product_name())
+    fn automation_denied(product_name: &str) -> String {
+        format!("未获授权。请在「隐私与安全性 → 自动化」中展开 {product_name}，开启「信息」后重试。若没有此项，请确认使用的是新版应用且系统允许自动化。")
     }
 
     const SEND_SCRIPT: &str = r#"on run argv
@@ -142,6 +142,7 @@ mod native {
 
     struct Imessage {
         service: &'static str,
+        product_name: String,
         attachment_root: Option<PathBuf>,
         osascript: PathBuf,
         sent_echoes: Arc<SyncMutex<EchoTracker>>,
@@ -157,10 +158,12 @@ mod native {
         } else {
             "iMessage"
         };
+        let product_name = ctx.host.product_name().to_owned();
+        let runtime = ctx.host.runtime_handle();
         let attachment_root = attachment_root(&ctx.config.platform_options);
         let sent_echoes = Arc::new(SyncMutex::new(EchoTracker::default()));
         let poll_echoes = Arc::clone(&sent_echoes);
-        crate::host::async_runtime::spawn(async move {
+        runtime.spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {}
                 _ = events.closed() => {}
@@ -173,19 +176,23 @@ mod native {
         });
         Arc::new(Imessage {
             service,
+            product_name,
             attachment_root,
             osascript: "/usr/bin/osascript".into(),
             sent_echoes,
         })
     }
 
-    pub async fn test_connection(options: &ImPlatformOptions) -> ImTestResult {
-        check_permissions(options, || super::automation::messages_access(true)).await
+    pub async fn test_connection(options: &ImPlatformOptions, product_name: &str) -> ImTestResult {
+        check_permissions(options, product_name, || {
+            super::automation::messages_access(true)
+        })
+        .await
     }
 
     /// An RPC caller can check the host's existing access, never request user consent.
-    pub async fn test_without_prompt() -> ImTestResult {
-        let mut result = check_permissions(&ImPlatformOptions::default(), || {
+    pub async fn test_without_prompt(product_name: &str) -> ImTestResult {
+        let mut result = check_permissions(&ImPlatformOptions::default(), product_name, || {
             super::automation::messages_access(false)
         })
         .await;
@@ -197,13 +204,14 @@ mod native {
 
     async fn check_permissions(
         options: &ImPlatformOptions,
+        product_name: &str,
         automation: impl FnOnce() -> i32 + Send + 'static,
     ) -> ImTestResult {
         // TCC may wait for a user decision. Do not block the UI or make sending
         // depend on Full Disk Access, which is only needed to receive messages.
         let send = match tokio::task::spawn_blocking(automation).await {
             Ok(0) => Ok(()),
-            Ok(-1743) => Err(automation_denied()),
+            Ok(-1743) => Err(automation_denied(product_name)),
             Ok(-1744) => Err(
                 "尚未授权。请在运行渠道的 Mac 上使用 Kivio Desktop 申请「信息」自动化权限。".into(),
             ),
@@ -753,7 +761,7 @@ mod native {
             } else {
                 let error = String::from_utf8_lossy(&output.stderr);
                 if error.contains("(-1743)") {
-                    return Err(automation_denied());
+                    return Err(automation_denied(&self.product_name));
                 }
                 Err(format!("Messages 发送失败: {}", error.trim()))
             }
@@ -835,7 +843,7 @@ mod native {
 
     #[cfg(test)]
     mod tests {
-        const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+        const PNG: &[u8] = include_bytes!("../../../../src-tauri/icons/32x32.png");
 
         use std::fs::File;
 
@@ -956,6 +964,7 @@ fi
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             let client = Imessage {
                 service: "iMessage",
+                product_name: "Kivio Desktop".into(),
                 attachment_root: None,
                 osascript: script,
                 sent_echoes: Arc::new(SyncMutex::new(EchoTracker::default())),
@@ -979,7 +988,7 @@ fi
                 .await
                 .unwrap_err();
             assert!(denied.contains("自动化"));
-            assert!(denied.contains(crate::app_data::product_name()));
+            assert!(denied.contains("Kivio Desktop"));
             let calls = std::fs::read_to_string(dir.path().join("mock-osascript.calls")).unwrap();
             let path = file.canonicalize().unwrap();
             let path = path.to_str().unwrap();
@@ -1333,7 +1342,7 @@ mod unsupported {
     }
 
     pub fn spawn(
-        _ctx: ChannelRuntimeContext,
+        ctx: ChannelRuntimeContext,
         events: mpsc::UnboundedSender<AdapterEvent>,
         cancel: CancellationToken,
     ) -> Arc<dyn ImOutboundClient> {
@@ -1343,7 +1352,7 @@ mod unsupported {
             bot_username: None,
             reconnect_attempt: 0,
         });
-        crate::host::async_runtime::spawn(async move {
+        ctx.host.runtime_handle().spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {}
                 _ = events.closed() => {}
@@ -1352,7 +1361,10 @@ mod unsupported {
         Arc::new(Imessage)
     }
 
-    pub async fn test_connection(_options: &ImPlatformOptions) -> ImTestResult {
+    pub async fn test_connection(
+        _options: &ImPlatformOptions,
+        _product_name: &str,
+    ) -> ImTestResult {
         connection_test_result(Err(UNSUPPORTED.into()))
     }
 }

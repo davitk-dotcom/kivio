@@ -28,8 +28,9 @@ use super::{
     IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT,
     IM_MEDIA_UPLOAD_TIMEOUT,
 };
-use crate::im::format::{render_qr_svg, split_markdown_chunks};
-use crate::im::types::{
+use crate::format::{render_qr_svg, split_markdown_chunks};
+use crate::host::ImBotHost;
+use crate::types::{
     ImApprovalAction, ImChannelSecrets, ImChannelStatus, ImInboundAttachment, ImInboundMessage,
     ImOutboundTarget, ImPendingAttachment, ImPlatform, ImPlatformOptions, ImQrPollResult,
     ImQrStartResult, ImTestResult,
@@ -1082,8 +1083,9 @@ pub fn spawn(
     });
     let channel_id = ctx.config.id.clone();
     let runner_out = Arc::clone(&outbound);
+    let host = Arc::clone(&ctx.host);
 
-    crate::host::async_runtime::spawn(async move {
+    host.runtime_handle().spawn(async move {
         let mut attempt = 0u32;
         let mut chat_types = ChatTypes::default();
         let mut bot_identity: Option<(String, String)> = None;
@@ -1108,6 +1110,7 @@ pub fn spawn(
             });
             let started = Instant::now();
             match run_feishu_session(
+                host.as_ref(),
                 &channel_id,
                 &runner_out,
                 &mut chat_types,
@@ -1154,6 +1157,7 @@ pub fn spawn(
 }
 
 async fn run_feishu_session(
+    host: &dyn ImBotHost,
     channel_id: &str,
     client: &Arc<FeishuOutbound>,
     chat_types: &mut ChatTypes,
@@ -1209,7 +1213,7 @@ async fn run_feishu_session(
         })
         .unwrap_or(0);
 
-    let Some(ws_stream) = cancel.run_until_cancelled(connect_wss(&ws_url)).await else {
+    let Some(ws_stream) = cancel.run_until_cancelled(connect_wss(host, &ws_url)).await else {
         return Ok(());
     };
     let (mut ws_sink, mut ws_source) = ws_stream?.split();
@@ -1287,7 +1291,7 @@ async fn run_feishu_session(
                                     let events_tx = events_tx.clone();
                                     let cancel = cancel.clone();
                                     let bot_open_id = bot_open_id.map(str::to_owned);
-                                    crate::host::async_runtime::spawn(async move {
+                                    tokio::spawn(async move {
                                         if cancel
                                             .run_until_cancelled(client.load_reply(
                                                 &mut inbound,

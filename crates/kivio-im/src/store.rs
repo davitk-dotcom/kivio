@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rand::Rng;
@@ -26,10 +27,15 @@ pub fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-pub struct ImStore {
+struct ImStoreInner {
     root: PathBuf,
     db: Mutex<Connection>,
     dedup_inserts: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct ImStore {
+    inner: Arc<ImStoreInner>,
 }
 
 impl ImStore {
@@ -48,18 +54,20 @@ impl ImStore {
         .map_err(|e| format!("configure im.sqlite pragmas: {e}"))?;
         init_schema(&mut conn)?;
         Ok(Self {
-            root,
-            db: Mutex::new(conn),
-            dedup_inserts: AtomicU64::new(0),
+            inner: Arc::new(ImStoreInner {
+                root,
+                db: Mutex::new(conn),
+                dedup_inserts: AtomicU64::new(0),
+            }),
         })
     }
 
     pub fn root_dir(&self) -> &Path {
-        &self.root
+        &self.inner.root
     }
 
     pub fn list_channels(&self) -> Result<Vec<ImChannelConfig>, String> {
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT id, platform, bot_id, display_name, enabled, credential_ref,
@@ -81,7 +89,7 @@ impl ImStore {
     }
 
     pub fn get_channel(&self, id: &str) -> Result<Option<ImChannelConfig>, String> {
-        read_channel(&self.db.lock(), id)
+        read_channel(&self.inner.db.lock(), id)
     }
 
     pub fn channels_for_bot(&self, bot_id: &str) -> Result<Vec<ImChannelConfig>, String> {
@@ -97,7 +105,12 @@ impl ImStore {
         fingerprint: Option<&str>,
         exclude_channel_id: Option<&str>,
     ) -> Result<(), String> {
-        check_fingerprint_conflict(&self.db.lock(), platform, fingerprint, exclude_channel_id)
+        check_fingerprint_conflict(
+            &self.inner.db.lock(),
+            platform,
+            fingerprint,
+            exclude_channel_id,
+        )
     }
 
     pub fn insert_channel(&self, channel: &ImChannelConfig) -> Result<(), String> {
@@ -105,7 +118,7 @@ impl ImStore {
             .map_err(|e| format!("serialize allowed_senders: {e}"))?;
         let options_json = serde_json::to_string(&channel.platform_options)
             .map_err(|e| format!("serialize platform_options: {e}"))?;
-        let mut conn = self.db.lock();
+        let mut conn = self.inner.db.lock();
         let tx = conn
             .transaction()
             .map_err(|e| format!("begin im_channel insert: {e}"))?;
@@ -154,7 +167,7 @@ impl ImStore {
         patch: &ImChannelUpdateInput,
         next_fingerprint: Option<Option<String>>,
     ) -> Result<ImChannelConfig, String> {
-        let mut conn = self.db.lock();
+        let mut conn = self.inner.db.lock();
         let tx = conn
             .transaction()
             .map_err(|e| format!("begin im_channel update: {e}"))?;
@@ -290,7 +303,7 @@ impl ImStore {
 
     pub fn delete_channel(&self, id: &str) -> Result<Option<ImChannelConfig>, String> {
         let existing = self.get_channel(id)?;
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         conn.execute("DELETE FROM im_channels WHERE id = ?1", params![id])
             .map_err(|e| format!("delete im_channel: {e}"))?;
         Ok(existing)
@@ -298,7 +311,7 @@ impl ImStore {
 
     pub fn delete_channels_for_bot(&self, bot_id: &str) -> Result<Vec<ImChannelConfig>, String> {
         let channels = self.channels_for_bot(bot_id)?;
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         conn.execute("DELETE FROM im_channels WHERE bot_id = ?1", params![bot_id])
             .map_err(|e| format!("delete bot im_channels: {e}"))?;
         Ok(channels)
@@ -306,7 +319,7 @@ impl ImStore {
 
     pub fn remove_allowed_sender(&self, channel_id: &str, sender_id: &str) -> Result<(), String> {
         let sender = sender_id.trim();
-        edit_allowed_senders(&self.db.lock(), channel_id, |senders| {
+        edit_allowed_senders(&self.inner.db.lock(), channel_id, |senders| {
             senders.retain(|allowed| !allowed.eq_ignore_ascii_case(sender));
         })
     }
@@ -321,7 +334,7 @@ impl ImStore {
             return true;
         }
         let now = now_secs();
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         let inserted = conn
             .execute(
                 "INSERT OR IGNORE INTO im_dedup (channel_id, platform_message_id, seen_at)
@@ -332,7 +345,7 @@ impl ImStore {
         if inserted == 0 {
             return false;
         }
-        if self.dedup_inserts.fetch_add(1, Ordering::Relaxed) % 128 == 127 {
+        if self.inner.dedup_inserts.fetch_add(1, Ordering::Relaxed) % 128 == 127 {
             let _ = conn.execute(
                 "DELETE FROM im_dedup WHERE seen_at < ?1",
                 params![now - DEDUP_MAX_AGE_SECS],
@@ -358,7 +371,7 @@ impl ImStore {
         channel_id: &str,
         external_thread_key: &str,
     ) -> Result<Option<ImThreadBinding>, String> {
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         conn.query_row(
             "SELECT channel_id, external_thread_key, conversation_id, last_chat_id,
                     last_sender_id, last_reply_token, is_group, updated_at
@@ -372,7 +385,7 @@ impl ImStore {
     }
 
     pub fn upsert_thread_binding(&self, binding: &ImThreadBinding) -> Result<(), String> {
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         conn.execute(
             "INSERT INTO im_thread_bindings (
                 channel_id, external_thread_key, conversation_id, last_chat_id,
@@ -408,7 +421,7 @@ impl ImStore {
         channel_id: &str,
         external_thread_key: &str,
     ) -> Result<(), String> {
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         conn.execute(
             "DELETE FROM im_thread_bindings WHERE channel_id = ?1 AND external_thread_key = ?2",
             params![channel_id, external_thread_key],
@@ -423,7 +436,7 @@ impl ImStore {
         channel_id: &str,
         chat_id: Option<&str>,
     ) -> Result<Option<ImThreadBinding>, String> {
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         conn.query_row(
             "SELECT channel_id, external_thread_key, conversation_id, last_chat_id,
                     last_sender_id, last_reply_token, is_group, updated_at
@@ -446,7 +459,7 @@ impl ImStore {
         msg: &ImInboundMessage,
     ) -> Result<Option<ImPairingRequest>, String> {
         let now = now_secs();
-        let mut conn = self.db.lock();
+        let mut conn = self.inner.db.lock();
         let tx = conn
             .transaction()
             .map_err(|e| format!("begin pairing request: {e}"))?;
@@ -556,7 +569,7 @@ impl ImStore {
 
     pub fn list_active_pairings(&self) -> Result<Vec<ImPairingRequest>, String> {
         let now = now_secs();
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         let _ = conn.execute(
             "DELETE FROM im_pairings WHERE expires_at <= ?1",
             params![now],
@@ -583,7 +596,7 @@ impl ImStore {
     pub fn approve_pairing(&self, code: &str) -> Result<Option<ImPairingRequest>, String> {
         let normalized = code.trim().to_ascii_uppercase();
         let now = now_secs();
-        let mut conn = self.db.lock();
+        let mut conn = self.inner.db.lock();
         let tx = conn
             .transaction()
             .map_err(|e| format!("begin pairing approval: {e}"))?;
@@ -624,7 +637,7 @@ impl ImStore {
 
     pub fn delete_pairing(&self, code: &str) -> Result<(), String> {
         let normalized = code.trim().to_ascii_uppercase();
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         conn.execute(
             "DELETE FROM im_pairings WHERE code = ?1",
             params![normalized],
@@ -636,7 +649,7 @@ impl ImStore {
     // ===== Cursor KV (e.g., WeChat get_updates_buf) =====
 
     pub fn get_cursor(&self, channel_id: &str, key: &str) -> Option<String> {
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         conn.query_row(
             "SELECT value FROM im_cursors WHERE channel_id = ?1 AND key = ?2",
             params![channel_id, key],
@@ -648,7 +661,7 @@ impl ImStore {
     }
 
     pub fn set_cursor(&self, channel_id: &str, key: &str, value: &str) {
-        let conn = self.db.lock();
+        let conn = self.inner.db.lock();
         let _ = conn.execute(
             "INSERT INTO im_cursors (channel_id, key, value, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -1000,6 +1013,7 @@ mod tests {
                 .insert_channel(&sample_channel(id, "bot", id))
                 .unwrap();
             store
+                .inner
                 .db
                 .lock()
                 .execute(
@@ -1009,6 +1023,7 @@ mod tests {
                 .unwrap();
         }
         let saved: String = store
+            .inner
             .db
             .lock()
             .query_row(
@@ -1159,6 +1174,7 @@ mod tests {
         assert_eq!(first.code.len(), 6);
         assert!(store.create_or_reuse_pairing(&msg).unwrap().is_none());
         store
+            .inner
             .db
             .lock()
             .execute(
@@ -1208,7 +1224,7 @@ mod tests {
             .insert_channel(&sample_channel("im_1", "bot_a", "fp"))
             .unwrap();
         {
-            let db = store.db.lock();
+            let db = store.inner.db.lock();
             db.execute_batch(
                 "ALTER TABLE im_pairings DROP COLUMN is_group;
                  ALTER TABLE im_pairings DROP COLUMN reply_token;
@@ -1295,7 +1311,7 @@ mod tests {
             .insert_channel(&sample_channel("im_1", "bot_a", "dup_fp"))
             .unwrap();
         // Raw SQL bypass should still be blocked by the partial unique index.
-        let db = store.db.lock();
+        let db = store.inner.db.lock();
         let raw_dup = db.execute(
             "INSERT INTO im_channels (
                 id, platform, bot_id, display_name, enabled, credential_ref,

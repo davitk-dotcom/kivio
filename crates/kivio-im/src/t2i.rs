@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::host::AppHandle;
+use crate::host::ImBotHost;
 
 use super::format::{
     closes_fence, escape_html, fence_line, has_rich_markdown_structure, list_item, quote_line,
@@ -209,13 +209,13 @@ async fn sweep_stale_t2i_pngs(inbox_dir: &Path) {
 }
 
 pub async fn render_markdown_to_temp_png(
-    app: &AppHandle,
+    host: &dyn ImBotHost,
     inbox_dir: &Path,
     markdown: &str,
     title: Option<&str>,
 ) -> Result<PathBuf, String> {
     let html = render_markdown_to_card_html(markdown, title);
-    let png = crate::html_render::render_html_card_png(app, &html, 680).await?;
+    let png = host.render_html_card_png(&html, 680).await?;
     tokio::fs::create_dir_all(inbox_dir)
         .await
         .map_err(|err| err.to_string())?;

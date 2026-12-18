@@ -31,12 +31,13 @@ use super::{
     platform_https_url, read_response_bytes_limited, save_pending_attachment,
     ws::{self, backoff_delay, connect_wss},
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
-    IM_MAX_ATTACHMENT_BYTES, UNREDIRECTED_HTTP,
+    IM_MAX_ATTACHMENT_BYTES,
 };
-use crate::im::format::{
+use crate::format::{
     flatten_markdown_tables, markdown_to_plain_text, render_qr_svg, split_markdown_chunks,
 };
-use crate::im::types::{
+use crate::host::ImBotHost;
+use crate::types::{
     ImChannelSecrets, ImChannelStatus, ImInboundAttachment, ImInboundMessage, ImOutboundTarget,
     ImPendingAttachment, ImPlatform, ImPlatformOptions, ImQrPollResult, ImQrStartResult,
     ImTestResult,
@@ -61,6 +62,7 @@ struct CachedQqToken {
 
 struct QqOutbound {
     http: reqwest::Client,
+    unredirected_http: reqwest::Client,
     api_base: String,
     app_id: String,
     app_secret: String,
@@ -539,8 +541,8 @@ impl QqOutbound {
             } else {
                 url
             };
-            let response = UNREDIRECTED_HTTP
-                .get()
+            let response = self
+                .unredirected_http
                 .put(url)
                 .timeout(timeout)
                 .body(part)
@@ -898,8 +900,8 @@ impl ImOutboundClient for QqOutbound {
             } else {
                 url
             };
-            let resp = UNREDIRECTED_HTTP
-                .get()
+            let resp = self
+                .unredirected_http
                 .get(url)
                 .timeout(Duration::from_secs(20))
                 .send()
@@ -955,6 +957,7 @@ pub async fn test_connection(
 ) -> ImTestResult {
     let client = QqOutbound {
         http: http.clone(),
+        unredirected_http: http.clone(),
         api_base: options.qq_api_base().to_string(),
         app_id: secrets.app_id.as_deref().unwrap_or("").trim().to_string(),
         app_secret: secrets
@@ -993,8 +996,10 @@ pub fn spawn(
     events_tx: mpsc::UnboundedSender<AdapterEvent>,
     cancel: CancellationToken,
 ) -> Arc<dyn ImOutboundClient> {
+    let host = ctx.host;
     let outbound = Arc::new(QqOutbound {
         http: ctx.http.clone(),
+        unredirected_http: host.unredirected_http_client(),
         api_base: ctx.config.platform_options.qq_api_base().to_string(),
         app_id: ctx
             .secrets
@@ -1017,7 +1022,7 @@ pub fn spawn(
     let channel_id = ctx.config.id.clone();
     let runner_out = Arc::clone(&outbound);
 
-    crate::host::async_runtime::spawn(async move {
+    host.runtime_handle().spawn(async move {
         let mut attempt = 0u32;
         let mut session_id: Option<String> = None;
         let mut last_seq: Option<u64> = None;
@@ -1037,6 +1042,7 @@ pub fn spawn(
                 reconnect_attempt: attempt,
             });
             match run_qq_session(
+                host.as_ref(),
                 &channel_id,
                 &runner_out,
                 &events_tx,
@@ -1138,6 +1144,7 @@ fn is_terminal_close(code: u16) -> bool {
 }
 
 async fn run_qq_session(
+    host: &dyn ImBotHost,
     channel_id: &str,
     client: &QqOutbound,
     events_tx: &mpsc::UnboundedSender<AdapterEvent>,
@@ -1150,7 +1157,7 @@ async fn run_qq_session(
         return Ok(());
     };
     let ws_url = ws_url?;
-    let Some(ws_stream) = cancel.run_until_cancelled(connect_wss(&ws_url)).await else {
+    let Some(ws_stream) = cancel.run_until_cancelled(connect_wss(host, &ws_url)).await else {
         return Ok(());
     };
     let ws_stream = ws_stream?;
@@ -1367,7 +1374,7 @@ fn qq_attachments(message: &Value) -> impl Iterator<Item = ImPendingAttachment> 
             let image = mime
                 .as_deref()
                 .is_some_and(|mime| mime.starts_with("image"))
-                || crate::chat::attachments::mime_type_for_attachment(name).starts_with("image/");
+                || crate::media::mime_type_for_attachment(name).starts_with("image/");
             ImPendingAttachment {
                 file_name: name.into(),
                 mime_type: mime,
@@ -1684,12 +1691,13 @@ fn decrypt_qq_bind_secret(encrypted_b64: &str, key_b64: &str) -> Result<String, 
 }
 
 #[cfg(test)]
-pub(in crate::im) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn outbound(api_base: String, markdown_enabled: bool) -> QqOutbound {
         QqOutbound {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            unredirected_http: super::super::test_unredirected_http(),
             api_base,
             app_id: String::new(),
             app_secret: String::new(),
@@ -1702,7 +1710,7 @@ pub(in crate::im) mod tests {
         }
     }
 
-    pub(in crate::im) async fn mock_qq(
+    pub(crate) async fn mock_qq(
         responses: Vec<(StatusCode, Value)>,
     ) -> (
         impl ImOutboundClient,

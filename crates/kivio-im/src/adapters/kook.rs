@@ -24,8 +24,8 @@ use super::{
     read_response_bytes_limited, reconnect_websocket, save_pending_attachment,
     send_with_rate_limit_retry, ws, AdapterEvent, BoxFuture, ChannelRuntimeContext,
     ImOutboundClient, IM_MAX_ATTACHMENT_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT, IM_MEDIA_UPLOAD_TIMEOUT,
-    UNREDIRECTED_HTTP,
 };
+use crate::host::ImBotHost;
 
 const API: &str = "https://www.kookapp.cn/api/v3";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -41,6 +41,7 @@ struct KookResume {
 
 struct Kook {
     http: reqwest::Client,
+    unredirected_http: reqwest::Client,
     api: String,
     bot_token: String,
     resume_state: SyncMutex<Option<KookResume>>,
@@ -52,9 +53,14 @@ struct Identity {
 }
 
 impl Kook {
-    fn new(http: reqwest::Client, secrets: &ImChannelSecrets) -> Self {
+    fn new(
+        http: reqwest::Client,
+        unredirected_http: reqwest::Client,
+        secrets: &ImChannelSecrets,
+    ) -> Self {
         Self {
             http,
+            unredirected_http,
             api: API.into(),
             bot_token: secrets
                 .bot_token
@@ -106,6 +112,7 @@ impl Kook {
 
     async fn connect(
         &self,
+        host: &dyn ImBotHost,
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
@@ -115,7 +122,7 @@ impl Kook {
         let raw_url = gateway["url"].as_str().ok_or("KOOK 未返回 Gateway 地址")?;
         let mut resume = self.resume_state.lock().clone();
         let ws_url = build_kook_ws_url(raw_url, resume.as_ref())?;
-        let mut socket = ws::connect_wss(&ws_url).await?;
+        let mut socket = ws::connect_wss(host, &ws_url).await?;
         let result =
             run_gateway_with_resume(&mut socket, channel_id, &identity, events, &mut resume).await;
         *self.resume_state.lock() = resume;
@@ -665,8 +672,8 @@ impl ImOutboundClient for Kook {
             } else {
                 url
             };
-            let response = UNREDIRECTED_HTTP
-                .get()
+            let response = self
+                .unredirected_http
                 .get(url)
                 .timeout(IM_MEDIA_DOWNLOAD_TIMEOUT)
                 .send()
@@ -746,11 +753,19 @@ pub(super) fn spawn(
     events: mpsc::UnboundedSender<AdapterEvent>,
     cancel: CancellationToken,
 ) -> Arc<dyn ImOutboundClient> {
-    let client = Arc::new(Kook::new(ctx.http, &ctx.secrets));
+    let host = Arc::clone(&ctx.host);
+    let client = Arc::new(Kook::new(
+        ctx.http,
+        host.unredirected_http_client(),
+        &ctx.secrets,
+    ));
     let runtime = Arc::clone(&client);
     let channel_id = ctx.config.id;
-    crate::host::async_runtime::spawn(async move {
-        reconnect_websocket(&events, cancel, || runtime.connect(&channel_id, &events)).await;
+    host.runtime_handle().spawn(async move {
+        reconnect_websocket(&events, cancel, || {
+            runtime.connect(host.as_ref(), &channel_id, &events)
+        })
+        .await;
     });
     client
 }
@@ -759,7 +774,9 @@ pub(super) async fn test_connection(
     http: &reqwest::Client,
     secrets: &ImChannelSecrets,
 ) -> ImTestResult {
-    Kook::new(http.clone(), secrets).check_connection().await
+    Kook::new(http.clone(), http.clone(), secrets)
+        .check_connection()
+        .await
 }
 
 #[cfg(test)]
@@ -894,6 +911,7 @@ mod tests {
         .await;
         let mut client = Kook::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets::default(),
         );
         client.api = api.as_str().trim_end_matches('/').into();
@@ -1088,6 +1106,7 @@ mod tests {
         .await;
         let mut client = Kook::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets::default(),
         );
         client.api = api.as_str().trim_end_matches('/').into();
@@ -1167,6 +1186,7 @@ mod tests {
             .await;
             let mut client = Kook::new(
                 reqwest::Client::builder().no_proxy().build().unwrap(),
+                super::super::test_unredirected_http(),
                 &ImChannelSecrets::default(),
             );
             client.api = api.as_str().trim_end_matches('/').into();
@@ -1241,6 +1261,7 @@ mod tests {
         .await;
         let mut client = Kook::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets {
                 bot_token: Some("good".into()),
                 ..Default::default()

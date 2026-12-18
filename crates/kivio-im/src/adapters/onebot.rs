@@ -22,8 +22,9 @@ use super::{
     connection_test_result, emit_connected, read_local_media, read_response_bytes_limited,
     reconnect_websocket, save_pending_attachment, ws, AdapterEvent, BoxFuture,
     ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT,
-    IM_MEDIA_UPLOAD_TIMEOUT, UNREDIRECTED_HTTP,
+    IM_MEDIA_UPLOAD_TIMEOUT,
 };
+use crate::host::ImBotHost;
 
 const ACTION_TIMEOUT: Duration = Duration::from_secs(15);
 const QUOTE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -37,6 +38,7 @@ type Reply = Result<Value, String>;
 struct OneBot {
     url: reqwest::Url,
     token: Option<String>,
+    unredirected_http: reqwest::Client,
     connected: watch::Receiver<Option<mpsc::Sender<Action>>>,
 }
 
@@ -58,7 +60,11 @@ impl Identity {
     }
 }
 
-async fn open(url: &reqwest::Url, token: Option<&str>) -> Result<Socket, String> {
+async fn open(
+    host: &dyn ImBotHost,
+    url: &reqwest::Url,
+    token: Option<&str>,
+) -> Result<Socket, String> {
     let mut request = url
         .as_str()
         .into_client_request()
@@ -70,7 +76,7 @@ async fn open(url: &reqwest::Url, token: Option<&str>) -> Result<Socket, String>
         value.set_sensitive(true);
         request.headers_mut().insert(header::AUTHORIZATION, value);
     }
-    ws::connect_ws_request(request)
+    ws::connect_ws_request(host, request)
         .await
         .map_err(|err| format!("OneBot {err}"))
 }
@@ -204,11 +210,12 @@ async fn login(actions: &mpsc::Sender<Action>) -> Result<Identity, String> {
 impl OneBot {
     async fn run(
         &self,
+        host: &dyn ImBotHost,
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
         connected: &watch::Sender<Option<mpsc::Sender<Action>>>,
     ) -> Result<(), String> {
-        let mut socket = open(&self.url, self.token.as_deref()).await?;
+        let mut socket = open(host, &self.url, self.token.as_deref()).await?;
         let (actions, commands) = mpsc::channel(MAX_IN_FLIGHT);
         let (messages, mut incoming) = mpsc::channel(512);
         let process = async {
@@ -318,8 +325,8 @@ impl OneBot {
     }
 
     async fn fetch_remote_attachment_bytes(&self, url: reqwest::Url) -> Result<Vec<u8>, String> {
-        let response = UNREDIRECTED_HTTP
-            .get()
+        let response = self
+            .unredirected_http
             .get(url)
             .timeout(IM_MEDIA_DOWNLOAD_TIMEOUT)
             .send()
@@ -625,7 +632,7 @@ impl ParsedMessage {
                 let mime = if kind == "record" {
                     Some("audio/amr".into())
                 } else {
-                    Some(crate::chat::attachments::mime_type_for_attachment(name).into())
+                    Some(crate::media::mime_type_for_attachment(name).into())
                 };
                 let extra = match (
                     native_id,
@@ -794,7 +801,7 @@ impl ImOutboundClient for OneBot {
                 self.resolve_attachment_via_api(pending).await?
             };
             if let Some(name) = name.filter(|_| pending.kind == "file") {
-                let mime = crate::chat::attachments::mime_type_for_attachment(&name);
+                let mime = crate::media::mime_type_for_attachment(&name);
                 return super::save_inbound_file(inbox_dir, &name, Some(mime), &bytes)
                     .await
                     .map(Some);
@@ -824,16 +831,18 @@ pub(super) fn spawn(
     cancel: CancellationToken,
 ) -> Result<Arc<dyn ImOutboundClient>, String> {
     let (connected, receiver) = watch::channel(None);
+    let host = ctx.host;
     let client = Arc::new(OneBot {
         url: endpoint(&ctx.config.platform_options)?,
         token: token(&ctx.secrets).map(str::to_owned),
+        unredirected_http: host.unredirected_http_client(),
         connected: receiver,
     });
     let runtime = Arc::clone(&client);
     let channel_id = ctx.config.id;
-    crate::host::async_runtime::spawn(async move {
+    host.runtime_handle().spawn(async move {
         reconnect_websocket(&events, cancel, || {
-            runtime.run(&channel_id, &events, &connected)
+            runtime.run(host.as_ref(), &channel_id, &events, &connected)
         })
         .await;
     });
@@ -841,10 +850,11 @@ pub(super) fn spawn(
 }
 
 async fn check_connection(
+    host: &dyn ImBotHost,
     options: &ImPlatformOptions,
     secrets: &ImChannelSecrets,
 ) -> Result<String, String> {
-    let mut socket = open(&endpoint(options)?, token(secrets)).await?;
+    let mut socket = open(host, &endpoint(options)?, token(secrets)).await?;
     let (actions, commands) = mpsc::channel(MAX_IN_FLIGHT);
     let result = tokio::select! {
         result = login(&actions) => result.map(|user| user.display_name()),
@@ -857,10 +867,11 @@ async fn check_connection(
 }
 
 pub(super) async fn test_connection(
+    host: &dyn ImBotHost,
     options: &ImPlatformOptions,
     secrets: &ImChannelSecrets,
 ) -> ImTestResult {
-    connection_test_result(check_connection(options, secrets).await)
+    connection_test_result(check_connection(host, options, secrets).await)
 }
 
 #[cfg(test)]
@@ -944,6 +955,7 @@ mod tests {
         let client = OneBot {
             url: reqwest::Url::parse("ws://127.0.0.1:3001").unwrap(),
             token: None,
+            unredirected_http: super::super::test_unredirected_http(),
             connected,
         };
         let event = json!({"post_type":"message","message_type":"private","user_id":11,"message_id":33,
@@ -999,6 +1011,7 @@ mod tests {
         let client = OneBot {
             url,
             token: None,
+            unredirected_http: super::super::test_unredirected_http(),
             connected,
         };
         let event = json!({"post_type":"message","message_type":"group","group_id":22,"user_id":11,"message_id":33,
@@ -1045,6 +1058,7 @@ mod tests {
         let client = OneBot {
             url: reqwest::Url::parse("ws://127.0.0.1:3001").unwrap(),
             token: None,
+            unredirected_http: super::super::test_unredirected_http(),
             connected,
         };
         let target = ImOutboundTarget {
@@ -1090,6 +1104,7 @@ mod tests {
         let client = OneBot {
             url: reqwest::Url::parse("ws://127.0.0.1:3001").unwrap(),
             token: None,
+            unredirected_http: super::super::test_unredirected_http(),
             connected,
         };
         for (kind, action, expected) in [
@@ -1284,11 +1299,15 @@ mod tests {
         let client = Arc::new(OneBot {
             url,
             token: Some("bridge-secret".into()),
+            unredirected_http: super::super::test_unredirected_http(),
             connected,
         });
         let (events, mut rx) = mpsc::unbounded_channel();
         let runtime = Arc::clone(&client);
-        let socket = tokio::spawn(async move { runtime.run("channel", &events, &available).await });
+        let socket = tokio::spawn(async move {
+            let host = crate::host::test_support::MockImBotHost::default();
+            runtime.run(&host, "channel", &events, &available).await
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             let AdapterEvent::Status {
                 status,
@@ -1392,7 +1411,8 @@ mod tests {
             ));
         });
         tokio::time::timeout(Duration::from_secs(5), async {
-            let result = test_connection(&options, &ImChannelSecrets::default()).await;
+            let host = crate::host::test_support::MockImBotHost::default();
+            let result = test_connection(&host, &options, &ImChannelSecrets::default()).await;
             assert!(result.ok, "{}", result.message);
             assert_eq!(result.bot_username.as_deref(), Some("Local (123)"));
             server.await.unwrap();
@@ -1414,6 +1434,7 @@ mod tests {
         let client = OneBot {
             url: reqwest::Url::parse("ws://127.0.0.1:3001").unwrap(),
             token: None,
+            unredirected_http: super::super::test_unredirected_http(),
             connected,
         };
 
@@ -1447,6 +1468,7 @@ mod tests {
         let client = OneBot {
             url: reqwest::Url::parse("ws://127.0.0.1:3001").unwrap(),
             token: None,
+            unredirected_http: super::super::test_unredirected_http(),
             connected,
         };
         assert!(client

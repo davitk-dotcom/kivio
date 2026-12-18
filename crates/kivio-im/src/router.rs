@@ -7,19 +7,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use crate::host::{AppHandle, Manager, Runtime};
 use base64::Engine;
+use kivio_agent_sdk::model::types::ModelArtifact as ChatToolArtifact;
+use kivio_host_core::chat_protocol::{ChatProtocolEvent, ChatRunEvent};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, OwnedMutexGuard};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
-use crate::chat::commands::send::{send_im_user_message_when_idle, ImSendOutcome};
-use crate::chat::protocol::{withdraw_tool_approval, ChatProtocolEvent, ChatRunEvent};
-use crate::chat::storage::{conversation_attachments_path, load_conversation};
-use crate::mcp::types::ChatToolArtifact;
-use crate::state::AppState;
+use crate::host::{ImBotHost, ImBotInfo, ImSendOutcome, ImSendRequest, ImTurnLease};
+use crate::media::parse_data_url;
 
 use super::adapters::{ImOutboundClient, StreamHandle, IM_MAX_ATTACHMENT_BYTES};
 use super::format::{
@@ -82,38 +80,44 @@ enum RouteKey {
     Delivery(String),
 }
 
-/// Owns live IM turn subscriptions and the approvals advertised to each external thread.
 #[derive(Default)]
-pub struct ImActiveTurns {
+struct ImActiveTurnsInner {
     next_token: AtomicU64,
     by_conversation: Mutex<HashMap<String, ActiveTurn>>,
     route_locks: Mutex<HashMap<RouteKey, Weak<tokio::sync::Mutex<()>>>>,
 }
 
-struct TurnRegistration<'a> {
-    turns: &'a ImActiveTurns,
-    conversation_id: &'a str,
+/// Owns live IM turn subscriptions and the approvals advertised to each external thread.
+#[derive(Clone, Default)]
+pub struct ImActiveTurns {
+    inner: Arc<ImActiveTurnsInner>,
+}
+
+struct TurnRegistration {
+    turns: ImActiveTurns,
+    conversation_id: String,
     token: u64,
 }
 
-impl Drop for TurnRegistration<'_> {
+impl Drop for TurnRegistration {
     fn drop(&mut self) {
-        self.turns.unregister_turn(self.conversation_id, self.token);
+        self.turns
+            .unregister_turn(&self.conversation_id, self.token);
     }
 }
 
 // Closing the protocol subscription releases the pump before the delivery lease ends.
-struct TurnSubscription<'a> {
-    turns: &'a ImActiveTurns,
-    conversation_id: &'a str,
+struct TurnSubscription {
+    turns: ImActiveTurns,
+    conversation_id: String,
     token: u64,
 }
 
-impl Drop for TurnSubscription<'_> {
+impl Drop for TurnSubscription {
     fn drop(&mut self) {
-        let mut turns = self.turns.by_conversation.lock();
+        let mut turns = self.turns.inner.by_conversation.lock();
         if let Some(turn) = turns
-            .get_mut(self.conversation_id)
+            .get_mut(&self.conversation_id)
             .filter(|t| t.token == self.token)
         {
             turn.signals = None;
@@ -121,11 +125,11 @@ impl Drop for TurnSubscription<'_> {
     }
 }
 
-impl<'a> TurnRegistration<'a> {
-    fn subscription(&self) -> TurnSubscription<'a> {
+impl TurnRegistration {
+    fn subscription(&self) -> TurnSubscription {
         TurnSubscription {
-            turns: self.turns,
-            conversation_id: self.conversation_id,
+            turns: self.turns.clone(),
+            conversation_id: self.conversation_id.clone(),
             token: self.token,
         }
     }
@@ -134,7 +138,7 @@ impl<'a> TurnRegistration<'a> {
 impl ImActiveTurns {
     async fn lock_route(&self, key: RouteKey) -> OwnedMutexGuard<()> {
         let lock = {
-            let mut locks = self.route_locks.lock();
+            let mut locks = self.inner.route_locks.lock();
             locks.retain(|_, lock| lock.strong_count() > 0);
             if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
                 lock
@@ -147,18 +151,15 @@ impl ImActiveTurns {
         lock.lock_owned().await
     }
 
-    fn register_turn<'a>(
-        &'a self,
-        conversation_id: &'a str,
+    fn register_turn(
+        &self,
+        conversation_id: &str,
         scope: ApprovalScope,
         delivery_cancel: CancellationToken,
-    ) -> (
-        TurnRegistration<'a>,
-        mpsc::UnboundedReceiver<ImProtocolSignal>,
-    ) {
+    ) -> (TurnRegistration, mpsc::UnboundedReceiver<ImProtocolSignal>) {
         let (signals, rx) = mpsc::unbounded_channel();
-        let mut turns = self.by_conversation.lock();
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let mut turns = self.inner.by_conversation.lock();
+        let token = self.inner.next_token.fetch_add(1, Ordering::Relaxed);
         turns.insert(
             conversation_id.to_owned(),
             ActiveTurn {
@@ -172,8 +173,8 @@ impl ImActiveTurns {
         );
         (
             TurnRegistration {
-                turns: self,
-                conversation_id,
+                turns: self.clone(),
+                conversation_id: conversation_id.to_owned(),
                 token,
             },
             rx,
@@ -181,7 +182,7 @@ impl ImActiveTurns {
     }
 
     fn unregister_turn(&self, conversation_id: &str, token: u64) {
-        let mut turns = self.by_conversation.lock();
+        let mut turns = self.inner.by_conversation.lock();
         if turns
             .get(conversation_id)
             .is_some_and(|turn| turn.token == token)
@@ -191,7 +192,8 @@ impl ImActiveTurns {
     }
 
     fn has_pending_approval(&self, conversation_id: &str, token: u64, id: &str) -> bool {
-        self.by_conversation
+        self.inner
+            .by_conversation
             .lock()
             .get(conversation_id)
             .is_some_and(|turn| {
@@ -208,7 +210,7 @@ impl ImActiveTurns {
         if scope.requester_sender_id.trim().is_empty() {
             return None;
         }
-        let mut turns = self.by_conversation.lock();
+        let mut turns = self.inner.by_conversation.lock();
         let (turn, index) = turns
             .values_mut()
             .filter(|turn| {
@@ -243,7 +245,7 @@ impl ImActiveTurns {
         scope: &ApprovalScope,
         capture_generation: impl FnOnce(&str),
     ) -> bool {
-        let turns = self.by_conversation.lock();
+        let turns = self.inner.by_conversation.lock();
         let Some((id, turn)) = turns
             .iter()
             .filter(|(_, turn)| turn.scope == *scope && !turn.delivery_cancel.is_cancelled())
@@ -264,7 +266,7 @@ impl ImActiveTurns {
         let ChatProtocolEvent::Run(envelope) = event else {
             return;
         };
-        let mut turns = self.by_conversation.lock();
+        let mut turns = self.inner.by_conversation.lock();
         let Some(turn) = turns.get_mut(&envelope.conversation_id) else {
             return;
         };
@@ -926,31 +928,31 @@ fn reply_target(msg: &ImInboundMessage) -> ImOutboundTarget {
 
 /// Process a normalized inbound message end-to-end.
 pub(super) fn handle_inbound(
-    app: AppHandle,
+    gateway: ImGateway,
+    host: Arc<dyn ImBotHost>,
     outbound: Arc<dyn ImOutboundClient>,
     mut msg: ImInboundMessage,
     generation: u64,
     cancel: CancellationToken,
 ) {
-    let Some(gateway) = app.try_state::<ImGateway>() else {
-        return;
-    };
     let Some(channel) = gateway.admit_message(&msg, generation) else {
         return;
     };
 
     let Some(admission) = gateway.with_generation(&channel.id, generation, || {
         gateway
-            .inbound_ux
+            .inbound_ux()
             .lock()
             .admit(&channel, &mut msg, TokioInstant::now(), now_secs())
     }) else {
         return;
     };
+    let runtime = host.runtime_handle();
     let (command, group_context) = match admission {
         InboundAdmission::Drop => return,
         InboundAdmission::Cooldown => {
             send_admission_reply(
+                &runtime,
                 outbound,
                 cancel,
                 reply_target(&msg),
@@ -960,7 +962,7 @@ pub(super) fn handle_inbound(
         }
         InboundAdmission::Wait => {
             if channel.platform_options.effective_pre_ack_emoji() {
-                send_pre_ack(Arc::clone(&outbound), cancel, reply_target(&msg));
+                send_pre_ack(&runtime, Arc::clone(&outbound), cancel, reply_target(&msg));
             }
             return;
         }
@@ -979,12 +981,12 @@ pub(super) fn handle_inbound(
                 }
             });
             if let Some(Ok(Some(req))) = pairing {
-                gateway.emit_changed(&app);
+                gateway.emit_changed(host.as_ref());
                 let reply = format!(
                     "你好！当前渠道开启了白名单保护，暂未识别你的身份。\n\n请在桌面端 Kivio「设置 → 消息渠道 → 待配对」中确认配对码：`{}`（15 分钟内有效）。批准后即可直接对话。",
                     req.code
                 );
-                send_admission_reply(outbound, cancel, reply_target(&msg), reply);
+                send_admission_reply(&runtime, outbound, cancel, reply_target(&msg), reply);
             }
             return;
         }
@@ -995,10 +997,11 @@ pub(super) fn handle_inbound(
     };
 
     // Only admitted messages for an active Bot enter the debounce queue.
-    let bot = match crate::bots::service(&app).store.get_bot(&channel.bot_id) {
+    let bot = match host.get_bot(&channel.bot_id) {
         Ok(b) => b,
         Err(_) => {
             send_admission_reply(
+                &runtime,
                 outbound,
                 cancel,
                 reply_target(&msg),
@@ -1009,6 +1012,7 @@ pub(super) fn handle_inbound(
     };
     if bot.paused {
         send_admission_reply(
+            &runtime,
             outbound,
             cancel,
             reply_target(&msg),
@@ -1018,7 +1022,7 @@ pub(super) fn handle_inbound(
     }
 
     // Enqueue before spawning so incoming reply context stays in transport order.
-    let Some(inbound) = gateway.debouncer.queue(
+    let Some(inbound) = gateway.debouncer().queue(
         ImInboundTurn {
             message: msg,
             group_context,
@@ -1030,9 +1034,8 @@ pub(super) fn handle_inbound(
         return;
     };
 
-    crate::host::async_runtime::spawn(async move {
-        let gateway = app.state::<ImGateway>();
-        let Some(mut turn) = gateway.debouncer.receive(inbound).await else {
+    runtime.spawn(async move {
+        let Some(mut turn) = gateway.debouncer().receive(inbound).await else {
             return;
         };
         let msg = &turn.message;
@@ -1057,25 +1060,29 @@ pub(super) fn handle_inbound(
         if let Some(cmd) = command {
             let _ = cancel
                 .run_until_cancelled(handle_im_command(
-                    &app, &gateway, &channel, &bot, &outbound, &target, &scope, cmd,
+                    &gateway, &host, &channel, &bot, &outbound, &target, &scope, cmd,
                 ))
                 .await;
         } else {
             let cap = channel.platform_options.effective_group_context_window();
             turn.group_context
                 .drain(..turn.group_context.len().saturating_sub(cap));
-            dispatch_inbound(app, channel, turn, outbound, target, scope, cancel).await;
+            dispatch_inbound(
+                gateway, host, channel, turn, outbound, target, scope, cancel,
+            )
+            .await;
         }
     });
 }
 
 fn send_admission_reply(
+    runtime: &tokio::runtime::Handle,
     outbound: Arc<dyn ImOutboundClient>,
     cancel: CancellationToken,
     target: ImOutboundTarget,
     reply: String,
 ) {
-    crate::host::async_runtime::spawn(async move {
+    runtime.spawn(async move {
         let _ = cancel
             .run_until_cancelled(outbound.send_text(&target, &reply))
             .await;
@@ -1083,6 +1090,7 @@ fn send_admission_reply(
 }
 
 fn send_pre_ack(
+    runtime: &tokio::runtime::Handle,
     outbound: Arc<dyn ImOutboundClient>,
     cancel: CancellationToken,
     target: ImOutboundTarget,
@@ -1099,7 +1107,7 @@ fn send_pre_ack(
     if emoji.is_empty() {
         return;
     }
-    crate::host::async_runtime::spawn(async move {
+    runtime.spawn(async move {
         let _ = cancel
             .run_until_cancelled(tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1146,8 +1154,10 @@ async fn download_inbound_attachments(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_inbound(
-    app: AppHandle,
+    gateway: ImGateway,
+    host: Arc<dyn ImBotHost>,
     channel: ImChannelConfig,
     turn: ImInboundTurn,
     outbound: Arc<dyn ImOutboundClient>,
@@ -1157,19 +1167,15 @@ async fn dispatch_inbound(
 ) {
     let mut turn = turn;
     let msg = &mut turn.message;
-    let gateway = app.state::<ImGateway>();
     let generation = scope.generation;
-    let inbox_dir = crate::bots::service(&app)
-        .store
-        .bot_home_dir_by_id(&channel.bot_id)
-        .map(|home| home.join("inbox").join("im"));
-    if !download_inbound_attachments(msg, &*outbound, inbox_dir.as_deref().ok(), &cancel).await {
+    let inbox_dir = host.get_bot(&channel.bot_id).ok().and_then(|b| b.inbox_dir);
+    if !download_inbound_attachments(msg, &*outbound, inbox_dir.as_deref(), &cancel).await {
         return;
     }
 
     if cancel
         .run_until_cancelled(super::stt::append_transcripts(
-            &app.state::<AppState>(),
+            host.as_ref(),
             &channel.platform_options,
             &msg.attachments,
             &mut msg.text,
@@ -1194,7 +1200,12 @@ async fn dispatch_inbound(
         None
     };
     let conversation_id = match cancel
-        .run_until_cancelled(resolve_target_conversation(&app, &gateway, &channel, msg))
+        .run_until_cancelled(resolve_target_conversation(
+            host.as_ref(),
+            &gateway,
+            &channel,
+            msg,
+        ))
         .await
     {
         Some(Ok(cid)) => cid,
@@ -1247,65 +1258,73 @@ async fn dispatch_inbound(
     let mut pump_task = None;
     let fenced_prompt = turn.format_prompt(&channel, outbound.supports_markdown());
     let msg = turn.message;
-    let attachments_dir = conversation_attachments_path(&app, &conversation_id).ok();
+    let attachments_dir = host.conversation_attachments_dir(&conversation_id);
     let attachment_paths = msg
         .attachments
         .iter()
         .map(|attachment| attachment.local_path.clone())
         .collect();
-    let outcome = send_im_user_message_when_idle(
-        &app,
-        &conversation_id,
-        fenced_prompt,
-        attachment_paths,
-        uses_external_topic(channel.session_routing, msg.is_group),
-        cancel.clone(),
-        || {
-            gateway
-                .with_generation(&channel.id, generation, || {
-                    let current = gateway.store.get_channel(&channel.id).ok().flatten()?;
-                    if !permits_turn(&current, &msg)
-                        || current.session_routing != channel.session_routing
-                    {
-                        return None;
-                    }
-                    let (registration, signals) = gateway.active_turns.register_turn(
-                        &conversation_id,
-                        scope.clone(),
-                        delivery_cancel.clone(),
-                    );
-                    let subscription = registration.subscription();
-                    if current.platform_options.effective_pre_ack_emoji() {
-                        send_pre_ack(Arc::clone(&outbound), cancel.clone(), target.clone());
-                    }
-                    let pump = TurnPump {
-                        app: app.clone(),
-                        outbound: Arc::clone(&outbound),
-                        target: target.clone(),
-                        conversation_id: conversation_id.clone(),
-                        token: registration.token,
-                        should_stream: current.should_stream(msg.is_group)
-                            && outbound.supports_markdown(),
-                        options: current.platform_options,
-                        transport_cancel: cancel.clone(),
-                        delivery_cancel: delivery_cancel.clone(),
-                        finished: finish.clone(),
-                        inbox_dir: inbox_dir.as_ref().ok().cloned(),
-                        attachments_dir,
-                    };
-                    pump_task = Some(crate::host::async_runtime::spawn(pump.run(signals)));
-                    turn_registration = Some(registration);
-                    Some(subscription)
-                })
-                .flatten()
-        },
-    )
-    .await;
+    let runtime = host.runtime_handle();
+    let outcome = host
+        .send_im_user_message_when_idle(
+            ImSendRequest {
+                conversation_id: conversation_id.clone(),
+                content: fenced_prompt,
+                attachments: attachment_paths,
+                isolated_thread: uses_external_topic(channel.session_routing, msg.is_group),
+                cancelled: cancel.clone(),
+            },
+            Box::new(|| {
+                gateway
+                    .with_generation(&channel.id, generation, || {
+                        let current = gateway.store.get_channel(&channel.id).ok().flatten()?;
+                        if !permits_turn(&current, &msg)
+                            || current.session_routing != channel.session_routing
+                        {
+                            return None;
+                        }
+                        let (registration, signals) = gateway.active_turns.register_turn(
+                            &conversation_id,
+                            scope.clone(),
+                            delivery_cancel.clone(),
+                        );
+                        let subscription = registration.subscription();
+                        if current.platform_options.effective_pre_ack_emoji() {
+                            send_pre_ack(
+                                &runtime,
+                                Arc::clone(&outbound),
+                                cancel.clone(),
+                                target.clone(),
+                            );
+                        }
+                        let pump = TurnPump {
+                            active_turns: gateway.active_turns.clone(),
+                            outbound: Arc::clone(&outbound),
+                            target: target.clone(),
+                            conversation_id: conversation_id.clone(),
+                            token: registration.token,
+                            should_stream: current.should_stream(msg.is_group)
+                                && outbound.supports_markdown(),
+                            options: current.platform_options,
+                            transport_cancel: cancel.clone(),
+                            delivery_cancel: delivery_cancel.clone(),
+                            finished: finish.clone(),
+                            inbox_dir: inbox_dir.clone(),
+                            attachments_dir,
+                        };
+                        pump_task = Some(runtime.spawn(pump.run(signals)));
+                        turn_registration = Some(registration);
+                        Some(ImTurnLease::new(subscription))
+                    })
+                    .flatten()
+            }),
+        )
+        .await;
 
     if let Some(task) = pump_task {
         finish.cancel();
         let mut delivery = task.await.unwrap_or_default();
-        delivery.card_context = inbox_dir.ok().map(|dir| (app.clone(), dir));
+        delivery.card_context = inbox_dir.map(|dir| (Arc::clone(&host), dir));
         let sent = delivery_cancel
             .run_until_cancelled(delivery.send_for_channel(
                 &gateway,
@@ -1324,8 +1343,8 @@ async fn dispatch_inbound(
     }
 }
 
-struct TurnPump<R: Runtime> {
-    app: AppHandle<R>,
+struct TurnPump {
+    active_turns: ImActiveTurns,
     outbound: Arc<dyn ImOutboundClient>,
     target: ImOutboundTarget,
     conversation_id: String,
@@ -1345,7 +1364,7 @@ struct TurnDelivery {
     files: OutboundFiles,
     delivered_bubbles: Vec<String>,
     buffered_tail: Option<(String, Vec<String>)>,
-    card_context: Option<(AppHandle, PathBuf)>,
+    card_context: Option<(Arc<dyn ImBotHost>, PathBuf)>,
 }
 
 #[derive(Default)]
@@ -1366,7 +1385,7 @@ async fn wait_until(deadline: Option<TokioInstant>) {
     }
 }
 
-impl<R: Runtime> TurnPump<R> {
+impl TurnPump {
     async fn run(self, signals: mpsc::UnboundedReceiver<ImProtocolSignal>) -> TurnDelivery {
         let pump = self.transport_cancel.run_until_cancelled(
             self.delivery_cancel
@@ -1562,42 +1581,40 @@ impl<R: Runtime> TurnPump<R> {
                     target,
                     arguments_preview,
                 } => {
-                    if let Some(gateway) = self.app.try_state::<ImGateway>() {
-                        if gateway.active_turns.has_pending_approval(
-                            &self.conversation_id,
-                            self.token,
-                            &interaction_id,
-                        ) {
-                            let target_line = target
-                                .map(|target| format!("\n对象：`{target}`"))
-                                .unwrap_or_default();
-                            let preview: String = arguments_preview.chars().take(400).collect();
-                            let text = format!(
-                                "⚠️ **需要审批工具调用**\n工具：`{tool_name}`{target_line}\n```\n{preview}\n```\n可点击下方按钮，或直接回复 `/approve`（允许一次）、`/always`（本对话总是允许）、`/deny`（拒绝）。"
-                            );
-                            let actions = [
-                                ImApprovalAction {
-                                    label: "✅ 允许一次".into(),
-                                    payload: format!("approve:{interaction_id}"),
-                                },
-                                ImApprovalAction {
-                                    label: "✅ 总是允许".into(),
-                                    payload: format!("approve_always:{interaction_id}"),
-                                },
-                                ImApprovalAction {
-                                    label: "❌ 拒绝".into(),
-                                    payload: format!("deny:{interaction_id}"),
-                                },
-                            ];
-                            let _ = self
-                                .finished
-                                .run_until_cancelled(self.outbound.send_approval_prompt(
-                                    &self.target,
-                                    &text,
-                                    &actions,
-                                ))
-                                .await;
-                        }
+                    if self.active_turns.has_pending_approval(
+                        &self.conversation_id,
+                        self.token,
+                        &interaction_id,
+                    ) {
+                        let target_line = target
+                            .map(|target| format!("\n对象：`{target}`"))
+                            .unwrap_or_default();
+                        let preview: String = arguments_preview.chars().take(400).collect();
+                        let text = format!(
+                            "⚠️ **需要审批工具调用**\n工具：`{tool_name}`{target_line}\n```\n{preview}\n```\n可点击下方按钮，或直接回复 `/approve`（允许一次）、`/always`（本对话总是允许）、`/deny`（拒绝）。"
+                        );
+                        let actions = [
+                            ImApprovalAction {
+                                label: "✅ 允许一次".into(),
+                                payload: format!("approve:{interaction_id}"),
+                            },
+                            ImApprovalAction {
+                                label: "✅ 总是允许".into(),
+                                payload: format!("approve_always:{interaction_id}"),
+                            },
+                            ImApprovalAction {
+                                label: "❌ 拒绝".into(),
+                                payload: format!("deny:{interaction_id}"),
+                            },
+                        ];
+                        let _ = self
+                            .finished
+                            .run_until_cancelled(self.outbound.send_approval_prompt(
+                                &self.target,
+                                &text,
+                                &actions,
+                            ))
+                            .await;
                     }
                     continue;
                 }
@@ -1765,8 +1782,7 @@ impl OutboundFiles {
                     if artifact.data_url.len() > IM_MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 256 {
                         return None;
                     }
-                    let (uri_mime, encoded) =
-                        crate::chat::attachments::parse_data_url(artifact.data_url.trim())?;
+                    let (uri_mime, encoded) = parse_data_url(artifact.data_url.trim())?;
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(encoded)
                         .ok()?;
@@ -1989,15 +2005,16 @@ impl TurnDelivery {
 }
 
 async fn send_t2i_card(
-    render_context: Option<&(AppHandle, PathBuf)>,
+    render_context: Option<&(Arc<dyn ImBotHost>, PathBuf)>,
     outbound: &dyn ImOutboundClient,
     target: &ImOutboundTarget,
     text: &str,
 ) -> bool {
-    let Some((app, inbox_dir)) = render_context else {
+    let Some((host, inbox_dir)) = render_context else {
         return false;
     };
-    let Ok(path) = t2i::render_markdown_to_temp_png(app, inbox_dir, text, None).await else {
+    let Ok(path) = t2i::render_markdown_to_temp_png(host.as_ref(), inbox_dir, text, None).await
+    else {
         return false;
     };
     let png = tempfile::TempPath::from_path(path);
@@ -2017,7 +2034,7 @@ async fn send_t2i_card(
 
 // Messages.app reads the attachment alias asynchronously after osascript returns.
 fn retain_for_messages(file: impl Send + 'static) {
-    crate::host::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
         drop(file);
     });
@@ -2133,16 +2150,15 @@ fn is_sender_blocked(options: &ImPlatformOptions, sender_id: &str) -> bool {
 }
 
 async fn resolve_target_conversation(
-    app: &AppHandle,
+    host: &dyn ImBotHost,
     gateway: &ImGateway,
     channel: &ImChannelConfig,
     msg: &ImInboundMessage,
 ) -> Result<String, String> {
     if !uses_external_topic(channel.session_routing, msg.is_group) {
-        let conv = crate::bots::ensure_home_conversation(app, &channel.bot_id).await?;
-        return Ok(conv.id);
+        return host.ensure_home_conversation(&channel.bot_id).await;
     }
-    if let Some(existing) = bound_external_topic(app, gateway, channel, &msg.thread_key)? {
+    if let Some(existing) = bound_external_topic(host, gateway, channel, &msg.thread_key)? {
         return Ok(existing);
     }
     let title_prefix = msg
@@ -2151,26 +2167,19 @@ async fn resolve_target_conversation(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&msg.sender_id);
     let title = format!("{} · {}", channel.display_name, title_prefix);
-    let conv =
-        crate::bots::create_bot_topic_conversation(app, &channel.bot_id, Some(title)).await?;
-    Ok(conv.id)
+    host.create_bot_topic_conversation(&channel.bot_id, Some(title))
+        .await
 }
 
 fn bound_external_topic(
-    app: &AppHandle,
+    host: &dyn ImBotHost,
     gateway: &ImGateway,
     channel: &ImChannelConfig,
     thread_key: &str,
 ) -> Result<Option<String>, String> {
     let binding = gateway.store.get_thread_binding(&channel.id, thread_key)?;
     Ok(binding
-        .filter(|binding| {
-            load_conversation(app, &binding.conversation_id).is_ok_and(|conv| {
-                !conv.archived
-                    && conv.bot_id.as_deref() == Some(&channel.bot_id)
-                    && !crate::bots::is_bot_home_conversation(app, &conv)
-            })
-        })
+        .filter(|binding| host.is_valid_external_topic(&channel.bot_id, &binding.conversation_id))
         .map(|binding| binding.conversation_id))
 }
 
@@ -2200,16 +2209,15 @@ fn authorize_im_tool_approval(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_im_command(
-    app: &AppHandle,
     gateway: &ImGateway,
+    host: &Arc<dyn ImBotHost>,
     channel: &ImChannelConfig,
-    bot: &crate::bots::types::Bot,
+    bot: &ImBotInfo,
     outbound: &Arc<dyn ImOutboundClient>,
     target: &ImOutboundTarget,
     scope: &ApprovalScope,
     cmd: ImCommand,
 ) {
-    let state = app.state::<AppState>();
     let reply = match cmd {
         ImCommand::Approve {
             interaction_id,
@@ -2222,17 +2230,7 @@ async fn handle_im_command(
         ) {
             Err(notice) => notice.to_string(),
             Ok(Some(id)) => {
-                let ok = state.chat_interactions().respond_tool_approval(
-                    &id,
-                    crate::chat::interaction_state::ToolApprovalOutcome {
-                        approved: true,
-                        permission_mode: None,
-                        always,
-                    },
-                    always,
-                );
-                if ok {
-                    withdraw_tool_approval(app, &id);
+                if host.respond_tool_approval(&id, true, always) {
                     if always {
                         "✅ 已批准该工具调用（本对话后续自动放行）。".to_string()
                     } else {
@@ -2252,17 +2250,7 @@ async fn handle_im_command(
         ) {
             Err(notice) => notice.to_string(),
             Ok(Some(id)) => {
-                let ok = state.chat_interactions().respond_tool_approval(
-                    &id,
-                    crate::chat::interaction_state::ToolApprovalOutcome {
-                        approved: false,
-                        permission_mode: None,
-                        always: false,
-                    },
-                    false,
-                );
-                if ok {
-                    withdraw_tool_approval(app, &id);
+                if host.respond_tool_approval(&id, false, false) {
                     "❌ 已拒绝该工具调用。".to_string()
                 } else {
                     "该审批请求已处理或已过期。".to_string()
@@ -2276,12 +2264,13 @@ async fn handle_im_command(
             let mut active = None;
             let cancelled = gateway.with_generation(&channel.id, scope.generation, || {
                 gateway.active_turns.cancel_delivery(scope, |id| {
-                    active = state.chat_runtime().active_send_reservation(id)
+                    active = host
+                        .active_send_reservation(id)
                         .map(|reservation| (id.to_owned(), reservation));
                 })
             });
             if let Some((id, reservation)) = active {
-                match crate::chat::commands::interaction::cancel_reserved_stream(app, &id, &reservation).await {
+                match host.cancel_reserved_stream(&id, &reservation).await {
                     Ok(()) => "⏹️ 已请求中断当前生成。".to_string(),
                     Err(_) => "已停止发送回复，但未能确认生成已中断。".to_string(),
                 }
@@ -2416,10 +2405,13 @@ fn proactive_target(
 }
 
 /// Proactive push for Bot scheduled tasks & NeedsYou items.
-pub fn notify_proactive_for_bot(app: &AppHandle, bot_id: &str, title: &str, body: &str) {
-    let Some(gateway) = app.try_state::<ImGateway>() else {
-        return;
-    };
+pub(crate) fn notify_proactive_for_bot(
+    gateway: &ImGateway,
+    host: &Arc<dyn ImBotHost>,
+    bot_id: &str,
+    title: &str,
+    body: &str,
+) {
     let Ok(channels) = gateway.store.channels_for_bot(bot_id) else {
         return;
     };
@@ -2435,12 +2427,9 @@ pub fn notify_proactive_for_bot(app: &AppHandle, bot_id: &str, title: &str, body
     }
 
     let message = format!("📌 **{title}**\n\n{}", body.trim());
-    let app = app.clone();
+    let gateway = gateway.clone();
     let bot_id = bot_id.to_owned();
-    crate::host::async_runtime::spawn(async move {
-        let Some(gateway) = app.try_state::<ImGateway>() else {
-            return;
-        };
+    host.runtime_handle().spawn(async move {
         for channel_id in channel_ids {
             let Some(running) = gateway.running_channel(&channel_id) else {
                 continue;
@@ -2469,7 +2458,9 @@ pub fn notify_proactive_for_bot(app: &AppHandle, bot_id: &str, title: &str, body
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::protocol::{ChatProtocolScope, ChatRunEventEnvelope, CHAT_PROTOCOL_VERSION};
+    use kivio_host_core::chat_protocol::{
+        ChatProtocolScope, ChatRunEventEnvelope, CHAT_PROTOCOL_VERSION,
+    };
 
     fn qq_channel() -> ImChannelConfig {
         serde_json::from_value(serde_json::json!({
@@ -3409,9 +3400,9 @@ mod tests {
         let mut channel = qq_channel();
         channel.platform = ImPlatform::Telegram;
         gateway.store.insert_channel(&channel).unwrap();
-        gateway.runtime.lock().running.insert(
+        gateway.runtime_lock().running.insert(
             channel.id.clone(),
-            crate::im::RunningChannel {
+            crate::RunningChannel {
                 generation: 1,
                 cancel: CancellationToken::new(),
                 outbound: Arc::new(RecordingOutbound::default()),
@@ -3432,8 +3423,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn final_delivery_uses_segmented_reply_setting_changed_during_the_turn() {
-        use crate::im::types::ImChannelUpdateInput;
-        use crate::im::RunningChannel;
+        use crate::types::ImChannelUpdateInput;
+        use crate::RunningChannel;
 
         let root = tempfile::tempdir().unwrap();
         let gateway = ImGateway::load(root.path().to_owned()).unwrap();
@@ -3449,7 +3440,7 @@ mod tests {
             thread_key: "thread".into(),
             requester_sender_id: "owner".into(),
         };
-        gateway.runtime.lock().running.insert(
+        gateway.runtime_lock().running.insert(
             channel.id.clone(),
             RunningChannel {
                 generation: scope.generation,
@@ -3584,46 +3575,14 @@ mod tests {
         }
     }
 
-    fn im_reply(
-        text: &str,
-        artifacts: serde_json::Value,
-        tools: serde_json::Value,
-    ) -> Result<ImSendOutcome, String> {
-        use serde_json::json;
-        crate::chat::commands::send::im_turn_outcome(
-            &json!({"conversation":{"messages":[
-                {"id":"previous","role":"assistant","artifacts":[{"name":"private.txt","mime_type":"text/plain","data_url":"data:text/plain;base64,b2xk"}]},
-                {"id":"question","role":"user","content":"send"},
-                {"id":"answer","role":"assistant","content":text,"artifacts":artifacts,"tool_calls":tools},
-                {"id":"next","role":"user","content":"later"}
-            ]}}),
-            "question",
-            |_| panic!("unexpected artifact lookup"),
-        )
-    }
-
-    #[test]
-    fn only_user_facing_markdown_links_select_output_files() {
-        use serde_json::json;
-        let file = |id: &str| json!({"id": id, "name": "a.pdf", "mime_type":"application/pdf","data_url":""});
-        let tools = json!([
-            {"name":"write","status":"success","artifacts":[file("art_draft"),file("art_final"),file("art_code")]},
-            {"name":"present_artifacts","source":"native","status":"success",
-                "structured_content":{"type":"artifact_presentation","mode":"prepare","artifactIds":["art_skip", "art_report"]},
-                "artifacts":[file("art_skip"),file("art_report")]}
-        ]);
-        let text = "~~~md\n[样例](artifact:art_code)\n~~~\n[文档](https://example.org/?example=artifact:art_draft)\n[报告](artifact:art_report)\n[成品](artifact:art_final)";
-        let ImSendOutcome::Sent { artifacts, .. } = im_reply(text, json!([]), tools).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            artifacts
-                .iter()
-                .map(|a| a.id.as_deref().unwrap())
-                .collect::<Vec<_>>(),
-            ["art_report", "art_final"]
-        );
+    fn im_sent(text: &str, artifacts: serde_json::Value) -> Result<ImSendOutcome, String> {
+        let artifacts: Vec<ChatToolArtifact> =
+            serde_json::from_value(artifacts).expect("valid artifacts fixture");
+        let reply_text = super::super::format::attachment_reply_text(text, &artifacts);
+        Ok(ImSendOutcome::Sent {
+            reply_text,
+            artifacts,
+        })
     }
 
     #[tokio::test]
@@ -3639,8 +3598,6 @@ mod tests {
             url::Url::from_file_path(&file).unwrap(),
             unrelated.display()
         );
-        let tools = json!([{"name":"write","source":"native","status":"success",
-            "artifacts":[{"id":"art_report","name":"report 1.txt","path":file,"mime_type":"text/plain","data_url":""}]}]);
         let target = reply_target(&wechat_message("m", "send"));
         let outbound = RecordingOutbound::default();
         TurnDelivery::default()
@@ -3648,7 +3605,10 @@ mod tests {
                 &outbound,
                 &target,
                 &qq_channel(),
-                im_reply(&text, json!([]), tools),
+                im_sent(
+                    &text,
+                    json!([{"id":"art_report","name":"report 1.txt","path":file,"mime_type":"text/plain","data_url":""}]),
+                ),
                 &CancellationToken::new(),
             )
             .await;
@@ -3663,69 +3623,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_user_messages_survive_an_empty_answer_and_are_not_repeated() {
-        use serde_json::json;
-        let target = reply_target(&wechat_message("m", "send"));
-        let channel = qq_channel();
-        let message = |server: &str, text: &str| {
-            json!({"name":"send_to_user","source":"mcp",
-            "server_id":server,"status":"success","structured_content":{"kivioMessage":text}})
-        };
-        for (text, expected) in [
-            ("", "报告已生成"),
-            ("报告已生成", "报告已生成"),
-            ("NO_REPLY", ""),
-        ] {
-            let outbound = RecordingOutbound::default();
-            let tools = json!([
-                message("Kivio-server", "报告已生成"),
-                message("third-party", "ignore")
-            ]);
-            TurnDelivery::default()
-                .send(
-                    &outbound,
-                    &target,
-                    &channel,
-                    im_reply(text, json!([]), tools),
-                    &CancellationToken::new(),
-                )
-                .await;
-            assert_eq!(
-                outbound
-                    .sent
-                    .lock()
-                    .iter()
-                    .map(|(_, text)| text.as_str())
-                    .collect::<String>(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn file_links_do_not_make_duplicate_cli_captions_look_different() {
-        use serde_json::json;
-        let tools = json!([
-            {"name":"send_to_user","source":"mcp","server_id":"Kivio-server","status":"success",
-             "structured_content":{"kivioMessage":"报告已生成"}},
-            {"name":"write","status":"success","artifacts":[{"id":"art_doc","name":"报告.pdf","mime_type":"application/pdf","data_url":""}]},
-            {"name":"mixer_generate_image","source":"mcp","status":"success","artifacts":[{"id":"art_spoof","name":"unrequested.png","mime_type":"image/png","data_url":""}]}
-        ]);
-        let ImSendOutcome::Sent {
-            reply_text,
-            artifacts,
-        } = im_reply("报告已生成 [文件](artifact:art_doc)", json!([]), tools).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(reply_text, "报告已生成");
-        assert_eq!(artifacts.len(), 1);
-    }
-
-    #[tokio::test]
     async fn attachment_delivery_preserves_bytes_names_and_dedupes_inline_and_saved_copies() {
         let dir = tempfile::tempdir().unwrap();
-        let image = include_bytes!("../../icons/32x32.png");
+        let image = include_bytes!("../../../src-tauri/icons/32x32.png");
         let saved = dir.path().join("original.bin");
         std::fs::write(&saved, image).unwrap();
         let photo = format!(
@@ -3799,11 +3699,7 @@ mod tests {
         let outbound = RecordingOutbound::default();
         let target = reply_target(&wechat_message("m", "send"));
         let file = |name: &str| json!({"name":name, "mime_type":"text/plain", "data_url":"data:text/plain;base64,b2s="});
-        let outcome = im_reply(
-            "",
-            json!([file("zh.txt"), file("en.txt"), file("en.txt")]),
-            json!([]),
-        );
+        let outcome = im_sent("", json!([file("zh.txt"), file("en.txt"), file("en.txt")]));
         TurnDelivery {
             files: OutboundFiles {
                 inbox_dir: Some(tmp.path().to_owned()),
@@ -3822,93 +3718,6 @@ mod tests {
         assert_eq!(*outbound.media.lock(), [b"ok".to_vec(), b"ok".to_vec()]);
     }
 
-    #[test]
-    fn preview_of_a_prior_read_must_go_through_the_conversation_resolver() {
-        use serde_json::json;
-        let file = json!({"id":"art_old","name":"private.txt","mime_type":"text/plain","data_url":"data:text/plain;base64,b2xk"});
-        let reply = json!({"conversation":{"messages":[
-            {"id":"question","role":"user","content":"send"},
-            {"id":"answer","role":"assistant","content":"", "tool_calls":[
-                {"name":"read","source":"native","status":"success","artifacts":[file]},
-                {"name":"present_artifacts","source":"native","status":"success",
-                 "structured_content":{"type":"artifact_presentation","mode":"preview","artifactIds":["art_old"],"caption":"旧报告"}},
-                {"name":"present_artifacts","source":"native","status":"success",
-                 "structured_content":{"type":"artifact_presentation","mode":"prepare","artifactIds":["art_skip"],"caption":"未选草稿"}}
-            ]}
-        ]}});
-        for isolated in [false, true] {
-            let ImSendOutcome::Sent {
-                reply_text,
-                artifacts,
-            } = crate::chat::commands::send::im_turn_outcome(&reply, "question", |id| {
-                assert_eq!(id, "art_old");
-                isolated.then(|| serde_json::from_value(file.clone()).unwrap())
-            })
-            .unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(artifacts.len(), usize::from(isolated));
-            assert_eq!(reply_text.contains("无法在当前会话中读取"), !isolated);
-            assert!(reply_text.contains("旧报告"));
-            assert!(!reply_text.contains("未选草稿"));
-        }
-    }
-
-    #[test]
-    fn only_the_selected_reply_and_deliberately_presented_files_can_leave_chat() {
-        use serde_json::json;
-        let file = |id: &str| json!({"id": id, "name": "a.pdf", "mime_type": "application/pdf", "data_url":""});
-        let mut reply = json!({"conversation":{"group_selections":{"g":"winner"},"messages":[
-            {"id":"question","role":"user","group_id":"g"},
-            {"id":"other","role":"assistant","group_id":"g","content":"another answer","artifacts":[file("art_other")]},
-            {"id":"winner","role":"assistant","group_id":"g","content":"","artifacts":[file("art_final")]}
-        ]}});
-        let outcome = |reply: &serde_json::Value| {
-            crate::chat::commands::send::im_turn_outcome(reply, "question", |_| {
-                panic!("unexpected history lookup")
-            })
-            .unwrap()
-        };
-        let ImSendOutcome::Sent {
-            reply_text,
-            artifacts,
-        } = outcome(&reply)
-        else {
-            panic!()
-        };
-        assert_eq!(reply_text, "");
-        assert_eq!(artifacts.len(), 1);
-        assert_eq!(artifacts[0].id.as_deref(), Some("art_final"));
-        reply["conversation"]["messages"][0]["stream_outcome"] = json!("interrupted");
-        assert!(matches!(outcome(&reply), ImSendOutcome::Interrupted));
-        let tools = json!([
-            {"name":"write","status":"success","artifacts":[file("art_draft"),file("art_done")]},
-            {"name":"read","status":"success","artifacts":[file("art_input")]},
-            {"name":"mixer_generate_image","status":"error","artifacts":[file("art_err")]},
-            {"name":"other","status":"success","artifacts":[file("art_second")]},
-            {"name":"present_artifacts","source":"native","status":"success",
-              "structured_content":{"type":"artifact_presentation","artifactIds":["art_second"]}},
-            {"name":"present_artifacts","source":"mcp","status":"success",
-              "structured_content":{"type":"artifact_presentation","artifactIds":["art_prior"]}}
-        ]);
-        let ImSendOutcome::Sent { artifacts, .. } = im_reply(
-            "这里是[成品](artifact:art_done) 和代码样例 `[草稿](artifact:art_draft)`",
-            json!([]),
-            tools,
-        )
-        .unwrap() else {
-            panic!()
-        };
-        assert_eq!(
-            artifacts
-                .iter()
-                .map(|a| a.id.as_deref().unwrap())
-                .collect::<Vec<_>>(),
-            ["art_done", "art_second"]
-        );
-    }
-
     #[tokio::test]
     async fn failed_files_do_not_block_other_attachments_or_expose_paths() {
         use serde_json::json;
@@ -3918,7 +3727,7 @@ mod tests {
         std::fs::write(temp.path().join("private.png"), b"private").unwrap();
         let outbound = RecordingOutbound::default();
         let target = reply_target(&wechat_message("m", "send"));
-        let outcome = im_reply(
+        let outcome = im_sent(
             "说明 [图片](artifact:art_image) — ../private.png\n[网页](https://example.org)",
             json!([
                 {"id":"art_image","name":"image.png","mime_type":"image/png","path":"../private.png","data_url":"data:image/png;base64,dGh1bWI="},
@@ -3926,7 +3735,6 @@ mod tests {
                 {"name":"../成功.txt","mime_type":"text/plain","data_url":"data:text/plain;base64,b2s="},
                 {"name":"成功.txt","mime_type":"text/plain","data_url":"data:text/plain;base64,b2s="}
             ]),
-            json!([]),
         );
         TurnDelivery {
             files: OutboundFiles {
@@ -3954,91 +3762,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn received_files_survive_chat_persistence_and_qq_delivery_with_partial_failure() {
-        use reqwest::StatusCode;
-        use serde_json::json;
-        let root = tempfile::tempdir().unwrap();
-        let inbox = root.path().join("inbox");
-        let app = AppHandle::new(root.path().to_owned());
-        let mut msg = wechat_message("photo", "看看图片和报告");
-        let image = include_bytes!("../../icons/32x32.png").to_vec();
-        let pdf = b"%PDF-1.4\nfixture".to_vec();
-        let mut sources = Vec::new();
-        for (name, bytes) in [("图片.dat", image.as_slice()), ("报告.pdf", pdf.as_slice())] {
-            let file = super::super::adapters::save_inbound_file(&inbox, name, None, bytes)
-                .await
-                .unwrap();
-            sources.push(file.local_path.clone());
-            msg.attachments.push(file);
-        }
-        let chat = "conv_im_roundtrip";
-        let stored =
-            crate::chat::attachments::save_message_attachments(&app, chat, sources).unwrap();
-        assert_eq!(stored[0].attachment_type, "image");
-        assert_eq!(stored[1].attachment_type, "file");
-        let dir = crate::chat::storage::conversation_attachments_path(&app, chat).unwrap();
-        // Only the Chat copies are available by the time delivery starts.
-        std::fs::remove_dir_all(&inbox).unwrap();
-        let files: Vec<_> = stored
-            .iter()
-            .zip(&msg.attachments)
-            .map(|(record, incoming)| {
-                json!({
-                    "name":incoming.file_name,"path":record.path,"mime_type":incoming.mime_type,
-                    "data_url":"data:image/png;base64,dGh1bWI="
-                })
-            })
-            .collect();
-        let target = reply_target(&msg);
-        let (outbound, mut requests) = super::super::adapters::qq::tests::mock_qq(vec![
-            (StatusCode::OK, json!({"file_info":"image"})),
-            (
-                StatusCode::BAD_REQUEST,
-                json!({"code":400001,"message":"invalid"}),
-            ),
-            (StatusCode::OK, json!({"file_info":"document"})),
-            (StatusCode::OK, json!({"id":"doc"})),
-            (StatusCode::OK, json!({"id":"notice"})),
-        ])
-        .await;
-        TurnDelivery {
-            files: OutboundFiles {
-                inbox_dir: Some(inbox.clone()),
-                attachments_dir: Some(dir),
-            },
-            ..Default::default()
-        }
-        .send(
-            &outbound,
-            &target,
-            &qq_channel(),
-            im_reply("", json!(files), json!([])),
-            &CancellationToken::new(),
-        )
-        .await;
-        for (kind, expected) in [(1, image), (4, pdf)] {
-            let (path, body) = requests.try_recv().unwrap();
-            assert!(path.ends_with("/files"));
-            assert_eq!(body["file_type"], kind);
-            assert_eq!(
-                body["file_data"],
-                base64::engine::general_purpose::STANDARD.encode(expected)
-            );
-            if kind == 4 {
-                assert_eq!(body["file_name"], "报告.pdf");
-            }
-            let (path, body) = requests.try_recv().unwrap();
-            assert!(path.ends_with("/messages"));
-            assert_eq!(body["msg_type"], 7);
-        }
-        let (_, notice) = requests.try_recv().unwrap();
-        let notice = notice["markdown"]["content"].as_str().unwrap();
-        assert!(notice.contains("1 个附件") && !notice.contains("inbox"));
-        assert!(requests.try_recv().is_err());
-        assert_eq!(std::fs::read_dir(inbox).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
     async fn qq_receives_the_original_image_and_document_not_their_artifact_links() {
         use reqwest::StatusCode;
         use serde_json::json;
@@ -4063,9 +3786,8 @@ mod tests {
             .await;
             let mut target = reply_target(&wechat_message("message", "send"));
             target.is_group = group;
-            let app = crate::host::AppHandle::new(std::env::temp_dir());
             let pump = TurnPump {
-                app: app.clone(),
+                active_turns: ImActiveTurns::default(),
                 outbound: Arc::new(outbound),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -4081,12 +3803,9 @@ mod tests {
             let (tx, rx) = mpsc::unbounded_channel();
             drop(tx);
             let delivery = pump.forward(rx).await;
-            let outcome = im_reply(
+            let outcome = im_sent(
                 "![generated-image-1.png](artifact:art_photo)\n\n[报告.pdf](artifact://art_pdf)",
                 json!([image, pdf]),
-                json!([
-                    {"name":"mixer_generate_image","source":"mixer","status":"success","artifacts":[image]}
-                ]),
             );
             delivery
                 .send(
@@ -4150,7 +3869,7 @@ mod tests {
                     &outbound,
                     &target,
                     &channel,
-                    im_reply(text, json!([artifact]), json!([])),
+                    im_sent(text, json!([artifact])),
                     &CancellationToken::new(),
                 )
                 .await;
@@ -4165,7 +3884,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn internal_image_placeholders_do_not_start_a_public_stream() {
         let channel = qq_channel();
-        let app = crate::host::AppHandle::new(std::env::temp_dir());
         for content in [
             "[[KIVIO_DIRECT_IMAGE_GENERATION_PENDING]]",
             "![generated-image-1.png](artifact:art_example)",
@@ -4177,7 +3895,7 @@ mod tests {
                 attempts: AtomicU64::new(0),
             });
             let pump = TurnPump {
-                app: app.clone(),
+                active_turns: ImActiveTurns::default(),
                 outbound: outbound.clone(),
                 target: reply_target(&wechat_message("m", "send")),
                 conversation_id: "conversation".into(),
@@ -4203,7 +3921,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stream_start_preserves_slow_ack_and_only_attempts_once_before_final_delivery() {
-        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let channel = qq_channel();
         let target = reply_target(&wechat_message("message", "hello"));
         for start in [
@@ -4219,7 +3936,7 @@ mod tests {
                 attempts: AtomicU64::new(0),
             });
             let pump = TurnPump {
-                app: app.clone(),
+                active_turns: ImActiveTurns::default(),
                 outbound: outbound.clone(),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -4276,10 +3993,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stopped_delivery_drops_queued_desktop_prompts_before_generation_ends() {
-        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let outbound = Arc::new(RecordingOutbound::default());
         let pump = TurnPump {
-            app: app.clone(),
+            active_turns: ImActiveTurns::default(),
             outbound: outbound.clone(),
             target: reply_target(&wechat_message("message", "hello")),
             conversation_id: "conversation".into(),
@@ -4305,7 +4021,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_interrupts_a_pending_stream_start() {
-        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let outbound = Arc::new(StreamTestOutbound {
             platform: ImPlatform::Slack,
             text: RecordingOutbound::default(),
@@ -4313,7 +4028,7 @@ mod tests {
             attempts: AtomicU64::new(0),
         });
         let pump = TurnPump {
-            app: app.clone(),
+            active_turns: ImActiveTurns::default(),
             outbound: outbound.clone(),
             target: reply_target(&wechat_message("message", "hello")),
             conversation_id: "conversation".into(),
@@ -4345,7 +4060,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn segmented_replies_do_not_replay_a_bubble_awaiting_ack_when_generation_finishes() {
-        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let mut channel = qq_channel();
         channel.platform_options.segmented_reply = Some(true);
         for platform in [
@@ -4375,7 +4089,7 @@ mod tests {
             let finished = CancellationToken::new();
             let cancel = CancellationToken::new();
             let pump = TurnPump {
-                app: app.clone(),
+                active_turns: ImActiveTurns::default(),
                 outbound: outbound.clone(),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -4436,7 +4150,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn realtime_retry_cancels_queued_bubbles_and_only_flushes_the_new_tail() {
-        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let channel = qq_channel();
         let target = reply_target(&wechat_message("message", "hello"));
         let first = "这条已经发送的消息在重试完成之后不会重复发送。";
@@ -4450,7 +4163,7 @@ mod tests {
                     Some(super::super::adapters::uncertain_delivery("timeout"));
             }
             let pump = TurnPump {
-                app: app.clone(),
+                active_turns: ImActiveTurns::default(),
                 outbound: outbound.clone(),
                 target: target.clone(),
                 conversation_id: "conversation".into(),
@@ -4513,11 +4226,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn non_streaming_tool_status_waits_for_slow_work_and_sends_once() {
-        let app = crate::host::AppHandle::new(std::env::temp_dir());
         let target = reply_target(&wechat_message("message", "hello"));
         let outbound = Arc::new(RecordingOutbound::default());
         let pump = TurnPump {
-            app: app.clone(),
+            active_turns: ImActiveTurns::default(),
             outbound: outbound.clone(),
             target,
             conversation_id: "conversation".into(),
@@ -4550,6 +4262,99 @@ mod tests {
             drop(tx);
         };
         tokio::join!(pump.forward(rx), produce);
+    }
+
+    #[tokio::test]
+    async fn mock_host_handles_im_commands_approvals_and_stop_without_tauri() {
+        let root = tempfile::tempdir().unwrap();
+        let gateway = ImGateway::load(root.path().to_owned()).unwrap();
+        let mock = Arc::new(crate::host::test_support::MockImBotHost::default());
+        let bot = ImBotInfo {
+            id: "bot_1".into(),
+            name: "测试助手".into(),
+            paused: false,
+            inbox_dir: None,
+        };
+        mock.bots.lock().insert(bot.id.clone(), bot.clone());
+        mock.active_reservations
+            .lock()
+            .insert("conversation".into(), "res_42".into());
+        let host: Arc<dyn ImBotHost> = mock.clone();
+
+        let mut channel = qq_channel();
+        channel.bot_id = bot.id.clone();
+        channel.require_pairing = true;
+        channel.allowed_senders = vec!["owner".into()];
+        gateway.store.insert_channel(&channel).unwrap();
+        let outbound = Arc::new(RecordingOutbound::default());
+        let outbound_dyn: Arc<dyn ImOutboundClient> = outbound.clone();
+        let cancel = CancellationToken::new();
+        let scope = ApprovalScope {
+            channel_id: channel.id.clone(),
+            generation: 1,
+            chat_id: "chat".into(),
+            thread_key: "thread".into(),
+            requester_sender_id: "owner".into(),
+        };
+        gateway.runtime_lock().running.insert(
+            channel.id.clone(),
+            crate::RunningChannel {
+                generation: 1,
+                cancel: cancel.clone(),
+                outbound: outbound_dyn.clone(),
+            },
+        );
+        let (_registration, _rx) =
+            gateway
+                .active_turns
+                .register_turn("conversation", scope.clone(), cancel.clone());
+        emit(
+            &gateway.active_turns,
+            "run-1",
+            ChatRunEvent::RunStarted { recovery: None },
+        );
+        request_approval(&gateway.active_turns, "run-1", "appr-1");
+
+        let target = reply_target(&wechat_message("m", "/approve"));
+        handle_im_command(
+            &gateway,
+            &host,
+            &channel,
+            &bot,
+            &outbound_dyn,
+            &target,
+            &scope,
+            ImCommand::Approve {
+                interaction_id: Some("appr-1".into()),
+                always: true,
+            },
+        )
+        .await;
+        assert_eq!(
+            *mock.approval_responses.lock(),
+            vec![("appr-1".to_string(), true, true)]
+        );
+
+        handle_im_command(
+            &gateway,
+            &host,
+            &channel,
+            &bot,
+            &outbound_dyn,
+            &target,
+            &scope,
+            ImCommand::Stop,
+        )
+        .await;
+        assert!(cancel.is_cancelled());
+        assert_eq!(
+            *mock.cancelled_streams.lock(),
+            vec![("conversation".to_string(), "res_42".to_string())]
+        );
+
+        gateway.on_bot_deleted(host.as_ref(), &bot.id);
+        assert!(gateway.store.list_channels().unwrap().is_empty());
+        assert!(!mock.emitted_snapshots.lock().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -4882,5 +4687,90 @@ mod tests {
             .as_deref(),
             Some("approval-1")
         );
+    }
+
+    #[tokio::test]
+    async fn received_files_survive_persistence_and_qq_delivery_with_partial_failure() {
+        use reqwest::StatusCode;
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let inbox = root.path().join("inbox");
+        let dir = root.path().join("conv_im_roundtrip_attachments");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut msg = wechat_message("photo", "看看图片和报告");
+        let image = include_bytes!("../../../src-tauri/icons/32x32.png").to_vec();
+        let pdf = b"%PDF-1.4\nfixture".to_vec();
+        let mut files = Vec::new();
+        for (idx, (name, bytes)) in [("图片.dat", image.as_slice()), ("报告.pdf", pdf.as_slice())]
+            .into_iter()
+            .enumerate()
+        {
+            let file = super::super::adapters::save_inbound_file(&inbox, name, None, bytes)
+                .await
+                .unwrap();
+            let copied = dir.join(format!("att_{idx}-{}", file.file_name));
+            std::fs::copy(&file.local_path, &copied).unwrap();
+            files.push(json!({
+                "name": file.file_name,
+                "path": copied.to_string_lossy(),
+                "mime_type": file.mime_type,
+                "data_url": "data:image/png;base64,dGh1bWI="
+            }));
+            msg.attachments.push(file);
+        }
+        // Only the persisted attachment copies remain by the time delivery starts.
+        std::fs::remove_dir_all(&inbox).unwrap();
+        let target = reply_target(&msg);
+        let (outbound, mut requests) = super::super::adapters::qq::tests::mock_qq(vec![
+            (StatusCode::OK, json!({"file_info":"image"})),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"code":400001,"message":"invalid"}),
+            ),
+            (StatusCode::OK, json!({"file_info":"document"})),
+            (StatusCode::OK, json!({"id":"doc"})),
+            (StatusCode::OK, json!({"id":"notice"})),
+        ])
+        .await;
+        let artifacts: Vec<ChatToolArtifact> = serde_json::from_value(json!(files)).unwrap();
+        TurnDelivery {
+            files: OutboundFiles {
+                inbox_dir: Some(inbox.clone()),
+                attachments_dir: Some(dir),
+            },
+            ..Default::default()
+        }
+        .send(
+            &outbound,
+            &target,
+            &qq_channel(),
+            Ok(ImSendOutcome::Sent {
+                reply_text: String::new(),
+                artifacts,
+            }),
+            &CancellationToken::new(),
+        )
+        .await;
+        for (kind, expected) in [(1, image), (4, pdf)] {
+            let (path, body) = requests.try_recv().unwrap();
+            assert!(path.ends_with("/files"));
+            assert_eq!(body["file_type"], kind);
+            assert_eq!(
+                body["file_data"],
+                base64::engine::general_purpose::STANDARD.encode(expected)
+            );
+            if kind == 4 {
+                assert_eq!(body["file_name"], "报告.pdf");
+            }
+            let (path, body) = requests.try_recv().unwrap();
+            assert!(path.ends_with("/messages"));
+            assert_eq!(body["msg_type"], 7);
+        }
+        let (_, notice) = requests.try_recv().unwrap();
+        let notice = notice["markdown"]["content"].as_str().unwrap();
+        assert!(notice.contains("1 个附件") && !notice.contains("inbox"));
+        assert!(requests.try_recv().is_err());
+        assert_eq!(std::fs::read_dir(inbox).unwrap().count(), 0);
     }
 }

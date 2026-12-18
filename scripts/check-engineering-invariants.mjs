@@ -152,6 +152,7 @@ const MANAGED_STATE_STRUCTS = [
   { file: 'src-tauri/src/state.rs', structName: 'AppState' },
   { file: 'src-tauri/src/bots/mod.rs', structName: 'Bots' },
   { file: 'src-tauri/src/im/mod.rs', structName: 'ImGateway' },
+  { file: 'crates/kivio-im/src/lib.rs', structName: 'ImGateway' },
   { file: 'src-tauri/src/remote_web/mod.rs', structName: 'RemoteWebGateway' },
   { file: 'crates/kivio-remote/src/remote_web/mod.rs', structName: 'RemoteWebGateway' },
   { file: 'src-tauri/src/scheduled_tasks/mod.rs', structName: 'ScheduledTasks' },

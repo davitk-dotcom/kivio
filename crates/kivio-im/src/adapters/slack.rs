@@ -23,8 +23,9 @@ use super::{
     read_local_media, read_response_bytes_limited, reconnect_websocket, save_pending_attachment,
     send_with_rate_limit_retry, ws, AdapterEvent, BoxFuture, ChannelRuntimeContext,
     ImOutboundClient, StreamHandle, IM_MAX_ATTACHMENT_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT,
-    IM_MEDIA_UPLOAD_TIMEOUT, UNREDIRECTED_HTTP,
+    IM_MEDIA_UPLOAD_TIMEOUT,
 };
+use crate::host::ImBotHost;
 
 const API: &str = "https://slack.com/api";
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
@@ -36,6 +37,7 @@ const SEEN_WITHOUT_FILES_CAP: usize = 64;
 
 struct Slack {
     http: reqwest::Client,
+    unredirected_http: reqwest::Client,
     api: String,
     bot_token: String,
     app_token: String,
@@ -48,9 +50,14 @@ struct Identity<'a> {
 }
 
 impl Slack {
-    fn new(http: reqwest::Client, secrets: &ImChannelSecrets) -> Self {
+    fn new(
+        http: reqwest::Client,
+        unredirected_http: reqwest::Client,
+        secrets: &ImChannelSecrets,
+    ) -> Self {
         Self {
             http,
+            unredirected_http,
             api: API.into(),
             bot_token: secrets
                 .bot_token
@@ -138,6 +145,7 @@ impl Slack {
 
     async fn connect(
         &self,
+        host: &dyn ImBotHost,
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
@@ -147,7 +155,7 @@ impl Slack {
             .socket_url()
             .await
             .map_err(classify_slack_connect_error)?;
-        let mut socket = ws::connect_wss(&url).await?;
+        let mut socket = ws::connect_wss(host, &url).await?;
         run_socket(&mut socket, channel_id, &identity, events).await
     }
 
@@ -173,8 +181,8 @@ impl Slack {
         caption: Option<&str>,
     ) -> Result<(), String> {
         // The signed upload URL receives only the file. The Web API authenticates the share.
-        let response = UNREDIRECTED_HTTP
-            .get()
+        let response = self
+            .unredirected_http
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .timeout(IM_MEDIA_UPLOAD_TIMEOUT)
@@ -213,8 +221,7 @@ impl Slack {
         let mut redirects = 0usize;
         let response = loop {
             let response = send_with_rate_limit_retry(
-                UNREDIRECTED_HTTP
-                    .get()
+                self.unredirected_http
                     .get(url.clone())
                     .bearer_auth(&self.bot_token)
                     .timeout(IM_MEDIA_DOWNLOAD_TIMEOUT),
@@ -846,11 +853,19 @@ pub(super) fn spawn(
     events: mpsc::UnboundedSender<AdapterEvent>,
     cancel: CancellationToken,
 ) -> Arc<dyn ImOutboundClient> {
-    let client = Arc::new(Slack::new(ctx.http, &ctx.secrets));
+    let host = ctx.host;
+    let client = Arc::new(Slack::new(
+        ctx.http,
+        host.unredirected_http_client(),
+        &ctx.secrets,
+    ));
     let runtime = Arc::clone(&client);
     let channel_id = ctx.config.id;
-    crate::host::async_runtime::spawn(async move {
-        reconnect_websocket(&events, cancel, || runtime.connect(&channel_id, &events)).await;
+    host.runtime_handle().spawn(async move {
+        reconnect_websocket(&events, cancel, || {
+            runtime.connect(host.as_ref(), &channel_id, &events)
+        })
+        .await;
     });
     client
 }
@@ -859,12 +874,16 @@ pub(super) async fn test_connection(
     http: &reqwest::Client,
     secrets: &ImChannelSecrets,
 ) -> ImTestResult {
-    connection_test_result(Slack::new(http.clone(), secrets).check_connection().await)
+    connection_test_result(
+        Slack::new(http.clone(), http.clone(), secrets)
+            .check_connection()
+            .await,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+    const PNG: &[u8] = include_bytes!("../../../../src-tauri/icons/32x32.png");
 
     use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
     use futures::SinkExt;
@@ -895,6 +914,7 @@ mod tests {
         .await;
         let client = Slack::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets {
                 bot_token: Some("test-token".into()),
                 ..Default::default()
@@ -956,6 +976,7 @@ mod tests {
         .await;
         let mut client = Slack::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets {
                 bot_token: Some("test-token".into()),
                 ..Default::default()
@@ -987,6 +1008,7 @@ mod tests {
         .await;
         let mut client = Slack::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets {
                 bot_token: Some("test-token".into()),
                 ..Default::default()
@@ -1046,6 +1068,7 @@ mod tests {
         .await;
         let mut client = Slack::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets {
                 bot_token: Some("test-token".into()),
                 ..Default::default()
@@ -1308,6 +1331,7 @@ mod tests {
         .await;
         let mut client = Slack::new(
             reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets {
                 bot_token: Some("xoxb-good".into()),
                 app_token: Some("xapp-good".into()),

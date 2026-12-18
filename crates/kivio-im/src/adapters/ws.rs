@@ -1,8 +1,8 @@
 //! Shared TLS WebSocket dialer and reconnect backoff for IM long connections.
 //!
-//! Delegates directly to [`crate::network_proxy::connect_websocket`] (`tokio-tungstenite`) so all
-//! IM gateways share the app-wide proxy policy (system env/OS proxy, custom HTTP CONNECT / SOCKS5)
-//! and emit RFC-canonical header casing (`Sec-WebSocket-Key`), which strict gateways such as WeCom
+//! Delegates directly to [`ImBotHost::connect_websocket`] so all IM gateways share the host's
+//! app-wide proxy policy (system env/OS proxy, custom HTTP CONNECT / SOCKS5) and emit
+//! RFC-canonical header casing (`Sec-WebSocket-Key`), which strict gateways such as WeCom
 //! `Wwebsvr` require during HTTP/1.1 Upgrade.
 
 use std::time::Duration;
@@ -14,9 +14,9 @@ use tokio_tungstenite::tungstenite::{
     http::Request as WsRequest, Error as WsError,
 };
 
-use crate::network_proxy::{connect_websocket, ProxiedWsStream};
+use crate::host::ImBotHost;
 
-pub type WsStream = ProxiedWsStream;
+pub use crate::host::WsStream;
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn send_timed<S, E>(
@@ -51,8 +51,8 @@ where
     let _ = tokio::time::timeout(Duration::from_secs(3), futures::SinkExt::close(sink)).await;
 }
 
-/// Connect a `wss://` endpoint through Kivio's shared proxied WebSocket dialer.
-pub async fn connect_wss(raw_url: &str) -> Result<WsStream, String> {
+/// Connect a `wss://` endpoint through the host's proxied WebSocket dialer.
+pub async fn connect_wss(host: &dyn ImBotHost, raw_url: &str) -> Result<WsStream, String> {
     let url = Url::parse(raw_url).map_err(|_| "无效的 WebSocket 地址".to_string())?;
     if url.scheme() != "wss" {
         return Err("WebSocket 地址必须使用 wss://".into());
@@ -61,11 +61,11 @@ pub async fn connect_wss(raw_url: &str) -> Result<WsStream, String> {
         .as_str()
         .into_client_request()
         .map_err(|_| "无效的 WebSocket 地址".to_string())?;
-    connect_ws_request(request).await
+    connect_ws_request(host, request).await
 }
 
-/// Connect either `ws://` or `wss://` through Kivio's shared proxied WebSocket dialer.
-pub async fn connect_ws(raw_url: &str) -> Result<WsStream, String> {
+/// Connect either `ws://` or `wss://` through the host's proxied WebSocket dialer.
+pub async fn connect_ws(host: &dyn ImBotHost, raw_url: &str) -> Result<WsStream, String> {
     let url = Url::parse(raw_url).map_err(|_| "无效的 WebSocket 地址".to_string())?;
     if !matches!(url.scheme(), "ws" | "wss") {
         return Err("WebSocket 地址必须使用 ws:// 或 wss://".into());
@@ -74,13 +74,16 @@ pub async fn connect_ws(raw_url: &str) -> Result<WsStream, String> {
         .as_str()
         .into_client_request()
         .map_err(|_| "无效的 WebSocket 地址".to_string())?;
-    connect_ws_request(request).await
+    connect_ws_request(host, request).await
 }
 
-/// Connect a pre-built WebSocket request (e.g., with custom Authorization header) via the shared proxy.
-pub async fn connect_ws_request(request: WsRequest<()>) -> Result<WsStream, String> {
+/// Connect a pre-built WebSocket request (e.g., with custom Authorization header) via the host dialer.
+pub async fn connect_ws_request(
+    host: &dyn ImBotHost,
+    request: WsRequest<()>,
+) -> Result<WsStream, String> {
     let (stream, response) =
-        tokio::time::timeout(Duration::from_secs(20), connect_websocket(request))
+        tokio::time::timeout(Duration::from_secs(20), host.connect_websocket(request))
             .await
             .map_err(|_| "WebSocket 连接超时".to_string())?
             .map_err(format_ws_error)?;
@@ -112,22 +115,6 @@ fn format_ws_error(err: WsError) -> String {
     }
 }
 
-#[cfg(test)]
-async fn connect_ws_for_test(
-    raw_url: &str,
-    settings: &crate::network_proxy::NetworkProxySettings,
-) -> Result<WsStream, String> {
-    let request = raw_url
-        .into_client_request()
-        .map_err(|_| "无效的 WebSocket 地址".to_string())?;
-    let (stream, response) =
-        crate::network_proxy::connect_websocket_with_settings(request, settings)
-            .await
-            .map_err(format_ws_error)?;
-    validate_handshake_response(&response)?;
-    Ok(stream)
-}
-
 /// Exponential backoff with a 60-second base cap and ±20% jitter.
 pub fn backoff_delay(attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(6);
@@ -138,7 +125,7 @@ pub fn backoff_delay(attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use futures::{SinkExt, StreamExt};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::{
         tungstenite::{handshake::derive_accept_key, protocol::Role, Message},
@@ -146,15 +133,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::network_proxy::{NetworkProxySettings, MODE_CUSTOM, MODE_NONE};
-
-    fn direct_settings() -> NetworkProxySettings {
-        NetworkProxySettings {
-            mode: MODE_NONE.to_string(),
-            url: String::new(),
-            bypass: String::new(),
-        }
-    }
+    use crate::host::test_support::MockImBotHost;
 
     #[tokio::test]
     async fn handshake_emits_exact_sec_websocket_key_casing_required_by_wecom() {
@@ -191,9 +170,8 @@ mod tests {
             ws.send(Message::text("pong")).await.unwrap();
         });
 
-        let mut ws = connect_ws_for_test(&format!("ws://{addr}/"), &direct_settings())
-            .await
-            .unwrap();
+        let host = MockImBotHost::default();
+        let mut ws = connect_ws(&host, &format!("ws://{addr}/")).await.unwrap();
         ws.send(Message::text("ping")).await.unwrap();
         assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("pong"));
         let _ = ws.close(None).await;
@@ -212,52 +190,12 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let err = connect_ws_for_test(&format!("ws://{addr}/"), &direct_settings())
+        let host = MockImBotHost::default();
+        let err = connect_ws(&host, &format!("ws://{addr}/"))
             .await
             .unwrap_err();
         assert_eq!(err, "WebSocket 握手响应无效 (404 Not Found)");
         server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn secure_websocket_handshake_reaches_configured_http_connect_proxy() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert_eq!(line, "CONNECT example.invalid:443 HTTP/1.1\r\n");
-            loop {
-                line.clear();
-                if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-            }
-            stream
-                .get_mut()
-                .write_all(
-                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
-                )
-                .await
-                .unwrap();
-        });
-        let settings = NetworkProxySettings {
-            mode: MODE_CUSTOM.to_string(),
-            url: format!("http://{proxy_addr}"),
-            bypass: String::new(),
-        };
-        assert!(tokio::time::timeout(
-            Duration::from_secs(3),
-            connect_ws_for_test("wss://example.invalid/socket", &settings),
-        )
-        .await
-        .unwrap()
-        .is_err());
-        tokio::time::timeout(Duration::from_secs(3), server)
-            .await
-            .unwrap()
-            .unwrap();
     }
 
     #[test]

@@ -177,7 +177,7 @@ pub fn spawn(
         identity: OnceCell::new(),
     });
     let inbound = Arc::clone(&client);
-    crate::host::async_runtime::spawn(async move {
+    ctx.host.runtime_handle().spawn(async move {
         tokio::select! {
             _ = cancel.cancelled() => {}
             _ = events.closed() => {}
@@ -816,7 +816,7 @@ impl ImOutboundClient for Matrix {
 
 #[cfg(test)]
 mod tests {
-    const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+    const PNG: &[u8] = include_bytes!("../../../../src-tauri/icons/32x32.png");
 
     use axum::{
         body::to_bytes,

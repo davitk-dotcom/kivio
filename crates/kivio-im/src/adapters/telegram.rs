@@ -16,10 +16,8 @@ use super::{
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
     IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES,
 };
-use crate::im::format::{
-    flatten_markdown_tables, markdown_to_telegram_html, split_markdown_chunks,
-};
-use crate::im::types::{
+use crate::format::{flatten_markdown_tables, markdown_to_telegram_html, split_markdown_chunks};
+use crate::types::{
     ImApprovalAction, ImChannelSecrets, ImChannelStatus, ImInboundAttachment, ImInboundMessage,
     ImOutboundTarget, ImPendingAttachment, ImPlatform, ImTestResult,
 };
@@ -98,6 +96,7 @@ impl std::fmt::Display for TelegramError {
 
 struct TelegramOutbound {
     http: reqwest::Client,
+    unredirected_http: reqwest::Client,
     api_base: String,
     token: String,
 }
@@ -366,8 +365,8 @@ impl ImOutboundClient for TelegramOutbound {
             url.path_segments_mut()
                 .map_err(|_| "Telegram 附件地址无效")?
                 .extend(file_path.split('/'));
-            let resp = super::UNREDIRECTED_HTTP
-                .get()
+            let resp = self
+                .unredirected_http
                 .get(url)
                 .timeout(Duration::from_secs(30))
                 .send()
@@ -614,6 +613,7 @@ pub async fn test_connection(http: &reqwest::Client, secrets: &ImChannelSecrets)
         .to_string();
     let client = TelegramOutbound {
         http: http.clone(),
+        unredirected_http: http.clone(),
         api_base: TG_API_BASE.into(),
         token,
     };
@@ -656,15 +656,17 @@ pub fn spawn(
         .unwrap_or("")
         .trim()
         .to_string();
+    let runtime = ctx.host.runtime_handle();
     let outbound = Arc::new(TelegramOutbound {
         http: ctx.http.clone(),
+        unredirected_http: ctx.host.unredirected_http_client(),
         api_base: TG_API_BASE.into(),
         token: token.clone(),
     });
     let channel_id = ctx.config.id.clone();
     let runner_out = Arc::clone(&outbound);
 
-    crate::host::async_runtime::spawn(async move {
+    runtime.spawn(async move {
         let mut attempt = 0u32;
         let mut offset = initial_offset(ctx.initial_cursor.as_deref());
         // Keep both the numeric identity and the public username for group mentions.
@@ -788,7 +790,7 @@ pub fn spawn(
                                     let client = Arc::clone(&runner_out);
                                     let cancel = cancel.clone();
                                     let body = json!({ "callback_query_id": callback_id, "text": "已收到操作" });
-                                    crate::host::async_runtime::spawn(async move {
+                                    tokio::spawn(async move {
                                         let _ = cancel
                                             .run_until_cancelled(
                                                 client.call_json("answerCallbackQuery", &body),
@@ -1418,7 +1420,7 @@ fn format_tg_user_name(from: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    const PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
+    const PNG: &[u8] = include_bytes!("../../../../src-tauri/icons/32x32.png");
 
     use super::*;
 
@@ -1513,6 +1515,7 @@ mod tests {
         .await;
         let client = TelegramOutbound {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            unredirected_http: super::super::test_unredirected_http(),
             api_base: base.as_str().trim_end_matches('/').into(),
             token: "mock".into(),
         };
@@ -1557,6 +1560,7 @@ mod tests {
         .await;
         let client = TelegramOutbound {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            unredirected_http: super::super::test_unredirected_http(),
             api_base: base.as_str().trim_end_matches('/').into(),
             token: "mock".into(),
         };
@@ -1586,6 +1590,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TelegramOutbound {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            unredirected_http: super::super::test_unredirected_http(),
             api_base: format!("http://{}", listener.local_addr().unwrap()),
             token: "mock".into(),
         };
@@ -1737,7 +1742,7 @@ mod tests {
 
     #[test]
     fn group_prompt_keeps_the_bot_as_an_addressee_alongside_other_mentions() {
-        use crate::im::{format::format_fenced_inbound_prompt, types::ImChannelConfig};
+        use crate::{format::format_fenced_inbound_prompt, types::ImChannelConfig};
         let channel: ImChannelConfig = serde_json::from_value(json!({
             "id":"telegram", "botId":"bot", "platform":"telegram", "displayName":"Group",
             "credentialRef":"key", "createdAt":0, "updatedAt":0
@@ -1870,6 +1875,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = TelegramOutbound {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            unredirected_http: super::super::test_unredirected_http(),
             api_base,
             token: "mock-token".into(),
         };
@@ -1981,6 +1987,7 @@ mod tests {
         });
         let client = TelegramOutbound {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            unredirected_http: super::super::test_unredirected_http(),
             api_base: TG_API_BASE.into(),
             token: String::new(),
         };

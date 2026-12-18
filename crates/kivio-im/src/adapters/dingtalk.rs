@@ -27,8 +27,9 @@ use super::{
     platform_https_url, read_local_media, read_response_bytes_limited, reconnect_websocket,
     save_inbound_file, send_with_rate_limit_retry, ws, AdapterEvent, BoxFuture,
     ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES, IM_MEDIA_DOWNLOAD_TIMEOUT,
-    IM_MEDIA_UPLOAD_TIMEOUT, UNREDIRECTED_HTTP,
+    IM_MEDIA_UPLOAD_TIMEOUT,
 };
+use crate::host::ImBotHost;
 
 const API_BASE: &str = "https://api.dingtalk.com/v1.0";
 const MEDIA_UPLOAD_URL: &str = "https://oapi.dingtalk.com/media/upload";
@@ -42,6 +43,7 @@ const MAX_CHAT_ROUTES: usize = 1024;
 
 struct DingTalkOutbound {
     http: Client,
+    unredirected_http: Client,
     api_base: String,
     media_upload_url: Url,
     app_id: String,
@@ -67,9 +69,10 @@ struct ChatRoute {
 }
 
 impl DingTalkOutbound {
-    fn new(http: Client, secrets: &ImChannelSecrets) -> Self {
+    fn new(http: Client, unredirected_http: Client, secrets: &ImChannelSecrets) -> Self {
         Self {
             http,
+            unredirected_http,
             api_base: API_BASE.to_owned(),
             media_upload_url: Url::parse(MEDIA_UPLOAD_URL).expect("valid DingTalk upload URL"),
             app_id: secrets
@@ -217,11 +220,12 @@ impl DingTalkOutbound {
 
     async fn connect(
         &self,
+        host: &dyn ImBotHost,
         channel_id: &str,
         events: &mpsc::UnboundedSender<AdapterEvent>,
     ) -> Result<(), String> {
         let url = self.open_stream_url().await?;
-        let mut socket = ws::connect_wss(url.as_str()).await?;
+        let mut socket = ws::connect_wss(host, url.as_str()).await?;
         let _ = events.send(AdapterEvent::Status {
             status: ImChannelStatus::Connected,
             error: None,
@@ -562,9 +566,9 @@ async fn ding_json(request: RequestBuilder, action: &str) -> Result<Value, Strin
 }
 
 /// A definitive rejection can use OpenAPI. A timeout may have delivered the message already.
-async fn send_webhook(url: &Url, markdown: &Value) -> Result<bool, String> {
+async fn send_webhook(http: &Client, url: &Url, markdown: &Value) -> Result<bool, String> {
     let response = ding_request(
-        UNREDIRECTED_HTTP.get().post(url.clone()).json(&json!({
+        http.post(url.clone()).json(&json!({
             "msgtype": "markdown", "markdown": markdown
         })),
         "会话回复",
@@ -608,7 +612,7 @@ impl ImOutboundClient for DingTalkOutbound {
                     .unwrap_or("Kivio");
                 let params = json!({"title": title, "text": chunk});
                 if let Some(url) = &webhook {
-                    if send_webhook(url, &params).await? {
+                    if send_webhook(&self.unredirected_http, url, &params).await? {
                         continue;
                     }
                     self.expire_webhook(&target.chat_id, url);
@@ -701,7 +705,7 @@ impl ImOutboundClient for DingTalkOutbound {
         inbox_dir: &'a Path,
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
-            self.download_attachment(pending, inbox_dir, UNREDIRECTED_HTTP.get())
+            self.download_attachment(pending, inbox_dir, self.unredirected_http.clone())
                 .await
                 .map(Some)
         })
@@ -923,17 +927,25 @@ pub(super) fn spawn(
     events: mpsc::UnboundedSender<AdapterEvent>,
     cancel: CancellationToken,
 ) -> Arc<dyn ImOutboundClient> {
-    let outbound = Arc::new(DingTalkOutbound::new(ctx.http, &ctx.secrets));
+    let host = Arc::clone(&ctx.host);
+    let outbound = Arc::new(DingTalkOutbound::new(
+        ctx.http,
+        host.unredirected_http_client(),
+        &ctx.secrets,
+    ));
     let runtime = Arc::clone(&outbound);
     let channel_id = ctx.config.id;
-    crate::host::async_runtime::spawn(async move {
-        reconnect_websocket(&events, cancel, || runtime.connect(&channel_id, &events)).await;
+    host.runtime_handle().spawn(async move {
+        reconnect_websocket(&events, cancel, || {
+            runtime.connect(host.as_ref(), &channel_id, &events)
+        })
+        .await;
     });
     outbound
 }
 
 pub(super) async fn test_connection(http: &Client, secrets: &ImChannelSecrets) -> ImTestResult {
-    DingTalkOutbound::new(http.clone(), secrets)
+    DingTalkOutbound::new(http.clone(), http.clone(), secrets)
         .test_connection()
         .await
 }
@@ -948,6 +960,7 @@ mod tests {
     fn mock_client() -> DingTalkOutbound {
         DingTalkOutbound::new(
             Client::builder().no_proxy().build().unwrap(),
+            super::super::test_unredirected_http(),
             &ImChannelSecrets {
                 app_id: Some("app-key".into()),
                 app_secret: Some("app-secret".into()),
