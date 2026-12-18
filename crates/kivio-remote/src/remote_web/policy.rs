@@ -1254,20 +1254,39 @@ fn path_starts_with_boundary(path: &Path, prefix: &Path) -> bool {
 /// and any path equal to, inside, or enclosing `data_root` (`app_data_dir()`).
 pub fn validate_project_root_path(root_path: &Path, data_root: &Path) -> ApiResult<()> {
     let raw = root_path.to_string_lossy();
-    if raw.trim().is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(ApiError::policy_denied("Project root path cannot be empty"));
+    }
+    if trimmed.starts_with(r"\\?\")
+        || trimmed.starts_with(r"\\.\")
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with("//./")
+    {
+        return Err(ApiError::policy_denied(
+            "Project root path cannot use Windows verbatim or device namespace prefixes",
+        ));
     }
     if !root_path.is_absolute() {
         return Err(ApiError::policy_denied(
             "Project root path must be an absolute path",
         ));
     }
-    if root_path
-        .components()
-        .any(|part| matches!(part, Component::ParentDir))
-    {
+    if root_path.components().any(|part| match part {
+        Component::ParentDir => true,
+        Component::Normal(segment) => segment == "..",
+        #[cfg(windows)]
+        Component::Prefix(prefix) => matches!(
+            prefix.kind(),
+            std::path::Prefix::Verbatim(_)
+                | std::path::Prefix::VerbatimUNC(_, _)
+                | std::path::Prefix::VerbatimDisk(_)
+                | std::path::Prefix::DeviceNS(_)
+        ),
+        _ => false,
+    }) {
         return Err(ApiError::policy_denied(
-            "Project root path cannot contain parent directory traversal",
+            "Project root path cannot contain parent directory traversal or device prefixes",
         ));
     }
     let resolved_root = resolve_boundary_path(root_path)?;
@@ -2594,5 +2613,123 @@ mod tests {
             DevelopmentCommand::parse("chat_create_conversation_worktree"),
             Some(DevelopmentCommand::ChatCreateConversationWorktree)
         );
+    }
+
+    #[test]
+    fn validate_project_root_path_rejects_verbatim_device_prefixes_and_dotdot() {
+        let base = tempfile::tempdir().unwrap();
+        let data_root = base.path().join("app-data");
+        let sibling = base.path().join("workspace");
+        std::fs::create_dir_all(&data_root).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let valid_uncreated = sibling.join("new-project").join("sub");
+        assert!(validate_project_root_path(&valid_uncreated, &data_root).is_ok());
+
+        let uncreated_inside_data = data_root.join("nested").join("new-dir");
+        assert_eq!(
+            validate_project_root_path(&uncreated_inside_data, &data_root)
+                .unwrap_err()
+                .code,
+            Some(PolicyErrorCode::PolicyDenied)
+        );
+
+        #[cfg(windows)]
+        {
+            let clean_data = strip_windows_verbatim_prefix(&data_root.canonicalize().unwrap());
+            let clean_sibling = strip_windows_verbatim_prefix(&sibling.canonicalize().unwrap());
+            let data_name = clean_data.file_name().unwrap().to_string_lossy();
+
+            // 1. Verbatim path with unnormalized `..` parses `..` as Component::Normal("..") on Windows
+            let verbatim_traversal =
+                PathBuf::from(format!(r"\\?\{}\..\{}", clean_sibling.display(), data_name));
+            let res1 = validate_project_root_path(&verbatim_traversal, &data_root);
+            assert_eq!(
+                res1.as_ref().err().and_then(|e| e.code),
+                Some(PolicyErrorCode::PolicyDenied),
+                "verbatim path with .. traversal must be rejected, got: {res1:?}"
+            );
+
+            // 1b. Verbatim path traversing via `..` into an uncreated child of data_root
+            let verbatim_uncreated_traversal = PathBuf::from(format!(
+                r"\\?\{}\..\{}\uncreated-secret",
+                clean_sibling.display(),
+                data_name
+            ));
+            let res1b = validate_project_root_path(&verbatim_uncreated_traversal, &data_root);
+            assert_eq!(
+                res1b.as_ref().err().and_then(|e| e.code),
+                Some(PolicyErrorCode::PolicyDenied),
+                "verbatim path with .. traversal into uncreated child of data_root must be rejected, got: {res1b:?}"
+            );
+
+            // 1c. Verbatim path with `..` pointing outside data_root should ALSO be rejected (no traversal allowed)
+            let verbatim_sibling_traversal =
+                PathBuf::from(format!(r"\\?\{}\..\workspace\sub", clean_sibling.display()));
+            let res1c = validate_project_root_path(&verbatim_sibling_traversal, &data_root);
+            assert_eq!(
+                res1c.as_ref().err().and_then(|e| e.code),
+                Some(PolicyErrorCode::PolicyDenied),
+                "verbatim path with .. traversal must always be rejected, got: {res1c:?}"
+            );
+
+            // 1d. Uncreated data_root with verbatim prefix or device namespace prefix
+            let future_data = base.path().join("future-data");
+            let verbatim_future_data = PathBuf::from(format!(
+                r"\\?\{}\future-data\sub",
+                strip_windows_verbatim_prefix(&base.path().canonicalize().unwrap()).display()
+            ));
+            let res1d = validate_project_root_path(&verbatim_future_data, &future_data);
+            assert_eq!(
+                res1d.as_ref().err().and_then(|e| e.code),
+                Some(PolicyErrorCode::PolicyDenied),
+                "verbatim prefix targeting uncreated data_root must be rejected, got: {res1d:?}"
+            );
+
+            // 2. Win32 device namespace prefix `\\.\` to uncreated path inside data_root
+            let device_ns_uncreated =
+                PathBuf::from(format!(r"\\.\{}\sub-uncreated", clean_data.display()));
+            let res2 = validate_project_root_path(&device_ns_uncreated, &data_root);
+            assert_eq!(
+                res2.as_ref().err().and_then(|e| e.code),
+                Some(PolicyErrorCode::PolicyDenied),
+                "device namespace prefix targeting data_root must be rejected, got: {res2:?}"
+            );
+
+            // 2b. Win32 device namespace prefix `\\.\`, `//./`, `\\?\Volume{...}` and `\\.\GLOBALROOT` must be rejected
+            for bad in [
+                format!(r"\\.\{}", clean_sibling.display()),
+                format!("//./{}", clean_sibling.to_string_lossy().replace('\\', "/")),
+                r"\\.\GLOBALROOT\Device\HarddiskVolume1\Users".to_owned(),
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Users".to_owned(),
+            ] {
+                let res = validate_project_root_path(Path::new(&bad), &data_root);
+                assert_eq!(
+                    res.as_ref().err().and_then(|e| e.code),
+                    Some(PolicyErrorCode::PolicyDenied),
+                    "verbatim/device prefix `{bad}` must be rejected, got: {res:?}"
+                );
+            }
+
+            // 3. Lowercase drive letter inside data_root must still be rejected
+            let raw_data = clean_data.to_string_lossy();
+            let swapped_drive = if let Some(first) = raw_data.chars().next() {
+                let toggled = if first.is_ascii_uppercase() {
+                    first.to_ascii_lowercase()
+                } else {
+                    first.to_ascii_uppercase()
+                };
+                PathBuf::from(format!("{toggled}{}\\child", &raw_data[first.len_utf8()..]))
+            } else {
+                clean_data.join("child")
+            };
+            assert_eq!(
+                validate_project_root_path(&swapped_drive, &data_root)
+                    .unwrap_err()
+                    .code,
+                Some(PolicyErrorCode::PolicyDenied),
+                "case-swapped drive letter inside data_root must be rejected"
+            );
+        }
     }
 }
