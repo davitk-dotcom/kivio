@@ -1163,15 +1163,15 @@ fi
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("chat.db");
             let _db = fixture(&path);
-            let pending = check_permissions(&options(&path), || -1744).await;
+            let pending = check_permissions(&options(&path), "Kivio Desktop", || -1744).await;
             assert!(!pending.ok);
             assert!(pending.message.contains("尚未授权"));
-            let denied = check_permissions(&options(&path), || -1743).await;
+            let denied = check_permissions(&options(&path), "Kivio Desktop", || -1743).await;
             assert!(!denied.ok, "database access alone cannot authorize replies");
             assert!(denied.message.contains("自动化"));
             assert!(denied.message.contains("接收：已就绪"));
             assert!(denied.bot_username.is_none());
-            let retry = check_permissions(&options(&path), || 0).await;
+            let retry = check_permissions(&options(&path), "Kivio Desktop", || 0).await;
             assert!(retry.ok);
             assert!(retry.message.contains("发送：已授权"));
         }
@@ -1181,7 +1181,7 @@ fi
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("missing.db");
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let result = check_permissions(&options(&path), move || {
+            let result = check_permissions(&options(&path), "Kivio Desktop", move || {
                 tx.send(()).unwrap();
                 -600
             })
@@ -1201,7 +1201,7 @@ fi
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("chat.db");
             let db = fixture(&path);
-            let result = check_permissions(&options(&path), || 0).await;
+            let result = check_permissions(&options(&path), "Kivio Desktop", || 0).await;
             assert!(result.ok);
             assert_eq!(result.bot_username.as_deref(), Some("macOS Messages"));
             let write = read_database(path.clone(), |reader| {
@@ -1215,13 +1215,18 @@ fi
                     .unwrap(),
                 1
             );
-            let missing = check_permissions(&options(&dir.path().join("missing.db")), || 0).await;
+            let missing = check_permissions(
+                &options(&dir.path().join("missing.db")),
+                "Kivio Desktop",
+                || 0,
+            )
+            .await;
             assert!(!missing.ok);
             assert!(missing.message.contains(DISK_ACCESS));
             assert!(missing.message.contains("发送：已授权"));
             let empty = dir.path().join("empty.db");
             Connection::open(&empty).unwrap();
-            let empty = check_permissions(&options(&empty), || 0).await;
+            let empty = check_permissions(&options(&empty), "Kivio Desktop", || 0).await;
             assert!(!empty.ok);
             assert!(empty.message.contains("no such table: message"));
         }
