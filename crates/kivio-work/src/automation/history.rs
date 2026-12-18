@@ -43,9 +43,8 @@ pub fn write_run_in(dir: &Path, run: &AutomationRun) -> Result<(), String> {
     let path = dir.join(format!("{}.json", run.id));
     let new_run = !path.exists();
     let json = serde_json::to_string_pretty(run).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|err| format!("write run failed: {err}"))?;
-    fs::rename(&tmp, path).map_err(|err| format!("commit run failed: {err}"))?;
+    kivio_host_core::storage::atomic_write_file(&path, json.as_bytes(), "automation run")
+        .map_err(|err| format!("commit run failed: {err}"))?;
     if new_run {
         prune(dir)?;
     }

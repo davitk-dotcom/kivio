@@ -144,7 +144,26 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8], label: &str) -> Result<(),
         file.sync_all()
             .map_err(|e| format!("fsync temp file for {label}: {e}"))?;
         drop(file);
-        fs::rename(&temp_path, path).map_err(|e| format!("atomic rename for {label}: {e}"))?;
+        let mut last_err = None;
+        for attempt in 0..WRITE_RETRY_ATTEMPTS {
+            match fs::rename(&temp_path, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) if attempt + 1 < WRITE_RETRY_ATTEMPTS => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(format!("atomic rename for {label}: {e}"));
+        }
         sync_dir_best_effort(parent);
         Ok(())
     })();
@@ -281,21 +300,25 @@ pub fn read_environment_id(app_data_dir: &Path) -> Result<Option<String>, String
 /// Lock-free atomic initialization of persistent UUIDv4 `environmentId`
 /// (`<appDataDir>/kivio_link/environment_id` + `.recovery`).
 pub fn load_or_init_environment_id(app_data_dir: &Path) -> Result<String, String> {
-    let dir = kivio_link_dir(app_data_dir);
-    ensure_private_dir(&dir)?;
+    load_or_init_environment_id_in_dir(&kivio_link_dir(app_data_dir))
+}
+
+/// Lock-free atomic initialization of persistent UUIDv4 `environment_id` directly inside `dir`.
+pub fn load_or_init_environment_id_in_dir(dir: &Path) -> Result<String, String> {
+    ensure_private_dir(dir)?;
     let id_path = dir.join(ENVIRONMENT_ID_FILE);
     if let Some(existing) = read_trimmed_non_empty(&id_path)? {
         return Ok(existing);
     }
 
     let generated = Uuid::new_v4().to_string();
-    let _ = publish_via_hard_link(&dir, &id_path, &generated, false);
+    let _ = publish_via_hard_link(dir, &id_path, &generated, false);
     if let Some(winner) = read_trimmed_non_empty(&id_path)? {
         return Ok(winner);
     }
 
     let recovery_path = dir.join(ENVIRONMENT_ID_RECOVERY_FILE);
-    publish_via_hard_link(&dir, &recovery_path, &generated, true)?;
+    publish_via_hard_link(dir, &recovery_path, &generated, true)?;
     read_trimmed_non_empty(&id_path)?.ok_or_else(|| {
         format!(
             "environment_id file is missing or empty after initialization at {}",

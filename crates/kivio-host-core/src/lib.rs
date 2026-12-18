@@ -1,4 +1,8 @@
 //! State that lives with an execution host, independent of any window, IPC or GUI runtime.
+
+/// Canonical Kivio application version sourced from `src-tauri/Cargo.toml`.
+pub const APP_VERSION: &str = env!("KIVIO_APP_VERSION");
+
 pub mod chat_protocol;
 pub mod chat_types;
 pub mod context;

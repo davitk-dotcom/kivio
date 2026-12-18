@@ -42,14 +42,17 @@ pub(super) fn open(dir: &Path) -> Result<Connection, String> {
     if version > 4 {
         return Err("usage database version is newer than this application".into());
     }
-    if version == 0 {
+    if version < 4 {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let version: i64 = tx
+        let mut current: i64 = tx
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db_error)?;
-        if version == 0 {
+        if current > 4 {
+            return Err("usage database version is newer than this application".into());
+        }
+        if current == 0 {
             tx.execute_batch(SCHEMA).map_err(db_error)?;
             let mut skipped = 0usize;
             for entry in fs::read_dir(dir).map_err(db_error)? {
@@ -75,35 +78,43 @@ pub(super) fn open(dir: &Path) -> Result<Connection, String> {
                 .map_err(db_error)?;
             tx.execute_batch("PRAGMA user_version=1")
                 .map_err(db_error)?;
+            current = 1;
         }
-        tx.commit().map_err(db_error)?;
-    }
-    if version < 2 {
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        if current < 2 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cli_files (path TEXT PRIMARY KEY, stamp TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS cli_state (id INTEGER PRIMARY KEY CHECK(id=1), cleared_at INTEGER NOT NULL);
+                 INSERT OR IGNORE INTO cli_state VALUES (1,0);
+                 PRAGMA user_version=2;",
+            )
             .map_err(db_error)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS cli_files (path TEXT PRIMARY KEY, stamp TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS cli_state (id INTEGER PRIMARY KEY CHECK(id=1), cleared_at INTEGER NOT NULL);
-            INSERT OR IGNORE INTO cli_state VALUES (1,0); PRAGMA user_version=2;").map_err(db_error)?;
-        tx.commit().map_err(db_error)?;
-    }
-    if version < 3 {
-        db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS cli_superseded (id TEXT PRIMARY KEY); PRAGMA user_version=3; COMMIT;").map_err(db_error)?;
-    }
-    if version < 4 {
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            current = 2;
+        }
+        if current < 3 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cli_superseded (id TEXT PRIMARY KEY);
+                 PRAGMA user_version=3;",
+            )
             .map_err(db_error)?;
-        let current: i64 = tx
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(db_error)?;
+            current = 3;
+        }
         if current < 4 {
-            let present:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name='service_tier')",[],|r|r.get(0)).map_err(db_error)?;
+            let present: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name='service_tier')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
             if !present {
                 tx.execute_batch("ALTER TABLE records ADD COLUMN service_tier TEXT")
                     .map_err(db_error)?;
             }
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS price_cache(id INTEGER PRIMARY KEY CHECK(id=1),fetched_at INTEGER NOT NULL,document TEXT NOT NULL); PRAGMA user_version=4;").map_err(db_error)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS price_cache(id INTEGER PRIMARY KEY CHECK(id=1),fetched_at INTEGER NOT NULL,document TEXT NOT NULL);
+                 PRAGMA user_version=4;",
+            )
+            .map_err(db_error)?;
         }
         tx.commit().map_err(db_error)?;
     }
@@ -150,7 +161,7 @@ fn insert(db: &Connection, record: &UsageRecord) -> Result<(), String> {
     if record.cost_usd.is_some_and(|cost| !cost.is_finite()) {
         return Err("usage cost must be finite".into());
     }
-    db.execute("INSERT INTO records (id,created_at,completed_at,duration_ms,first_token_ms,source,operation,provider_id,provider_name,model,api_format,status,status_code,usage_source,input_tokens,output_tokens,total_tokens,cached_input_tokens,cache_creation_input_tokens,cache_creation_input_tokens_long,reasoning_tokens,reasoning_effort,cost_usd,cost_source,conversation_id,message_id,error_kind) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27) ON CONFLICT(id) DO NOTHING", params![
+    db.execute("INSERT INTO records (id,created_at,completed_at,duration_ms,first_token_ms,source,operation,provider_id,provider_name,model,api_format,status,status_code,usage_source,input_tokens,output_tokens,total_tokens,cached_input_tokens,cache_creation_input_tokens,cache_creation_input_tokens_long,reasoning_tokens,reasoning_effort,cost_usd,cost_source,conversation_id,message_id,error_kind,service_tier) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28) ON CONFLICT(id) DO NOTHING", params![
         record.id,
         record.created_at,
         record.completed_at,
@@ -177,15 +188,9 @@ fn insert(db: &Connection, record: &UsageRecord) -> Result<(), String> {
         record.cost_source,
         record.conversation_id,
         record.message_id,
-        record.error_kind
+        record.error_kind,
+        record.service_tier
     ]).map_err(db_error)?;
-    if record.service_tier.is_some() {
-        db.execute(
-            "UPDATE records SET service_tier=?1 WHERE id=?2",
-            params![record.service_tier, record.id],
-        )
-        .map_err(db_error)?;
-    }
     Ok(())
 }
 pub(super) fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {

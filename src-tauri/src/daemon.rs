@@ -54,16 +54,16 @@ fn serve(
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
     host_startup::recover_data(&app_data_dir, Some(&guard))?;
-    chat::gc::sweep_conversation_side_artifacts(app);
     let settings = load_runtime_settings(app, Some(&guard))?;
     let usage_dir = usage::usage_dir(app).unwrap_or_else(|_| app_data_dir.join("usage"));
     install_runtime(app, settings, usage_dir);
+    chat::gc::sweep_conversation_side_artifacts(app);
     install_host_work(app, &app_data_dir, Some(&guard))?;
     let gateway = install_host_services(app, &app_data_dir, guard, "headless")?;
-    let bound = host::async_runtime::block_on(gateway.start_with_override_config(remote_cfg))
-        .map_err(std::io::Error::other)?;
     extensions::resume(app.clone());
     start_host_workers(app);
+    let bound = host::async_runtime::block_on(gateway.start_with_override_config(remote_cfg))
+        .map_err(std::io::Error::other)?;
     let env_id = gateway
         .kivio_link()
         .descriptor_service()

@@ -243,6 +243,14 @@ impl kivio_chat_core::ChatCoreHost for KivioChatCoreHost {
     ) -> Result<(), String> {
         crate::chat::agent_handoff::restore_after_truncation(chat, before, prefix_end)
     }
+
+    fn legacy_outputs_dir(&self, conversation_id: &str) -> Result<PathBuf, String> {
+        crate::native_tools::legacy_outputs_dir(conversation_id)
+    }
+
+    fn normalize_history_message(&self, message: &mut crate::chat::ChatMessage) {
+        crate::chat::commands::catalog::normalize_history_message(message);
+    }
 }
 
 /// Registers Kivio's `ChatCoreHost` implementation once per process. Idempotent.

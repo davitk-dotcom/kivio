@@ -430,7 +430,7 @@ async fn initialize_codex_account(
     output: &mut AccountOutput,
 ) -> Result<Value, String> {
     exchange(input, output, json!({
-        "id":1,"method":"initialize","params":{"clientInfo":{"name":"kivio","version":env!("CARGO_PKG_VERSION")}}
+        "id":1,"method":"initialize","params":{"clientInfo":{"name":"kivio","version":kivio_host_core::APP_VERSION}}
     }), false).await?;
     input
         .write_all(b"{\"method\":\"initialized\",\"params\":{}}\n")

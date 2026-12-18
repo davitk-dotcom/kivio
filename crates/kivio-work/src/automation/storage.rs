@@ -13,7 +13,15 @@ pub fn automations_dir_in(app_data_dir: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn validate_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains(':')
+        || id.chars().any(|c| c.is_control())
+    {
         return Err("invalid automation id".to_string());
     }
     Ok(())
@@ -61,10 +69,8 @@ pub fn validate_graph(automation: &Automation) -> Result<(), String> {
 
 fn write_atomic(path: &Path, automation: &Automation) -> Result<(), String> {
     let json = serde_json::to_string_pretty(automation).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|err| format!("write automation failed: {err}"))?;
-    fs::rename(&tmp, path).map_err(|err| format!("commit automation failed: {err}"))?;
-    Ok(())
+    kivio_host_core::storage::write_private_bytes(path, json.as_bytes(), "automation")
+        .map_err(|err| format!("commit automation failed: {err}"))
 }
 
 /// 单次目录遍历读全量图。调度器用它避免「list 拿 meta、再逐条 get」的双倍读盘。

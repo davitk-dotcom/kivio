@@ -291,7 +291,14 @@ fn load_text(db: &Connection, snapshot: &mut ChatRunSnapshot) -> StoreResult<()>
 }
 
 pub(super) fn read(path: &Path) -> StoreResult<RecoveredStream> {
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // WAL-mode journals need read-write open so SQLite can run `walIndexRecover`
+    // after an abrupt crash/reboot where `-wal` has uncheckpointed frames without `-shm`.
+    // Fall back to read-only only when the underlying file or filesystem is read-only.
+    let mut db = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        Ok(conn) => conn,
+        Err(_) => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+    };
+    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
     let tx = db.transaction()?;
     let (header, state): (String, String) = tx.query_row(
         "SELECT header,metadata FROM run_projection WHERE id=1",

@@ -308,7 +308,7 @@ fn acp_initialize_params(mode: AcpClientMode) -> Value {
         "clientInfo": {
             "name": "kivio",
             "title": "Kivio",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": kivio_host_core::APP_VERSION,
         },
     })
 }
@@ -8079,7 +8079,7 @@ mod tests {
         assert_eq!(params["clientInfo"]["title"], json!("Kivio"));
         assert_eq!(
             params["clientInfo"]["version"],
-            json!(env!("CARGO_PKG_VERSION"))
+            json!(kivio_host_core::APP_VERSION)
         );
         let agy = acp_initialize_params(AcpClientMode::live("antigravity"));
         assert_eq!(

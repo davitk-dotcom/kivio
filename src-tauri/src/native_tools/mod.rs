@@ -169,8 +169,15 @@ impl kivio_tools::ToolsHost for KivioToolsHost {
     }
 
     fn is_desktop_runtime(&self) -> bool {
-        cfg!(feature = "desktop")
+        DESKTOP_RUNTIME.load(std::sync::atomic::Ordering::Relaxed)
     }
+}
+
+static DESKTOP_RUNTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks this process as running the desktop GUI shell (as opposed to headless `kivio up`).
+pub(crate) fn mark_desktop_runtime() {
+    DESKTOP_RUNTIME.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Registers the `src-tauri` [`kivio_tools::ToolsHost`] implementation once per process.

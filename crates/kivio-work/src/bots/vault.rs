@@ -1,9 +1,4 @@
-use std::{
-    fs,
-    io::{ErrorKind, Write},
-    path::Path,
-    sync::LazyLock,
-};
+use std::{fs, io::ErrorKind, path::Path, sync::LazyLock};
 
 use base64::{engine::general_purpose, Engine};
 use parking_lot::Mutex;
@@ -121,31 +116,10 @@ fn load(dir: &Path) -> Result<Vec<StoredSecret>, String> {
 }
 
 fn save(dir: &Path, secrets: &[StoredSecret]) -> Result<(), String> {
-    let write = || -> std::io::Result<()> {
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        match builder.create(dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
-        }
-        private_path(dir, true)?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        private_path(temp.path(), false)?;
-        serde_json::to_writer(temp.as_file_mut(), secrets)
-            .map_err(|_| std::io::Error::other("Could not serialize vault"))?;
-        temp.as_file_mut().flush()?;
-        temp.as_file().sync_all()?;
-        temp.persist(dir.join("secrets.json"))?;
-        Ok(())
-    };
-    write().map_err(|err| format!("保存本机凭据箱失败：{err}"))
+    let serialized = serde_json::to_vec(secrets)
+        .map_err(|_| "保存本机凭据箱失败：Could not serialize vault".to_owned())?;
+    kivio_host_core::storage::write_private_bytes(&dir.join("secrets.json"), &serialized, "vault")
+        .map_err(|err| format!("保存本机凭据箱失败：{err}"))
 }
 
 fn normalize_name(raw: &str) -> Result<String, String> {

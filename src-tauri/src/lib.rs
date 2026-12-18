@@ -375,9 +375,9 @@ pub fn run() {
             let reusing_local_daemon = reused_daemon_bootstrap.is_some();
 
             host_startup::recover_data(&app_data_dir, desktop_ownership_guard.as_ref())?;
+            crate::native_tools::mark_desktop_runtime();
             if !reusing_local_daemon {
                 provider_oauth::enable_desktop_legacy_migration(app.handle());
-                extensions::resume(host.clone());
             }
             let launched_from_autostart = std::env::args().any(|arg| arg == AUTOSTART_ARG);
 
@@ -403,7 +403,6 @@ pub fn run() {
                     cleanup_orphan_temp_files();
                     cleanup_stale_sandbox_exports();
                 }
-                chat::gc::sweep_conversation_side_artifacts(&host);
             }
 
             let mut settings = load_runtime_settings(&host, desktop_ownership_guard.as_ref())?;
@@ -429,6 +428,10 @@ pub fn run() {
             });
 
             install_runtime(&host, settings, usage_dir);
+            if !reusing_local_daemon {
+                chat::gc::sweep_conversation_side_artifacts(&host);
+                extensions::resume(host.clone());
+            }
             app.manage(voice_codex::VoiceCodexService::default());
             install_host_work(&host, &app_data_dir, desktop_ownership_guard.as_ref())?;
             if let Some(guard) = desktop_ownership_guard {

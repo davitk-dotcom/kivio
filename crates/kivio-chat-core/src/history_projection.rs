@@ -214,7 +214,9 @@ fn open_database(path: &Path) -> Result<Connection> {
         }
     }
     let db = Connection::open(path)?;
-    db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000;")?;
+    db.execute_batch(
+        "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000;",
+    )?;
     schema(&db)?;
     Ok(db)
 }
@@ -224,8 +226,22 @@ fn schema(db: &Connection) -> Result<()> {
     if version == 5 {
         return Ok(());
     }
-    if version < 4 {
-        db.execute_batch("BEGIN IMMEDIATE;
+    if version > 5 {
+        return Err(format!(
+            "history projection database version {version} is newer than supported version 5"
+        )
+        .into());
+    }
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let current: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if current > 5 {
+        return Err(format!(
+            "history projection database version {current} is newer than supported version 5"
+        )
+        .into());
+    }
+    if current < 4 {
+        tx.execute_batch("
         CREATE TABLE IF NOT EXISTS snapshot (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), source TEXT NOT NULL,
             revision INTEGER NOT NULL, total INTEGER NOT NULL, turns INTEGER NOT NULL, metadata TEXT NOT NULL
@@ -263,15 +279,16 @@ fn schema(db: &Connection) -> Result<()> {
                 json_extract(payload,'$.usage.cached_input_tokens'), json_extract(payload,'$.usage.cache_creation_input_tokens'),
                 json_extract(payload,'$.usage.output_tokens')
             FROM messages WHERE json_type(payload,'$.usage')='object';
-        PRAGMA user_version=4;
-        COMMIT;")?;
+        PRAGMA user_version=4;")?;
     }
-    // Reproject candidate v4 rows from the source so their stable IDs can be verified.
-    db.execute_batch("BEGIN IMMEDIATE;
-        UPDATE items SET digest=X'' WHERE role='user' AND title LIKE 'Kivio task completion notification.%';
-        DELETE FROM snapshot WHERE EXISTS (SELECT 1 FROM items WHERE digest=X'');
-        PRAGMA user_version=5;
-        COMMIT;")?;
+    if current < 5 {
+        // Reproject candidate v4 rows from the source so their stable IDs can be verified.
+        tx.execute_batch("
+            UPDATE items SET digest=X'' WHERE role='user' AND title LIKE 'Kivio task completion notification.%';
+            DELETE FROM snapshot WHERE EXISTS (SELECT 1 FROM items WHERE digest=X'');
+            PRAGMA user_version=5;")?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

@@ -31,14 +31,45 @@ pub(super) fn conversation_list_item_has_project_binding(
     legacy_folder_is_project(app, item.folder.as_deref())
 }
 
+fn strip_prefix_platform<'a>(path: &'a Path, prefix: &Path) -> Option<PathBuf> {
+    let norm_path = crate::util::strip_windows_verbatim_prefix(path.to_path_buf());
+    let norm_prefix = crate::util::strip_windows_verbatim_prefix(prefix.to_path_buf());
+    #[cfg(windows)]
+    {
+        let mut path_components = norm_path.components();
+        for prefix_component in norm_prefix.components() {
+            let candidate = path_components.next()?;
+            if !candidate
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&prefix_component.as_os_str().to_string_lossy())
+            {
+                return None;
+            }
+        }
+        Some(path_components.as_path().to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        norm_path
+            .strip_prefix(&norm_prefix)
+            .ok()
+            .map(Path::to_path_buf)
+    }
+}
+
 pub fn rewrite_conversation_artifact_paths(
     conversation: &mut Conversation,
     mappings: &[(PathBuf, PathBuf)],
 ) -> Result<bool, String> {
     map_conversation_resource_paths(conversation, |raw| {
         for (source, target) in mappings {
-            if let Ok(relative) = Path::new(raw).strip_prefix(source) {
-                return Some(target.join(relative).to_string_lossy().into_owned());
+            if let Some(relative) = strip_prefix_platform(Path::new(raw), source) {
+                return Some(
+                    crate::util::strip_windows_verbatim_prefix(target.join(relative))
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
         }
         None

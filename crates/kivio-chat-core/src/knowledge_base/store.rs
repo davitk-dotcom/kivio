@@ -54,7 +54,8 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
     )
     .map_err(|e| format!("open store.db: {e}"))?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
+        "PRAGMA busy_timeout=5000;
+         PRAGMA journal_mode=WAL;
          PRAGMA foreign_keys=ON;
          CREATE TABLE IF NOT EXISTS documents (
             id TEXT PRIMARY KEY,
@@ -371,6 +372,9 @@ pub fn commit_web_revision(
     doc: &KnowledgeDocument,
     chunks: &[KnowledgeChunk],
 ) -> Result<(), String> {
+    if chunks.is_empty() {
+        return Err("Cannot commit web revision with zero chunks.".to_string());
+    }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     if !delete_doc_rows(&tx, prior_id)? {

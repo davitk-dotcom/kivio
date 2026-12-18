@@ -653,7 +653,7 @@ fn write_profile_bundle(
     write_generated_file(
         &bundle.join("package.json"),
         &serde_json::json!({
-            "name": "kivio-dsh-composition", "version": env!("CARGO_PKG_VERSION"),
+            "name": "kivio-dsh-composition", "version": kivio_host_core::APP_VERSION,
             "private": true, "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
         })
         .to_string(),
@@ -829,7 +829,7 @@ fn normalize_profile_manifest(dir: &Path) -> Result<(), String> {
         .ok_or_else(|| "dsh profile package.json 必须是 JSON 对象".to_string())?;
     // dsh 0.1.5 的默认插件清单扩展会在首轮请求前读取活动插件的
     // package.json；没有 version 会以 REQUEST_EXTENSION 失败。
-    let version = env!("CARGO_PKG_VERSION");
+    let version = kivio_host_core::APP_VERSION;
     let version_changed = manifest.get("version").and_then(Value::as_str) != Some(version);
     if version_changed {
         manifest.insert("version".to_string(), Value::String(version.to_string()));
@@ -1379,7 +1379,7 @@ mod tests {
             value["dependencies"]["@deepseek-ai/dsh-sdk-protocol"],
             "0.0.1-rc.1"
         );
-        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(value["version"], kivio_host_core::APP_VERSION);
         assert!(!pkg_dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1399,7 +1399,7 @@ mod tests {
             &std::fs::read_to_string(dir.path().join("package.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(value["version"], kivio_host_core::APP_VERSION);
         assert_eq!(
             value["dependencies"]["@deepseek-ai/dsh-sdk-protocol"],
             "0.1.5-rc.2"

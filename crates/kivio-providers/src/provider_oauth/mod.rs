@@ -162,7 +162,7 @@ fn http(mode: ProviderProxyMode) -> Result<reqwest::Client, String> {
 
 fn build_http(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
     builder
-        .user_agent(concat!("Kivio/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("Kivio/{}", kivio_host_core::APP_VERSION))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
@@ -294,39 +294,10 @@ fn credential_path(root: &std::path::Path, id: &str) -> Result<std::path::PathBu
     Ok(root.join(format!("{id}.json")))
 }
 fn save_tokens_in(root: &std::path::Path, id: &str, tokens: &Tokens) -> Result<(), String> {
-    use std::io::Write;
     let path = credential_path(root, id)?;
     let data = serde_json::to_vec(tokens).map_err(|_| "Cannot encode OAuth credentials")?;
-    std::fs::create_dir_all(root).map_err(|_| "Cannot create OAuth data directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| "Cannot restrict OAuth directory permissions")?;
-    }
-    let temporary = root.join(format!(".{id}-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &path)?;
-        #[cfg(unix)]
-        std::fs::File::open(root)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-        return Err("Cannot save OAuth credentials to local JSON".into());
-    }
-    Ok(())
+    kivio_host_core::storage::write_private_bytes(&path, &data, "OAuth credentials")
+        .map_err(|_| "Cannot save OAuth credentials to local JSON".into())
 }
 fn save_tokens(id: &str, tokens: &Tokens) -> Result<(), String> {
     let _guard = credential_lock()
@@ -840,7 +811,10 @@ pub fn header_pairs(provider: &ModelProvider) -> Vec<(String, String)> {
     if auth.provider == "codex" {
         let mut pairs = vec![
             pair("originator", "kivio"),
-            pair("User-Agent", concat!("Kivio/", env!("CARGO_PKG_VERSION"))),
+            pair(
+                "User-Agent",
+                &format!("Kivio/{}", kivio_host_core::APP_VERSION),
+            ),
             pair("OpenAI-Beta", "responses=experimental"),
         ];
         if let Some(token) = provider.preferred_api_key() {

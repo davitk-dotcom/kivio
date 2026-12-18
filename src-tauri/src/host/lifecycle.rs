@@ -32,6 +32,7 @@ pub(crate) fn load_runtime_settings(
     let settings = crate::state::load_settings(app);
     // Set the route before constructing HTTP clients or starting child processes.
     network_proxy::install(&settings.network_proxy);
+    remote_web::ensure_outbound_network();
     crate::provider_oauth::ensure_host_installed();
     chat::storage::ensure_host_installed();
     crate::native_tools::ensure_host_installed();

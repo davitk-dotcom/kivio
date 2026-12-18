@@ -385,8 +385,11 @@ fn externalize_model_message_images_in_dir(dir: &Path, messages: &mut [ModelMess
                 extension_for_media_mime(&normalize_stored_image_mime(mime_type))
             );
             let dest = dir.join(&file_name);
-            // 内容寻址：同哈希同内容，已存在就直接复用，不重复写盘。
-            if !dest.exists() && fs::write(&dest, &bytes).is_err() {
+            // 内容寻址：同哈希同内容，已存在就直接复用，原子写入避免崩溃截断。
+            if !dest.exists()
+                && kivio_host_core::storage::atomic_write_file(&dest, &bytes, "message image")
+                    .is_err()
+            {
                 continue;
             }
             *path = Some(file_name);

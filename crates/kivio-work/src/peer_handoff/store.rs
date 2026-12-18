@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufReader, ErrorKind, Write};
+use std::io::{BufReader, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -598,78 +598,11 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically reads or initializes `<kivio_link_dir>/environment_id` using hard-link publication
-/// and `.recovery` convergence so concurrent startups never clobber an established UUIDv4.
+/// Atomically reads or initializes `<kivio_link_dir>/environment_id` using the single
+/// canonical hard-link + `.recovery` protocol in `kivio_host_core::storage`.
 pub fn read_or_init_environment_id(kivio_link_dir: &Path) -> Result<Uuid, String> {
-    ensure_private_dir(kivio_link_dir)?;
-    let id_path = kivio_link_dir.join("environment_id");
-    let recovery_path = kivio_link_dir.join("environment_id.recovery");
-
-    if let Some(existing) = read_uuid_file(&id_path)? {
-        let _ = fs::remove_file(&recovery_path);
-        return Ok(existing);
-    }
-
-    let candidate = match read_uuid_file(&recovery_path)? {
-        Some(recovered) => recovered,
-        None => {
-            let fresh = Uuid::new_v4();
-            atomic_write_bytes(
-                &recovery_path,
-                fresh.to_string().as_bytes(),
-                "environment_id.recovery",
-            )?;
-            fresh
-        }
-    };
-
-    let tmp_path = kivio_link_dir.join(format!(".environment_id.tmp.{}", Uuid::new_v4()));
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("open temp environment_id: {e}"))?;
-        file.write_all(candidate.to_string().as_bytes())
-            .map_err(|e| format!("write temp environment_id: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("fsync temp environment_id: {e}"))?;
-    }
-
-    match fs::hard_link(&tmp_path, &id_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-        Err(_) => {
-            if !id_path.exists() {
-                let _ = fs::rename(&tmp_path, &id_path);
-            }
-        }
-    }
-    let _ = fs::remove_file(&tmp_path);
-
-    let settled = read_uuid_file(&id_path)?
-        .ok_or_else(|| "Failed to read settled environment_id after initialization".to_string())?;
-    let _ = fs::remove_file(&recovery_path);
-    Ok(settled)
-}
-
-fn read_uuid_file(path: &Path) -> Result<Option<Uuid>, String> {
-    let raw = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("read {}: {err}", path.display())),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(Uuid::parse_str(raw.trim()).ok())
+    let raw = kivio_host_core::storage::load_or_init_environment_id_in_dir(kivio_link_dir)?;
+    Uuid::parse_str(raw.trim()).map_err(|e| format!("invalid environment_id UUID '{raw}': {e}"))
 }
 
 fn read_private_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -1036,7 +969,7 @@ impl PeerLinkStore {
         PeerDescriptor {
             environment_id: guard.environment_id,
             label: guard.label.clone(),
-            server_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            server_version: Some(kivio_host_core::APP_VERSION.to_string()),
             protocol_version: Some(1),
             always_on: None,
             capabilities: PeerCapabilities::default(),

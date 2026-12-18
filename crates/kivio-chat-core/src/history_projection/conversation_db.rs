@@ -11,7 +11,9 @@ pub fn is_primary(path: &Path) -> bool {
 
 pub(super) fn reader(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000;")?;
+    db.execute_batch(
+        "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000;",
+    )?;
     Ok(db)
 }
 

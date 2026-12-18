@@ -268,7 +268,7 @@ pub fn header_pairs(
         {
             pairs.push((
                 "User-Agent".into(),
-                concat!("Kivio/", env!("CARGO_PKG_VERSION")).into(),
+                format!("Kivio/{}", kivio_host_core::APP_VERSION),
             ));
         }
         pairs.retain(|(name, _)| {
@@ -316,10 +316,8 @@ pub fn model_header_pairs(
     } else {
         "application/json"
     };
-    for (name, value) in [
-        ("User-Agent", concat!("Kivio/", env!("CARGO_PKG_VERSION"))),
-        ("Accept", accept),
-    ] {
+    let user_agent = format!("Kivio/{}", kivio_host_core::APP_VERSION);
+    for (name, value) in [("User-Agent", user_agent.as_str()), ("Accept", accept)] {
         if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
             pairs.push((name.to_string(), value.to_string()));
         }
@@ -587,7 +585,7 @@ mod tests {
         assert!(pairs.contains(&("x-session-affinity".into(), "conv_1".into())));
         assert!(pairs.contains(&(
             "User-Agent".into(),
-            concat!("Kivio/", env!("CARGO_PKG_VERSION")).into()
+            format!("Kivio/{}", kivio_host_core::APP_VERSION)
         )));
         assert!(pairs.contains(&("Accept".into(), "application/json".into())));
         assert!(model_header_pairs(&plain, None, false, true)

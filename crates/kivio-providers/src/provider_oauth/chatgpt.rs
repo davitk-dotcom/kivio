@@ -108,13 +108,15 @@ fn saved_accounts(root: &Path) -> Result<Vec<SavedAccount>, String> {
 pub(super) async fn store_lock() -> Result<fs::File, String> {
     let root = credential_root()?;
     tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-        fs::create_dir_all(&root)?;
-        let file = fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(".chatgpt.lock"))?;
+        kivio_host_core::storage::ensure_private_dir(&root).map_err(std::io::Error::other)?;
+        let mut options = fs::File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(root.join(".chatgpt.lock"))?;
         file.lock()?;
         Ok(file)
     })

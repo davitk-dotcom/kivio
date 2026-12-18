@@ -359,6 +359,14 @@ pub fn delete_conversation(app: &dyn ChatDataRoot, id: &str) -> Result<Vec<Strin
     if path.exists() {
         fs::remove_file(&path).map_err(|e| format!("delete conversation file: {e}"))?;
     }
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        if sidecar.exists() {
+            let _ = fs::remove_file(&sidecar);
+        }
+    }
     let projection_warnings = crate::history_projection::remove_files(&path);
     index.conversations.retain(|c| c.id != id);
     save_index(app, &index)?;

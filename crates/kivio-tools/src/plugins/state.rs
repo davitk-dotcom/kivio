@@ -63,7 +63,7 @@ pub fn write_meta(meta: &PluginMeta) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("create plugin dir: {e}"))?;
     }
     let raw = serde_json::to_string_pretty(meta).map_err(|e| format!("serialize meta: {e}"))?;
-    std::fs::write(&path, raw).map_err(|e| format!("write meta: {e}"))
+    kivio_host_core::storage::atomic_write_file(&path, raw.as_bytes(), "plugin meta")
 }
 
 fn binary_filename(catalog: &CatalogPlugin) -> String {

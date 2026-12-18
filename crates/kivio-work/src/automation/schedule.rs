@@ -41,7 +41,14 @@ fn state_path(app_data_dir: &Path) -> Result<PathBuf, String> {
     Ok(dir.join("schedule.json"))
 }
 
+static STATE_LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+
+fn state_lock() -> &'static parking_lot::Mutex<()> {
+    STATE_LOCK.get_or_init(|| parking_lot::Mutex::new(()))
+}
+
 fn load_state(app_data_dir: &Path) -> ScheduleStateFile {
+    let _guard = state_lock().lock();
     let Ok(path) = state_path(app_data_dir) else {
         return ScheduleStateFile::default();
     };
@@ -52,11 +59,16 @@ fn load_state(app_data_dir: &Path) -> ScheduleStateFile {
 }
 
 fn save_state(app_data_dir: &Path, state: &ScheduleStateFile) {
+    let _guard = state_lock().lock();
     let Ok(path) = state_path(app_data_dir) else {
         return;
     };
     if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = fs::write(path, json);
+        let _ = kivio_host_core::storage::atomic_write_file(
+            &path,
+            json.as_bytes(),
+            "automation schedule state",
+        );
     }
 }
 

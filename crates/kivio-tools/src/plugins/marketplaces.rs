@@ -101,9 +101,19 @@ fn parse_source(input: &str) -> Result<Source, String> {
     }
     let path = Path::new(input);
     if path.exists() {
-        return Ok(Source::Local(
-            fs::canonicalize(path).map_err(|e| e.to_string())?,
-        ));
+        let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let canonical = {
+            let raw = canonical.to_string_lossy();
+            if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{rest}"))
+            } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                PathBuf::from(rest)
+            } else {
+                canonical
+            }
+        };
+        return Ok(Source::Local(canonical));
     }
     let (base, revision) = input
         .rsplit_once('#')
