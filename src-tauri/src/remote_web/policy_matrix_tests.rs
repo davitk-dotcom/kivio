@@ -2106,3 +2106,126 @@ async fn dual_tier_matrix_command_tiers_security_redlines_and_scoped_ceilings() 
         );
     }
 }
+
+#[tokio::test]
+async fn remote_web_guards_enforce_snake_case_attachments_and_conversation_additional_directories()
+{
+    let h = HostMatrixHarness::start().await;
+
+    // Create a conversation bound to the registered project (`proj_registered`)
+    let created = h
+        .rpc_dpop(
+            &h.owner_full,
+            "chat_create_conversation",
+            json!({ "title": "Guard Test", "projectId": "proj_registered" }),
+            None,
+        )
+        .await;
+    assert_eq!(created.0, StatusCode::OK, "{:?}", created.1);
+    let conv_id = created.1["conversation"]["id"]
+        .as_str()
+        .expect("conversation id")
+        .to_owned();
+
+    // 1. `chat_read_attachment` with snake_case `workspace_relative: true` & `conversation_id`
+    // must be blocked identically to camelCase `workspaceRelative: true` (403 policy_denied).
+    let snake_read = h
+        .rpc_cookie(
+            "chat_read_attachment",
+            json!({
+                "path": "README.md",
+                "conversation_id": conv_id,
+                "workspace_relative": true,
+            }),
+            None,
+        )
+        .await;
+    assert_policy_denied(
+        &snake_read,
+        "chat_read_attachment snake_case workspace_relative",
+    );
+
+    // 2. `chat_send_message` with snake_case `attachment_paths` (even when shadowed by empty `attachments: []`)
+    // must still enforce pasted attachment path validation (403 policy_denied).
+    let forbidden_host_file = h.data_dir.join("settings.json");
+    let snake_send = h
+        .rpc_cookie(
+            "chat_send_message",
+            json!({
+                "conversation_id": conv_id,
+                "content": "hello",
+                "attachments": [],
+                "attachment_paths": [forbidden_host_file.to_string_lossy()],
+            }),
+            Some("snake-send-1"),
+        )
+        .await;
+    assert_policy_denied(&snake_send, "chat_send_message snake_case attachment_paths");
+
+    // 3. `chat_update_conversation` `additionalDirectories` / `additional_directories` policy:
+    let extra_dir = h.safe_root.join("extra-allowed");
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let extra_dir_str = extra_dir.to_string_lossy().to_string();
+    let data_dir_str = h.data_dir.to_string_lossy().to_string();
+
+    // 3a. Weak Cookie (`SessionBasic`) cannot add additionalDirectories (camelCase or snake_case)
+    for key in ["additionalDirectories", "additional_directories"] {
+        let resp = h
+            .rpc_cookie(
+                "chat_update_conversation",
+                json!({
+                    "conversationId": conv_id,
+                    key: [{ "path": extra_dir_str }],
+                }),
+                None,
+            )
+            .await;
+        assert_requires_full_device(&resp, &format!("cookie chat_update_conversation {key}"));
+    }
+
+    // 3b. OwnerFullDevice cannot attach app_data_dir() or its ancestor
+    for key in ["additionalDirectories", "additional_directories"] {
+        let resp = h
+            .rpc_dpop(
+                &h.owner_full,
+                "chat_update_conversation",
+                json!({
+                    "conversationId": conv_id,
+                    key: [{ "path": data_dir_str }],
+                }),
+                None,
+            )
+            .await;
+        assert_policy_denied(
+            &resp,
+            &format!("owner_full chat_update_conversation {key} data_dir"),
+        );
+    }
+
+    // 3c. OwnerFullDevice CAN attach a valid directory outside app_data_dir()
+    let owner_ok = h
+        .rpc_dpop(
+            &h.owner_full,
+            "chat_update_conversation",
+            json!({
+                "conversationId": conv_id,
+                "additionalDirectories": [{ "path": extra_dir_str }],
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(owner_ok.0, StatusCode::OK, "{:?}", owner_ok.1);
+
+    // 3d. Weak Cookie can still clear existing additionalDirectories (or edit benign fields)
+    let cookie_clear = h
+        .rpc_cookie(
+            "chat_update_conversation",
+            json!({
+                "conversationId": conv_id,
+                "additionalDirectories": [],
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(cookie_clear.0, StatusCode::OK, "{:?}", cookie_clear.1);
+}

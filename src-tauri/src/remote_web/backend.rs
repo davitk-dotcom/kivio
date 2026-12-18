@@ -26,8 +26,8 @@ use kivio_remote::remote_web::policy::{
     has_native_channel_arg, is_host_privileged_automation_node,
     scheduled_task_precheck_forbidden_raw, validate_create_project_args_for_tier,
     validate_im_channel_json_for_tier, validate_media_reference_paths_in, validate_pasted_paths,
-    validate_settings_change, validate_update_project_args_for_tier, DevelopmentCommand,
-    SessionTier,
+    validate_project_root_path, validate_settings_change, validate_update_project_args_for_tier,
+    DevelopmentCommand, SessionTier,
 };
 use kivio_remote::remote_web::server::receipt_unavailable;
 
@@ -3069,6 +3069,41 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, tier: SessionTier) ->
         validate_create_project_args_for_tier(args, tier, &root)?;
     }
 
+    if cmd == "chat_update_conversation" {
+        if let Some(next_dirs) = opt_arg::<Vec<crate::chat::AdditionalDirectory>>(
+            args,
+            "additionalDirectories",
+            "additional_directories",
+        )? {
+            if !next_dirs.is_empty() {
+                let conversation_id: String = req_arg(args, "conversationId", "conversation_id")?;
+                let existing = crate::chat::storage::load_conversation(app, &conversation_id)
+                    .map_err(|_| ApiError::policy_denied("Conversation not found"))?;
+                let existing_paths: HashSet<&str> = existing
+                    .additional_directories
+                    .iter()
+                    .map(|entry| entry.path.trim())
+                    .collect();
+                let adds_new = next_dirs
+                    .iter()
+                    .any(|entry| !existing_paths.contains(entry.path.trim()));
+                if adds_new {
+                    if !tier.is_full_device_or_admin() {
+                        return Err(ApiError::requires_full_device(
+                            "Adding or modifying conversation additional directories requires a verified full-device session",
+                        ));
+                    }
+                    let root = data_root(app)?;
+                    for entry in &next_dirs {
+                        if !existing_paths.contains(entry.path.trim()) {
+                            validate_project_root_path(Path::new(entry.path.trim()), &root)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if cmd == "chat_fork_conversation"
         && opt_arg::<bool>(args, "createWorktree", "create_worktree")?.unwrap_or(false)
     {
@@ -3208,26 +3243,27 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value, tier: SessionTier) ->
         validate_pasted_paths(paths)?;
     }
 
-    if let Some(paths) = args["attachments"]
-        .as_array()
-        .or_else(|| args["attachmentPaths"].as_array())
-        .filter(|paths| !paths.is_empty())
-    {
-        validate_pasted_paths(paths)?;
+    for key in ["attachments", "attachmentPaths", "attachment_paths"] {
+        if let Some(paths) = args[key].as_array().filter(|paths| !paths.is_empty()) {
+            validate_pasted_paths(paths)?;
+        }
     }
 
     if cmd == "chat_read_attachment" {
         let path = args["path"]
             .as_str()
             .ok_or_else(|| ApiError::policy_denied("Attachment path must be a string"))?;
-        let path = if args["workspaceRelative"].as_bool() == Some(true) {
+        let workspace_relative: Option<bool> =
+            opt_arg(args, "workspaceRelative", "workspace_relative")?;
+        let conversation_id: Option<String> = opt_arg(args, "conversationId", "conversation_id")?;
+        let path = if workspace_relative == Some(true) {
             return Err(ApiError::policy_denied(
                 "Workspace-relative attachment reads are not permitted in Remote Web",
             ));
         } else {
             crate::chat::attachments::resolve_attachment_file_path(
                 app,
-                args["conversationId"].as_str(),
+                conversation_id.as_deref(),
                 path,
             )
             .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?
