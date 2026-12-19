@@ -74,6 +74,138 @@ mod tests {
         );
     }
 
+    #[test]
+    fn model_snapshot_reads_legacy_array_and_falls_back_to_legacy_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy-models.json");
+        let primary_path = dir.path().join("external-cli").join("models.json");
+        let legacy_payload = serde_json::json!([
+            {
+                "key": "cli:legacy",
+                "models": models(),
+            }
+        ]);
+        std::fs::write(&legacy_path, legacy_payload.to_string()).unwrap();
+
+        let state = ExternalDiscoveryState::default();
+        let loaded = state
+            .load_model_snapshot_with_fallback(&primary_path, Some(&legacy_path), "cli:legacy")
+            .expect("should fall back to legacy bare-array snapshot");
+        assert_eq!(loaded.current_reasoning.as_deref(), Some("high"));
+
+        // Saving writes versioned envelope to primary path; primary then wins over legacy.
+        let mut fresh = models();
+        fresh.current_model = Some("from-primary".into());
+        state.save_model_snapshot(&primary_path, "cli:legacy".into(), fresh);
+        let from_primary = state
+            .load_model_snapshot_with_fallback(&primary_path, Some(&legacy_path), "cli:legacy")
+            .unwrap();
+        assert_eq!(from_primary.current_model.as_deref(), Some("from-primary"));
+
+        let envelope: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&primary_path).unwrap()).unwrap();
+        assert_eq!(
+            envelope["schemaVersion"].as_u64(),
+            Some(EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION as u64)
+        );
+    }
+
+    #[test]
+    fn slash_commands_snapshot_persists_bounds_lru_validates_schema_and_recovers_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external-agent-slash-commands.json");
+        let state = ExternalDiscoveryState::default();
+        let cmd = |name: &str| crate::types::ExternalCliSlashCommand {
+            is_skill: false,
+            name: name.into(),
+            slash: format!("/{name}"),
+            description: Some(format!("Run {name}")),
+            argument_hint: None,
+        };
+
+        for index in 0..=EXTERNAL_DISCOVERY_CACHE_CAPACITY {
+            state.save_slash_commands_snapshot(
+                &path,
+                format!("key-{index}"),
+                vec![cmd(&format!("cmd{index}"))],
+            );
+        }
+        // Entry 0 was evicted by LRU capacity 64.
+        assert!(state.load_slash_commands_snapshot(&path, "key-0").is_none());
+        let loaded = state
+            .load_slash_commands_snapshot(&path, "key-1")
+            .expect("key-1 present");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].slash, "/cmd1");
+
+        // Wrong schemaVersion is discarded cleanly.
+        let wrong_version = serde_json::json!({
+            "schemaVersion": EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION + 7,
+            "entries": [{ "key": "key-1", "updatedAtMs": 1, "value": [cmd("old")] }]
+        });
+        std::fs::write(&path, wrong_version.to_string()).unwrap();
+        assert!(state.load_slash_commands_snapshot(&path, "key-1").is_none());
+
+        // Corrupt JSON is discarded and subsequent save recovers.
+        std::fs::write(&path, "{not-valid-json").unwrap();
+        assert!(state.load_slash_commands_snapshot(&path, "key-1").is_none());
+        state.save_slash_commands_snapshot(&path, "repaired".into(), vec![cmd("review")]);
+        assert_eq!(
+            state.load_slash_commands_snapshot(&path, "repaired").unwrap()[0].slash,
+            "/review"
+        );
+    }
+
+    #[test]
+    fn composer_plugins_snapshot_persists_bounds_lru_and_deduplicates_background_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external-agent-composer-plugins.json");
+        let state = ExternalDiscoveryState::default();
+        let item = |id: &str| crate::composer_plugins::ComposerPluginItem {
+            id: id.into(),
+            name: id.into(),
+            slug: Some(id.into()),
+            kind: "plugin".into(),
+            status: "connected".into(),
+            description: Some("desc".into()),
+            icon_url: None,
+            icon_dark_url: None,
+            mention_uri: None,
+            settings_target: "cli".into(),
+            settings_plugin_id: None,
+            runtime_ref_id: Some(id.into()),
+        };
+
+        for index in 0..=EXTERNAL_DISCOVERY_CACHE_CAPACITY {
+            state.save_composer_plugins_snapshot(
+                &path,
+                format!("plugin-key-{index}"),
+                vec![item(&format!("p{index}"))],
+            );
+        }
+        assert!(state
+            .load_composer_plugins_snapshot(&path, "plugin-key-0")
+            .is_none());
+        assert_eq!(
+            state
+                .load_composer_plugins_snapshot(&path, "plugin-key-1")
+                .unwrap()[0]
+                .id,
+            "p1"
+        );
+
+        let guard = state
+            .try_begin_background_refresh("slash:claude:/repo")
+            .expect("first acquire succeeds");
+        assert!(state
+            .try_begin_background_refresh("slash:claude:/repo")
+            .is_none());
+        drop(guard);
+        assert!(state
+            .try_begin_background_refresh("slash:claude:/repo")
+            .is_some());
+    }
+
     #[tokio::test]
     async fn invalidation_rejects_late_probes_and_concurrent_waiters_reuse_completion() {
         let state = ExternalDiscoveryState::default();
@@ -175,6 +307,8 @@ mod tests {
 }
 // Map locks never span awaits. Probe permit precedes the cache recheck.
 use crate::types::CachedAgentModels;
+use serde::{de::DeserializeOwned, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -183,17 +317,110 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
 #[derive(serde::Serialize, serde::Deserialize)]
-struct ModelSnapshot {
+#[serde(rename_all = "camelCase")]
+struct DiskSnapshotEnvelope<V> {
+    schema_version: u32,
+    entries: Vec<DiskSnapshotEntry<V>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskSnapshotEntry<V> {
+    key: String,
+    #[serde(default)]
+    updated_at_ms: i64,
+    value: V,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegacyModelSnapshot {
     key: String,
     models: CachedAgentModels,
 }
 
-fn read_model_snapshots(path: &Path) -> Vec<ModelSnapshot> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+fn read_disk_snapshots<V: DeserializeOwned>(path: &Path) -> Vec<DiskSnapshotEntry<V>> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(envelope) = serde_json::from_str::<DiskSnapshotEnvelope<V>>(&text) else {
+        return Vec::new();
+    };
+    if envelope.schema_version != EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION {
+        return Vec::new();
+    }
+    envelope.entries
+}
+
+fn read_model_snapshots(path: &Path) -> Vec<DiskSnapshotEntry<CachedAgentModels>> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if let Ok(envelope) = serde_json::from_str::<DiskSnapshotEnvelope<CachedAgentModels>>(&text) {
+        if envelope.schema_version == EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION {
+            return envelope.entries;
+        }
+        return Vec::new();
+    }
+    // Transparent backward-compatibility with legacy unversioned array snapshots.
+    serde_json::from_str::<Vec<LegacyModelSnapshot>>(&text)
+        .map(|legacy| {
+            legacy
+                .into_iter()
+                .map(|entry| DiskSnapshotEntry {
+                    key: entry.key,
+                    updated_at_ms: 0,
+                    value: entry.models,
+                })
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+fn write_disk_snapshots<V: Serialize>(
+    path: &Path,
+    mut entries: Vec<DiskSnapshotEntry<V>>,
+    key: String,
+    value: V,
+    label: &str,
+) {
+    entries.retain(|s| s.key != key);
+    entries.push(DiskSnapshotEntry {
+        key,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        value,
+    });
+    let excess = entries
+        .len()
+        .saturating_sub(EXTERNAL_DISCOVERY_CACHE_CAPACITY);
+    entries.drain(..excess);
+    let envelope = DiskSnapshotEnvelope {
+        schema_version: EXTERNAL_CLI_SNAPSHOT_SCHEMA_VERSION,
+        entries,
+    };
+    let result = serde_json::to_string(&envelope)
+        .map_err(|e| e.to_string())
+        .and_then(|text| crate::platform::atomic_write(path, &text, label));
+    if let Err(error) = result {
+        eprintln!("[external-agent] 保存{label}失败: {error}");
+    }
+}
+
+/// RAII guard preventing duplicate concurrent background SWR refreshes for the same key.
+pub struct BackgroundRefreshGuard {
+    key: String,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for BackgroundRefreshGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 #[derive(Debug)]
 struct TimedCacheEntry<V> {
@@ -279,10 +506,31 @@ pub struct ExternalDiscoveryState {
     model_probe_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     model_generation: AtomicU64,
     model_snapshot_lock: Mutex<()>,
+    slash_snapshot_lock: Mutex<()>,
+    composer_plugins_snapshot_lock: Mutex<()>,
+    in_flight_background_refreshes: Arc<Mutex<HashSet<String>>>,
 }
 impl ExternalDiscoveryState {
     pub fn model_generation(&self) -> u64 {
         self.model_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn try_begin_background_refresh(
+        &self,
+        key: impl Into<String>,
+    ) -> Option<BackgroundRefreshGuard> {
+        let key = key.into();
+        let mut guard = self
+            .in_flight_background_refreshes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(BackgroundRefreshGuard {
+            key,
+            in_flight: Arc::clone(&self.in_flight_background_refreshes),
+        })
     }
 
     pub fn load_model_snapshot(&self, path: &Path, key: &str) -> Option<CachedAgentModels> {
@@ -293,7 +541,17 @@ impl ExternalDiscoveryState {
         read_model_snapshots(path)
             .into_iter()
             .find(|s| s.key == key)
-            .map(|s| s.models)
+            .map(|s| s.value)
+    }
+
+    pub fn load_model_snapshot_with_fallback(
+        &self,
+        primary: &Path,
+        legacy: Option<&Path>,
+        key: &str,
+    ) -> Option<CachedAgentModels> {
+        self.load_model_snapshot(primary, key)
+            .or_else(|| legacy.and_then(|path| self.load_model_snapshot(path, key)))
     }
 
     pub fn save_model_snapshot(&self, path: &Path, key: String, models: CachedAgentModels) {
@@ -301,19 +559,86 @@ impl ExternalDiscoveryState {
             .model_snapshot_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut snapshots = read_model_snapshots(path);
-        snapshots.retain(|s| s.key != key);
-        snapshots.push(ModelSnapshot { key, models });
-        let excess = snapshots
-            .len()
-            .saturating_sub(EXTERNAL_DISCOVERY_CACHE_CAPACITY);
-        snapshots.drain(..excess);
-        let result = serde_json::to_string(&snapshots)
-            .map_err(|e| e.to_string())
-            .and_then(|text| crate::platform::atomic_write(path, &text, "外部 CLI 模型快照"));
-        if let Err(error) = result {
-            eprintln!("[external-agent] 保存模型快照失败: {error}");
-        }
+        let snapshots = read_model_snapshots(path);
+        write_disk_snapshots(path, snapshots, key, models, "外部 CLI 模型快照");
+    }
+
+    pub fn load_slash_commands_snapshot(
+        &self,
+        path: &Path,
+        key: &str,
+    ) -> Option<Vec<crate::types::ExternalCliSlashCommand>> {
+        let _guard = self
+            .slash_snapshot_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        read_disk_snapshots(path)
+            .into_iter()
+            .find(|s| s.key == key)
+            .map(|s| s.value)
+    }
+
+    pub fn load_slash_commands_snapshot_with_fallback(
+        &self,
+        primary: &Path,
+        legacy: Option<&Path>,
+        key: &str,
+    ) -> Option<Vec<crate::types::ExternalCliSlashCommand>> {
+        self.load_slash_commands_snapshot(primary, key)
+            .or_else(|| legacy.and_then(|path| self.load_slash_commands_snapshot(path, key)))
+    }
+
+    pub fn save_slash_commands_snapshot(
+        &self,
+        path: &Path,
+        key: String,
+        commands: Vec<crate::types::ExternalCliSlashCommand>,
+    ) {
+        let _guard = self
+            .slash_snapshot_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snapshots = read_disk_snapshots(path);
+        write_disk_snapshots(path, snapshots, key, commands, "外部 CLI 斜杠命令快照");
+    }
+
+    pub fn load_composer_plugins_snapshot(
+        &self,
+        path: &Path,
+        key: &str,
+    ) -> Option<Vec<crate::composer_plugins::ComposerPluginItem>> {
+        let _guard = self
+            .composer_plugins_snapshot_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        read_disk_snapshots(path)
+            .into_iter()
+            .find(|s| s.key == key)
+            .map(|s| s.value)
+    }
+
+    pub fn load_composer_plugins_snapshot_with_fallback(
+        &self,
+        primary: &Path,
+        legacy: Option<&Path>,
+        key: &str,
+    ) -> Option<Vec<crate::composer_plugins::ComposerPluginItem>> {
+        self.load_composer_plugins_snapshot(primary, key)
+            .or_else(|| legacy.and_then(|path| self.load_composer_plugins_snapshot(path, key)))
+    }
+
+    pub fn save_composer_plugins_snapshot(
+        &self,
+        path: &Path,
+        key: String,
+        items: Vec<crate::composer_plugins::ComposerPluginItem>,
+    ) {
+        let _guard = self
+            .composer_plugins_snapshot_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snapshots = read_disk_snapshots(path);
+        write_disk_snapshots(path, snapshots, key, items, "外部 CLI 插件快照");
     }
 
     pub fn set_models_if_current(

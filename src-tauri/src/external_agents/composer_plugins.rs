@@ -10,7 +10,7 @@ pub use kivio_external_agents::composer_plugins::{
     COMPOSER_PLUGINS_CACHE_TTL, COMPOSER_PLUGINS_EMPTY_TTL,
 };
 
-use crate::host::{AppHandle, State};
+use crate::host::{AppHandle, Manager, State};
 use rmcp::model::IconTheme;
 use serde_json::Value;
 
@@ -1132,13 +1132,31 @@ fn collect_generic_cli_mcp_items(
     items
 }
 
-pub async fn list_external_cli_composer_plugins(
+fn composer_plugins_snapshot_key(agent_id: &str, cwd: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    // Configurations may contain secrets; persist only their digest, never raw config.
+    let cwd_text = cwd.to_string_lossy();
+    let identity = serde_json::json!([
+        "composer-plugins-v1",
+        agent_id,
+        cwd_text,
+        super::overrides::agent_config(agent_id)
+    ]);
+    format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
+}
+
+fn composer_plugins_memory_key(agent_id: &str, cwd: &Path) -> String {
+    format!("composer-plugins:{agent_id}:{}", cwd.display())
+}
+
+async fn probe_and_cache_external_cli_composer_plugins(
     state: &AppState,
     agent_id: &str,
     cwd: &Path,
+    persist_target: Option<(&Path, &str)>,
 ) -> Result<Vec<ComposerPluginItem>, String> {
     let def = get_agent_def(agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
-    let cache_key = format!("composer-plugins:{agent_id}:{}", cwd.display());
+    let cache_key = composer_plugins_memory_key(agent_id, cwd);
     let discovery = state.external_discovery();
     if let Some(cached) = discovery.get_cached_composer_plugins(
         &cache_key,
@@ -1186,7 +1204,49 @@ pub async fn list_external_cli_composer_plugins(
 
     sort_plugin_items(&mut items);
     discovery.set_cached_composer_plugins(cache_key, items.clone());
+    if !items.is_empty() {
+        if let Some((snapshot_path, snapshot_key)) = persist_target {
+            discovery.save_composer_plugins_snapshot(
+                snapshot_path,
+                snapshot_key.to_string(),
+                items.clone(),
+            );
+        }
+    }
     Ok(items)
+}
+
+fn spawn_composer_plugins_refresh(
+    app: AppHandle,
+    agent_id: String,
+    cwd: PathBuf,
+    snapshot_path: PathBuf,
+    snapshot_key: String,
+) {
+    crate::host::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let Some(_refresh_guard) = state
+            .external_discovery()
+            .try_begin_background_refresh(format!("composer-plugins:{snapshot_key}"))
+        else {
+            return;
+        };
+        let _ = probe_and_cache_external_cli_composer_plugins(
+            &state,
+            &agent_id,
+            &cwd,
+            Some((&snapshot_path, &snapshot_key)),
+        )
+        .await;
+    });
+}
+
+pub async fn list_external_cli_composer_plugins(
+    state: &AppState,
+    agent_id: &str,
+    cwd: &Path,
+) -> Result<Vec<ComposerPluginItem>, String> {
+    probe_and_cache_external_cli_composer_plugins(state, agent_id, cwd, None).await
 }
 
 pub async fn chat_list_composer_plugins(
@@ -1213,7 +1273,45 @@ pub async fn chat_list_composer_plugins(
                     .filter(|p| p.is_dir())
                     .unwrap_or_else(std::env::temp_dir)
             });
-        return list_external_cli_composer_plugins(&state, agent, &cwd).await;
+
+        let discovery = state.external_discovery();
+        let mem_key = composer_plugins_memory_key(agent, &cwd);
+        if let Some(cached) = discovery.get_cached_composer_plugins(
+            &mem_key,
+            COMPOSER_PLUGINS_CACHE_TTL,
+            COMPOSER_PLUGINS_EMPTY_TTL,
+        ) {
+            return Ok(cached);
+        }
+
+        let snapshot_paths = super::commands::external_cli_snapshot_paths(
+            &app,
+            &state,
+            super::commands::COMPOSER_PLUGINS_SNAPSHOT_FILE,
+        );
+        let snapshot_key = composer_plugins_snapshot_key(agent, &cwd);
+        if let Some(cached) = discovery.load_composer_plugins_snapshot_with_fallback(
+            &snapshot_paths.primary,
+            snapshot_paths.legacy.as_deref(),
+            &snapshot_key,
+        ) {
+            spawn_composer_plugins_refresh(
+                app.clone(),
+                agent.to_string(),
+                cwd,
+                snapshot_paths.primary,
+                snapshot_key,
+            );
+            return Ok(cached);
+        }
+
+        return probe_and_cache_external_cli_composer_plugins(
+            &state,
+            agent,
+            &cwd,
+            Some((&snapshot_paths.primary, &snapshot_key)),
+        )
+        .await;
     }
     Ok(list_builtin_composer_plugins(&app, &state).await)
 }
@@ -1252,5 +1350,19 @@ mod tests {
         );
         let ids: Vec<&str> = matched.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, vec!["figma", "gdrive", "ego"]);
+    }
+
+    #[test]
+    fn composer_plugins_snapshot_key_isolates_agents_and_cwds() {
+        let k1 = composer_plugins_snapshot_key("claude", Path::new("/repo-a"));
+        let k2 = composer_plugins_snapshot_key("claude", Path::new("/repo-b"));
+        let k3 = composer_plugins_snapshot_key("codex", Path::new("/repo-a"));
+        assert_eq!(
+            k1,
+            composer_plugins_snapshot_key("claude", Path::new("/repo-a"))
+        );
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k2, k3);
     }
 }

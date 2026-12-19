@@ -49,6 +49,340 @@
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use std::collections::HashSet;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+// ---------------------------------------------------------------------------
+// Startup shell environment disk cache
+// ---------------------------------------------------------------------------
+
+/// Schema version for `shell-env-v1.json`. Bumping discards incompatible caches.
+pub const SHELL_ENV_CACHE_SCHEMA_VERSION: u32 = 1;
+/// Filename under `app_cache_dir()` for cached startup shell environment.
+pub const SHELL_ENV_CACHE_FILENAME: &str = "shell-env-v1.json";
+
+const ENV_CAPTURE_BEGIN: &str = "__KIVIO_ENV_BEGIN__";
+const ENV_CAPTURE_END: &str = "__KIVIO_ENV_END__";
+
+/// Strictly non-sensitive shell environment variables eligible for disk caching.
+/// Credentials, API keys, and tokens must never be added to this allowlist.
+pub const ALLOWED_CACHED_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_CTYPE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellEnvCacheSnapshot {
+    pub schema_version: u32,
+    pub fingerprint: String,
+    pub updated_at_ms: i64,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellEnvFingerprintInput {
+    pub platform: String,
+    pub home_dir: String,
+    pub shell: String,
+    pub zdotdir: String,
+    pub ps_profile_metadata: Vec<String>,
+}
+
+pub fn is_allowlisted_env_key(key: &str) -> bool {
+    ALLOWED_CACHED_ENV_KEYS.contains(&key)
+}
+
+fn proxy_value_has_credentials(value: &str) -> bool {
+    let trimmed = value.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return !parsed.username().is_empty() || parsed.password().is_some();
+    }
+    if let Ok(parsed) = url::Url::parse(&format!("http://{trimmed}")) {
+        return !parsed.username().is_empty() || parsed.password().is_some();
+    }
+    // Conservative fallback if unparseable: reject any '@' before the path component.
+    let authority = trimmed.split('/').next().unwrap_or(trimmed);
+    authority.contains('@')
+}
+
+pub fn is_safe_cached_env_value(key: &str, value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || value.contains('\0') {
+        return false;
+    }
+    if key.eq_ignore_ascii_case("HTTP_PROXY") || key.eq_ignore_ascii_case("HTTPS_PROXY") {
+        if proxy_value_has_credentials(trimmed) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Keep only strictly allowlisted, non-sensitive key/value pairs.
+pub fn filter_allowlisted_env<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (raw_key, raw_value) in entries {
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        if is_allowlisted_env_key(key) && is_safe_cached_env_value(key, value) {
+            out.insert(key.to_string(), value.to_string());
+        }
+    }
+    out
+}
+
+pub fn compute_shell_env_fingerprint(input: &ShellEnvFingerprintInput) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("v{SHELL_ENV_CACHE_SCHEMA_VERSION}"));
+    hasher.update(b"\0");
+    hasher.update(input.platform.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(input.home_dir.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(input.shell.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(input.zdotdir.as_bytes());
+    for entry in &input.ps_profile_metadata {
+        hasher.update(b"\0");
+        hasher.update(entry.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn collect_ps_profile_metadata_for_paths(paths: &[PathBuf]) -> Vec<String> {
+    use std::time::UNIX_EPOCH;
+
+    paths
+        .iter()
+        .map(|path| match std::fs::metadata(path) {
+            Ok(meta) => {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("{}|1|{}|{mtime_ns}", path.to_string_lossy(), meta.len())
+            }
+            Err(_) => format!("{}|0|0|0", path.to_string_lossy()),
+        })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_ps_profile_paths(home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let docs = home.join("Documents");
+    vec![
+        docs.join("PowerShell")
+            .join("Microsoft.PowerShell_profile.ps1"),
+        docs.join("PowerShell").join("profile.ps1"),
+        docs.join("WindowsPowerShell")
+            .join("Microsoft.PowerShell_profile.ps1"),
+        docs.join("WindowsPowerShell").join("profile.ps1"),
+    ]
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub fn current_shell_env_fingerprint() -> String {
+    let home_path = {
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        }
+    };
+    let home_dir = home_path
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    #[cfg(target_os = "windows")]
+    let (shell, zdotdir, ps_profile_metadata) = (
+        String::new(),
+        String::new(),
+        collect_ps_profile_metadata_for_paths(&windows_ps_profile_paths(home_path.as_deref())),
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (shell, zdotdir, ps_profile_metadata) = (
+        std::env::var("SHELL").unwrap_or_default(),
+        std::env::var("ZDOTDIR").unwrap_or_default(),
+        Vec::new(),
+    );
+
+    compute_shell_env_fingerprint(&ShellEnvFingerprintInput {
+        platform: std::env::consts::OS.to_string(),
+        home_dir,
+        shell,
+        zdotdir,
+        ps_profile_metadata,
+    })
+}
+
+fn resolve_shell_env_cache_path(
+    kivio_data_dir_env: Option<&std::ffi::OsStr>,
+    system_cache_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(raw) = kivio_data_dir_env.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(raw).join("cache").join(SHELL_ENV_CACHE_FILENAME));
+    }
+    system_cache_dir.map(|dir| {
+        dir.join(kivio_host_core::APP_IDENTIFIER)
+            .join(SHELL_ENV_CACHE_FILENAME)
+    })
+}
+
+/// Resolve `app_cache_dir()/shell-env-v1.json` without requiring a Tauri `AppHandle`.
+pub fn default_shell_env_cache_path() -> Option<PathBuf> {
+    resolve_shell_env_cache_path(
+        std::env::var_os("KIVIO_DATA_DIR").as_deref(),
+        directories::BaseDirs::new().map(|b| b.cache_dir().to_path_buf()),
+    )
+}
+
+/// Load and validate a persisted shell environment cache snapshot.
+/// Returns `None` on missing file, corrupt JSON, schema mismatch, or fingerprint mismatch.
+pub fn load_shell_env_cache(
+    path: &Path,
+    expected_fingerprint: &str,
+) -> Option<ShellEnvCacheSnapshot> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut snapshot: ShellEnvCacheSnapshot = serde_json::from_str(&raw).ok()?;
+    if snapshot.schema_version != SHELL_ENV_CACHE_SCHEMA_VERSION {
+        return None;
+    }
+    if snapshot.fingerprint != expected_fingerprint {
+        return None;
+    }
+    // Defense-in-depth: re-enforce allowlist on read even if disk file was tampered with.
+    snapshot.env = filter_allowlisted_env(
+        snapshot
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    if snapshot.env.is_empty() {
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// Atomically persist strictly allowlisted shell environment variables (`0600` on Unix).
+pub fn save_shell_env_cache(
+    path: &Path,
+    fingerprint: String,
+    env: BTreeMap<String, String>,
+) -> Result<(), String> {
+    let filtered = filter_allowlisted_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let snapshot = ShellEnvCacheSnapshot {
+        schema_version: SHELL_ENV_CACHE_SCHEMA_VERSION,
+        fingerprint,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        env: filtered,
+    };
+    let json = serde_json::to_string_pretty(&snapshot)
+        .map_err(|e| format!("serialize shell-env cache: {e}"))?;
+    kivio_host_core::storage::atomic_write_file(path, json.as_bytes(), "shell-env cache")
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn parse_captured_allowlisted_env(output: &str) -> Option<BTreeMap<String, String>> {
+    let begin_idx = output.rfind(ENV_CAPTURE_BEGIN)?;
+    let after_begin = &output[begin_idx + ENV_CAPTURE_BEGIN.len()..];
+    let end_idx = after_begin.find(ENV_CAPTURE_END)?;
+    let block = &after_begin[..end_idx];
+
+    let mut raw_pairs: Vec<(&str, &str)> = Vec::new();
+    for line in block.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            raw_pairs.push((k, v));
+        }
+    }
+    let filtered = filter_allowlisted_env(raw_pairs);
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn snapshot_inherited_allowlisted_keys() -> HashSet<String> {
+    ALLOWED_CACHED_ENV_KEYS
+        .iter()
+        .filter(|&&key| {
+            std::env::var(key)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+        .map(|&k| k.to_string())
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn apply_cached_non_path_env(env: &BTreeMap<String, String>, inherited_keys: &HashSet<String>) {
+    for (key, value) in env {
+        if key == "PATH"
+            || inherited_keys.contains(key)
+            || !is_allowlisted_env_key(key)
+            || !is_safe_cached_env_value(key, value)
+        {
+            continue;
+        }
+        if matches!(key.as_str(), "LANG" | "LC_CTYPE") {
+            let current_is_utf8 = std::env::var(key)
+                .ok()
+                .is_some_and(|v| locale_is_utf8(&v));
+            if current_is_utf8 && !locale_is_utf8(value) {
+                continue;
+            }
+        }
+        if std::env::var(key).ok().as_deref() != Some(value.as_str()) {
+            std::env::set_var(key, value);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn set_process_path_if_changed(merged: &str) {
+    if merged.is_empty() {
+        return;
+    }
+    if std::env::var("PATH").ok().as_deref() != Some(merged) {
+        std::env::set_var("PATH", merged);
+    }
+}
 
 /// Push `seg` onto `out` if non-empty and not already present (case-sensitive
 /// on macOS, but Windows paths fold below). Used by all platforms' merge logic.
@@ -154,12 +488,59 @@ pub fn enrich_path_macos() {
     static DONE: Once = Once::new();
     DONE.call_once(|| {
         let current = std::env::var("PATH").unwrap_or_default();
-        let login = login_shell_path();
+        let inherited_keys = snapshot_inherited_allowlisted_keys();
         let defaults = common_dirs_macos(std::env::var_os("HOME").map(std::path::PathBuf::from));
+        let cache_path = default_shell_env_cache_path();
+        let fingerprint = current_shell_env_fingerprint();
 
-        let merged = merge_paths_unix(&current, login.as_deref(), &defaults);
-        if !merged.is_empty() {
-            std::env::set_var("PATH", merged);
+        if let Some(cached) = cache_path
+            .as_deref()
+            .and_then(|path| load_shell_env_cache(path, &fingerprint))
+            .filter(|snap| snap.env.get("PATH").is_some_and(|p| !p.trim().is_empty()))
+        {
+            let merged = merge_paths_unix(
+                &current,
+                cached.env.get("PATH").map(String::as_str),
+                &defaults,
+            );
+            set_process_path_if_changed(&merged);
+            apply_cached_non_path_env(&cached.env, &inherited_keys);
+
+            let refresh_cache_path = cache_path;
+            let _ = std::thread::Builder::new()
+                .name("kivio-shell-env-refresh".to_string())
+                .spawn(move || {
+                    if let Some(fresh) = login_shell_env() {
+                        let refreshed_merged = merge_paths_unix(
+                            &current,
+                            fresh.get("PATH").map(String::as_str),
+                            &defaults,
+                        );
+                        set_process_path_if_changed(&refreshed_merged);
+                        apply_cached_non_path_env(&fresh, &inherited_keys);
+                        if let Some(path) = refresh_cache_path.as_deref() {
+                            let _ = save_shell_env_cache(path, fingerprint, fresh);
+                        }
+                    }
+                });
+            return;
+        }
+
+        let probed = login_shell_env();
+        let merged = merge_paths_unix(
+            &current,
+            probed
+                .as_ref()
+                .and_then(|env| env.get("PATH"))
+                .map(String::as_str),
+            &defaults,
+        );
+        set_process_path_if_changed(&merged);
+        if let Some(fresh) = probed {
+            apply_cached_non_path_env(&fresh, &inherited_keys);
+            if let Some(path) = cache_path.as_deref() {
+                let _ = save_shell_env_cache(path, fingerprint, fresh);
+            }
         }
     });
 }
@@ -244,7 +625,7 @@ pub fn macos_account_shell(timeout: std::time::Duration) -> Option<String> {
 /// Try the inherited shell, the account shell, then the macOS default within
 /// one startup deadline. Finder and other desktop launchers can omit `SHELL`.
 #[cfg(target_os = "macos")]
-fn login_shell_path() -> Option<String> {
+fn login_shell_env() -> Option<BTreeMap<String, String>> {
     use std::time::Instant;
 
     let deadline = Instant::now() + LOGIN_SHELL_TIMEOUT;
@@ -255,21 +636,21 @@ fn login_shell_path() -> Option<String> {
         if shell.is_empty() || timeout.is_zero() {
             return None;
         }
-        read_login_shell_path(shell, timeout)
+        read_login_shell_env(shell, timeout)
     };
 
-    if let Some(path) = inherited.as_deref().and_then(probe) {
-        return Some(path);
+    if let Some(env) = inherited.as_deref().and_then(probe) {
+        return Some(env);
     }
     let account = (!remaining().is_zero())
         .then(|| macos_account_shell(remaining()))
         .flatten();
-    if let Some(path) = account
+    if let Some(env) = account
         .as_deref()
         .filter(|shell| Some(*shell) != inherited.as_deref())
         .and_then(probe)
     {
-        return Some(path);
+        return Some(env);
     }
     let default = "/bin/zsh";
     if [inherited.as_deref(), account.as_deref()].contains(&Some(default)) {
@@ -279,27 +660,29 @@ fn login_shell_path() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_login_shell_path(shell: &str, timeout: std::time::Duration) -> Option<String> {
+fn read_login_shell_env(shell: &str, timeout: std::time::Duration) -> Option<BTreeMap<String, String>> {
     use crate::proc::NoConsoleWindow;
     use std::process::{Command, Stdio};
 
-    // Spawn the login+interactive shell so it sources the rc files that set
-    // PATH (e.g. ~/.zshrc), then echo the resulting PATH on a single line.
+    // Spawn the login+interactive shell so it sources rc files, then emit env
+    // inside explicit markers. Only strictly allowlisted keys are parsed; all
+    // other keys are discarded immediately.
+    let script = format!(
+        "printf '{ENV_CAPTURE_BEGIN}\\n'; /usr/bin/env; printf '{ENV_CAPTURE_END}\\n'"
+    );
     let mut cmd = Command::new(shell);
-    cmd.args(["-l", "-i", "-c", "echo \"$PATH\""])
+    cmd.args(["-l", "-i", "-c", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .no_console_window();
 
-    // Enforce the timeout via the shared helper: if the shell hangs (slow rc),
-    // give up rather than blocking startup.
-    let path = capture_stdout_with_timeout(cmd, timeout)?;
-    let path = path.trim().to_string();
-    if path.is_empty() {
-        None
+    let output = capture_stdout_with_timeout(cmd, timeout)?;
+    let env = parse_captured_allowlisted_env(&output)?;
+    if env.get("PATH").is_some_and(|p| !p.trim().is_empty()) {
+        Some(env)
     } else {
-        Some(path)
+        None
     }
 }
 
@@ -335,36 +718,53 @@ fn profile_shell_exe() -> &'static str {
     }
 }
 
-/// Run the user's PowerShell **with** their profile and read the resulting
-/// `$env:PATH`. This is the only way to pick up version-manager dirs (fnm/nvm)
-/// injected per-shell from the profile — they never appear in the registry.
+/// Run the user's PowerShell **with** their profile and read allowlisted
+/// environment variables (primarily `$env:PATH` plus locale/proxy/cert vars).
+/// This is the only way to pick up version-manager dirs (fnm/nvm) injected
+/// per-shell from the profile — they never appear in the registry.
 ///
-/// Deliberately omits `-NoProfile` (loading the profile is the whole point),
-/// unlike `native_tools::shell` which keeps `-NoProfile` for fast, deterministic
-/// tool execution. Sets stdout to UTF-8 first (PS 5.1 defaults to the OEM code
-/// page, mangling non-ASCII dir names; pwsh is already UTF-8 so it's a no-op).
-/// stdin/stderr are nulled so profile banners/warnings don't pollute the result,
-/// and `NoConsoleWindow` prevents a console flash. Returns `None` on any
-/// failure/timeout so the caller keeps the registry-only PATH.
+/// Only the explicit allowlisted variable names are queried inside PowerShell;
+/// secrets and arbitrary variables are never read or printed.
 #[cfg(target_os = "windows")]
-fn profile_shell_path() -> Option<String> {
+fn profile_shell_env() -> Option<BTreeMap<String, String>> {
     use crate::proc::NoConsoleWindow;
     use std::process::{Command, Stdio};
 
+    let keys_ps = ALLOWED_CACHED_ENV_KEYS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "try {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 }} catch {{}}; \
+         Write-Output '{ENV_CAPTURE_BEGIN}'; \
+         foreach ($k in @({keys_ps})) {{ \
+           $v = [Environment]::GetEnvironmentVariable($k); \
+           if ($null -ne $v -and $v.Length -gt 0) {{ \
+             Write-Output ($k + '=' + ($v -replace '[\\r\\n]', '')) \
+           }} \
+         }}; \
+         Write-Output '{ENV_CAPTURE_END}'"
+    );
+
     let mut cmd = Command::new(profile_shell_exe());
-    cmd.args([
-        "-NoLogo",
-        "-NonInteractive",
-        "-Command",
-        "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; $env:PATH",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .no_console_window();
+    cmd.args(["-NoLogo", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .no_console_window();
 
     let out = capture_stdout_with_timeout(cmd, PROFILE_SHELL_TIMEOUT)?;
-    parse_profile_path_output(&out)
+    parse_profile_env_output(&out)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_profile_env_output(output: &str) -> Option<BTreeMap<String, String>> {
+    let mut env = parse_captured_allowlisted_env(output)?;
+    let raw_path = env.get("PATH")?.clone();
+    let valid_path = parse_profile_path_output(&raw_path)?;
+    env.insert("PATH".to_string(), valid_path);
+    Some(env)
 }
 
 /// Extract the `PATH` from the profile probe's stdout. Takes the last non-empty
@@ -431,6 +831,7 @@ pub fn enrich_path_windows() {
     static DONE: Once = Once::new();
     DONE.call_once(|| {
         let current = std::env::var("PATH").unwrap_or_default();
+        let inherited_keys = snapshot_inherited_allowlisted_keys();
         let system = read_registry_path(true).map(|p| expand_env_vars(&p));
         let user = read_registry_path(false).map(|p| expand_env_vars(&p));
         let defaults = common_dirs_windows();
@@ -444,19 +845,64 @@ pub fn enrich_path_windows() {
             None,
             &defaults,
         );
-        if !merged.is_empty() {
-            std::env::set_var("PATH", &merged);
+        set_process_path_if_changed(&merged);
+
+        let cache_path = default_shell_env_cache_path();
+        let fingerprint = current_shell_env_fingerprint();
+
+        // ② Warm-start from disk cache if matching fingerprint exists, then
+        // refresh the PowerShell profile probe in the background without blocking startup.
+        if let Some(cached) = cache_path
+            .as_deref()
+            .and_then(|path| load_shell_env_cache(path, &fingerprint))
+            .filter(|snap| snap.env.get("PATH").is_some_and(|p| !p.trim().is_empty()))
+        {
+            let warm_merged = merge_paths_windows(
+                &merged,
+                None,
+                None,
+                cached.env.get("PATH").map(String::as_str),
+                &[],
+            );
+            set_process_path_if_changed(&warm_merged);
+            apply_cached_non_path_env(&cached.env, &inherited_keys);
+
+            let refresh_cache_path = cache_path;
+            let _ = std::thread::Builder::new()
+                .name("kivio-shell-env-refresh".to_string())
+                .spawn(move || {
+                    if let Some(fresh) = profile_shell_env() {
+                        let refreshed = merge_paths_windows(
+                            &merged,
+                            None,
+                            None,
+                            fresh.get("PATH").map(String::as_str),
+                            &[],
+                        );
+                        set_process_path_if_changed(&refreshed);
+                        apply_cached_non_path_env(&fresh, &inherited_keys);
+                        if let Some(path) = refresh_cache_path.as_deref() {
+                            let _ = save_shell_env_cache(path, fingerprint, fresh);
+                        }
+                    }
+                });
+            return;
         }
 
-        // ② Profile probe → merge live $env:PATH additions. On any failure/timeout
-        // `profile_shell_path` returns None and we leave the phase-1 PATH untouched
-        // (behaviour identical to the pre-profile version). The phase-1 result is
-        // the `current` here, so version-manager dirs the registry can't see get
-        // folded in; defaults are already present from phase 1.
-        if let Some(profile) = profile_shell_path() {
-            let remerged = merge_paths_windows(&merged, None, None, Some(&profile), &[]);
-            if !remerged.is_empty() {
-                std::env::set_var("PATH", remerged);
+        // ③ Cold miss: keep bounded synchronous PowerShell profile probe and
+        // persist the discovered allowlisted environment for subsequent launches.
+        if let Some(probed) = profile_shell_env() {
+            let remerged = merge_paths_windows(
+                &merged,
+                None,
+                None,
+                probed.get("PATH").map(String::as_str),
+                &[],
+            );
+            set_process_path_if_changed(&remerged);
+            apply_cached_non_path_env(&probed, &inherited_keys);
+            if let Some(path) = cache_path.as_deref() {
+                let _ = save_shell_env_cache(path, fingerprint, probed);
             }
         }
     });
@@ -1283,5 +1729,241 @@ mod tests {
         assert_eq!(normalize_apple_locale("zh-Hans-CN"), Some("zh_CN".into()));
         assert_eq!(normalize_apple_locale("en"), None);
         assert_eq!(normalize_apple_locale(""), None);
+    }
+
+    // ----- Startup shell environment disk cache tests -----
+
+    #[test]
+    fn allowlist_excludes_secrets_and_credentialed_proxies() {
+        let filtered = filter_allowlisted_env([
+            ("PATH", "/opt/homebrew/bin:/usr/bin"),
+            ("LANG", "en_US.UTF-8"),
+            ("LC_CTYPE", "zh_CN.UTF-8"),
+            ("SSL_CERT_FILE", "/etc/ssl/cert.pem"),
+            ("SSL_CERT_DIR", "/etc/ssl/certs"),
+            ("NODE_EXTRA_CA_CERTS", "/etc/ssl/corp.pem"),
+            ("HTTP_PROXY", "http://127.0.0.1:7890"),
+            ("HTTPS_PROXY", "http://user:s3cr3t@proxy.corp:8080"),
+            ("http_proxy", "http://proxy.internal:3128"),
+            ("https_proxy", "socks5://token@proxy.internal:1080"),
+            ("NO_PROXY", "localhost,127.0.0.1"),
+            ("OPENAI_API_KEY", "sk-secret-123"),
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("GITHUB_TOKEN", "ghp_secret"),
+            ("CUSTOM_RANDOM_VAR", "nope"),
+        ]);
+
+        assert_eq!(
+            filtered.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        assert_eq!(filtered.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+        assert_eq!(
+            filtered.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            filtered.get("http_proxy").map(String::as_str),
+            Some("http://proxy.internal:3128")
+        );
+        assert_eq!(
+            filtered.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.0.0.1")
+        );
+        assert!(!filtered.contains_key("HTTPS_PROXY"));
+        assert!(!filtered.contains_key("https_proxy"));
+        assert!(!filtered.contains_key("OPENAI_API_KEY"));
+        assert!(!filtered.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!filtered.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!filtered.contains_key("GITHUB_TOKEN"));
+        assert!(!filtered.contains_key("CUSTOM_RANDOM_VAR"));
+    }
+
+    #[test]
+    fn fingerprint_invalidates_on_platform_home_shell_zdotdir_and_ps_profile_changes() {
+        let base = ShellEnvFingerprintInput {
+            platform: "macos".into(),
+            home_dir: "/Users/alice".into(),
+            shell: "/bin/zsh".into(),
+            zdotdir: "/Users/alice/.config/zsh".into(),
+            ps_profile_metadata: vec![],
+        };
+        let fp_base = compute_shell_env_fingerprint(&base);
+        assert_eq!(fp_base, compute_shell_env_fingerprint(&base));
+
+        let mut changed_platform = base.clone();
+        changed_platform.platform = "windows".into();
+        assert_ne!(fp_base, compute_shell_env_fingerprint(&changed_platform));
+
+        let mut changed_home = base.clone();
+        changed_home.home_dir = "/Users/bob".into();
+        assert_ne!(fp_base, compute_shell_env_fingerprint(&changed_home));
+
+        let mut changed_shell = base.clone();
+        changed_shell.shell = "/opt/homebrew/bin/fish".into();
+        assert_ne!(fp_base, compute_shell_env_fingerprint(&changed_shell));
+
+        let mut changed_zdotdir = base.clone();
+        changed_zdotdir.zdotdir = "/Users/alice".into();
+        assert_ne!(fp_base, compute_shell_env_fingerprint(&changed_zdotdir));
+
+        // Windows PowerShell profile metadata invalidates when profile file changes.
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("Microsoft.PowerShell_profile.ps1");
+        let meta_missing = collect_ps_profile_metadata_for_paths(&[profile.clone()]);
+        std::fs::write(&profile, "fnm env | Invoke-Expression\n").unwrap();
+        let meta_created = collect_ps_profile_metadata_for_paths(&[profile.clone()]);
+        std::fs::write(
+            &profile,
+            "fnm env --use-on-cd | Invoke-Expression\nWrite-Host 'ready'\n",
+        )
+        .unwrap();
+        let meta_modified = collect_ps_profile_metadata_for_paths(&[profile]);
+
+        let fp_missing = compute_shell_env_fingerprint(&ShellEnvFingerprintInput {
+            ps_profile_metadata: meta_missing,
+            ..base.clone()
+        });
+        let fp_created = compute_shell_env_fingerprint(&ShellEnvFingerprintInput {
+            ps_profile_metadata: meta_created,
+            ..base.clone()
+        });
+        let fp_modified = compute_shell_env_fingerprint(&ShellEnvFingerprintInput {
+            ps_profile_metadata: meta_modified,
+            ..base
+        });
+        assert_ne!(fp_missing, fp_created);
+        assert_ne!(fp_created, fp_modified);
+    }
+
+    #[test]
+    fn shell_env_cache_roundtrip_enforces_allowlist_fingerprint_schema_and_corrupt_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("nested").join(SHELL_ENV_CACHE_FILENAME);
+        let fingerprint = "fp-test-1".to_string();
+
+        let mut input = BTreeMap::new();
+        input.insert("PATH".into(), "/custom/bin:/usr/bin".into());
+        input.insert("LANG".into(), "zh_CN.UTF-8".into());
+        input.insert("OPENAI_API_KEY".into(), "sk-must-not-be-saved".into());
+
+        save_shell_env_cache(&cache_path, fingerprint.clone(), input).unwrap();
+        let raw = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(
+            !raw.contains("OPENAI_API_KEY") && !raw.contains("sk-must-not-be-saved"),
+            "secrets must never be written to shell-env cache"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "shell-env cache must be 0600 on Unix");
+        }
+
+        // Valid load
+        let loaded = load_shell_env_cache(&cache_path, &fingerprint).expect("cache hit");
+        assert_eq!(loaded.schema_version, SHELL_ENV_CACHE_SCHEMA_VERSION);
+        assert_eq!(
+            loaded.env.get("PATH").map(String::as_str),
+            Some("/custom/bin:/usr/bin")
+        );
+        assert_eq!(
+            loaded.env.get("LANG").map(String::as_str),
+            Some("zh_CN.UTF-8")
+        );
+        assert!(!loaded.env.contains_key("OPENAI_API_KEY"));
+
+        // Fingerprint mismatch invalidates
+        assert!(load_shell_env_cache(&cache_path, "fp-other").is_none());
+
+        // Tampered cache containing a secret key still filters it out on read
+        let tampered = serde_json::json!({
+            "schemaVersion": SHELL_ENV_CACHE_SCHEMA_VERSION,
+            "fingerprint": fingerprint,
+            "updatedAtMs": 123,
+            "env": {
+                "PATH": "/ok/bin",
+                "AWS_SECRET_ACCESS_KEY": "injected-secret"
+            }
+        });
+        std::fs::write(&cache_path, tampered.to_string()).unwrap();
+        let sanitized = load_shell_env_cache(&cache_path, &fingerprint).expect("sanitized hit");
+        assert_eq!(sanitized.env.get("PATH").map(String::as_str), Some("/ok/bin"));
+        assert!(!sanitized.env.contains_key("AWS_SECRET_ACCESS_KEY"));
+
+        // Wrong schemaVersion invalidates
+        let wrong_schema = serde_json::json!({
+            "schemaVersion": SHELL_ENV_CACHE_SCHEMA_VERSION + 99,
+            "fingerprint": fingerprint,
+            "updatedAtMs": 123,
+            "env": { "PATH": "/ok/bin" }
+        });
+        std::fs::write(&cache_path, wrong_schema.to_string()).unwrap();
+        assert!(load_shell_env_cache(&cache_path, &fingerprint).is_none());
+
+        // Corrupt file returns None and subsequent atomic save recovers cleanly
+        std::fs::write(&cache_path, "{broken-json").unwrap();
+        assert!(load_shell_env_cache(&cache_path, &fingerprint).is_none());
+
+        let mut repaired = BTreeMap::new();
+        repaired.insert("PATH".into(), "/repaired/bin".into());
+        save_shell_env_cache(&cache_path, fingerprint.clone(), repaired).unwrap();
+        assert_eq!(
+            load_shell_env_cache(&cache_path, &fingerprint)
+                .unwrap()
+                .env
+                .get("PATH")
+                .map(String::as_str),
+            Some("/repaired/bin")
+        );
+    }
+
+    #[test]
+    fn parse_captured_allowlisted_env_extracts_marked_block_and_drops_secrets() {
+        let output = format!(
+            "Welcome banner!\n{ENV_CAPTURE_BEGIN}\nPATH=C:\\Users\\a\\bin;C:\\Windows\\system32\nLANG=en_US.UTF-8\nAPI_KEY=secret\nHTTP_PROXY=http://127.0.0.1:7890\n{ENV_CAPTURE_END}\nBye!\n"
+        );
+        let parsed = parse_profile_env_output(&output).expect("valid profile env");
+        assert_eq!(
+            parsed.get("PATH").map(String::as_str),
+            Some("C:\\Users\\a\\bin;C:\\Windows\\system32")
+        );
+        assert_eq!(parsed.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+        assert_eq!(
+            parsed.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(!parsed.contains_key("API_KEY"));
+
+        let invalid_path = format!(
+            "{ENV_CAPTURE_BEGIN}\nPATH=not a valid windows path\n{ENV_CAPTURE_END}\n"
+        );
+        assert!(parse_profile_env_output(&invalid_path).is_none());
+    }
+
+    #[test]
+    fn resolve_shell_env_cache_path_uses_cache_dir_or_data_dir_override() {
+        let override_path = resolve_shell_env_cache_path(
+            Some(std::ffi::OsStr::new("/tmp/kivio-headless")),
+            Some(PathBuf::from("/var/cache")),
+        )
+        .unwrap();
+        assert_eq!(
+            override_path,
+            PathBuf::from("/tmp/kivio-headless")
+                .join("cache")
+                .join(SHELL_ENV_CACHE_FILENAME)
+        );
+
+        let default_path =
+            resolve_shell_env_cache_path(None, Some(PathBuf::from("/var/cache"))).unwrap();
+        assert_eq!(
+            default_path,
+            PathBuf::from("/var/cache")
+                .join(kivio_host_core::APP_IDENTIFIER)
+                .join(SHELL_ENV_CACHE_FILENAME)
+        );
     }
 }
