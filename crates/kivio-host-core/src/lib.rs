@@ -13,6 +13,7 @@ pub mod ownership;
 pub mod route_contract;
 pub mod settings;
 pub mod shell;
+pub mod sqlite;
 pub mod storage;
 pub mod turns;
 

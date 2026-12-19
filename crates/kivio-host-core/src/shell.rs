@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -16,6 +17,7 @@ use tokio::sync::broadcast;
 use ts_rs::TS;
 
 use super::ownership::{HostWritePermit, ServerOwnershipGuard};
+use super::sqlite::{open_owned_rw, OwnedSqliteOptions, Synchronous};
 use super::storage::{ensure_private_dir, kivio_link_dir};
 
 pub const SHELL_DB_FILE: &str = "shell_state.sqlite";
@@ -633,18 +635,15 @@ impl ShellStateStore {
         let dir = kivio_link_dir(app_data_dir);
         ensure_private_dir(&dir)?;
         let db_path = dir.join(SHELL_DB_FILE);
-        let conn =
-            Connection::open(&db_path).map_err(|e| format!("open shell_state.sqlite: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let conn = open_owned_rw(
+            &db_path,
+            OwnedSqliteOptions::wal()
+                .synchronous(Synchronous::Full)
+                .busy_timeout(Duration::from_secs(2)),
+        )
+        .map_err(|e| format!("open shell_state.sqlite: {e}"))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA busy_timeout = 2000;
-             CREATE TABLE IF NOT EXISTS shell_meta (
+            "CREATE TABLE IF NOT EXISTS shell_meta (
                  key TEXT PRIMARY KEY,
                  int_value INTEGER NOT NULL
              );
