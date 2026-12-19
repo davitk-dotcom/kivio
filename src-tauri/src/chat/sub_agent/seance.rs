@@ -13,6 +13,7 @@ pub(crate) struct SeanceSource {
     pub file: PathBuf,
     pub id: String,
     pub model_selector: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub entries: Vec<Value>,
     pub history: Vec<Value>,
     nested_directory: PathBuf,

@@ -53,7 +53,6 @@ use crate::chat::orchestration::Caller;
 use catalog::{CatalogCall, ToolCatalog};
 
 pub(crate) const SERVER_NAME: &str = "Kivio-server";
-pub(crate) const MAX_BODY: usize = 256 * 1024;
 
 /// Returns true when `name` refers to Kivio's first-party MCP server (`Kivio-server`).
 pub(crate) fn is_server_name(name: &str) -> bool {
@@ -187,7 +186,7 @@ const CHAT_TIMEOUT_MESSAGE: &str = "Chat tool timed out; its outcome may be unkn
 const MAX_CONNECTIONS: usize = 32;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
-// The voice orchestrator can itself wait ten minutes for a delegated reply.
+// Tool calls may wait up to ten minutes for a delegated reply.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(620);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(650);
 const VERSIONS: &[&str] = &["2025-06-18", "2025-11-25"];
@@ -1243,7 +1242,7 @@ impl LimitedStream {
 fn closed_socket() -> io::Error {
     io::Error::new(
         io::ErrorKind::ConnectionAborted,
-        "voice MCP connection closed",
+        "Kivio-server MCP connection closed",
     )
 }
 

@@ -3,9 +3,10 @@ use crate::external_agents::skill_stage::{with_skill_root_preamble, SKILLS_CWD_A
 use crate::external_agents::types::RuntimeAgentDef;
 
 pub use kivio_external_agents::protocol_helpers::is_cli_slash_input;
+#[cfg(test)]
+pub(crate) use kivio_external_agents::protocol_helpers::prepend_fallback_instructions;
 pub(crate) use kivio_external_agents::protocol_helpers::{
-    prepend_fallback_instructions, INSTRUCTIONS_CLOSE, INSTRUCTIONS_OPEN, USER_REQUEST_CLOSE,
-    USER_REQUEST_OPEN,
+    INSTRUCTIONS_CLOSE, INSTRUCTIONS_OPEN, USER_REQUEST_CLOSE, USER_REQUEST_OPEN,
 };
 
 #[derive(Clone)]

@@ -1378,6 +1378,7 @@ pub(crate) fn emit_chat_tool_record(app: &AppHandle, run_id: &str, record: &Tool
 /// phase 改写）。`ChatToolPayload` 不带 segment/order，工具事件自己说不清该插在哪儿，这条
 /// 空 delta 事件就是唯一的位置载体——丢掉它，工具卡在流式期间根本不渲染，内置搜索卡会掉到
 /// 答案末尾。delta 和 segment 都空才是真的没内容，那才一条都不发。
+#[cfg(test)]
 pub(super) fn stream_delta_event_kinds(
     delta: &str,
     reasoning_delta: Option<&str>,

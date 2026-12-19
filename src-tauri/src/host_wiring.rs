@@ -362,11 +362,13 @@ struct KivioToolsHost;
 
 impl kivio_tools::ToolsHost for KivioToolsHost {
     fn bundled_skills_dir(&self) -> Option<PathBuf> {
-        None
+        self.resources_dir()
+            .map(|dir| dir.join("skills"))
+            .filter(|dir| dir.is_dir())
     }
 
     fn resources_dir(&self) -> Option<PathBuf> {
-        None
+        crate::host::resolve_exe_resource_dir().ok()
     }
 
     fn probe_log_stack(&self, label: &str) {

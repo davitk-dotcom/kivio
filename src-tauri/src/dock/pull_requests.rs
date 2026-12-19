@@ -505,7 +505,7 @@ pub async fn dock_pr_list(
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn dock_pr_links(
+pub(crate) async fn dock_pr_links(
     app: AppHandle,
     conversation_id: String,
     workdir: Option<String>,

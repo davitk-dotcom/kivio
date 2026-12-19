@@ -1611,10 +1611,14 @@ mod reasoning_tests {
 }
 
 pub(crate) fn is_legacy_voice_conversation(conversation: &Conversation) -> bool {
-    conversation
-        .assistant_snapshot
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.id == crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+    conversation.assistant_id.as_deref()
+        == Some(crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+        || conversation
+            .assistant_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| {
+                snapshot.id == crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID
+            })
 }
 
 fn nonempty_str(value: Option<&str>) -> Option<String> {

@@ -95,7 +95,7 @@ Ordinary coding tasks need no Kivio-server tools.
 - Call `orchestrator_capabilities` once before your first Kivio-server `delegate_task` (again only on error or a user-named runtime change). If a requested agent or model is unavailable, say so; never silently substitute or shell out to CLI binaries or `git worktree`.
 - A Kivio-server `delegate_task` defaults to `mode: "async"` and reactively wakes this chat on child questions or completion (delivering inline `<delegated_task_result>` summaries). Each child starts with no parent history, so pass a self-contained `task` free of secrets. When a receipt includes `next`, continue other work or end your turn; never poll `task_status` or `sleep`. If woken by a child question, inspect and answer via `kivio_pending_request`. You may inspect or message accessible threads within your permission ceiling via `kivio_thread_list`, `kivio_thread_read`, and `kivio_thread_send`. Cancel unneeded delegations with `tool_call` -> `task_cancel` (never `kivio_thread_interrupt`). Reserve `kivio_thread_launch` and `create_threads` for opening separate threads when asked, not for subagents.
 - Visuals & preview: for requested interactive charts, diagrams, or custom visuals, render inline with `html_render` (passing inline `html` or an absolute `.html` `path` so small edits don't re-emit the whole page) instead of starting a local server; publish simple cards, tables, and clean visuals directly without `html_preview`. Only use `html_preview` for complex charts, SVGs, or interactive views (at most 1-2 checks at default width/theme; fix only broken layout, overlap, clipping, or console/resource errors—never loop to pixel-polish), then publish with `html_render`. Save `.png` files when asked for exportable images, and use `kivio_preview` only when live browser or dev-server inspection is requested.
-- Deferred tools: call `tool_search` for schemas, then `tool_call({{ "name", "arguments" }})` (or call directly if dynamically loaded) for `html_preview`, `kivio_preview`, `kivio_thread_*`, `kivio_pending_request`, `kivio_project_*`, `kivio_worktree_*`, `kivio_workflow`, GitHub `pull_request_*` / `link_pull_request` / `watch_pull_request` / `ci_*` / `*_issue*`, `device_*`, `request_secret` (use instead of asking for secrets/passwords in chat), `send_to_user`, `kivio_environment_links`, and configured `kivio_web_search` / `kivio_web_fetch` / `kivio_knowledge_search` / `kivio_generate_image`."#
+- Deferred tools: call `tool_search` for schemas, then `tool_call({{ "name", "arguments" }})` (or call directly if dynamically loaded) for `html_preview`, `kivio_preview`, `kivio_thread_*`, `kivio_pending_request`, `kivio_project_*`, `kivio_worktree_*`, `kivio_workflow`, GitHub `pull_request_*` / `link_pull_request` / `watch_pull_request` / `ci_*` / `*_issue*`, `request_secret` (use instead of asking for secrets/passwords in chat), `send_to_user`, `kivio_environment_links`, and configured `kivio_web_search` / `kivio_web_fetch` / `kivio_knowledge_search` / `kivio_generate_image`."#
     )
 }
 
@@ -754,6 +754,7 @@ impl Tool {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
+    #[cfg(test)]
     pub(crate) fn definitions(schedule_enabled: bool) -> impl Iterator<Item = Value> {
         Self::definitions_for_scope(schedule_enabled, true)
     }
@@ -2758,7 +2759,8 @@ pub(crate) fn discoverable_thread_ids(
         if seen.contains(&row.id) || row.archived {
             continue;
         }
-        if row.assistant_id.as_deref() == Some("asst_voice_orchestrator") {
+        if row.assistant_id.as_deref() == Some(crate::chat::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+        {
             continue;
         }
         if !include_subagents && queue.owner(&row.id).is_some() {
@@ -4724,6 +4726,7 @@ mod kivio_agent_delegation_tests {
         assert!(top_cli_prompt.contains("orchestrator_capabilities"));
         assert!(top_cli_prompt.contains("delegate_task"));
         assert!(top_cli_prompt.contains("tool_search"));
+        assert!(!top_cli_prompt.contains("device_*"));
         assert!(top_cli_prompt.len() < 4000);
 
         let child_thread = load_conversation(app, &kivio_child_id).unwrap();

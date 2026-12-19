@@ -4,7 +4,9 @@ use std::{cmp::Ordering, collections::HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{Conversation, ConversationListItem, ConversationSearchHit};
+use crate::types::{
+    Conversation, ConversationListItem, ConversationSearchHit, VOICE_ORCHESTRATOR_ASSISTANT_ID,
+};
 
 use super::{conversation_file_path, load_index_or_scan, ChatDataRoot};
 
@@ -50,6 +52,7 @@ pub fn query_conversations(
     let limit = query.limit.clamp(1, 200);
     let offset = query.offset;
     let mut items = load_index_or_scan(app)?.conversations;
+    items.retain(|c| c.assistant_id.as_deref() != Some(VOICE_ORCHESTRATOR_ASSISTANT_ID));
 
     if !query.exclude_ids.is_empty() {
         items.retain(|c| !query.exclude_ids.contains(&c.id));
@@ -317,7 +320,9 @@ where
 pub(super) fn rank_conversations_for_search(
     mut items: Vec<ConversationListItem>,
 ) -> Vec<ConversationListItem> {
-    items.retain(|item| !item.archived);
+    items.retain(|item| {
+        !item.archived && item.assistant_id.as_deref() != Some(VOICE_ORCHESTRATOR_ASSISTANT_ID)
+    });
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     items
 }
@@ -1010,5 +1015,53 @@ mod tests {
     #[test]
     fn file_loader_rejects_missing_and_corrupt_files() {
         assert!(load_conversation_file_for_search(Path::new("missing"), "needle").is_none());
+    }
+
+    #[test]
+    fn search_and_query_exclude_legacy_voice_orchestrator_conversations() {
+        let regular = search_item("conv_regular", 10, false);
+        let mut legacy_voice = search_item("conv_legacy_voice", 20, false);
+        legacy_voice.assistant_id = Some(VOICE_ORCHESTRATOR_ASSISTANT_ID.into());
+        let mut archived_voice = search_item("conv_legacy_voice_archived", 30, true);
+        archived_voice.assistant_id = Some(VOICE_ORCHESTRATOR_ASSISTANT_ID.into());
+
+        let ranked = rank_conversations_for_search(vec![regular.clone(), legacy_voice.clone()]);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].id, "conv_regular");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let conv_dir = super::super::conversations_dir(&root).expect("conversations dir");
+        let index = super::super::ConversationIndex {
+            conversations: vec![regular, legacy_voice, archived_voice],
+        };
+        fs::write(
+            conv_dir.join("index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
+
+        let all_page = query_conversations(
+            &root,
+            ConversationLibraryQuery {
+                limit: 50,
+                shelf: "all".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all_page.total, 1);
+        assert_eq!(all_page.items[0].item.id, "conv_regular");
+
+        let archived_page = query_conversations(
+            &root,
+            ConversationLibraryQuery {
+                limit: 50,
+                shelf: "archived".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(archived_page.total, 0);
     }
 }

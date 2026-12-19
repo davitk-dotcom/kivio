@@ -294,16 +294,25 @@ impl<R: Runtime> Paths<'_, R> {
         if let Ok(app) = self.app.desktop() {
             return app.path().resource_dir().map_err(io::Error::other);
         }
-        let exe = std::env::current_exe()?;
-        let dir = exe
-            .parent()
-            .ok_or_else(|| io::Error::other("No executable directory"))?;
-        #[cfg(target_os = "macos")]
-        if dir.ends_with("Contents/MacOS") {
-            return Ok(dir.parent().unwrap().join("Resources"));
-        }
-        Ok(dir.to_owned())
+        resolve_exe_resource_dir()
     }
+}
+
+pub(crate) fn resolve_exe_resource_dir() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    resource_dir_for_exe_path(&exe)
+}
+
+fn resource_dir_for_exe_path(exe: &std::path::Path) -> io::Result<PathBuf> {
+    let resolved = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let dir = resolved
+        .parent()
+        .ok_or_else(|| io::Error::other("No executable directory"))?;
+    #[cfg(target_os = "macos")]
+    if dir.ends_with("Contents/MacOS") {
+        return Ok(dir.parent().unwrap().join("Resources"));
+    }
+    Ok(dir.to_owned())
 }
 
 // Append-only slots keep borrowed services valid without a lock during calls,
@@ -558,5 +567,66 @@ mod tests {
         );
         host.unlisten(listener);
         assert_eq!(host.state::<AtomicU32>().load(Ordering::SeqCst), 7);
+    }
+}
+
+#[cfg(test)]
+mod resource_dir_tests {
+    use super::resource_dir_for_exe_path;
+
+    #[test]
+    fn resource_dir_resolves_symlinked_executable_to_target_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path().join("opt-kivio");
+        let bin_dir = dir.path().join("usr-local-bin");
+        std::fs::create_dir_all(install_dir.join("skills")).unwrap();
+        std::fs::create_dir_all(install_dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let real_bin = install_dir.join("kivio");
+        std::fs::write(&real_bin, b"bin").unwrap();
+
+        let expected = std::fs::canonicalize(&install_dir).unwrap();
+        assert_eq!(resource_dir_for_exe_path(&real_bin).unwrap(), expected);
+
+        let link_bin = bin_dir.join("kivio-link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_bin, &link_bin);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&real_bin, &link_bin);
+
+        match linked {
+            Ok(()) => {
+                let resolved = resource_dir_for_exe_path(&link_bin).unwrap();
+                assert_eq!(resolved, expected);
+                assert!(resolved.join("skills").is_dir());
+                assert!(resolved.join("plugins").is_dir());
+            }
+            #[cfg(windows)]
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                // Non-elevated Windows without Developer Mode lacks SeCreateSymbolicLinkPrivilege
+                // (ERROR_PRIVILEGE_NOT_HELD = 1314). Exercise an NTFS directory junction instead,
+                // which requires no elevation and still tests canonicalization of reparse points.
+                let junction_dir = bin_dir.join("kivio-junction");
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &junction_dir.to_string_lossy(),
+                        &install_dir.to_string_lossy(),
+                    ])
+                    .status()
+                    .expect("create NTFS directory junction");
+                assert!(status.success(), "mklink /J failed");
+                let resolved = resource_dir_for_exe_path(&junction_dir.join("kivio")).unwrap();
+                assert_eq!(resolved, expected);
+                assert!(resolved.join("skills").is_dir());
+                assert!(resolved.join("plugins").is_dir());
+            }
+            Err(err) => panic!("create symlink for test: {err}"),
+        }
     }
 }

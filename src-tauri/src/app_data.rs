@@ -77,17 +77,19 @@ mod tests {
         let settings = crate::settings::sanitize_settings(crate::settings::Settings::default());
         assert_eq!(settings.auto_check_update, !dev);
         assert!(!settings.launch_at_startup);
+        for hotkey in [&settings.chat_hotkey, &settings.close_chat_hotkey] {
+            assert_eq!(hotkey.is_empty(), dev);
+        }
+        // Auxiliary screen tools default to unbound in both dev and release channels.
         for hotkey in [
             &settings.hotkey,
-            &settings.chat_hotkey,
-            &settings.close_chat_hotkey,
             &settings.screenshot_translation.hotkey,
             &settings.screenshot_translation.text_hotkey,
             &settings.screenshot_translation.replace_hotkey,
             &settings.screenshot_annotate.hotkey,
             &settings.lens.hotkey,
         ] {
-            assert_eq!(hotkey.is_empty(), dev);
+            assert!(hotkey.is_empty());
         }
     }
 }

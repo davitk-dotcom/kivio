@@ -674,32 +674,6 @@ pub fn merge_context_segments(segments: Vec<ContextUsageSegment>) -> Vec<Context
     merged
 }
 
-/// Count serialized JSON characters without allocating another copy of tool/message content.
-pub(crate) fn context_json_chars(value: &serde_json::Value) -> usize {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            // Count UTF-8 leading bytes; supplementary code points occupy two UTF-16 units.
-            self.0 += bytes
-                .iter()
-                .map(|byte| match byte {
-                    0x00..=0x7f | 0xc0..=0xef => 1,
-                    0xf0..=0xf7 => 2,
-                    _ => 0,
-                })
-                .sum::<usize>();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value)
-        .expect("JSON Value serialization to an infallible character counter");
-    counter.0
-}
-
 pub fn context_segment_color(id: &str) -> Option<&'static str> {
     match id {
         "system_prompt" => Some("#7A7A7A"),

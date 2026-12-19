@@ -221,11 +221,6 @@ impl ToolCatalog {
                             {
                                 6
                             }
-                            "simulator" | "emulator" | "android" | "ios"
-                                if name.starts_with("device_") =>
-                            {
-                                6
-                            }
                             "secret" | "secrets" | "password" | "token" | "credential"
                             | "apikey"
                                 if matches!(
@@ -678,7 +673,7 @@ mod tests {
         assert!(top_names("pr")[0].contains("pull_request"));
         assert_eq!(top_names("password")[0], "request_secret");
         assert!(top_names("subagent").contains(&"delegate_task".to_string()));
-        assert!(top_names("emulator")[0].starts_with("device_"));
+        assert_eq!(top_names("reminder")[0], "schedule");
         assert!(top_names("browser").contains(&html_render::live::NAME.to_string()));
         assert!(top_names("ci")[0].starts_with("ci_"));
 

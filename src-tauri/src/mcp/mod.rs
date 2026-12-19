@@ -7,7 +7,6 @@ use crate::settings::Settings;
 use crate::state::AppState;
 
 pub use kivio_tools::mcp::conn;
-pub(crate) use kivio_tools::mcp::icons;
 pub mod manager;
 pub mod native_registry;
 pub mod registry;

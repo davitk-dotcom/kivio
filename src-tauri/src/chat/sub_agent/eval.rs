@@ -109,7 +109,6 @@ impl Drop for EvalOperation {
 
 pub(crate) struct Kernel {
     pub(crate) id: String,
-    language: Language,
     cwd: PathBuf,
     stdin: tokio::sync::Mutex<ChildStdin>,
     child: tokio::sync::Mutex<Box<dyn process_wrap::tokio::ChildWrapper>>,
@@ -264,7 +263,6 @@ impl Kernel {
             .ok_or("Eval kernel output unavailable")?;
         let kernel = Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
-            language,
             cwd,
             stdin: tokio::sync::Mutex::new(stdin),
             child: tokio::sync::Mutex::new(child),

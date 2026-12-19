@@ -435,8 +435,11 @@ pub fn get_conversations(
     set_id: Option<String>,
 ) -> Result<Vec<ConversationListItem>, String> {
     let mut index = load_index_or_scan(app)?;
-    // 侧栏 / 常规列表：归档对话不出现
-    index.conversations.retain(|c| !c.archived);
+    // 侧栏 / 常规列表：归档对话和历史遗留语音编排对话不出现
+    index.conversations.retain(|c| {
+        !c.archived
+            && c.assistant_id.as_deref() != Some(crate::types::VOICE_ORCHESTRATOR_ASSISTANT_ID)
+    });
     let set_filter = set_id.and_then(|id| {
         let trimmed = id.trim();
         if trimmed.is_empty() {
@@ -714,5 +717,31 @@ mod persistence_tests {
             None,
             None
         ));
+    }
+
+    #[test]
+    fn get_conversations_excludes_legacy_voice_orchestrator_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let conv_dir = super::super::conversations_dir(&root).expect("conversations dir");
+        let mut regular = blank_item(false);
+        regular.id = "conv_regular".into();
+        regular.updated_at = 10;
+        let mut legacy_voice = blank_item(false);
+        legacy_voice.id = "conv_legacy_voice".into();
+        legacy_voice.assistant_id = Some(crate::types::VOICE_ORCHESTRATOR_ASSISTANT_ID.into());
+        legacy_voice.updated_at = 20;
+        let index = super::super::ConversationIndex {
+            conversations: vec![regular, legacy_voice],
+        };
+        std::fs::write(
+            conv_dir.join("index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
+
+        let listed = super::get_conversations(&root, 0, 50, None, None, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "conv_regular");
     }
 }

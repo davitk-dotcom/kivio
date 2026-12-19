@@ -46,7 +46,6 @@ pub(crate) mod provider_runtime;
 pub mod repository;
 pub mod request_debug;
 pub(crate) mod resources;
-pub(crate) mod route_contract;
 pub(crate) use kivio_host_core::turns as runtime_state;
 pub(crate) mod slash_commands;
 pub mod storage;

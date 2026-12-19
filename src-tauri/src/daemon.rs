@@ -62,9 +62,9 @@ fn serve(
     chat::gc::sweep_conversation_side_artifacts(app);
     install_host_work(app, &app_data_dir, Some(&guard))?;
     let gateway = install_host_services(app, &app_data_dir, guard, "headless")?;
-    start_host_workers(app);
     let bound = host::async_runtime::block_on(gateway.start_with_override_config(remote_cfg))
         .map_err(std::io::Error::other)?;
+    start_host_workers(app);
     let env_id = gateway
         .kivio_link()
         .descriptor_service()

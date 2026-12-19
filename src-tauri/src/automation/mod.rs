@@ -243,8 +243,6 @@ mod storage {
     };
     use crate::host::AppHandle;
 
-    pub use kivio_work::automation::storage::validate_id;
-
     pub fn automations_dir(app: &AppHandle) -> Result<PathBuf, String> {
         kivio_work::automation::storage::automations_dir_in(&app_data_dir(app)?)
     }

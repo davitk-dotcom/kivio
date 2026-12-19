@@ -246,33 +246,6 @@ impl ChatProtocolState {
         refs
     }
 
-    pub(crate) fn running_ids(&self) -> Vec<(String, String)> {
-        self.hub()
-            .runs
-            .values()
-            .filter(|run| run.snapshot.status == ChatRunStatus::Running)
-            .map(|run| {
-                (
-                    run.snapshot.conversation_id.clone(),
-                    run.snapshot.run_id.clone(),
-                )
-            })
-            .collect()
-    }
-
-    pub(crate) fn has_pending_interaction(
-        &self,
-        conversation_id: &str,
-        matches: impl Fn(&ChatPendingInteractionSnapshot) -> bool,
-    ) -> bool {
-        self.hub().runs.values().any(|run| {
-            let snapshot = &run.snapshot;
-            snapshot.conversation_id == conversation_id
-                && snapshot.status == ChatRunStatus::Running
-                && snapshot.pending_interactions.iter().any(&matches)
-        })
-    }
-
     pub(crate) async fn wait_for_human_input(&self, thread: &str) {
         loop {
             let changed = self.wait_changed.notified();

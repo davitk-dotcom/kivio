@@ -2054,8 +2054,6 @@ mod tests {
             "edit",
             "bash",
             "save_assistant",
-            "tool_search",
-            "tool_call",
             "present_artifacts",
             "save_plan",
             "todo_write",
@@ -2395,8 +2393,6 @@ mod tests {
         "bash_output",
         "kill_background",
         "save_assistant",
-        "tool_search",
-        "tool_call",
         "present_artifacts",
         "html_render",
         "html_preview",
@@ -2491,8 +2487,6 @@ mod tests {
             bypass,
             [
                 "advisor",
-                "tool_search",
-                "tool_call",
                 "present_artifacts",
                 "html_render",
                 "html_preview",
@@ -2540,7 +2534,6 @@ mod tests {
                 "grep",
                 "glob",
                 "bash_output",
-                "tool_search",
                 "present_artifacts",
                 "html_render",
                 "html_preview",
@@ -2590,19 +2583,6 @@ mod tests {
                     entry.name
                 );
             }
-        }
-    }
-
-    #[test]
-    fn voice_orchestration_tools_are_brain_only_and_bypass_approval() {
-        let native = ChatNativeToolsConfig::default();
-        for name in ["tool_search", "tool_call"] {
-            let entry = find_entry(name).unwrap();
-            assert!(!(entry.enabled)(&native, true, true), "{name}");
-            assert!(!(entry.enabled)(&native, false, false), "{name}");
-            assert!(entry.bypasses_approval, "{name}");
-            assert!(!entry.requires_session_consent, "{name}");
-            assert!(matches!(entry.call, NativeToolCall::Async(_)), "{name}");
         }
     }
 

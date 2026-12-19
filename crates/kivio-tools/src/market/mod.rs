@@ -278,12 +278,20 @@ fn source_resources_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/resources/plugins")
 }
 
-/// 打包后的资源目录优先；开发模式回退到源码树。
-fn resources_dir(host: &dyn SettingsMcpHost) -> PathBuf {
-    host.resources_dir()
+/// 打包后的资源目录优先；仅开发构建或源码树实际存在时回退到源码树。
+fn resources_dir(host: &dyn SettingsMcpHost) -> Result<PathBuf, String> {
+    if let Some(dir) = host
+        .resources_dir()
         .map(|dir| dir.join("plugins"))
         .filter(|dir| dir.join("catalog.json").is_file())
-        .unwrap_or_else(source_resources_dir)
+    {
+        return Ok(dir);
+    }
+    let source = source_resources_dir();
+    if cfg!(debug_assertions) || source.join("catalog.json").is_file() {
+        return Ok(source);
+    }
+    Err("内置插件目录缺失（未在可执行文件旁找到 plugins/catalog.json）".into())
 }
 
 fn load_market_catalog(host: &dyn SettingsMcpHost) -> Result<Arc<Catalog>, String> {
@@ -292,7 +300,7 @@ fn load_market_catalog(host: &dyn SettingsMcpHost) -> Result<Arc<Catalog>, Strin
         Ok(None) => {}
         Err(error) => eprintln!("本地插件目录不可用，使用内置目录：{error}"),
     }
-    load_catalog_from(&resources_dir(host)).map(Arc::new)
+    load_catalog_from(&resources_dir(host)?).map(Arc::new)
 }
 
 // ---------------------------------------------------------------------------
@@ -761,7 +769,9 @@ fn built_in_companion_source(
     host: &dyn SettingsMcpHost,
     item: &BuiltIn,
 ) -> Result<PathBuf, String> {
-    let source = resources_dir(host).join("market-companions").join(&item.id);
+    let source = resources_dir(host)?
+        .join("market-companions")
+        .join(&item.id);
     if !source.join(".kivio-plugin/plugin.json").is_file() {
         return Err(format!("{} 的内置命令资源缺失", item.name));
     }

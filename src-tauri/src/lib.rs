@@ -276,18 +276,9 @@ pub fn run() {
                 }
                 if window.label() == "lens" || window.label() == "translate" {
                     api.prevent_close();
-                    // Windows：原生关闭（Alt+F4 等 WM_CLOSE）也要走完整清理 + destroy，回收内存，
-                    // 不留隐藏僵尸 overlay（active_overlay_window 只认可见窗，hide 掉的再也销毁不到）。
-                    #[cfg(target_os = "windows")]
-                    {
-                        let _ = lens_commands::lens_close(window.app_handle().clone());
-                    }
-                    // macOS：换回原类后可安全 destroy（见 windows::destroy_overlay_window），
-                    // 原生关闭也走完整清理 + destroy 回收内存，不留隐藏僵尸 overlay。
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        let _ = lens_commands::lens_close(window.app_handle().clone());
-                    }
+                    // 原生关闭（Alt+F4 / WM_CLOSE / macOS Close）走完整清理 + destroy 回收内存，
+                    // 不留隐藏僵尸 overlay（active_overlay_window 只认可见窗）。
+                    let _ = lens_commands::lens_close(window.app_handle().clone());
                     return;
                 }
                 // 翻译浮层若仍收到默认 CloseRequested，必须拦截并走安全销毁：先恢复
@@ -1029,8 +1020,12 @@ pub fn run() {
                 if code.is_none() {
                     api.prevent_exit();
                 } else {
+                    let host = host::AppHandle::from(app_handle.clone());
+                    // 先关闭网络与 IM 入口，并持有目录所有权租约直至所有后台任务/子进程排干。
+                    let _owner = crate::remote_web::shutdown(&host);
+                    crate::im::shutdown(&host);
                     // 真正退出：同步排干 MCP 连接池，杀掉所有持久子进程，避免孤儿进程。
-                    shutdown_host_workers(&app_handle.clone().into());
+                    shutdown_host_workers(&host);
                     #[cfg(target_os = "macos")]
                     app_handle.state::<AppState>().macos_ocr.shutdown();
                     crate::plugins::stop_all_previews();

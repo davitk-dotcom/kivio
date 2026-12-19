@@ -419,9 +419,7 @@ pub fn default_build_shell_redactor(
 
 pub fn default_is_reserved_mcp_server_name(name: &str) -> bool {
     let trimmed = name.trim();
-    trimmed.eq_ignore_ascii_case("kivio-server")
-        || trimmed.eq_ignore_ascii_case("kivio")
-        || trimmed.eq_ignore_ascii_case("kivio-voice")
+    trimmed.eq_ignore_ascii_case("kivio-server") || trimmed.eq_ignore_ascii_case("kivio_server")
 }
 
 pub fn default_tool_requires_approval(_settings: &Settings, tool: &ChatToolDefinition) -> bool {

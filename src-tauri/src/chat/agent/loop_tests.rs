@@ -47,6 +47,7 @@ mod on_demand_tests;
 #[path = "tool_contract_tests.rs"]
 mod tool_contract_tests;
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct RecordedDelta {
     delta: String,

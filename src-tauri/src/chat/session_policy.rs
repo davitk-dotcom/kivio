@@ -87,6 +87,7 @@ pub struct ApplicationRunResult {
     /// 与累计 `usage` 区分——累计是多步之和会虚高，锚点须是单次调用值。None = provider 未报。
     pub last_step_usage: Option<crate::chat::model::ModelUsage>,
     pub history: kivio_agent_sdk::agent::SessionHistory,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub compacted: bool,
     /// Agent-loop L2 compaction boundary for timeline UI persistence.
     pub compaction_boundaries: Vec<crate::chat::types::CompactionBoundaryRecord>,

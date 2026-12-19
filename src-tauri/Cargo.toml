@@ -161,8 +161,6 @@ axum = { workspace = true }
 mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 mime_guess = { workspace = true }
 percent-encoding = { workspace = true }
-axum-server = { workspace = true }
-rcgen = { workspace = true }
 
 # HTTP 客户端与异步运行时
 reqwest = { workspace = true }

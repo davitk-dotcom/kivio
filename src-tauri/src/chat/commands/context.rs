@@ -477,6 +477,7 @@ pub(crate) fn mark_summary_stale_if_needed(conversation: &mut Conversation, chan
     conversation.invalidate_summary_from(changed_index);
 }
 
+#[cfg(test)]
 pub(super) fn count_tokens_in_value(value: &Value) -> usize {
     // 口径统一：委托压缩侧共用的 estimate_value_tokens（图片部件记 0，文本按文本，
     // 对象递归）。曾经两处各写一份，压缩侧漏了图片归零导致 base64 打爆估算。
@@ -1090,6 +1091,7 @@ fn tag_ui_message_id(mut message: Value, ui_message_id: &str) -> Value {
 
 /// `app` 为 `None` 时跳过图片 rehydrate（纯估算调用方不需要真实 base64——token 口径
 /// 本来就不计图片字节）。真正要发给模型的路径必须传 `Some`。
+#[cfg(test)]
 pub(crate) fn build_chat_api_messages(
     app: Option<&AppHandle>,
     system_prompt: &str,

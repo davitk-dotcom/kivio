@@ -12,11 +12,6 @@ use crate::{proc::NoConsoleWindow, skills::SkillMeta};
 
 static INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
 
-#[allow(unused_imports)]
-pub(crate) use kivio_host_core::settings::{
-    is_cua_mcp_server_id, CUA_MCP_SERVER_ID, LEGACY_CUA_MCP_SERVER_ID,
-};
-
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ControlTool {

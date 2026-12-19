@@ -3,8 +3,6 @@ use std::{sync::Arc, time::Duration};
 
 use crate::host::Emitter;
 
-#[cfg(test)]
-pub(crate) use kivio_host_core::model_database::merge_user_entries;
 pub(crate) use kivio_host_core::model_database::Snapshot;
 use kivio_host_core::model_database::{install_in_dir, MAX_BYTES};
 

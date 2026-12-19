@@ -1,7 +1,8 @@
 mod settings_store;
+#[cfg(feature = "desktop")]
+pub(crate) use settings_store::persist_settings;
 pub(crate) use settings_store::{
-    commit_settings, load_settings, persist_settings, settings_snapshot, update_settings,
-    update_settings_in_memory,
+    commit_settings, load_settings, settings_snapshot, update_settings, update_settings_in_memory,
 };
 
 use std::{
@@ -560,37 +561,8 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub(crate) async fn mcp_test_insert_session(
-        &self,
-        server_id: &str,
-        session: Arc<tokio::sync::Mutex<crate::mcp::manager::McpSession>>,
-    ) {
-        self.mcp_runtime
-            .get_or_insert_session(server_id, || session)
-            .await;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn mcp_test_session(
-        &self,
-        server_id: &str,
-    ) -> Option<Arc<tokio::sync::Mutex<crate::mcp::manager::McpSession>>> {
-        self.mcp_runtime.session(server_id).await
-    }
-
-    #[cfg(test)]
     pub(crate) async fn mcp_test_sessions_empty(&self) -> bool {
         self.mcp_runtime.sessions_empty().await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn mcp_test_session_count(&self) -> usize {
-        self.mcp_runtime.session_count().await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn mcp_test_has_session(&self, server_id: &str) -> bool {
-        self.mcp_runtime.has_session(server_id).await
     }
 
     pub fn get_mcp_tool_snapshot(
