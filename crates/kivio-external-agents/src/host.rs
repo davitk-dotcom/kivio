@@ -1,65 +1,63 @@
 //! Narrow host callback interface severing cyclic dependencies between external CLI adapters
-//! and the `src-tauri` application shell (`app_data`, `path_env`, `native_tools`, `chat`, `skills`).
+//! and the `src-tauri` application shell (`path_env`, `native_tools`, `chat`, `skills`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use kivio_host_core::model_database::model_database_entry;
-use kivio_host_core::storage::atomic_write_file;
 use serde_json::Value;
 
 const FALLBACK_CONTEXT_WINDOW_TOKENS: usize = 200_000;
 
 /// Narrow host capability contract implemented by the embedding Kivio host (`src-tauri`).
 ///
-/// Every method has a pure, Tauri-free default implementation so `kivio-external-agents`
-/// compiles and passes all unit/replay tests standalone without a GUI or `AppState`.
+/// Every method is a required contract without silent default bodies so production hosts
+/// cannot accidentally omit an override; standalone tests use [`StandaloneExternalAgentHost`].
 pub trait ExternalAgentHost: Send + Sync + 'static {
-    /// Returns Kivio's per-app data directory (matching `app_data::app_data_dir()`).
-    fn app_data_dir(&self) -> Option<PathBuf> {
-        default_app_data_dir()
-    }
-
     /// Re-reads the live OS `PATH` (registry/common install directories) without mutating process env.
-    fn refreshed_path(&self) -> String {
-        std::env::var("PATH").unwrap_or_default()
-    }
+    fn refreshed_path(&self) -> String;
 
     /// Merges enabled host plugin `bin/` directories into `cmd`'s `PATH` before spawning a terminal.
-    fn apply_plugin_bin_path(&self, _cmd: &mut tokio::process::Command) {}
+    fn apply_plugin_bin_path(&self, cmd: &mut tokio::process::Command);
 
     /// Builds the platform shell command (`bash -c` / PowerShell / `sh -c`) for ACP terminal execution.
+    fn build_shell_command(&self, command: &str) -> tokio::process::Command;
+
+    /// Looks up `(context_window_tokens, is_estimated)` for a model ID from the host model database.
+    fn context_window_for_model(&self, model: &str) -> (usize, bool);
+
+    /// Validates that a skill `SKILL.md` source path is a regular file outside symlink escapes.
+    fn ensure_skill_source(&self, path: &Path) -> Result<(), String>;
+}
+
+/// Standalone Tauri-free test double implementing [`ExternalAgentHost`] via pure `default_*` helpers.
+pub struct StandaloneExternalAgentHost;
+
+impl ExternalAgentHost for StandaloneExternalAgentHost {
+    fn refreshed_path(&self) -> String {
+        default_refreshed_path()
+    }
+
+    fn apply_plugin_bin_path(&self, cmd: &mut tokio::process::Command) {
+        default_apply_plugin_bin_path(cmd);
+    }
+
     fn build_shell_command(&self, command: &str) -> tokio::process::Command {
         default_build_shell_command(command)
     }
 
-    /// Looks up `(context_window_tokens, is_estimated)` for a model ID from the host model database.
     fn context_window_for_model(&self, model: &str) -> (usize, bool) {
         default_context_window_for_model(model)
     }
 
-    /// Validates that a skill `SKILL.md` source path is a regular file outside symlink escapes.
     fn ensure_skill_source(&self, path: &Path) -> Result<(), String> {
         default_ensure_skill_source(path)
     }
-
-    /// Atomically replaces `target` with `bytes`. Defaults to `kivio_host_core::storage::atomic_write_file`.
-    fn atomic_write_bytes(&self, target: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
-        atomic_write_file(target, bytes, label)
-    }
-
-    /// Opens a local file or folder in the user's OS default handler (desktop shell integration).
-    fn open_local_path(&self, _path: &Path) -> Result<(), String> {
-        Err("当前运行环境不支持直接打开本地路径".to_string())
-    }
 }
 
-struct DefaultExternalAgentHost;
-
-impl ExternalAgentHost for DefaultExternalAgentHost {}
-
 static HOST: OnceLock<Arc<dyn ExternalAgentHost>> = OnceLock::new();
-static FALLBACK_HOST: DefaultExternalAgentHost = DefaultExternalAgentHost;
+#[cfg(test)]
+static FALLBACK_HOST: StandaloneExternalAgentHost = StandaloneExternalAgentHost;
 
 /// Registers the process-wide [`ExternalAgentHost`] implementation.
 ///
@@ -68,24 +66,28 @@ pub fn install_host(host: Arc<dyn ExternalAgentHost>) {
     let _ = HOST.set(host);
 }
 
-/// Returns the active [`ExternalAgentHost`], falling back to the standalone default in tests.
+/// Returns the active [`ExternalAgentHost`].
+///
+/// Panics immediately in non-test builds if [`install_host`] was not called at process startup.
 pub fn host() -> &'static dyn ExternalAgentHost {
-    HOST.get()
-        .map(|installed| installed.as_ref())
-        .unwrap_or(&FALLBACK_HOST)
+    if let Some(installed) = HOST.get() {
+        return installed.as_ref();
+    }
+    #[cfg(test)]
+    {
+        &FALLBACK_HOST
+    }
+    #[cfg(not(test))]
+    {
+        panic!("kivio-external-agents ExternalAgentHost is not installed; call host_wiring::install_all_hosts() at process startup");
+    }
 }
 
-pub fn default_app_data_dir() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("KIVIO_DATA_DIR").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(raw));
-    }
-    let identifier = if kivio_host_core::settings::is_dev_channel() {
-        "com.zmair.kivio.dev"
-    } else {
-        "com.zmair.kivio"
-    };
-    directories::BaseDirs::new().map(|base| base.data_dir().join(identifier))
+pub fn default_refreshed_path() -> String {
+    std::env::var("PATH").unwrap_or_default()
 }
+
+pub fn default_apply_plugin_bin_path(_cmd: &mut tokio::process::Command) {}
 
 pub fn default_build_shell_command(command: &str) -> tokio::process::Command {
     #[cfg(target_os = "windows")]
@@ -178,4 +180,29 @@ pub fn default_ensure_skill_source(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_external_agent_host_provides_complete_contract() {
+        let standalone = StandaloneExternalAgentHost;
+        let _ = standalone.refreshed_path();
+        let mut cmd = standalone.build_shell_command("echo ok");
+        standalone.apply_plugin_bin_path(&mut cmd);
+        let (window, _) = standalone.context_window_for_model("claude-sonnet-4.6");
+        assert!(window > 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_md, "# Demo").unwrap();
+        standalone.ensure_skill_source(&skill_md).unwrap();
+
+        // Fallback under #[cfg(test)] works seamlessly
+        assert!(host().context_window_for_model("claude-sonnet-4.6").0 > 0);
+    }
 }

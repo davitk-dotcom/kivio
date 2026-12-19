@@ -32,9 +32,16 @@ enum Inner<R: Runtime> {
     Desktop(tauri::AppHandle<R>),
 }
 
+#[cfg(test)]
+fn install_hosts_for_test() {
+    crate::host_wiring::install_all_hosts();
+}
+
 #[cfg(feature = "desktop")]
 impl<R: Runtime> From<tauri::AppHandle<R>> for AppHandle<R> {
     fn from(value: tauri::AppHandle<R>) -> Self {
+        #[cfg(test)]
+        install_hosts_for_test();
         Self(Inner::Desktop(value))
     }
 }
@@ -211,6 +218,8 @@ impl<R: Runtime> Clone for AppHandle<R> {
 
 impl AppHandle {
     pub(crate) fn new(root: PathBuf) -> Self {
+        #[cfg(test)]
+        install_hosts_for_test();
         Self(Inner::Server(
             Arc::new(Host {
                 paths: root,
@@ -456,6 +465,21 @@ impl<R: Runtime> Emitter for AppHandle<R> {
     }
 }
 
+pub fn ensure_async_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        let stack = cfg!(debug_assertions)
+            .then(|| std::env::var("KIVIO_WORKER_STACK_BYTES").ok()?.parse().ok())
+            .flatten()
+            .unwrap_or(8 * 1024 * 1024);
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(stack)
+            .build()
+            .expect("failed to build the async runtime")
+    });
+    &RUNTIME
+}
+
 pub mod async_runtime {
     use std::future::Future;
     pub use tokio::task::JoinHandle;
@@ -463,15 +487,15 @@ pub mod async_runtime {
     where
         F::Output: Send + 'static,
     {
-        crate::host::lifecycle::ensure_async_runtime().spawn(task)
+        super::ensure_async_runtime().spawn(task)
     }
     pub fn spawn_blocking<T: Send + 'static>(
         task: impl FnOnce() -> T + Send + 'static,
     ) -> JoinHandle<T> {
-        crate::host::lifecycle::ensure_async_runtime().spawn_blocking(task)
+        super::ensure_async_runtime().spawn_blocking(task)
     }
     pub fn block_on<F: Future>(task: F) -> F::Output {
-        crate::host::lifecycle::ensure_async_runtime().block_on(task)
+        super::ensure_async_runtime().block_on(task)
     }
 }
 

@@ -14,4 +14,4 @@ pub mod peer_handoff;
 pub mod scheduled_tasks;
 pub mod util;
 
-pub use host::{install_host, WorkHost};
+pub use host::{install_host, StandaloneWorkHost, WorkHost};

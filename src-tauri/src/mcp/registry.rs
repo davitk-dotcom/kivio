@@ -94,7 +94,6 @@ pub async fn chat_mcp_list_tools(
     state: State<'_, AppState>,
     cached_only: Option<bool>,
 ) -> Result<McpListToolsResult, String> {
-    crate::native_tools::ensure_host_installed();
     let catalog =
         list_enabled_tool_catalog_inner(&app, &state, cached_only.unwrap_or(false), None).await;
     Ok(McpListToolsResult {
@@ -106,7 +105,6 @@ pub async fn chat_mcp_list_tools(
 }
 
 pub async fn list_enabled_tool_catalog(app: &AppHandle, state: &AppState) -> EnabledToolCatalog {
-    crate::native_tools::ensure_host_installed();
     list_enabled_tool_catalog_inner(app, state, false, None).await
 }
 
@@ -115,7 +113,6 @@ pub async fn list_enabled_tool_catalog_for_run(
     state: &AppState,
     allowed_mcp_server_ids: Option<&[String]>,
 ) -> EnabledToolCatalog {
-    crate::native_tools::ensure_host_installed();
     list_enabled_tool_catalog_inner(app, state, false, allowed_mcp_server_ids).await
 }
 
@@ -302,7 +299,6 @@ pub async fn chat_mcp_warmup(
     state: State<'_, AppState>,
     server_ids: Option<Vec<String>>,
 ) -> Result<(), String> {
-    crate::native_tools::ensure_host_installed();
     let settings = state.settings_read().clone();
     for server in select_warmup_servers(&settings, server_ids.as_deref()) {
         let app = app.clone();
@@ -323,7 +319,6 @@ pub async fn chat_mcp_test_server(
     server: ChatMcpServer,
     timeout_ms: Option<u64>,
 ) -> Result<McpTestResult, String> {
-    crate::native_tools::ensure_host_installed();
     let manager = state.mcp_manager();
     let prepared = manager.prepare_server_for_test(Some(&app), &server).await;
     let http = crate::api::shared_mcp_http_client();
@@ -357,13 +352,11 @@ pub async fn chat_mcp_test_server(
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_mcp_import_json(path: String) -> McpImportResult {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::mcp::registry::chat_mcp_import_json(path)
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn chat_cli_import_scan() -> CliImportScan {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::mcp::registry::chat_cli_import_scan()
 }
 
@@ -479,7 +472,6 @@ pub(crate) async fn mcp_app_load_resource(
     state: State<'_, AppState>,
     origin: McpAppOrigin,
 ) -> Result<McpAppLoadedResource, String> {
-    crate::native_tools::ensure_host_installed();
     let uri = origin.resource_uri.as_str();
     if !uri.starts_with("ui://") || uri.len() <= "ui://".len() {
         return Err("MCP App resource URI must start with ui://".to_string());
@@ -525,7 +517,6 @@ pub(crate) async fn mcp_app_call_tool(
     state: State<'_, AppState>,
     request: McpAppToolRequest,
 ) -> Result<Value, String> {
-    crate::native_tools::ensure_host_installed();
     let tool_name = request.tool_name.trim();
     if tool_name.is_empty() {
         return Err("Tool name must not be empty".to_string());
@@ -575,7 +566,6 @@ pub async fn call_tool(
     skill_context: Option<&crate::skills::SkillRunContext>,
     native_ctx: Option<NativeToolContext<'_>>,
 ) -> Result<McpToolCallResult, String> {
-    crate::native_tools::ensure_host_installed();
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("tool registry entered");
     if tool.source == "native" {
@@ -1075,6 +1065,7 @@ mod tests {
     }
 
     fn settings_with_servers(servers: Vec<ChatMcpServer>) -> crate::settings::Settings {
+        crate::host_wiring::install_all_hosts();
         let mut settings = crate::settings::Settings::default();
         settings.chat_tools.enabled = true;
         settings.chat_tools.servers = servers;

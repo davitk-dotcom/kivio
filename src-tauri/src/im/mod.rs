@@ -64,9 +64,7 @@ impl ImBotHost for HostImBotHost {
     }
 
     fn runtime_handle(&self) -> tokio::runtime::Handle {
-        crate::host::lifecycle::ensure_async_runtime()
-            .handle()
-            .clone()
+        crate::host::ensure_async_runtime().handle().clone()
     }
 
     fn http_client(&self) -> reqwest::Client {

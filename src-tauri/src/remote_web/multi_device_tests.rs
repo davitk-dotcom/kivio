@@ -1835,7 +1835,7 @@ async fn daemon_client_startup_in_fresh_processes_leaves_live_work_untouched() {
         ));
         let client = probe_reusable_local_daemon(root).await.unwrap();
         let app = AppHandle::new(root.to_owned());
-        crate::host::lifecycle::install_host_work(&app, root, None).unwrap();
+        crate::host_lifecycle::install_host_work(&app, root, None).unwrap();
         assert!(app.try_state::<ScheduledTasks>().is_none());
         assert!(app.try_state::<OrchestrationQueue>().is_none());
         let url = format!("{}/api/v1/rpc", client.http_base_url);
@@ -1858,7 +1858,7 @@ async fn daemon_client_startup_in_fresh_processes_leaves_live_work_untouched() {
     let h = MultiDeviceHarness::start().await;
     let root = h.dir.path();
     let guard = ServerOwnershipGuard::acquire(root).unwrap();
-    crate::host::lifecycle::install_host_work(&h._app, root, Some(&guard)).unwrap();
+    crate::host_lifecycle::install_host_work(&h._app, root, Some(&guard)).unwrap();
     let tasks = h._app.state::<ScheduledTasks>();
     let queue = h._app.state::<OrchestrationQueue>();
     let (task, run) = scheduled_tasks::tests::start_running_job(&tasks);

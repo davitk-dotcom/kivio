@@ -261,7 +261,6 @@ pub(crate) async fn execute_turn(
     run: &crate::chat::commands::external_reply::ExternalRun<'_>,
     lease: &Arc<SessionLease>,
 ) -> Result<ExternalTurnOutput, String> {
-    super::ensure_host_installed();
     let run_generation = run.generation();
     let run_id = run.run_id();
     let reply_started_at = Instant::now();

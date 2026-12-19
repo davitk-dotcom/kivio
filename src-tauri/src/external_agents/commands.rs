@@ -40,7 +40,6 @@ pub async fn chat_detect_external_agents(
     force_refresh: Option<bool>,
     conversation_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    super::ensure_host_installed();
     let _ = &conversation_id; // 可用性与 cwd 无关；参数保留为兼容前端签名。
     let force = force_refresh.unwrap_or(false);
     if !force {
@@ -127,7 +126,6 @@ fn spawn_availability_refresh(app: AppHandle) {
 
 /// 解析 Pi 实际使用的 agent 目录（认 `PI_CODING_AGENT_DIR`）。
 pub fn chat_external_cli_pi_agent_dir() -> Option<String> {
-    super::ensure_host_installed();
     crate::external_agents::provider_profile::pi_agent_dir()
         .map(|path| path.to_string_lossy().into_owned())
 }
@@ -213,7 +211,6 @@ pub async fn chat_detect_external_agent_models(
     force: Option<bool>,
     snapshot_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    super::ensure_host_installed();
     let def = get_agent_def(&agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
     if conversation_id.is_some() && project_id.is_some() {
         return Err("模型探测只能指定对话或项目中的一个".into());
@@ -452,7 +449,6 @@ pub(crate) async fn set_agent_runtime(
     conversation_id: &str,
     agent_runtime: AgentRuntimeConfig,
 ) -> Result<crate::chat::types::Conversation, String> {
-    super::ensure_host_installed();
     crate::bots::apply_runtime_before_topic_edit(app, conversation_id).await?;
     let persist_agent = agent_runtime.external_agent_id.clone();
     let persist_model = agent_runtime.external_model.clone();
@@ -707,7 +703,6 @@ pub async fn chat_external_cli_account(
     project_id: Option<String>,
     mode: Option<super::account::AccountSnapshotMode>,
 ) -> Result<Option<serde_json::Value>, String> {
-    super::ensure_host_installed();
     use super::{
         account::{self, AccountSnapshotMode, PersistedQuota},
         overrides::{launch_revision, LaunchIdentity},
@@ -817,7 +812,6 @@ pub(crate) async fn chat_external_cli_redeem_codex_reset_credit(
     target: super::account::CodexResetTarget,
     available_count: u64,
 ) -> Result<CodexResetResult, String> {
-    super::ensure_host_installed();
     let def = get_agent_def("codex").ok_or("Codex CLI 不可用")?;
     let probe = def.account.ok_or("Codex CLI 未提供额度查询")?;
     let cwd = resolve_detection_cwd(&app, None)?;

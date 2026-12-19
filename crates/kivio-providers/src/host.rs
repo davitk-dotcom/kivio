@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -25,34 +25,62 @@ pub type LegacyOAuthMigration = (Vec<u8>, Box<dyn FnOnce() + Send>);
 
 /// Narrow host capability contract implemented by the embedding Kivio host (`src-tauri`).
 ///
-/// Every method has a pure, Tauri-free, keyring-free default implementation so
-/// `kivio-providers` compiles and passes all unit tests standalone.
+/// Every method is a mandatory contract so missing overrides fail at compile time;
+/// standalone unit tests use [`StandaloneProvidersHost`].
 pub trait ProvidersHost: Send + Sync + 'static {
-    /// Returns Kivio's per-app data directory (matching `app_data::app_data_dir()`).
-    fn app_data_dir(&self) -> Option<PathBuf> {
-        default_app_data_dir()
-    }
-
     /// Reads an optional legacy OAuth device ID during desktop-only migration.
     /// Standalone / headless hosts always return `None`.
-    fn legacy_oauth_device_id(&self) -> Option<String> {
-        None
-    }
+    fn legacy_oauth_device_id(&self) -> Option<String>;
 
     /// Reads an optional legacy OAuth token payload during desktop-only migration.
     /// Returns `Ok(None)` when legacy migration is disabled or not applicable.
     /// Returning `Ok(Some((json_bytes, cleanup)))` lets `provider_oauth` write the JSON
     /// file atomically first and invoke `cleanup()` only after durable persistence succeeds.
+    fn read_legacy_oauth_tokens(&self, id: &str) -> Result<Option<LegacyOAuthMigration>, String>;
+
+    /// Best-effort cleanup of any legacy pre-JSON OAuth record on disconnect.
+    fn delete_legacy_oauth_credential(&self, id: &str) -> Result<(), String>;
+
+    /// Checks whether `(provider, model)` has a known direct image generation route.
+    fn has_known_direct_image_generation_route(
+        &self,
+        provider: &ModelProvider,
+        model: &str,
+    ) -> bool;
+
+    /// Checks whether `(provider, model)` uses DashScope native image generation routing.
+    fn is_dashscope_native_image_route(&self, provider: &ModelProvider, model: &str) -> bool;
+
+    /// Loads an input image from disk and encodes it as a `data:<mime>;base64,...` URL.
+    fn load_input_image_data_url(&self, path: &Path) -> Result<String, String>;
+
+    /// Optional stack probe hook for Windows debug diagnostics.
+    fn probe_log_stack(&self, label: &str);
+
+    /// Spawns a detached background async task on the host's async runtime.
+    ///
+    /// Embedding hosts (`src-tauri`) override this with `crate::host::async_runtime::spawn`
+    /// so synchronous startup hooks (e.g. desktop `setup` on the OS main thread) never panic
+    /// with `there is no reactor running`.
+    fn spawn_task(&self, fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>);
+}
+
+/// Pure, Tauri-free, keyring-free [`ProvidersHost`] test double for standalone tests.
+pub struct StandaloneProvidersHost;
+
+impl ProvidersHost for StandaloneProvidersHost {
+    fn legacy_oauth_device_id(&self) -> Option<String> {
+        None
+    }
+
     fn read_legacy_oauth_tokens(&self, _id: &str) -> Result<Option<LegacyOAuthMigration>, String> {
         Ok(None)
     }
 
-    /// Best-effort cleanup of any legacy pre-JSON OAuth record on disconnect.
     fn delete_legacy_oauth_credential(&self, _id: &str) -> Result<(), String> {
         Ok(())
     }
 
-    /// Checks whether `(provider, model)` has a known direct image generation route.
     fn has_known_direct_image_generation_route(
         &self,
         provider: &ModelProvider,
@@ -61,36 +89,34 @@ pub trait ProvidersHost: Send + Sync + 'static {
         default_has_known_direct_image_generation_route(provider, model)
     }
 
-    /// Checks whether `(provider, model)` uses DashScope native image generation routing.
     fn is_dashscope_native_image_route(&self, provider: &ModelProvider, model: &str) -> bool {
         default_is_dashscope_native_image_route(provider, model)
     }
 
-    /// Loads an input image from disk and encodes it as a `data:<mime>;base64,...` URL.
     fn load_input_image_data_url(&self, path: &Path) -> Result<String, String> {
         default_load_input_image_data_url(path)
     }
 
-    /// Optional stack probe hook for Windows debug diagnostics.
     fn probe_log_stack(&self, _label: &str) {}
 
-    /// Spawns a detached background async task on the host's async runtime.
-    ///
-    /// Embedding hosts (`src-tauri`) override this with `crate::host::async_runtime::spawn`
-    /// so synchronous startup hooks (e.g. desktop `setup` on the OS main thread) never panic
-    /// with `there is no reactor running`.
     fn spawn_task(&self, fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(fut);
-        }
+        default_spawn_task(fut);
     }
 }
 
-struct DefaultProvidersHost;
-impl ProvidersHost for DefaultProvidersHost {}
-
 static HOST: OnceLock<Arc<dyn ProvidersHost>> = OnceLock::new();
-static FALLBACK_HOST: DefaultProvidersHost = DefaultProvidersHost;
+#[cfg(test)]
+static FALLBACK_HOST: StandaloneProvidersHost = StandaloneProvidersHost;
+
+#[cfg(test)]
+fn ensure_test_dependency_hosts() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        kivio_external_agents::install_host(Arc::new(
+            kivio_external_agents::StandaloneExternalAgentHost,
+        ));
+    });
+}
 
 /// Registers the process-wide [`ProvidersHost`] implementation.
 ///
@@ -99,23 +125,25 @@ pub fn install_host(host: Arc<dyn ProvidersHost>) {
     let _ = HOST.set(host);
 }
 
-/// Returns the active [`ProvidersHost`], falling back to the standalone default in tests.
+/// Returns the active [`ProvidersHost`], falling back to [`StandaloneProvidersHost`] in unit tests.
 pub fn host() -> &'static dyn ProvidersHost {
-    HOST.get()
-        .map(|installed| installed.as_ref())
-        .unwrap_or(&FALLBACK_HOST)
-}
+    #[cfg(test)]
+    ensure_test_dependency_hosts();
 
-pub fn default_app_data_dir() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("KIVIO_DATA_DIR").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(raw));
-    }
-    let identifier = if kivio_host_core::settings::is_dev_channel() {
-        "com.zmair.kivio.dev"
+    if let Some(installed) = HOST.get() {
+        installed.as_ref()
     } else {
-        "com.zmair.kivio"
-    };
-    directories::BaseDirs::new().map(|base| base.data_dir().join(identifier))
+        #[cfg(test)]
+        {
+            &FALLBACK_HOST
+        }
+        #[cfg(not(test))]
+        {
+            panic!(
+                "kivio-providers ProvidersHost is not installed; call host_wiring::install_all_hosts() at process startup"
+            );
+        }
+    }
 }
 
 /// Process-local provider failover and learned endpoint capabilities.
@@ -350,4 +378,23 @@ pub fn default_load_input_image_data_url(path: &Path) -> Result<String, String> 
         "data:{mime};base64,{}",
         general_purpose::STANDARD.encode(bytes)
     ))
+}
+
+pub fn default_spawn_task(fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_providers_host_provides_safe_defaults() {
+        assert_eq!(host().legacy_oauth_device_id(), None);
+        assert!(host().read_legacy_oauth_tokens("none").unwrap().is_none());
+        assert!(host().delete_legacy_oauth_credential("none").is_ok());
+        host().probe_log_stack("test");
+    }
 }

@@ -389,9 +389,179 @@ pub fn client_store_write(
     }
 }
 
+pub fn merge_directory_without_overwrite(source: &Path, target: &Path) -> Result<(), String> {
+    if !source.exists() {
+        return Ok(());
+    }
+    if !source.is_dir() {
+        return Err(format!(
+            "Migration source is not a directory: {}",
+            source.display()
+        ));
+    }
+    preflight_directory_merge(source, target)?;
+    merge_directory_entries(source, target)
+}
+
+pub fn preflight_directory_merge(source: &Path, target: &Path) -> Result<(), String> {
+    if target.exists() && !target.is_dir() {
+        return Err(format!(
+            "Workspace migration conflict: target is not a directory: {}",
+            target.display()
+        ));
+    }
+    for entry in
+        fs::read_dir(source).map_err(|err| format!("Read migration source failed: {err}"))?
+    {
+        let entry = entry.map_err(|err| format!("Read migration entry failed: {err}"))?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        if !target_path.exists() {
+            continue;
+        }
+        if source_path.is_dir() && target_path.is_dir() {
+            preflight_directory_merge(&source_path, &target_path)?;
+        } else {
+            return Err(format!(
+                "Workspace migration conflict; refusing to overwrite: {}",
+                target_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn merge_directory_entries(source: &Path, target: &Path) -> Result<(), String> {
+    if !target.exists() {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Create migration target parent failed: {err}"))?;
+        }
+        if fs::rename(source, target).is_ok() {
+            return Ok(());
+        }
+        copy_directory_tree(source, target)?;
+        fs::remove_dir_all(source)
+            .map_err(|err| format!("Remove migrated source failed: {err}"))?;
+        return Ok(());
+    }
+
+    fs::create_dir_all(target).map_err(|err| format!("Create migration target failed: {err}"))?;
+    let entries = fs::read_dir(source)
+        .map_err(|err| format!("Read migration source failed: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Read migration entry failed: {err}"))?;
+    for entry in entries {
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        if source_path.is_dir() {
+            merge_directory_entries(&source_path, &target_path)?;
+        } else if fs::rename(&source_path, &target_path).is_err() {
+            fs::copy(&source_path, &target_path)
+                .map_err(|err| format!("Copy migrated file failed: {err}"))?;
+            fs::remove_file(&source_path)
+                .map_err(|err| format!("Remove migrated source file failed: {err}"))?;
+        }
+    }
+    fs::remove_dir(source).map_err(|err| format!("Remove empty migration source failed: {err}"))?;
+    Ok(())
+}
+
+fn copy_directory_tree(source: &Path, target: &Path) -> Result<(), String> {
+    fs::create_dir_all(target).map_err(|err| format!("Create migration target failed: {err}"))?;
+    for entry in
+        fs::read_dir(source).map_err(|err| format!("Read migration source failed: {err}"))?
+    {
+        let entry = entry.map_err(|err| format!("Read migration entry failed: {err}"))?;
+        let source_path = entry.path();
+        let target_path = target.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_directory_tree(&source_path, &target_path)?;
+        } else {
+            fs::copy(&source_path, &target_path)
+                .map_err(|err| format!("Copy migrated file failed: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_directory_refuses_to_overwrite_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir_all(&source).expect("source");
+        fs::create_dir_all(&target).expect("target");
+        fs::write(source.join("same.txt"), "source").expect("source file");
+        fs::write(target.join("same.txt"), "target").expect("target file");
+        let err = merge_directory_without_overwrite(&source, &target).expect_err("conflict");
+        assert!(err.contains("refusing to overwrite"));
+        assert_eq!(
+            fs::read_to_string(source.join("same.txt")).unwrap(),
+            "source"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("same.txt")).unwrap(),
+            "target"
+        );
+    }
+
+    #[test]
+    fn merge_directory_combines_non_conflicting_trees_and_handles_missing_target() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir_all(source.join("nested")).expect("source");
+        fs::create_dir_all(&target).expect("target");
+        fs::write(source.join("nested/new.txt"), "new").expect("new");
+        fs::write(target.join("keep.txt"), "keep").expect("keep");
+        merge_directory_without_overwrite(&source, &target).expect("merge");
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read_to_string(target.join("nested/new.txt")).unwrap(),
+            "new"
+        );
+        assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
+
+        // Missing source is a no-op
+        merge_directory_without_overwrite(&root.path().join("missing"), &target)
+            .expect("missing source no-op");
+
+        // Moving into a non-existent target moves source cleanly
+        let fresh_source = root.path().join("fresh_source");
+        let fresh_target = root.path().join("fresh_parent/fresh_target");
+        fs::create_dir_all(&fresh_source).unwrap();
+        fs::write(fresh_source.join("moved.txt"), "moved").unwrap();
+        merge_directory_without_overwrite(&fresh_source, &fresh_target).unwrap();
+        assert!(!fresh_source.exists());
+        assert_eq!(
+            fs::read_to_string(fresh_target.join("moved.txt")).unwrap(),
+            "moved"
+        );
+    }
+
+    #[test]
+    fn merge_directory_rejects_non_directory_source_or_target() {
+        let root = tempfile::tempdir().unwrap();
+        let file_source = root.path().join("file_source.txt");
+        let dir_target = root.path().join("dir_target");
+        fs::write(&file_source, "file").unwrap();
+        let err = merge_directory_without_overwrite(&file_source, &dir_target).unwrap_err();
+        assert!(err.contains("Migration source is not a directory"));
+
+        let dir_source = root.path().join("dir_source");
+        let file_target = root.path().join("file_target.txt");
+        fs::create_dir_all(&dir_source).unwrap();
+        fs::write(dir_source.join("a.txt"), "a").unwrap();
+        fs::write(&file_target, "target").unwrap();
+        let err = preflight_directory_merge(&dir_source, &file_target).unwrap_err();
+        assert!(err.contains("target is not a directory"));
+        assert_eq!(fs::read_to_string(&file_target).unwrap(), "target");
+    }
 
     #[test]
     fn environment_id_hard_link_init_is_atomic_and_converges_across_concurrent_threads() {

@@ -992,7 +992,7 @@ impl ConversationRepository {
             core_host.ordinary_workspace_directory(ordinary_working_root, &latest.id)?
         };
         if legacy.exists() {
-            core_host.merge_directory_without_overwrite(&legacy, &target)?;
+            kivio_host_core::storage::merge_directory_without_overwrite(&legacy, &target)?;
             if crate::storage::rewrite_conversation_artifact_paths(
                 &mut latest,
                 &[(legacy, target.clone())],

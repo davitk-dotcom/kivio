@@ -423,6 +423,7 @@ mod discovery_tests {
 
     #[test]
     fn knowledge_search_needs_an_attached_base() {
+        crate::host_wiring::install_all_hosts();
         let tool = crate::mcp::types::native_knowledge_search_tool();
         let mut tools = vec![tool.clone(), crate::mcp::types::native_automation_tool()];
         apply_knowledge_base_tool_filter(&mut tools, &["kb".into()]);
@@ -539,6 +540,7 @@ mod web_search_filter_tests {
 
     #[test]
     fn off_and_builtin_remove_search_web() {
+        crate::host_wiring::install_all_hosts();
         let settings = crate::settings::Settings::default();
         for mode in [WebSearchMode::Off, WebSearchMode::Builtin] {
             let mut tools = vec![
@@ -559,6 +561,7 @@ mod web_search_filter_tests {
 
     #[test]
     fn third_party_keeps_existing_search_web() {
+        crate::host_wiring::install_all_hosts();
         let settings = crate::settings::Settings::default();
         let mut tools = vec![crate::mcp::types::native_web_search_tool()];
         apply_web_search_mode_tool_filter(&mut tools, WebSearchMode::ThirdParty, &settings, &[]);

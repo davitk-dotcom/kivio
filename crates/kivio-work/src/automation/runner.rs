@@ -880,7 +880,7 @@ fn command_cwd(
 ) -> Result<std::path::PathBuf, String> {
     let Some(base) = workspace::workbench_dir(working_directory, automation_id) else {
         if cwd.is_empty() {
-            return crate::host::host().user_home_dir();
+            return kivio_host_core::user_home_dir();
         }
         return Err(
             "set a working directory in Settings before using a custom command cwd".to_string(),

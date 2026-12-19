@@ -14,5 +14,5 @@ pub mod skills;
 
 pub use host::{
     install_host, McpEventSink, NativeToolMeta, SecretRedactor, SettingsMcpHost, ShellToolRuntime,
-    ToolsHost,
+    StandaloneToolsHost, ToolsHost,
 };

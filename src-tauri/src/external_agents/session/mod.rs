@@ -32,7 +32,6 @@ pub fn load_session(app: &AppHandle, conversation_id: &str) -> Option<ExternalAg
 }
 
 pub fn save_session(app: &AppHandle, session: &ExternalAgentSession) -> Result<(), String> {
-    super::ensure_host_installed();
     kivio_external_agents::session::save_session_in(&app_data_root(app)?, session)
 }
 
@@ -74,7 +73,6 @@ pub fn replace_stored_session_id(
     agent_id: &str,
     session_id: &str,
 ) {
-    super::ensure_host_installed();
     if let Ok(root) = app_data_root(app) {
         kivio_external_agents::session::replace_stored_session_id_in(
             &root,
@@ -207,7 +205,6 @@ pub fn persist_delivered_session(
     instructions: &str,
     is_slash: bool,
 ) -> Result<(), String> {
-    super::ensure_host_installed();
     kivio_external_agents::session::persist_delivered_session_in(
         &app_data_root(app)?,
         conversation_id,
@@ -243,7 +240,6 @@ pub fn save_live_handle(
     conversation_id: &str,
     handle: &LiveSessionHandle,
 ) -> Result<(), String> {
-    super::ensure_host_installed();
     kivio_external_agents::session::save_live_handle_in(
         &app_data_root(app)?,
         conversation_id,
@@ -257,7 +253,6 @@ pub(super) fn save_live_binding(
     conversation_id: &str,
     handle: &LiveSessionHandle,
 ) -> Result<(), String> {
-    super::ensure_host_installed();
     kivio_external_agents::session::save_live_binding_in(
         &app_data_root(app)?,
         conversation_id,

@@ -1,5 +1,4 @@
-//! Thin `src-tauri` host bridge, `KivioWorkHost` registration, and re-exports for
-//! `kivio_work::bots`.
+//! Thin `src-tauri` host bridge and re-exports for `kivio_work::bots`.
 
 pub mod commands;
 pub(crate) mod direct;
@@ -14,7 +13,6 @@ pub use kivio_work::bots::{
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use crate::host::{AppHandle, Emitter, Manager, Runtime};
 use sha2::{Digest, Sha256};
@@ -29,62 +27,6 @@ use crate::state::AppState;
 use types::{
     Bot, BotCreateInput, BotSummary, BotUpdateInput, MountedBotKnowledgeBase, BOT_KICKOFF_PREFIX,
 };
-
-struct KivioWorkHost;
-
-impl kivio_work::WorkHost for KivioWorkHost {
-    fn app_data_dir(&self) -> Option<PathBuf> {
-        crate::app_data::app_data_dir()
-    }
-
-    fn user_home_dir(&self) -> Result<PathBuf, String> {
-        crate::native_tools::user_home_dir()
-    }
-
-    fn default_working_directory(&self, configured_root: &str) -> Result<PathBuf, String> {
-        crate::native_tools::default_working_directory(configured_root)
-    }
-
-    fn ordinary_workspace_directory(
-        &self,
-        configured_root: &str,
-        conversation_id: &str,
-    ) -> Result<PathBuf, String> {
-        crate::native_tools::ordinary_workspace_directory(configured_root, conversation_id)
-    }
-
-    fn parse_skill_meta(&self, raw: &str, path: &str) -> Option<kivio_work::host::ParsedSkillMeta> {
-        crate::skills::parse_skill_markdown(raw, "project", Some(path.to_string()), Vec::new())
-            .ok()
-            .map(|detail| kivio_work::host::ParsedSkillMeta {
-                name: detail.meta.name,
-                description: detail.meta.description,
-            })
-    }
-
-    fn max_page_bytes(&self) -> usize {
-        crate::html_render::MAX_PAGE_BYTES
-    }
-
-    fn validate_automation_prompt(&self, content: &str) -> Result<(), String> {
-        crate::chat::commands::send::validate_automation_prompt(content)
-    }
-
-    fn validate_queue_submission(&self, text: &str) -> Result<(), String> {
-        crate::chat::orchestration_queue::OrchestrationQueue::validate_submission(text, None)
-    }
-
-    fn validate_peer_queue_submission(&self, text: &str, message_id: &str) -> Result<(), String> {
-        crate::chat::orchestration_queue::OrchestrationQueue::validate_peer_submission(
-            text, message_id,
-        )
-    }
-}
-
-/// Registers the process-wide `KivioWorkHost` bridge for `kivio-work`.
-pub fn ensure_host_installed() {
-    kivio_work::install_host(Arc::new(KivioWorkHost));
-}
 
 pub mod store {
     pub use kivio_work::bots::store::{
@@ -197,10 +139,7 @@ pub mod vault {
     pub(crate) fn all_redactions(app: Option<&AppHandle>) -> Result<VaultRedactions, String> {
         match app {
             Some(app) => all_redactions_in(&vault_dir(app)?),
-            None => {
-                super::ensure_host_installed();
-                all_redactions_default()
-            }
+            None => all_redactions_default(),
         }
     }
 
@@ -1178,12 +1117,10 @@ pub fn ordinary_turn_mentioned_bots_context(
 }
 
 pub fn service<R: Runtime>(app: &AppHandle<R>) -> crate::host::State<'_, Bots> {
-    ensure_host_installed();
     app.state::<Bots>()
 }
 
 pub fn try_service<R: Runtime>(app: &AppHandle<R>) -> Option<crate::host::State<'_, Bots>> {
-    ensure_host_installed();
     app.try_state::<Bots>()
 }
 
@@ -1799,6 +1736,7 @@ mod deletion_tests {
 
     #[tokio::test]
     async fn deletion_waits_for_active_bot_and_rejects_new_runs() {
+        crate::host_wiring::install_all_hosts();
         let directory = tempfile::tempdir().unwrap();
         let bots = Bots::load(directory.path().into()).unwrap();
         let (bot, _) = bots

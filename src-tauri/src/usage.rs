@@ -49,9 +49,9 @@ pub(crate) fn summarize_bot_usage(
     days: u32,
     since: i64,
     conversation_ids: &HashSet<String>,
-    runs: &[crate::scheduled_tasks::types::TaskRun],
+    runs: &[kivio_work::scheduled_tasks::types::TaskRun],
 ) -> Result<BotUsageReport, String> {
-    use crate::scheduled_tasks::types::{RunStatus, TaskSkipKind};
+    use kivio_work::scheduled_tasks::types::{RunStatus, TaskSkipKind};
 
     let projected: Vec<BotRoutineRun> = runs
         .iter()
@@ -61,7 +61,7 @@ pub(crate) fn summarize_bot_usage(
                 Some(TaskSkipKind::Precheck | TaskSkipKind::Filter | TaskSkipKind::NoChange)
             ) || (run.status == RunStatus::Succeeded && {
                 let output = run.output_snapshot.as_deref().unwrap_or_default().trim();
-                crate::bots::connector::should_suppress_outbound_reply(output)
+                kivio_work::bots::connector::should_suppress_outbound_reply(output)
             });
             BotRoutineRun {
                 conversation_id: run.conversation_id.clone(),
@@ -88,7 +88,6 @@ pub(crate) fn summarize_bot_usage(
 }
 
 pub(crate) fn start_price_refresh(app: AppHandle) {
-    crate::provider_oauth::ensure_host_installed();
     let state = app.state::<AppState>();
     let dir = state.usage_dir.clone();
     let app_for_read = app.clone();
@@ -166,8 +165,7 @@ mod tests {
                 tokio::runtime::Handle::try_current().is_err(),
                 "test thread must not be inside a Tokio runtime"
             );
-            crate::provider_oauth::ensure_host_installed();
-            crate::native_tools::ensure_host_installed();
+            crate::host_wiring::install_all_hosts();
 
             let dir = tempfile::tempdir().expect("tempdir");
             let ledger = UsageLedger::default();

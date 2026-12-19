@@ -1,7 +1,7 @@
 //! Official model data lifecycle and pure model metadata lookup.
 //! Downloaded data never shares the user's overlay file.
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use kivio_agent_sdk::model::anthropic::claude_thinking_profile;
@@ -228,18 +228,9 @@ impl DatabaseStore {
     }
 }
 
-static DATA_DIR_RESOLVER: OnceLock<fn() -> Option<PathBuf>> = OnceLock::new();
-
-pub fn init_data_dir_resolver(resolver: fn() -> Option<PathBuf>) {
-    let _ = DATA_DIR_RESOLVER.set(resolver);
-}
-
 fn store() -> &'static DatabaseStore {
     static STORE: OnceLock<DatabaseStore> = OnceLock::new();
-    STORE.get_or_init(|| {
-        let dir = DATA_DIR_RESOLVER.get().and_then(|resolve| resolve());
-        DatabaseStore::load(BUNDLED, dir.as_deref())
-    })
+    STORE.get_or_init(|| DatabaseStore::load(BUNDLED, crate::app_data_dir().as_deref()))
 }
 
 pub fn snapshot() -> Arc<Snapshot> {

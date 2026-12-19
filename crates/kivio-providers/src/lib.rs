@@ -14,4 +14,6 @@ pub mod usage;
 pub mod util;
 pub mod web_search;
 
-pub use host::{install_host, DefaultProviderRuntime, ProviderRuntime, ProvidersHost};
+pub use host::{
+    install_host, DefaultProviderRuntime, ProviderRuntime, ProvidersHost, StandaloneProvidersHost,
+};

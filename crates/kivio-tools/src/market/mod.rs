@@ -214,7 +214,7 @@ fn load_catalog(dir: &Path, registry: Option<registry::Release>) -> Result<Catal
             .or_else(|| details.as_ref().and_then(|d| d.version.clone()))
             .unwrap_or_else(|| "1.0.0".into());
         let min_host_version = plugin.min_host_version.unwrap_or_else(|| "0.0.0".into());
-        let compatible = registry::version(crate::host::host().app_version())?
+        let compatible = registry::version(kivio_host_core::APP_VERSION)?
             >= registry::version(&min_host_version)?;
         if details
             .as_ref()
@@ -311,8 +311,7 @@ struct BuiltInState {
 }
 
 fn root() -> Result<PathBuf, String> {
-    crate::host::host()
-        .app_data_dir()
+    kivio_host_core::app_data_dir()
         .map(|p| p.join("market"))
         .ok_or_else(|| "应用数据目录不可用".into())
 }

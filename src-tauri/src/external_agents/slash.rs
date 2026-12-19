@@ -36,7 +36,6 @@ pub(super) async fn list_external_cli_slash_commands(
     conversation_id: Option<&str>,
     cwd: &Path,
 ) -> Result<(bool, Vec<ExternalCliSlashCommand>, Option<String>), String> {
-    super::ensure_host_installed();
     kivio_external_agents::slash::list_external_cli_slash_commands_with(
         state.external_discovery(),
         state.external_live_sessions(),

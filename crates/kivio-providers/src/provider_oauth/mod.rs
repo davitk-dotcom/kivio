@@ -283,8 +283,7 @@ fn credential_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(Default::default)
 }
 fn credential_root() -> Result<std::path::PathBuf, String> {
-    crate::host::host()
-        .app_data_dir()
+    kivio_host_core::app_data_dir()
         .map(|root| root.join("provider-oauth"))
         .ok_or_else(|| "OAuth data directory is unavailable".into())
 }

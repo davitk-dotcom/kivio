@@ -42,9 +42,7 @@ pub struct CommandExecutionOutput {
 /// compiles and passes all unit tests without Tauri, `AppState`, or desktop clipboard crates.
 pub trait AutomationHost: Send + Sync + 'static {
     fn app_data_dir(&self) -> Result<PathBuf, String> {
-        crate::host::host()
-            .app_data_dir()
-            .ok_or_else(|| "app_data_dir unavailable".to_string())
+        kivio_host_core::app_data_dir().ok_or_else(|| "app_data_dir unavailable".to_string())
     }
 
     fn is_ready(&self) -> bool {

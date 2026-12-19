@@ -268,7 +268,7 @@ fn normalize_assistant(assistant: &mut ChatAssistant) -> Result<(), String> {
 pub(super) fn retire_cua_mcp_server_ids(ids: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| {
-        !crate::host::host().is_cua_mcp_server_id(id.trim()) && seen.insert(id.clone())
+        !kivio_host_core::settings::is_cua_mcp_server_id(id.trim()) && seen.insert(id.clone())
     });
 }
 

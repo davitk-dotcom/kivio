@@ -28,5 +28,4 @@ pub mod session;
 pub mod slash;
 pub mod workspace;
 
-pub(crate) use host_bridge::ensure_host_installed;
 pub use run::{run_external_cli_reply, run_external_cli_slash_command, ExternalCliTurnOutcome};

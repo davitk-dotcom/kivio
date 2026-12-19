@@ -20,27 +20,65 @@ pub trait OutboundNetwork: Send + Sync + 'static {
     fn connect_websocket(&self, request: WsRequest<()>) -> BoxWsConnectFuture;
 }
 
+/// Direct unproxied [`OutboundNetwork`] test double for standalone tests.
+pub struct StandaloneOutboundNetwork;
+
+impl OutboundNetwork for StandaloneOutboundNetwork {
+    fn http_client_builder(&self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+    }
+
+    fn connect_websocket(&self, request: WsRequest<()>) -> BoxWsConnectFuture {
+        Box::pin(tokio_tungstenite::connect_async(request))
+    }
+}
+
 static OUTBOUND: OnceLock<Arc<dyn OutboundNetwork>> = OnceLock::new();
+#[cfg(test)]
+static FALLBACK_OUTBOUND: StandaloneOutboundNetwork = StandaloneOutboundNetwork;
 
 /// Installs the process-wide outbound network hook (first writer wins).
 pub fn install_outbound_network(network: Arc<dyn OutboundNetwork>) {
     let _ = OUTBOUND.set(network);
 }
 
-pub fn http_client_builder() -> reqwest::ClientBuilder {
+fn outbound() -> &'static dyn OutboundNetwork {
     if let Some(network) = OUTBOUND.get() {
-        network.http_client_builder()
+        network.as_ref()
     } else {
-        reqwest::Client::builder()
+        #[cfg(test)]
+        {
+            &FALLBACK_OUTBOUND
+        }
+        #[cfg(not(test))]
+        {
+            panic!(
+                "kivio-remote OutboundNetwork is not installed; call host_wiring::install_all_hosts() at process startup"
+            );
+        }
     }
+}
+
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    outbound().http_client_builder()
 }
 
 pub async fn connect_websocket(
     request: WsRequest<()>,
 ) -> Result<(ProxiedWsStream, WsResponse), WsError> {
-    if let Some(network) = OUTBOUND.get() {
-        network.connect_websocket(request).await
-    } else {
-        tokio_tungstenite::connect_async(request).await
+    outbound().connect_websocket(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_outbound_network_builds_http_client() {
+        let _client = StandaloneOutboundNetwork
+            .http_client_builder()
+            .build()
+            .expect("standalone http client");
+        let _fallback_client = http_client_builder().build().expect("fallback http client");
     }
 }

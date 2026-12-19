@@ -427,6 +427,7 @@ mod tests {
 
     #[test]
     fn full_archive_restores_live_bot_data_and_home_files() {
+        crate::host_wiring::install_all_hosts();
         use crate::bots::{
             items::{list_items, save_item, SaveBotItemArgs},
             routing::SendDestination,

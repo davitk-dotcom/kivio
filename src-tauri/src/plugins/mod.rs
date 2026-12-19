@@ -17,18 +17,16 @@ pub use kivio_tools::plugins::{
 };
 
 use crate::host::{AppHandle, Manager, State};
-use crate::native_tools::AppSettingsMcpHost;
+use crate::mcp::AppSettingsMcpHost;
 use crate::state::AppState;
 
 pub fn list_plugin_statuses_with_state(state: &AppState) -> Result<Vec<PluginStatus>, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::plugins::list_plugin_statuses_with_settings(&state.settings_read())
 }
 
 pub fn list_plugin_statuses_cached_with_state(
     state: &AppState,
 ) -> Result<Vec<PluginStatus>, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::plugins::list_plugin_statuses_cached_with_settings(&state.settings_read())
 }
 
@@ -100,7 +98,6 @@ pub fn plugins_install_brief(id: String) -> Result<PluginInstallBrief, String> {
 /// 运行当前系统对应的 GitHub README 安装命令。
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugins_run_official_install(id: String) -> Result<PluginActionResult, String> {
-    crate::native_tools::ensure_host_installed();
     run_official_install(&id).await
 }
 

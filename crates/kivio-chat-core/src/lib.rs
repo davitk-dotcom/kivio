@@ -30,5 +30,5 @@ pub mod turn_diff;
 pub mod types;
 pub mod util;
 
-pub use host::{install_host, ChatCoreHost};
+pub use host::{install_host, ChatCoreHost, StandaloneChatCoreHost};
 pub use types::*;

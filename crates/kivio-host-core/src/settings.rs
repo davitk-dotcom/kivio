@@ -1,9 +1,7 @@
 use chrono::{Datelike, Local};
 use serde::{Deserialize, Serialize};
 
-pub const fn is_dev_channel() -> bool {
-    matches!(env!("KIVIO_IS_DEV_CHANNEL").as_bytes(), b"true")
-}
+pub use crate::app_identity::is_dev_channel;
 
 pub fn is_opencode_free_endpoint(base: &str) -> bool {
     base.trim().trim_end_matches('/') == "https://opencode.ai/zen/v1"

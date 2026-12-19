@@ -3,41 +3,21 @@ use crate::{
     api::shared_http_client,
     app_mcp, bots, chat, connectors, dock, extensions, external_agents,
     host::{self, Emitter, Manager},
-    host_startup, im, kivio_link, network_proxy, offline_models, peer_handoff, rapidocr,
-    remote_web, settings,
+    host_startup, host_wiring, im, kivio_link, network_proxy, notes, offline_models, peer_handoff,
+    rapidocr, remote_web, settings,
     state::AppState,
     usage,
 };
 use std::time::Duration;
 
-pub(crate) fn ensure_async_runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        let stack = cfg!(debug_assertions)
-            .then(|| std::env::var("KIVIO_WORKER_STACK_BYTES").ok()?.parse().ok())
-            .flatten()
-            .unwrap_or(8 * 1024 * 1024);
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_stack_size(stack)
-            .build()
-            .expect("failed to build the async runtime")
-    });
-    &RUNTIME
-}
-
 pub(crate) fn load_runtime_settings(
     app: &host::AppHandle,
     owner: Option<&kivio_link::ownership::ServerOwnershipGuard>,
 ) -> Result<settings::Settings, String> {
+    host_wiring::install_all_hosts();
     let settings = crate::state::load_settings(app);
     // Set the route before constructing HTTP clients or starting child processes.
     network_proxy::install(&settings.network_proxy);
-    remote_web::ensure_outbound_network();
-    crate::provider_oauth::ensure_host_installed();
-    chat::storage::ensure_host_installed();
-    crate::native_tools::ensure_host_installed();
-    bots::ensure_host_installed();
-    external_agents::ensure_host_installed();
     external_agents::overrides::sync_from_settings(&settings);
     if let Some(owner) = owner {
         owner.write_permit().check()?;
@@ -65,6 +45,7 @@ pub(crate) fn install_runtime(
         offline_models.clone(),
         rapidocr::RapidOcrClient::new(offline_models),
     ));
+    app.manage(notes::NoteCatalog::default());
     app.manage(chat::repository::ConversationRepository::default());
     app.manage(kivio_link::ClientTunnels::default());
     app.manage(chat::media_station::MediaStation::default());
@@ -95,6 +76,7 @@ pub(crate) fn install_host_work<R: host::Runtime>(
     root: &std::path::Path,
     owner: Option<&kivio_link::ownership::ServerOwnershipGuard>,
 ) -> Result<(), String> {
+    host_wiring::install_all_hosts();
     if let Some(work) = host_startup::HostWork::recover(root, owner)? {
         app.manage(work.tasks);
         app.manage(work.queue);

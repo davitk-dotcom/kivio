@@ -837,9 +837,7 @@ fn profiles_dir() -> Option<PathBuf> {
     if let Some(root) = TEST_PROFILE_ROOT.with(|root| root.borrow().clone()) {
         return Some(root);
     }
-    crate::host::host()
-        .app_data_dir()
-        .map(|dir| dir.join("external-cli-providers"))
+    kivio_host_core::app_data_dir().map(|dir| dir.join("external-cli-providers"))
 }
 
 fn nonempty_env_path(key: &str) -> Option<PathBuf> {

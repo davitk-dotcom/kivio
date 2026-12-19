@@ -2,12 +2,14 @@
 //! and the exit code. No secondary event loop drives the HTTP or Chat runtime.
 use crate::{
     app_data, chat, extensions,
-    host::{self, lifecycle::*, Manager},
-    host_startup, im, kivio_link, path_env, remote_web, state, usage,
+    host::{self, ensure_async_runtime, Manager},
+    host_lifecycle::*,
+    host_startup, host_wiring, im, kivio_link, path_env, remote_web, state, usage,
 };
 use std::process::ExitCode;
 
 pub fn run_headless_daemon(opts: kivio_link::cli::UpOptions) -> ExitCode {
+    host_wiring::install_all_hosts();
     let (data_dir, owner, config) = match kivio_link::cli::prepare_headless_up(&opts) {
         Ok(prepared) => prepared,
         Err((code, err)) => {

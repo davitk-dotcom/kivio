@@ -106,14 +106,14 @@ impl FileWatchRegistry {
 pub(crate) fn resolve_watch_path(base_cwd: &Path, raw_path: &str) -> PathBuf {
     let trimmed = raw_path.trim();
     if trimmed == "~" {
-        if let Ok(home) = crate::host::host().user_home_dir() {
+        if let Ok(home) = kivio_host_core::user_home_dir() {
             return home;
         }
     } else if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
     {
-        if let Ok(home) = crate::host::host().user_home_dir() {
+        if let Ok(home) = kivio_host_core::user_home_dir() {
             return home.join(rest);
         }
     }

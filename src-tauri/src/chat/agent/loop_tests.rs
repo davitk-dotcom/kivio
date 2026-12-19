@@ -971,6 +971,7 @@ struct ToolRoundContext<'a> {
 }
 
 fn test_round_context() -> ToolRoundContext<'static> {
+    crate::host_wiring::install_all_hosts();
     ToolRoundContext {
         conversation_id: "conversation",
         run_id: "run",
@@ -999,6 +1000,7 @@ fn test_round_context() -> ToolRoundContext<'static> {
 }
 
 fn pending_tool_call(id: &str, function_name: &str) -> PendingToolCall {
+    crate::host_wiring::install_all_hosts();
     let arguments = test_tool_arguments(function_name);
     PendingToolCall {
         id: id.to_string(),

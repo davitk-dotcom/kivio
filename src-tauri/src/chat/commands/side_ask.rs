@@ -911,6 +911,7 @@ mod tests {
     use std::net::TcpListener;
 
     fn test_message(id: &str, role: &str, content: &str) -> ChatMessage {
+        crate::host_wiring::install_all_hosts();
         ChatMessage {
             turn_model: None,
             turn_diff: None,

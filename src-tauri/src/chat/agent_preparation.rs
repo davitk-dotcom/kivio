@@ -782,6 +782,7 @@ mod tests {
         mcp_server_ids: Vec<&str>,
         skill_ids: Vec<&str>,
     ) -> ChatAssistantSnapshot {
+        crate::host_wiring::install_all_hosts();
         ChatAssistantSnapshot {
             id: "asst_test".to_string(),
             name: "Test Assistant".to_string(),
@@ -798,6 +799,7 @@ mod tests {
     }
 
     fn test_skill_record(id: &str) -> skills::SkillRecord {
+        crate::host_wiring::install_all_hosts();
         skills::SkillRecord {
             meta: skills::SkillMeta {
                 id: id.to_string(),
@@ -819,6 +821,7 @@ mod tests {
     }
 
     fn test_mcp_tool() -> ChatToolDefinition {
+        crate::host_wiring::install_all_hosts();
         ChatToolDefinition {
             id: "mcp__demo__search".to_string(),
             name: "search".to_string(),
@@ -835,6 +838,7 @@ mod tests {
 
     #[test]
     fn runtime_snapshot_changes_preserve_system_and_replayed_prefix() {
+        crate::host_wiring::install_all_hosts();
         use crate::chat::model::{GenerateOptions, RequestMetadata};
         let registry = skills::SkillRegistry::default();
         let settings = crate::settings::ChatToolsConfig::default();

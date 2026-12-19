@@ -43,7 +43,6 @@ pub fn collect_external_session_usage(
     agent_id: &str,
     wire_session: Option<(&Path, Option<&str>)>,
 ) -> ExternalSessionUsage {
-    super::ensure_host_installed();
     let projected = project_conversation(conversation);
     kivio_external_agents::context::collect_external_session_usage(
         &projected,
@@ -67,7 +66,6 @@ pub fn compute_external_context_state(
     compact_usage: Option<&ModelUsage>,
     wire_session: Option<(&Path, Option<&str>)>,
 ) -> ConversationContextState {
-    super::ensure_host_installed();
     let projected = project_conversation(conversation);
     kivio_external_agents::context::compute_external_context_state(
         &projected,
@@ -86,7 +84,6 @@ pub async fn compute_external_context_state_with_probe(
     conversation: &Conversation,
     work_dir: &Path,
 ) -> ConversationContextState {
-    super::ensure_host_installed();
     let projected = project_conversation(conversation);
     let (agent_id, model) = external_runtime(&projected);
     let native_id = kimi_meter_session(app, &projected, agent_id, None);
@@ -125,7 +122,6 @@ pub(crate) fn compute_cached_external_context_state(
     models: Option<&[RuntimeModelOption]>,
     work_dir: Option<&Path>,
 ) -> ConversationContextState {
-    super::ensure_host_installed();
     let projected = project_conversation(conversation);
     let (agent_id, model) = external_runtime(&projected);
     let native_id = kimi_meter_session(app, &projected, agent_id, compact_usage);

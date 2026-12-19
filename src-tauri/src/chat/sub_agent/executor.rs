@@ -4567,6 +4567,7 @@ mod tests {
 
     #[tokio::test]
     async fn settled_follow_up_output_is_readable_before_terminal_notifications() {
+        crate::host_wiring::install_all_hosts();
         let dir =
             std::env::temp_dir().join(format!("kivio-output-publication-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

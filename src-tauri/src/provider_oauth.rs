@@ -1,16 +1,14 @@
 //! Model provider authorization and protected local credential storage.
 //!
 //! Pure OAuth protocol and atomic private-JSON credential storage live in `kivio-providers`.
-//! This thin host module registers [`KivioProvidersHost`], retains desktop-only legacy
-//! read-only credential migration (strictly inside this allowlisted file), and exposes
-//! `#[tauri::command]` wrappers.
+//! This thin host module retains desktop-only legacy read-only credential migration
+//! (strictly inside this allowlisted file) and exposes `#[tauri::command]` wrappers.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use std::sync::OnceLock;
 
-use kivio_providers::host::{LegacyOAuthMigration, ProvidersHost};
+use kivio_providers::host::LegacyOAuthMigration;
 #[cfg(feature = "desktop")]
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +29,6 @@ static DESKTOP_LEGACY_MIGRATION: OnceLock<()> = OnceLock::new();
 #[cfg(feature = "desktop")]
 pub(crate) fn enable_desktop_legacy_migration(_desktop: &tauri::AppHandle) {
     let _ = DESKTOP_LEGACY_MIGRATION.set(());
-    ensure_host_installed();
 }
 
 #[cfg(feature = "desktop")]
@@ -83,117 +80,74 @@ fn delete_legacy_chunks(id: &str, m: &CredentialManifest) {
     }
 }
 
-struct KivioProvidersHost;
-
-impl ProvidersHost for KivioProvidersHost {
-    fn app_data_dir(&self) -> Option<PathBuf> {
-        crate::app_data::app_data_dir()
+pub(crate) fn legacy_oauth_device_id() -> Option<String> {
+    #[cfg(feature = "desktop")]
+    {
+        return DESKTOP_LEGACY_MIGRATION
+            .get()
+            .and_then(|_| keyring::Entry::new(crate::app_data::oauth_service(), "device-id").ok())
+            .and_then(|entry| entry.get_password().ok());
     }
-
-    fn legacy_oauth_device_id(&self) -> Option<String> {
-        #[cfg(feature = "desktop")]
-        {
-            return DESKTOP_LEGACY_MIGRATION
-                .get()
-                .and_then(|_| {
-                    keyring::Entry::new(crate::app_data::oauth_service(), "device-id").ok()
-                })
-                .and_then(|entry| entry.get_password().ok());
-        }
-        #[cfg(not(feature = "desktop"))]
-        {
-            None
-        }
-    }
-
-    fn read_legacy_oauth_tokens(&self, id: &str) -> Result<Option<LegacyOAuthMigration>, String> {
-        #[cfg(feature = "desktop")]
-        {
-            if DESKTOP_LEGACY_MIGRATION.get().is_none() {
-                return Ok(None);
-            }
-            let m = legacy_manifest(id)?;
-            let mut data = Vec::new();
-            for i in 0..m.chunks {
-                data.extend(
-                    legacy_chunk_entry(id, &m.version, i)?
-                        .get_secret()
-                        .map_err(|_| "OAuth session is incomplete; sign in again")?,
-                );
-            }
-            let id_owned = id.to_owned();
-            let cleanup: Box<dyn FnOnce() + Send> = Box::new(move || {
-                if legacy_entry(&id_owned)
-                    .and_then(|entry| {
-                        entry
-                            .delete_credential()
-                            .map_err(|_| "Cannot remove legacy credential".into())
-                    })
-                    .is_ok()
-                {
-                    delete_legacy_chunks(&id_owned, &m);
-                }
-            });
-            return Ok(Some((data, cleanup)));
-        }
-        #[cfg(not(feature = "desktop"))]
-        {
-            let _ = id;
-            Ok(None)
-        }
-    }
-
-    fn delete_legacy_oauth_credential(&self, id: &str) -> Result<(), String> {
-        #[cfg(feature = "desktop")]
-        {
-            if DESKTOP_LEGACY_MIGRATION.get().is_some() {
-                if let Ok(previous) = legacy_manifest(id) {
-                    legacy_entry(id)?
-                        .delete_credential()
-                        .map_err(|_| "Cannot remove legacy OAuth session")?;
-                    delete_legacy_chunks(id, &previous);
-                }
-            }
-        }
-        #[cfg(not(feature = "desktop"))]
-        {
-            let _ = id;
-        }
-        Ok(())
-    }
-
-    fn has_known_direct_image_generation_route(
-        &self,
-        provider: &ModelProvider,
-        model: &str,
-    ) -> bool {
-        crate::chat::image_generation::has_known_direct_image_generation_route(provider, model)
-    }
-
-    fn is_dashscope_native_image_route(&self, provider: &ModelProvider, model: &str) -> bool {
-        crate::chat::image_generation::resolve_image_route(provider, model)
-            == crate::chat::image_generation::ImageRoute::DashScopeNative
-    }
-
-    fn load_input_image_data_url(&self, path: &Path) -> Result<String, String> {
-        crate::chat::image_generation::load_input_image_from_path(path).map(|img| img.data_url())
-    }
-
-    fn probe_log_stack(&self, label: &str) {
-        #[cfg(all(debug_assertions, target_os = "windows"))]
-        crate::chat::probe::log_stack(label);
-        #[cfg(not(all(debug_assertions, target_os = "windows")))]
-        let _ = label;
-    }
-
-    fn spawn_task(&self, fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
-        crate::host::async_runtime::spawn(fut);
+    #[cfg(not(feature = "desktop"))]
+    {
+        None
     }
 }
 
-/// Registers Kivio's host implementation once per process. Idempotent and lock-free after init.
-pub(crate) fn ensure_host_installed() {
-    kivio_providers::install_host(Arc::new(KivioProvidersHost));
+pub(crate) fn read_legacy_oauth_tokens(id: &str) -> Result<Option<LegacyOAuthMigration>, String> {
+    #[cfg(feature = "desktop")]
+    {
+        if DESKTOP_LEGACY_MIGRATION.get().is_none() {
+            return Ok(None);
+        }
+        let m = legacy_manifest(id)?;
+        let mut data = Vec::new();
+        for i in 0..m.chunks {
+            data.extend(
+                legacy_chunk_entry(id, &m.version, i)?
+                    .get_secret()
+                    .map_err(|_| "OAuth session is incomplete; sign in again")?,
+            );
+        }
+        let id_owned = id.to_owned();
+        let cleanup: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if legacy_entry(&id_owned)
+                .and_then(|entry| {
+                    entry
+                        .delete_credential()
+                        .map_err(|_| "Cannot remove legacy credential".into())
+                })
+                .is_ok()
+            {
+                delete_legacy_chunks(&id_owned, &m);
+            }
+        });
+        return Ok(Some((data, cleanup)));
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = id;
+        Ok(None)
+    }
+}
+
+pub(crate) fn delete_legacy_oauth_credential(id: &str) -> Result<(), String> {
+    #[cfg(feature = "desktop")]
+    {
+        if DESKTOP_LEGACY_MIGRATION.get().is_some() {
+            if let Ok(previous) = legacy_manifest(id) {
+                legacy_entry(id)?
+                    .delete_credential()
+                    .map_err(|_| "Cannot remove legacy OAuth session")?;
+                delete_legacy_chunks(id, &previous);
+            }
+        }
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = id;
+    }
+    Ok(())
 }
 
 pub mod account {
@@ -204,7 +158,6 @@ pub mod account {
         _state: crate::host::State<'_, crate::state::AppState>,
         provider: crate::settings::ModelProvider,
     ) -> Result<AccountIdentity, String> {
-        super::ensure_host_installed();
         kivio_providers::provider_oauth::account::provider_oauth_account(provider).await
     }
 }
@@ -214,7 +167,6 @@ pub mod chatgpt {
 
     #[cfg_attr(feature = "desktop", tauri::command)]
     pub fn provider_oauth_chatgpt_accounts() -> Result<Vec<SavedAccount>, String> {
-        super::ensure_host_installed();
         kivio_providers::provider_oauth::chatgpt::provider_oauth_chatgpt_accounts()
     }
 }
@@ -227,7 +179,6 @@ pub mod usage {
         _state: crate::host::State<'_, crate::state::AppState>,
         provider: crate::settings::ModelProvider,
     ) -> Result<AccountUsage, String> {
-        super::ensure_host_installed();
         kivio_providers::provider_oauth::usage::provider_oauth_usage(provider).await
     }
 }
@@ -239,7 +190,6 @@ pub async fn provider_oauth_start(
     provider: String,
     proxy_mode: ProviderProxyMode,
 ) -> Result<Login, String> {
-    ensure_host_installed();
     let open_external: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync> =
         Arc::new(move |url| crate::commands::open_external(app.clone(), url));
     kivio_providers::provider_oauth::provider_oauth_start(
@@ -253,13 +203,11 @@ pub async fn provider_oauth_start(
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn provider_oauth_poll(login_id: String) -> Result<PollResult, String> {
-    ensure_host_installed();
     kivio_providers::provider_oauth::provider_oauth_poll(login_id).await
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn provider_oauth_cancel(login_id: String) {
-    ensure_host_installed();
     kivio_providers::provider_oauth::provider_oauth_cancel(login_id).await
 }
 
@@ -268,7 +216,6 @@ pub async fn provider_oauth_disconnect(
     credential_id: String,
     proxy_mode: ProviderProxyMode,
 ) -> Result<Option<String>, String> {
-    ensure_host_installed();
     kivio_providers::provider_oauth::provider_oauth_disconnect(credential_id, proxy_mode).await
 }
 
@@ -277,7 +224,6 @@ pub async fn resolve_provider(
     _state: &AppState,
     provider: &ModelProvider,
 ) -> Result<ModelProvider, String> {
-    ensure_host_installed();
     kivio_providers::provider_oauth::resolve_provider(provider).await
 }
 
@@ -285,7 +231,6 @@ pub async fn models(
     _state: &AppState,
     provider: &ModelProvider,
 ) -> Result<OAuthModelCatalog, String> {
-    ensure_host_installed();
     kivio_providers::provider_oauth::models(provider).await
 }
 
@@ -294,7 +239,6 @@ pub async fn test_connection(
     provider: &ModelProvider,
     model: Option<&str>,
 ) -> Result<(), String> {
-    ensure_host_installed();
     let client_for = |p: &ModelProvider| state.client_for(p);
     let record_debug = |args: kivio_providers::model::debug::DebugCaptureArgs<'_>| {
         crate::chat::model::record_debug_for(state, args);

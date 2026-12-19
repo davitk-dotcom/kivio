@@ -2088,6 +2088,7 @@ mod tests {
 
     #[test]
     fn adr_0008_load_modes_are_explicit() {
+        crate::host_wiring::install_all_hosts();
         let essential = [
             "web_search",
             "web_fetch",

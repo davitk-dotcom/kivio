@@ -46,7 +46,6 @@ where
     F: Fn(&str) -> Fut,
     Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
 {
-    crate::provider_oauth::ensure_host_installed();
     kivio_providers::api::send_with_failover(
         state.provider_runtime(),
         label,

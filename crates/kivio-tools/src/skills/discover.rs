@@ -29,16 +29,14 @@ fn legacy_cua_skills_dir() -> Option<PathBuf> {
 pub fn kivio_skills_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|base| {
         base.home_dir()
-            .join(crate::host::host().user_home_name())
+            .join(kivio_host_core::user_home_name())
             .join("skills")
     })
 }
 
 /// 旧版个人目录：`{app_data}/skills`。只扫已有内容，不再写入。
 pub fn legacy_app_data_skills_dir() -> Option<PathBuf> {
-    crate::host::host()
-        .app_data_dir()
-        .map(|dir| dir.join("skills"))
+    kivio_host_core::app_data_dir().map(|dir| dir.join("skills"))
 }
 
 /// 个人 Skill 写入目录（导入 / 打开文件夹）：`~/.kivio/skills`。

@@ -128,7 +128,6 @@ pub(crate) async fn generate_with_chat_provider(
     retry_attempts: usize,
     request: GenerateRequest,
 ) -> Result<GenerateOutput, ModelError> {
-    crate::provider_oauth::ensure_host_installed();
     let client_for = |p: &ModelProvider| state.client_for(p);
     let record_debug = |args: DebugCaptureArgs<'_>| record_debug_for(state, args);
     let record_usage = |input: UsageRecordInput<'_>| crate::usage::record_model_call(state, input);
@@ -150,7 +149,6 @@ pub(crate) async fn stream_with_chat_provider(
     request: GenerateRequest,
     sink: &mut (dyn StreamSink + Send),
 ) -> Result<GenerateOutput, ModelError> {
-    crate::provider_oauth::ensure_host_installed();
     let client_for = |p: &ModelProvider| state.client_for(p);
     let record_debug = |args: DebugCaptureArgs<'_>| record_debug_for(state, args);
     let record_usage = |input: UsageRecordInput<'_>| crate::usage::record_model_call(state, input);

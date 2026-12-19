@@ -49,7 +49,7 @@ pub fn device_id() -> &'static str {
         if cfg!(test) {
             return fresh;
         }
-        let Some(dir) = crate::host::host().app_data_dir() else {
+        let Some(dir) = kivio_host_core::app_data_dir() else {
             return fresh;
         };
         let path = dir.join("device_id");

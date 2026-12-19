@@ -177,6 +177,7 @@ pub(crate) fn with_acp_peer(mode: &str, test: impl FnOnce(&AppHandle, &Path)) {
 }
 
 fn with_acp_peer_at(mode: &str, directory: &Path, test: impl FnOnce(&AppHandle, &Path)) {
+    crate::host_wiring::install_all_hosts();
     let data = directory.join("data");
     let workspace = directory.join("workspace");
     let home = directory.join("home");

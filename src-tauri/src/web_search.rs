@@ -79,7 +79,6 @@ pub async fn search_web(
     retry_attempts: usize,
     app: Option<&crate::host::AppHandle>,
 ) -> Result<Vec<WebSearchResult>, String> {
-    crate::provider_oauth::ensure_host_installed();
     let host = AppWebSearchHost { state, app };
     kivio_providers::web_search::search_web(&host, config, query, image, retry_attempts).await
 }
@@ -91,7 +90,6 @@ pub async fn fetch_web(
     retry_attempts: usize,
     app: Option<&crate::host::AppHandle>,
 ) -> Result<WebFetchPage, String> {
-    crate::provider_oauth::ensure_host_installed();
     let host = AppWebSearchHost { state, app };
     kivio_providers::web_search::fetch_web(&host, config, url, retry_attempts).await
 }

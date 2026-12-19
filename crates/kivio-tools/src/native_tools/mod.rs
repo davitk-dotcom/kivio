@@ -201,20 +201,7 @@ pub fn conversation_workspace_directory(
     Ok(root.join(conversation_id))
 }
 
-pub fn user_home_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var("USERPROFILE")
-            .map(PathBuf::from)
-            .map_err(|_| "USERPROFILE is not set".to_string())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::env::var("HOME")
-            .map(PathBuf::from)
-            .map_err(|_| "HOME is not set".to_string())
-    }
-}
+pub use kivio_host_core::user_home_dir;
 
 pub fn resolve_tool_read_path(
     workspace: &NativeToolWorkspace,
@@ -277,7 +264,7 @@ fn path_starts_with_platform(path: &Path, base: &Path) -> bool {
 }
 
 pub(super) fn credential_path(path: &Path) -> bool {
-    crate::host::host().app_data_dir().is_some_and(|root| {
+    kivio_host_core::app_data_dir().is_some_and(|root| {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         [
             "vault",

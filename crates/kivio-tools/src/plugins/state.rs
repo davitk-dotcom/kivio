@@ -33,9 +33,7 @@ impl Default for PluginMeta {
 }
 
 pub fn plugins_root() -> Option<PathBuf> {
-    crate::host::host()
-        .app_data_dir()
-        .map(|dir| dir.join("plugins"))
+    kivio_host_core::app_data_dir().map(|dir| dir.join("plugins"))
 }
 
 pub fn plugin_dir(id: &str) -> Option<PathBuf> {

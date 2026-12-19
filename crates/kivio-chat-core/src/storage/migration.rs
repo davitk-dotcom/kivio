@@ -226,13 +226,21 @@ pub async fn migrate_ordinary_conversation_workspaces_with_repo<
 
         for migration in &migrations {
             if migration.old_dir.exists() {
-                core_host.preflight_directory_merge(&migration.old_dir, &migration.new_dir)?;
+                kivio_host_core::storage::preflight_directory_merge(
+                    &migration.old_dir,
+                    &migration.new_dir,
+                )?;
             }
             if migration.legacy_dir.exists() {
-                core_host.preflight_directory_merge(&migration.legacy_dir, &migration.new_dir)?;
+                kivio_host_core::storage::preflight_directory_merge(
+                    &migration.legacy_dir,
+                    &migration.new_dir,
+                )?;
                 if migration.old_dir.exists() {
-                    core_host
-                        .preflight_directory_merge(&migration.legacy_dir, &migration.old_dir)?;
+                    kivio_host_core::storage::preflight_directory_merge(
+                        &migration.legacy_dir,
+                        &migration.old_dir,
+                    )?;
                 }
             }
         }
@@ -241,13 +249,17 @@ pub async fn migrate_ordinary_conversation_workspaces_with_repo<
         for migration in migrations {
             let mut mappings = Vec::new();
             if migration.old_dir.exists() {
-                core_host
-                    .merge_directory_without_overwrite(&migration.old_dir, &migration.new_dir)?;
+                kivio_host_core::storage::merge_directory_without_overwrite(
+                    &migration.old_dir,
+                    &migration.new_dir,
+                )?;
                 mappings.push((migration.old_dir, migration.new_dir.clone()));
             }
             if migration.legacy_dir.exists() {
-                core_host
-                    .merge_directory_without_overwrite(&migration.legacy_dir, &migration.new_dir)?;
+                kivio_host_core::storage::merge_directory_without_overwrite(
+                    &migration.legacy_dir,
+                    &migration.new_dir,
+                )?;
                 mappings.push((migration.legacy_dir, migration.new_dir.clone()));
             }
             let conversation = &mut conversations[migration.conversation_index];

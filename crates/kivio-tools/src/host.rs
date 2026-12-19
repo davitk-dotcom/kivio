@@ -212,36 +212,17 @@ pub trait McpEventSink: Send + Sync {
 
 /// Narrow host capability contract implemented by the embedding Kivio host (`src-tauri`).
 ///
-/// Every method has a pure, Tauri-free default implementation so `kivio-tools` compiles
-/// and passes all unit tests standalone without a GUI or `AppState`.
+/// Every method is a mandatory contract so missing overrides fail at compile time;
+/// standalone unit tests use [`StandaloneToolsHost`].
 pub trait ToolsHost: Send + Sync + 'static {
-    /// Returns Kivio's per-app data directory (matching `app_data::app_data_dir()`).
-    fn app_data_dir(&self) -> Option<PathBuf> {
-        default_app_data_dir()
-    }
-
-    /// Returns Kivio's per-user home subdirectory name (`.kivio`, `.kivio-dev`, `.kivio-test`).
-    fn user_home_name(&self) -> &'static str {
-        default_user_home_name()
-    }
-
-    /// Application version reported by `kivio_inspect` and checked by `market`.
-    fn app_version(&self) -> &'static str {
-        default_app_version()
-    }
-
     /// Bundled skills directory (Tauri resource_dir/skills when packaged).
-    fn bundled_skills_dir(&self) -> Option<PathBuf> {
-        None
-    }
+    fn bundled_skills_dir(&self) -> Option<PathBuf>;
 
     /// Bundled resources directory (Tauri resource_dir when packaged).
-    fn resources_dir(&self) -> Option<PathBuf> {
-        None
-    }
+    fn resources_dir(&self) -> Option<PathBuf>;
 
     /// Optional stack probe hook for Windows debug diagnostics.
-    fn probe_log_stack(&self, _label: &str) {}
+    fn probe_log_stack(&self, label: &str);
 
     /// Builds a streaming redactor combining explicit `environment`, host vault secrets,
     /// and an optional Playwright extension token.
@@ -249,40 +230,19 @@ pub trait ToolsHost: Send + Sync + 'static {
         &self,
         environment: &[(String, String)],
         playwright_token: Option<&str>,
-    ) -> Result<Arc<dyn SecretRedactor>, String> {
-        let mut redactor = DefaultSecretRedactor::new(
-            environment
-                .iter()
-                .map(|(name, value)| (name.clone(), value.as_str())),
-        );
-        if let Some(token) = playwright_token {
-            redactor = redactor.with_playwright_token(token);
-        }
-        Ok(Arc::new(redactor))
-    }
+    ) -> Result<Arc<dyn SecretRedactor>, String>;
 
     /// Returns true if an MCP server name/id is reserved by Kivio's own local MCP server.
-    fn is_reserved_mcp_server_name(&self, name: &str) -> bool {
-        let trimmed = name.trim();
-        trimmed.eq_ignore_ascii_case("kivio-server")
-            || trimmed.eq_ignore_ascii_case("kivio")
-            || trimmed.eq_ignore_ascii_case("kivio-voice")
-    }
+    fn is_reserved_mcp_server_name(&self, name: &str) -> bool;
 
     /// Returns true if `tool` is classified as on-demand rather than eagerly declared.
-    fn is_tool_on_demand(&self, _tool: &ChatToolDefinition) -> bool {
-        false
-    }
+    fn is_tool_on_demand(&self, tool: &ChatToolDefinition) -> bool;
 
     /// Returns true if `tool` requires approval under `settings`.
-    fn tool_requires_approval(&self, _settings: &Settings, tool: &ChatToolDefinition) -> bool {
-        tool.sensitive
-    }
+    fn tool_requires_approval(&self, settings: &Settings, tool: &ChatToolDefinition) -> bool;
 
     /// Returns metadata for a named builtin native tool.
-    fn native_tool_meta(&self, name: &str) -> Option<NativeToolMeta> {
-        default_native_tool_meta(name)
-    }
+    fn native_tool_meta(&self, name: &str) -> Option<NativeToolMeta>;
 
     /// Lists enabled builtin native tool definitions for the given settings flags.
     fn list_native_builtin_tool_defs(
@@ -290,66 +250,129 @@ pub trait ToolsHost: Send + Sync + 'static {
         native: &ChatNativeToolsConfig,
         web_search_configured: bool,
         memory_enabled: bool,
-    ) -> Vec<ChatToolDefinition> {
-        crate::mcp::types::default_list_native_builtin_tool_defs(
-            native,
-            web_search_configured,
-            memory_enabled,
-        )
-    }
+    ) -> Vec<ChatToolDefinition>;
 
     /// Maximum images supported by `(provider, model)` for Mixer image generation tool schema.
-    fn image_generation_output_limit(&self, _provider: &ModelProvider, _model: &str) -> u64 {
-        4
-    }
+    fn image_generation_output_limit(&self, provider: &ModelProvider, model: &str) -> u64;
 
     /// Minimum timeout (ms) for Mixer image generation tool calls.
-    fn image_generation_timeout_ms(&self) -> u64 {
-        300_000
-    }
+    fn image_generation_timeout_ms(&self) -> u64;
 
     /// Schema hint appended to the `automation` native tool's `automation` property description.
-    fn automation_upsert_schema_hint(&self) -> String {
-        String::new()
-    }
+    fn automation_upsert_schema_hint(&self) -> String;
 
     /// Returns HTML render / preview tool definitions owned by the host shell.
-    fn html_tool_definitions(&self) -> Vec<ChatToolDefinition> {
-        Vec::new()
-    }
+    fn html_tool_definitions(&self) -> Vec<ChatToolDefinition>;
 
     /// Builds a sandboxed Content-Security-Policy string for SEP-1865 MCP Apps HTML resources.
-    fn build_mcp_app_csp(&self, csp: Option<&Value>) -> String {
-        default_build_mcp_app_csp(csp)
-    }
+    fn build_mcp_app_csp(&self, csp: Option<&Value>) -> String;
 
     /// Opens a URL or local file path in the desktop shell browser (used by live preview).
-    fn open_external_url(&self, _url: &str) -> Result<(), String> {
-        Err("Desktop shell browser opener is unavailable in standalone mode".to_string())
-    }
+    fn open_external_url(&self, url: &str) -> Result<(), String>;
 
     /// Whether the host is running as a desktop UI (enables live OfficeCLI preview).
-    fn is_desktop_runtime(&self) -> bool {
-        false
-    }
+    fn is_desktop_runtime(&self) -> bool;
 
     /// Spawns a detached background async task on the host's async runtime.
     ///
     /// Embedding hosts (`src-tauri`) override this with `crate::host::async_runtime::spawn`
     /// so synchronous IPC handlers (e.g. `plugins_list_cached`) never panic when invoked
     /// outside an entered Tokio runtime.
+    fn spawn_task(&self, fut: BoxFuture<'static, ()>);
+}
+
+/// Pure, Tauri-free [`ToolsHost`] test double for standalone tests.
+pub struct StandaloneToolsHost;
+
+impl ToolsHost for StandaloneToolsHost {
+    fn bundled_skills_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn resources_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn probe_log_stack(&self, _label: &str) {}
+
+    fn build_shell_redactor(
+        &self,
+        environment: &[(String, String)],
+        playwright_token: Option<&str>,
+    ) -> Result<Arc<dyn SecretRedactor>, String> {
+        default_build_shell_redactor(environment, playwright_token)
+    }
+
+    fn is_reserved_mcp_server_name(&self, name: &str) -> bool {
+        default_is_reserved_mcp_server_name(name)
+    }
+
+    fn is_tool_on_demand(&self, _tool: &ChatToolDefinition) -> bool {
+        false
+    }
+
+    fn tool_requires_approval(&self, settings: &Settings, tool: &ChatToolDefinition) -> bool {
+        default_tool_requires_approval(settings, tool)
+    }
+
+    fn native_tool_meta(&self, name: &str) -> Option<NativeToolMeta> {
+        default_native_tool_meta(name)
+    }
+
+    fn list_native_builtin_tool_defs(
+        &self,
+        native: &ChatNativeToolsConfig,
+        web_search_configured: bool,
+        memory_enabled: bool,
+    ) -> Vec<ChatToolDefinition> {
+        default_list_native_builtin_tool_defs(native, web_search_configured, memory_enabled)
+    }
+
+    fn image_generation_output_limit(&self, _provider: &ModelProvider, _model: &str) -> u64 {
+        default_image_generation_output_limit()
+    }
+
+    fn image_generation_timeout_ms(&self) -> u64 {
+        default_image_generation_timeout_ms()
+    }
+
+    fn automation_upsert_schema_hint(&self) -> String {
+        String::new()
+    }
+
+    fn html_tool_definitions(&self) -> Vec<ChatToolDefinition> {
+        Vec::new()
+    }
+
+    fn build_mcp_app_csp(&self, csp: Option<&Value>) -> String {
+        default_build_mcp_app_csp(csp)
+    }
+
+    fn open_external_url(&self, url: &str) -> Result<(), String> {
+        default_open_external_url(url)
+    }
+
+    fn is_desktop_runtime(&self) -> bool {
+        false
+    }
+
     fn spawn_task(&self, fut: BoxFuture<'static, ()>) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(fut);
-        }
+        default_spawn_task(fut);
     }
 }
 
-struct DefaultToolsHost;
-impl ToolsHost for DefaultToolsHost {}
-
 static HOST: OnceLock<Arc<dyn ToolsHost>> = OnceLock::new();
-static FALLBACK_HOST: DefaultToolsHost = DefaultToolsHost;
+#[cfg(test)]
+static FALLBACK_HOST: StandaloneToolsHost = StandaloneToolsHost;
+
+#[cfg(test)]
+fn ensure_test_dependency_hosts() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        kivio_providers::install_host(Arc::new(kivio_providers::host::StandaloneProvidersHost));
+        kivio_chat_core::install_host(Arc::new(kivio_chat_core::StandaloneChatCoreHost));
+    });
+}
 
 /// Registers the process-wide [`ToolsHost`] implementation.
 ///
@@ -358,50 +381,80 @@ pub fn install_host(host: Arc<dyn ToolsHost>) {
     let _ = HOST.set(host);
 }
 
-/// Returns the active [`ToolsHost`], falling back to the standalone default in tests.
+/// Returns the active [`ToolsHost`], falling back to [`StandaloneToolsHost`] in unit tests.
 pub fn host() -> &'static dyn ToolsHost {
-    HOST.get()
-        .map(|installed| installed.as_ref())
-        .unwrap_or(&FALLBACK_HOST)
-}
+    #[cfg(test)]
+    ensure_test_dependency_hosts();
 
-pub fn default_app_data_dir() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("KIVIO_DATA_DIR").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(raw));
-    }
-    let identifier = if kivio_host_core::settings::is_dev_channel() {
-        "com.zmair.kivio.dev"
+    if let Some(installed) = HOST.get() {
+        installed.as_ref()
     } else {
-        "com.zmair.kivio"
-    };
-    directories::BaseDirs::new().map(|base| base.data_dir().join(identifier))
-}
-
-pub fn default_app_version() -> &'static str {
-    static VERSION: OnceLock<&'static str> = OnceLock::new();
-    VERSION.get_or_init(|| {
-        let cargo_toml = include_str!("../../../src-tauri/Cargo.toml");
-        for line in cargo_toml.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("version") {
-                let rest = rest.trim_start();
-                if let Some(rest) = rest.strip_prefix('=') {
-                    let value = rest.trim().trim_matches('"');
-                    if !value.is_empty() {
-                        return value;
-                    }
-                }
-            }
+        #[cfg(test)]
+        {
+            &FALLBACK_HOST
         }
-        env!("CARGO_PKG_VERSION")
-    })
+        #[cfg(not(test))]
+        {
+            panic!(
+                "kivio-tools ToolsHost is not installed; call host_wiring::install_all_hosts() at process startup"
+            );
+        }
+    }
 }
 
-pub fn default_user_home_name() -> &'static str {
-    if kivio_host_core::settings::is_dev_channel() {
-        ".kivio-dev"
-    } else {
-        ".kivio"
+pub fn default_build_shell_redactor(
+    environment: &[(String, String)],
+    playwright_token: Option<&str>,
+) -> Result<Arc<dyn SecretRedactor>, String> {
+    let mut redactor = DefaultSecretRedactor::new(
+        environment
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str())),
+    );
+    if let Some(token) = playwright_token {
+        redactor = redactor.with_playwright_token(token);
+    }
+    Ok(Arc::new(redactor))
+}
+
+pub fn default_is_reserved_mcp_server_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("kivio-server")
+        || trimmed.eq_ignore_ascii_case("kivio")
+        || trimmed.eq_ignore_ascii_case("kivio-voice")
+}
+
+pub fn default_tool_requires_approval(_settings: &Settings, tool: &ChatToolDefinition) -> bool {
+    tool.sensitive
+}
+
+pub fn default_list_native_builtin_tool_defs(
+    native: &ChatNativeToolsConfig,
+    web_search_configured: bool,
+    memory_enabled: bool,
+) -> Vec<ChatToolDefinition> {
+    crate::mcp::types::default_list_native_builtin_tool_defs(
+        native,
+        web_search_configured,
+        memory_enabled,
+    )
+}
+
+pub const fn default_image_generation_output_limit() -> u64 {
+    4
+}
+
+pub const fn default_image_generation_timeout_ms() -> u64 {
+    300_000
+}
+
+pub fn default_open_external_url(_url: &str) -> Result<(), String> {
+    Err("Desktop shell browser opener is unavailable in standalone mode".to_string())
+}
+
+pub fn default_spawn_task(fut: BoxFuture<'static, ()>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
     }
 }
 
@@ -622,4 +675,17 @@ pub fn default_native_tool_meta(name: &str) -> Option<NativeToolMeta> {
         _ => return None,
     };
     Some(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_tools_host_provides_safe_defaults() {
+        assert!(host().is_reserved_mcp_server_name("Kivio-server"));
+        assert!(!host().is_desktop_runtime());
+        assert!(host().open_external_url("https://example.com").is_err());
+        assert!(host().native_tool_meta("read").is_some());
+    }
 }

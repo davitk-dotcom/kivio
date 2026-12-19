@@ -1,14 +1,29 @@
 //! Zero-dependency JSON top-level `"identifier"` extractor shared by `build.rs` and unit tests
-//! to keep `KIVIO_IS_DEV_CHANNEL` strictly aligned with `src-tauri/build.rs`.
+//! to keep `KIVIO_APP_IDENTIFIER` and `KIVIO_IS_DEV_CHANNEL` strictly aligned with `src-tauri/build.rs`.
 
-pub(crate) fn resolve_is_dev_channel(base_json: Option<&str>, overlay_json: Option<&str>) -> bool {
+pub(crate) fn resolve_app_identifier(
+    base_json: Option<&str>,
+    overlay_json: Option<&str>,
+) -> &'static str {
     let identifier = overlay_json
         .and_then(|raw| extract_top_level_string_field(raw, "identifier"))
-        .or_else(|| base_json.and_then(|raw| extract_top_level_string_field(raw, "identifier")));
-    matches!(
-        identifier.as_deref(),
-        Some("com.zmair.kivio.dev" | "com.zmair.kivio.test")
-    )
+        .or_else(|| base_json.and_then(|raw| extract_top_level_string_field(raw, "identifier")))
+        .unwrap_or_else(|| "com.zmair.kivio".to_owned());
+    match identifier.as_str() {
+        "com.zmair.kivio" => "com.zmair.kivio",
+        "com.zmair.kivio.dev" => "com.zmair.kivio.dev",
+        "com.zmair.kivio.test" => "com.zmair.kivio.test",
+        other => panic!("unsupported Kivio identity: {other}"),
+    }
+}
+
+pub(crate) fn is_dev_identifier(identifier: &str) -> bool {
+    matches!(identifier, "com.zmair.kivio.dev" | "com.zmair.kivio.test")
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_is_dev_channel(base_json: Option<&str>, overlay_json: Option<&str>) -> bool {
+    is_dev_identifier(resolve_app_identifier(base_json, overlay_json))
 }
 
 pub(crate) fn extract_top_level_string_field(json: &str, target_key: &str) -> Option<String> {
@@ -203,5 +218,27 @@ mod tests {
             Some(prod),
             Some(r#"{"productName":"Kivio \"}\" Dev","identifier":"com.zmair.kivio.dev"}"#)
         ));
+
+        // Direct identifier extraction and absent tauri.conf.json fallback
+        assert_eq!(resolve_app_identifier(Some(prod), None), "com.zmair.kivio");
+        assert_eq!(
+            resolve_app_identifier(Some(prod), Some(dev)),
+            "com.zmair.kivio.dev"
+        );
+        assert_eq!(
+            resolve_app_identifier(Some(prod), Some(test)),
+            "com.zmair.kivio.test"
+        );
+        assert_eq!(resolve_app_identifier(None, None), "com.zmair.kivio");
+        assert_eq!(
+            resolve_app_identifier(None, Some(dev)),
+            "com.zmair.kivio.dev"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported Kivio identity")]
+    fn rejects_unknown_identifier() {
+        let _ = resolve_app_identifier(None, Some(r#"{"identifier":"com.example.other"}"#));
     }
 }

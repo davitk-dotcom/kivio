@@ -19,29 +19,9 @@ use crate::host::{AppHandle, Emitter, Manager};
 use crate::kivio_link::ownership::ServerOwnershipGuard;
 use crate::kivio_link::shell::ShellAggregateKind;
 
-struct HostOutboundNetwork;
-
-impl kivio_remote::network::OutboundNetwork for HostOutboundNetwork {
-    fn http_client_builder(&self) -> reqwest::ClientBuilder {
-        crate::network_proxy::client_builder()
-    }
-
-    fn connect_websocket(
-        &self,
-        request: tokio_tungstenite::tungstenite::http::Request<()>,
-    ) -> kivio_remote::network::BoxWsConnectFuture {
-        Box::pin(crate::network_proxy::connect_websocket(request))
-    }
-}
-
-pub(crate) fn ensure_outbound_network() {
-    kivio_remote::network::install_outbound_network(Arc::new(HostOutboundNetwork));
-}
-
-/// Attaches the host `RemoteBackend`, outbound proxy hook, and snapshot event
-/// listeners to `gateway` so both desktop and headless `kivio up` share one setup.
+/// Attaches the host `RemoteBackend` and snapshot event listeners to `gateway`
+/// so both desktop and headless `kivio up` share one setup.
 pub(crate) fn attach_host_hooks(app: &AppHandle, gateway: &Arc<RemoteWebGateway>) {
-    ensure_outbound_network();
     gateway.set_backend(Arc::new(backend::HostBackend(app.clone())));
     let app_for_remote = app.clone();
     gateway.set_snapshot_listener(Arc::new(move |snap| {

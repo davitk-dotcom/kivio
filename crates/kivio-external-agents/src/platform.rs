@@ -95,12 +95,12 @@ pub fn validate_conversation_id(id: &str) -> Result<(), String> {
     }
 }
 
-/// Atomically writes UTF-8 text via the active [`crate::host::ExternalAgentHost`].
+/// Atomically writes UTF-8 text via [`kivio_host_core::storage::atomic_write_file`].
 pub fn atomic_write(path: &Path, content: &str, label: &str) -> Result<(), String> {
-    crate::host::host().atomic_write_bytes(path, content.as_bytes(), label)
+    kivio_host_core::storage::atomic_write_file(path, content.as_bytes(), label)
 }
 
-/// Atomically writes raw bytes via the active [`crate::host::ExternalAgentHost`].
+/// Atomically writes raw bytes via [`kivio_host_core::storage::atomic_write_file`].
 pub fn atomic_write_bytes(path: &Path, content: &[u8], label: &str) -> Result<(), String> {
-    crate::host::host().atomic_write_bytes(path, content, label)
+    kivio_host_core::storage::atomic_write_file(path, content, label)
 }

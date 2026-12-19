@@ -583,6 +583,7 @@ mod tests {
     }
 
     fn open() -> Connection {
+        crate::host_wiring::install_all_hosts();
         let db = Connection::open_in_memory().unwrap();
         initialize(&db).unwrap();
         db
@@ -657,7 +658,7 @@ mod tests {
         drop(tasks);
         for _ in 0..2 {
             let app = AppHandle::new(dir.path().to_owned());
-            crate::host::lifecycle::install_host_work(&app, dir.path(), Some(&owner)).unwrap();
+            crate::host_lifecycle::install_host_work(&app, dir.path(), Some(&owner)).unwrap();
             install(&app, dir.path(), owner.write_permit()).unwrap();
             let rows = page(&app.state::<Store>().db.lock(), 0).unwrap();
             assert_eq!(rows.len(), 1);

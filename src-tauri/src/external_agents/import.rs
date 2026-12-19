@@ -56,7 +56,6 @@ fn imported_message_to_chat_message(msg: ImportedChatMessage) -> ChatMessage {
 }
 
 pub fn save_import_record(app: &AppHandle, record: &ImportRecord) -> Result<(), String> {
-    super::ensure_host_installed();
     let root = app.chat_data_root()?;
     save_import_record_in(&root, record)
 }
@@ -91,7 +90,6 @@ pub async fn list_importable_for_project(
     app: &AppHandle,
     project_id: &str,
 ) -> Result<Vec<ImportableSession>, String> {
-    super::ensure_host_installed();
     let project = crate::chat::storage::find_project_by_id(app, project_id)?;
     let root = project
         .root_path
@@ -197,7 +195,6 @@ pub async fn import_one_session(
     agent_id: &str,
     session_id: &str,
 ) -> Result<String, String> {
-    super::ensure_host_installed();
     let (app, project_id, agent_id, session_id) = (
         app.clone(),
         project_id.to_owned(),

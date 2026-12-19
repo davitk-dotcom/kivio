@@ -541,8 +541,8 @@ impl HostMatrixHarness {
         let settings = crate::settings::Settings::default();
         let usage_dir = data_dir.join("usage");
         std::fs::create_dir_all(&usage_dir).unwrap();
-        crate::host::lifecycle::install_runtime(&app, settings.clone(), usage_dir);
-        crate::host::lifecycle::install_host_work(&app, &data_dir, Some(&ownership)).unwrap();
+        crate::host_lifecycle::install_runtime(&app, settings.clone(), usage_dir);
+        crate::host_lifecycle::install_host_work(&app, &data_dir, Some(&ownership)).unwrap();
         app.manage(crate::bots::Bots::load(data_dir.join("bots")).unwrap());
         app.manage(crate::im::ImGateway::load(data_dir.join("im")).unwrap());
 

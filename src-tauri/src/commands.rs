@@ -243,7 +243,6 @@ async fn apply_settings(
     if preserve_oauth {
         crate::mcp::manager::preserve_live_oauth(&mut sanitized, &previous_settings);
     }
-    crate::external_agents::ensure_host_installed();
     crate::external_agents::provider_profile::retry_profile_recovery()?;
     let profile_agents =
         crate::external_agents::provider_profile::changed_agents(&previous_settings, &sanitized);

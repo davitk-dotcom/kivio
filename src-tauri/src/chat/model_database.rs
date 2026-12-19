@@ -6,12 +6,11 @@ use crate::host::Emitter;
 #[cfg(test)]
 pub(crate) use kivio_host_core::model_database::merge_user_entries;
 pub(crate) use kivio_host_core::model_database::Snapshot;
-use kivio_host_core::model_database::{init_data_dir_resolver, install_in_dir, MAX_BYTES};
+use kivio_host_core::model_database::{install_in_dir, MAX_BYTES};
 
 const URL: &str = "https://raw.githubusercontent.com/ZMGID/kivio-models/main/v1/modelDatabase.json";
 
 pub(crate) fn snapshot() -> Arc<Snapshot> {
-    init_data_dir_resolver(crate::app_data::app_data_dir);
     kivio_host_core::model_database::snapshot()
 }
 
@@ -22,7 +21,6 @@ pub(crate) fn get_model_database() -> Snapshot {
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn update_model_database(app: crate::host::AppHandle) -> Result<Snapshot, String> {
-    init_data_dir_resolver(crate::app_data::app_data_dir);
     static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = UPDATE
         .try_lock()

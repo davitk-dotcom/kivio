@@ -397,7 +397,7 @@ pub(super) fn accumulate_source_ids(conversation: &Conversation, until_id: &str)
 }
 
 /// Merge the run's committed summaries after either terminal persistence or crash recovery.
-pub(in crate::chat) fn apply_run_compaction(
+pub(crate) fn apply_run_compaction(
     conversation: &mut Conversation,
     boundaries: Vec<CompactionBoundaryRecord>,
     summary: Option<ConversationContextSummary>,

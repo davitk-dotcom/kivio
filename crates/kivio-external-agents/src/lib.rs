@@ -43,7 +43,7 @@ pub mod stream;
 pub mod types;
 pub mod wsl;
 
-pub use host::{install_host, ExternalAgentHost};
+pub use host::{install_host, ExternalAgentHost, StandaloneExternalAgentHost};
 pub use mcp_protocol::McpCredentialHandle;
 pub use protocol_helpers::{
     is_qualified_html_render_name, persistent_protocol_tag, usage_tokens_all_zero,

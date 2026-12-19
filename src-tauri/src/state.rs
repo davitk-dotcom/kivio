@@ -67,7 +67,6 @@ pub struct AppState {
     provider_runtime: crate::chat::provider_runtime::ProviderRuntimeState,
     /// MCP 会话池与持久化工具 schema 快照的领域句柄；内部索引只由 mcp 模块拥有。
     mcp_runtime: crate::mcp::McpRuntimeState,
-    pub(crate) note_catalog: crate::notes::NoteCatalog,
     /// Token usage ledger directory under app data. Model providers can append records
     /// without needing an AppHandle threaded through every call path.
     pub usage_dir: PathBuf,
@@ -104,6 +103,38 @@ pub struct AppState {
     pub(crate) automation_runs: crate::automation::AutomationRunState,
     /// 旁路提问流式请求的取消注册表。
     side_ask: crate::chat::commands::side_ask::SideAskState,
+}
+
+#[cfg(test)]
+fn install_hosts_for_test() {
+    crate::host_wiring::install_all_hosts();
+}
+
+impl kivio_tools::ShellToolRuntime for AppState {
+    fn playwright_extension_token(&self) -> String {
+        self.settings_read()
+            .chat_tools
+            .playwright_extension_token
+            .clone()
+    }
+
+    fn background_commands(
+        &self,
+    ) -> Arc<crate::native_tools::background_registry::BackgroundCommandRegistry> {
+        self.background_commands_handle()
+    }
+}
+
+impl kivio_tools::ShellToolRuntime for crate::host::State<'_, AppState> {
+    fn playwright_extension_token(&self) -> String {
+        self.inner().playwright_extension_token()
+    }
+
+    fn background_commands(
+        &self,
+    ) -> Arc<crate::native_tools::background_registry::BackgroundCommandRegistry> {
+        self.inner().background_commands()
+    }
 }
 
 impl AppState {
@@ -207,6 +238,8 @@ impl AppState {
         offline_models: std::sync::Arc<OfflineModelManager>,
         rapidocr: std::sync::Arc<RapidOcrClient>,
     ) -> Self {
+        #[cfg(test)]
+        install_hosts_for_test();
         let mcp_runtime = crate::mcp::McpRuntimeState::load(&usage_dir);
         let request_debug = crate::chat::request_debug::RequestDebugState::new(&usage_dir);
         let native_diagnostics = crate::external_agents::diagnostics::NativeDiagnostics::new(
@@ -241,7 +274,6 @@ impl AppState {
             mcp_runtime,
             usage_dir,
             usage_ledger: Default::default(),
-            note_catalog: Default::default(),
             http: http.into(),
             #[cfg(all(feature = "desktop", target_os = "macos"))]
             macos_ocr,

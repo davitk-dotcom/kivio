@@ -1972,6 +1972,7 @@ mod tests {
 
     #[test]
     fn plan_delegation_respects_chat_builder_and_depth_gates() {
+        crate::host_wiring::install_all_hosts();
         let plan = crate::chat::types::AgentPlanState {
             mode: crate::chat::types::AgentPlanMode::Plan,
             ..Default::default()
@@ -2020,6 +2021,7 @@ mod tests {
 
     #[test]
     fn orchestration_tools_are_appended_only_for_the_brain() {
+        crate::host_wiring::install_all_hosts();
         let mut conversation: Conversation = serde_json::from_value(serde_json::json!({
             "id": "test", "title": "test", "provider_id": "provider", "model": "model",
             "messages": [], "created_at": 1, "updated_at": 1
@@ -2056,6 +2058,7 @@ mod tests {
     /// size_bytes，穿过 build_assistant_message 后落在 ChatMessage.artifacts。
     #[test]
     fn native_image_becomes_assistant_message_artifact() {
+        crate::host_wiring::install_all_hosts();
         let images = vec![GeneratedImageData {
             mime_type: "image/png".to_string(),
             // base64("hello") = "aGVsbG8=" → 解码 5 字节。

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::host::{AppHandle, State};
-use crate::native_tools::AppSettingsMcpHost;
+use crate::mcp::AppSettingsMcpHost;
 use crate::state::AppState;
 
 /// 读取清单与本地安装状态。

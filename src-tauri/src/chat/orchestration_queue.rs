@@ -3730,6 +3730,7 @@ pub(crate) mod tests {
 
     #[test]
     fn only_host_remote_mail_can_carry_a_large_original_and_reply() {
+        crate::host_wiring::install_all_hosts();
         let remote = "msg_peer_12345678-1234-8234-9234-123456789abc";
         let local = "msg_peer_12345678-1234-4234-9234-123456789abc";
         let body = "文".repeat(16 * 1024);
@@ -3743,6 +3744,7 @@ pub(crate) mod tests {
 
     #[test]
     fn child_admission_resumes_with_one_identity_and_publishes_its_task_atomically() {
+        crate::host_wiring::install_all_hosts();
         let dir = tempfile::tempdir().unwrap();
         let queue = OrchestrationQueue::load(dir.path()).unwrap();
         let task = |options: &str, message_id: &str| ChildTask {
@@ -4572,13 +4574,13 @@ pub(crate) mod tests {
         let directory = root.path().join("orchestration");
         let guard = ServerOwnershipGuard::acquire(root.path()).unwrap();
         let owner = crate::host::AppHandle::new(root.path().to_owned());
-        crate::host::lifecycle::install_host_work(&owner, root.path(), Some(&guard)).unwrap();
+        crate::host_lifecycle::install_host_work(&owner, root.path(), Some(&guard)).unwrap();
         let queue = owner.state::<OrchestrationQueue>();
         let message = start_claimed_message(&queue);
         let before = fs::read(directory.join(FILE_NAME)).unwrap();
         for _ in 0..2 {
             let desktop = crate::host::AppHandle::new(root.path().to_owned());
-            crate::host::lifecycle::install_host_work(&desktop, root.path(), None).unwrap();
+            crate::host_lifecycle::install_host_work(&desktop, root.path(), None).unwrap();
             assert!(desktop.try_state::<OrchestrationQueue>().is_none());
             assert_eq!(before, fs::read(directory.join(FILE_NAME)).unwrap());
         }

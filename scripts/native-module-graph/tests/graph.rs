@@ -29,7 +29,9 @@ fn edge_evidence(edge: &Value) -> String {
     )
 }
 
-// Existing non-test native dependency component (43 modules; `settings`, `computer_control`,
+// Existing non-test native dependency component (33 modules; `host`, `host_lifecycle`, `host_ipc`,
+// `host_wiring`, `host_startup`, `connectors`, `native_tools`, `notes`, `offline_models`,
+// `rapidocr`, `replace_translation`, `screenshot`, `windows`, `settings`, `computer_control`,
 // `network_proxy`, `opencode_free`, and `provider_request` are outside the cycle).
 // Shrink or split this baseline in the same commit whenever modules leave the cycle.
 const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
@@ -41,14 +43,11 @@ const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "bots",
     "chat",
     "commands",
-    "connectors",
     "desktop_pet",
     "dock",
     "extension_sdk",
     "extensions",
     "external_agents",
-    "host",
-    "host_startup",
     "html_preview",
     "html_render",
     "im",
@@ -56,18 +55,12 @@ const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "lens_commands",
     "market",
     "mcp",
-    "native_tools",
-    "notes",
-    "offline_models",
     "peer_handoff",
     "plugins",
     "provider_oauth",
-    "rapidocr",
     "reading",
     "remote_web",
-    "replace_translation",
     "scheduled_tasks",
-    "screenshot",
     "self_config",
     "shortcuts",
     "skills",
@@ -75,7 +68,6 @@ const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "updates",
     "usage",
     "web_search",
-    "windows",
 ]];
 
 fn check_cycle_baseline(graph: &Value, baseline: &[&[&str]]) -> Result<(), String> {

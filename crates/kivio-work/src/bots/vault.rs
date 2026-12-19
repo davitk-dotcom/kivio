@@ -267,7 +267,7 @@ pub fn all_redactions_in(dir: &Path) -> Result<VaultRedactions, String> {
 }
 
 pub fn all_redactions_default() -> Result<VaultRedactions, String> {
-    match crate::host::host().app_data_dir() {
+    match kivio_host_core::app_data_dir() {
         Some(root) => all_redactions_in(&root.join("vault")),
         None => Ok(VaultRedactions::default()),
     }

@@ -462,6 +462,7 @@ mod tests {
     }
 
     fn make_conversation(id: &str, title: &str, messages: Vec<(&str, &str)>) -> Conversation {
+        crate::host_wiring::install_all_hosts();
         let msgs: Vec<serde_json::Value> = messages
             .into_iter()
             .enumerate()

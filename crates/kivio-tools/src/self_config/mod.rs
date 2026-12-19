@@ -175,8 +175,8 @@ pub async fn inspect(ctx: SelfConfigContext<'_>) -> Result<McpToolCallResult, St
 }
 
 fn status_summary(settings: &Settings, cwd: Option<&Path>) -> Value {
-    json!({"application":"Kivio","version":crate::host::host().app_version(),"os":std::env::consts::OS,
-        "appData":crate::host::host().app_data_dir(),"userSkills":crate::skills::kivio_skills_dir(),"cwd":cwd,
+    json!({"application":"Kivio","version":kivio_host_core::APP_VERSION,"os":std::env::consts::OS,
+        "appData":kivio_host_core::app_data_dir(),"userSkills":crate::skills::kivio_skills_dir(),"cwd":cwd,
         "skillRuntime":settings.chat_tools.native_tools.skill_runtime,"skillAutoMatch":settings.chat_tools.skill_auto_match,
         "skillScanPaths":settings.chat_tools.skill_scan_paths,"disabledSkillIds":settings.chat_tools.disabled_skill_ids,
         "configurationTools":{"inspect":settings.chat_tools.native_tools.read_file,"configure":settings.chat_tools.native_tools.run_command},

@@ -27,12 +27,10 @@ fn bundled_skills_dir(app: &AppHandle) -> Option<PathBuf> {
 }
 
 pub fn kivio_skills_dir() -> Option<PathBuf> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::skills::kivio_skills_dir()
 }
 
 pub fn user_skills_dir(_app: &AppHandle) -> Result<PathBuf, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::skills::user_skills_dir()
 }
 
@@ -45,7 +43,6 @@ pub fn build_registry_in(
     extra_paths: &[String],
     project_cwd: Option<&Path>,
 ) -> Result<SkillRegistry, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::skills::build_registry_in(
         extra_paths,
         project_cwd,
@@ -57,9 +54,8 @@ pub(crate) fn build_registry_with_plugins(
     app: &AppHandle,
     extra_paths: &[String],
     project_cwd: Option<&Path>,
-    plugins: &[crate::plugins::packages::Resolved],
+    plugins: &[kivio_tools::plugins::packages::Resolved],
 ) -> Result<SkillRegistry, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::skills::build_registry_with_plugins(
         extra_paths,
         project_cwd,
@@ -82,7 +78,6 @@ pub fn read_skill_detail_in(
     skill_id: &str,
     project_cwd: Option<&Path>,
 ) -> Result<SkillDetail, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::skills::read_skill_detail_in(
         extra_paths,
         skill_id,
@@ -98,7 +93,6 @@ pub async fn chat_skills_list(
     project_cwd: Option<String>,
 ) -> SkillListResult {
     crate::host::async_runtime::spawn_blocking(move || {
-        crate::native_tools::ensure_host_installed();
         let state = app.state::<AppState>();
         let paths = skill_scan_paths
             .unwrap_or_else(|| state.settings_read().chat_tools.skill_scan_paths.clone());
@@ -129,7 +123,6 @@ pub async fn chat_skills_read(
     project_cwd: Option<String>,
 ) -> SkillReadResult {
     crate::host::async_runtime::spawn_blocking(move || {
-        crate::native_tools::ensure_host_installed();
         let state = app.state::<AppState>();
         let settings = state.settings_read().chat_tools.clone();
         let cwd = project_cwd
@@ -193,22 +186,17 @@ pub async fn chat_skills_import(app: AppHandle, path: String) -> SkillImportResu
 }
 
 pub(crate) fn import_skill(_app: AppHandle, path: String) -> SkillImportResult {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::skills::import_skill(path)
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_skills_uninstall(_app: AppHandle, id: String) -> Result<(), String> {
-    crate::host::async_runtime::spawn_blocking(move || {
-        crate::native_tools::ensure_host_installed();
-        kivio_tools::skills::uninstall_skill(&id)
-    })
-    .await
-    .map_err(|error| format!("chat_skills_uninstall failed: {error}"))?
+    crate::host::async_runtime::spawn_blocking(move || kivio_tools::skills::uninstall_skill(&id))
+        .await
+        .map_err(|error| format!("chat_skills_uninstall failed: {error}"))?
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn chat_skills_install_from_url(_app: AppHandle, url: String) -> SkillImportResult {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::skills::install_skill_from_url_result(&url).await
 }

@@ -2002,6 +2002,7 @@ fn editing_assistant_reply_rewrites_replay_to_edited_final_answer() {
 }
 
 fn test_chat_message(id: &str, role: &str, content: &str, timestamp: i64) -> ChatMessage {
+    crate::host_wiring::install_all_hosts();
     ChatMessage {
         turn_model: None,
         turn_diff: None,

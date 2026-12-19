@@ -3,7 +3,7 @@
 pub use kivio_tools::self_config::{configure_definition, inspect_definition};
 
 use crate::mcp::native_registry::{NativeCallCtx, NativeToolFuture};
-use crate::native_tools::AppSettingsMcpHost;
+use crate::mcp::AppSettingsMcpHost;
 
 pub fn inspect(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     Box::pin(async move {

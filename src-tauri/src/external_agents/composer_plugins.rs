@@ -1196,7 +1196,6 @@ pub async fn chat_list_composer_plugins(
     conversation_id: Option<String>,
     project_id: Option<String>,
 ) -> Result<Vec<ComposerPluginItem>, String> {
-    super::ensure_host_installed();
     if let Some(agent) = agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let conv_id = conversation_id
             .as_deref()

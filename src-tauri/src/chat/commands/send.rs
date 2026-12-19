@@ -1071,6 +1071,7 @@ mod recovery_tests {
     }
 
     fn conversation(messages: Vec<Value>) -> Conversation {
+        crate::host_wiring::install_all_hosts();
         serde_json::from_value(json!({
             "id": "conv", "title": "Title", "provider_id": "provider", "model": "model",
             "created_at": 1, "updated_at": 2, "messages": messages,
@@ -1294,6 +1295,7 @@ mod automation_send_tests {
 
     #[test]
     fn automation_cannot_trigger_slash_commands_or_plan_approval() {
+        crate::host_wiring::install_all_hosts();
         for text in [
             "  ",
             "   /goal finish",

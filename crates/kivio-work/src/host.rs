@@ -16,67 +16,88 @@ pub struct ParsedSkillMeta {
 
 /// Narrow process-wide host contract implemented by `src-tauri`.
 ///
-/// Every method has a pure, Tauri-free default implementation so `kivio-work`
-/// compiles and passes all unit tests standalone.
+/// Every method is a mandatory contract so missing overrides fail at compile time;
+/// standalone unit tests use [`StandaloneWorkHost`].
 pub trait WorkHost: Send + Sync + 'static {
-    /// Returns Kivio's per-app data directory (matching `app_data::app_data_dir()`).
-    fn app_data_dir(&self) -> Option<PathBuf> {
-        default_app_data_dir()
-    }
-
-    /// Returns the user's home directory (matching `native_tools::user_home_dir()`).
-    fn user_home_dir(&self) -> Result<PathBuf, String> {
-        default_user_home_dir()
-    }
-
-    /// Resolves the default working directory from a configured root string.
-    fn default_working_directory(&self, configured_root: &str) -> Result<PathBuf, String> {
-        default_working_directory(self.app_data_dir().as_deref(), configured_root)
-    }
-
     /// Resolves the ordinary workspace directory for a conversation.
     fn ordinary_workspace_directory(
         &self,
         configured_root: &str,
         conversation_id: &str,
-    ) -> Result<PathBuf, String> {
-        let _ = conversation_id;
-        self.default_working_directory(configured_root)
-    }
+    ) -> Result<PathBuf, String>;
 
     /// Parses `SKILL.md` frontmatter metadata (`name`, `description`) for Bot exclusive skills.
+    fn parse_skill_meta(&self, raw: &str, path: &str) -> Option<ParsedSkillMeta>;
+
+    /// Maximum bytes accepted for a Bot rendered HTML page.
+    fn max_page_bytes(&self) -> usize;
+
+    /// Validates an automated/scheduled/bot prompt (rejecting empty text, slash commands,
+    /// or plan approval strings).
+    fn validate_automation_prompt(&self, content: &str) -> Result<(), String>;
+
+    /// Validates an orchestration queue submission text (non-empty and <= 16 KiB).
+    fn validate_queue_submission(&self, text: &str) -> Result<(), String>;
+
+    /// Validates a peer bot orchestration queue submission text (96 KiB for remote messages,
+    /// 16 KiB for local messages).
+    fn validate_peer_queue_submission(&self, text: &str, message_id: &str) -> Result<(), String>;
+}
+
+/// Pure, Tauri-free [`WorkHost`] test double for standalone tests.
+pub struct StandaloneWorkHost;
+
+impl WorkHost for StandaloneWorkHost {
+    fn ordinary_workspace_directory(
+        &self,
+        configured_root: &str,
+        conversation_id: &str,
+    ) -> Result<PathBuf, String> {
+        default_ordinary_workspace_directory(
+            kivio_host_core::app_data_dir().as_deref(),
+            configured_root,
+            conversation_id,
+        )
+    }
+
     fn parse_skill_meta(&self, raw: &str, _path: &str) -> Option<ParsedSkillMeta> {
         default_parse_skill_meta(raw)
     }
 
-    /// Maximum bytes accepted for a Bot rendered HTML page.
     fn max_page_bytes(&self) -> usize {
         DEFAULT_MAX_PAGE_BYTES
     }
 
-    /// Validates an automated/scheduled/bot prompt (rejecting empty text, slash commands,
-    /// or plan approval strings).
     fn validate_automation_prompt(&self, content: &str) -> Result<(), String> {
         default_validate_automation_prompt(content)
     }
 
-    /// Validates an orchestration queue submission text (non-empty and <= 16 KiB).
     fn validate_queue_submission(&self, text: &str) -> Result<(), String> {
         default_validate_queue_submission(text)
     }
 
-    /// Validates a peer bot orchestration queue submission text (96 KiB for remote messages,
-    /// 16 KiB for local messages).
     fn validate_peer_queue_submission(&self, text: &str, message_id: &str) -> Result<(), String> {
         default_validate_peer_queue_submission(text, message_id)
     }
 }
 
-struct DefaultWorkHost;
-impl WorkHost for DefaultWorkHost {}
-
 static HOST: OnceLock<Arc<dyn WorkHost>> = OnceLock::new();
-static FALLBACK_HOST: DefaultWorkHost = DefaultWorkHost;
+#[cfg(test)]
+static FALLBACK_HOST: StandaloneWorkHost = StandaloneWorkHost;
+
+#[cfg(test)]
+fn ensure_test_dependency_hosts() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        kivio_external_agents::install_host(Arc::new(
+            kivio_external_agents::StandaloneExternalAgentHost,
+        ));
+        kivio_chat_core::install_host(Arc::new(kivio_chat_core::StandaloneChatCoreHost));
+        kivio_remote::network::install_outbound_network(Arc::new(
+            kivio_remote::network::StandaloneOutboundNetwork,
+        ));
+    });
+}
 
 /// Registers the process-wide [`WorkHost`] implementation.
 ///
@@ -85,29 +106,25 @@ pub fn install_host(host: Arc<dyn WorkHost>) {
     let _ = HOST.set(host);
 }
 
-/// Returns the active [`WorkHost`], falling back to the standalone default in tests.
+/// Returns the active [`WorkHost`], falling back to [`StandaloneWorkHost`] in unit tests.
 pub fn host() -> &'static dyn WorkHost {
-    HOST.get()
-        .map(|installed| installed.as_ref())
-        .unwrap_or(&FALLBACK_HOST)
-}
+    #[cfg(test)]
+    ensure_test_dependency_hosts();
 
-pub fn default_app_data_dir() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("KIVIO_DATA_DIR").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(raw));
-    }
-    let identifier = if kivio_host_core::settings::is_dev_channel() {
-        "com.zmair.kivio.dev"
+    if let Some(installed) = HOST.get() {
+        installed.as_ref()
     } else {
-        "com.zmair.kivio"
-    };
-    directories::BaseDirs::new().map(|base| base.data_dir().join(identifier))
-}
-
-pub fn default_user_home_dir() -> Result<PathBuf, String> {
-    directories::UserDirs::new()
-        .map(|d| d.home_dir().to_path_buf())
-        .ok_or_else(|| "无法确定用户主目录".to_string())
+        #[cfg(test)]
+        {
+            &FALLBACK_HOST
+        }
+        #[cfg(not(test))]
+        {
+            panic!(
+                "kivio-work WorkHost is not installed; call host_wiring::install_all_hosts() at process startup"
+            );
+        }
+    }
 }
 
 pub fn default_working_directory(
@@ -120,9 +137,18 @@ pub fn default_working_directory(
     }
     Ok(app_data_dir
         .map(Path::to_path_buf)
-        .or_else(default_app_data_dir)
+        .or_else(kivio_host_core::app_data_dir)
         .ok_or_else(|| "app_data_dir unavailable".to_string())?
         .join("chat-workspaces"))
+}
+
+pub fn default_ordinary_workspace_directory(
+    app_data_dir: Option<&Path>,
+    configured_root: &str,
+    conversation_id: &str,
+) -> Result<PathBuf, String> {
+    let _ = conversation_id;
+    default_working_directory(app_data_dir, configured_root)
 }
 
 /// Lightweight standalone YAML-frontmatter parser for `SKILL.md` (`name:` / `description:`).
@@ -206,4 +232,23 @@ pub fn default_validate_peer_queue_submission(text: &str, message_id: &str) -> R
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_work_host_provides_safe_defaults() {
+        assert_eq!(host().max_page_bytes(), DEFAULT_MAX_PAGE_BYTES);
+        assert!(host().validate_queue_submission("hello").is_ok());
+        assert!(host().validate_automation_prompt("/clear").is_err());
+        let parsed = host()
+            .parse_skill_meta(
+                "---\nname: demo\ndescription: sample\n---\nbody",
+                "SKILL.md",
+            )
+            .expect("parsed skill");
+        assert_eq!(parsed.name, "demo");
+    }
 }

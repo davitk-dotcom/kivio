@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::host::{AppHandle, State};
-use crate::native_tools::AppSettingsMcpHost;
+use crate::mcp::AppSettingsMcpHost;
 use crate::state::AppState;
 
 #[cfg(test)]
@@ -21,14 +21,12 @@ pub mod details {
 
     #[cfg_attr(feature = "desktop", tauri::command)]
     pub async fn plugin_packages_describe(id: String) -> Result<Details, String> {
-        crate::native_tools::ensure_host_installed();
         kivio_tools::plugins::packages::details::plugin_packages_describe(id).await
     }
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn plugin_packages_list() -> Result<Vec<Package>, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::plugins::packages::plugin_packages_list().await
 }
 
@@ -37,7 +35,6 @@ pub async fn plugin_packages_import(
     source: String,
     subdirectory: Option<String>,
 ) -> Result<Package, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::plugins::packages::plugin_packages_import(source, subdirectory).await
 }
 
@@ -64,12 +61,10 @@ pub async fn plugin_packages_remove(
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn workflow_hooks_get() -> Result<Value, String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::plugins::packages::workflow_hooks_get()
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn workflow_hooks_save(config: Value) -> Result<(), String> {
-    crate::native_tools::ensure_host_installed();
     kivio_tools::plugins::packages::workflow_hooks_save(config)
 }
