@@ -1,6 +1,6 @@
 # SubAgent 重构规格：可继续的异步子代理协作
 
-**状态：本地规格定稿，已按后续 `implement` 指令实施。** 日期：2026-09-12。适用范围：Kivio 内置运行时。实施证据与未验证范围见 [验收报告](../../.scratch/subagent-runtime-refactor/acceptance.md)。未向外部平台发布任务。
+**状态：本地规格定稿，已按后续 `implement` 指令实施。** 日期：2026-09-12。适用范围：Kivio 内置运行时。实施证据与未验证范围见 `.scratch/subagent-runtime-refactor/acceptance.md`。未向外部平台发布任务。
 
 本文收敛当前讨论与源码研究。六项产品选择已经由用户确认，其余工程选择由本规格明确限定，以便后续实施；研究文档中的其他候选能力不自动成为本期需求。
 

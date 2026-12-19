@@ -11,6 +11,7 @@ use crate::{
     },
     state::AppState,
 };
+use kivio_host_core::sqlite::{open_owned_rw, OwnedSqliteOptions};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -75,8 +76,7 @@ fn now() -> i64 {
 
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
-        "PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS notifications (
+        "CREATE TABLE IF NOT EXISTS notifications (
           id TEXT PRIMARY KEY, conversation TEXT NOT NULL, run TEXT NOT NULL,
           interaction TEXT NOT NULL, anchor TEXT, kind TEXT NOT NULL,
           created INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0,
@@ -186,8 +186,11 @@ fn task_outcome(status: RunStatus) -> Option<&'static str> {
 
 pub(crate) fn install(app: &AppHandle, root: &Path, permit: HostWritePermit) -> Result<(), String> {
     permit.check()?;
-    let mut db =
-        Connection::open(root.join("device-notifications.sqlite3")).map_err(|e| e.to_string())?;
+    let mut db = open_owned_rw(
+        &root.join("device-notifications.sqlite3"),
+        OwnedSqliteOptions::wal(),
+    )
+    .map_err(|e| e.to_string())?;
     initialize(&db).map_err(|e| e.to_string())?;
     // Draft recovery and scheduler reconciliation have already run. Recheck
     // their committed outcomes in case the process exited before the last edge.

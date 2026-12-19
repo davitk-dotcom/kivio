@@ -62,15 +62,13 @@ fn is_backup_sidecar(relative: &Path) -> bool {
 }
 
 fn open_bot_database(path: &Path) -> Result<rusqlite::Connection, String> {
-    use rusqlite::OpenFlags;
-
     if !path.symlink_metadata().map_err(error)?.is_file() {
         return Err("Bot 备份需要常规数据库文件".into());
     }
     let path = path.canonicalize().map_err(error)?;
-    rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    kivio_host_core::sqlite::open_owned_readonly(
+        &path,
+        kivio_host_core::sqlite::DEFAULT_BUSY_TIMEOUT,
     )
     .map_err(|err| format!("无法读取 Bot 数据库：{err}"))
 }
@@ -174,16 +172,20 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
                 if !path.symlink_metadata().map_err(error)?.is_dir() {
                     return Err("Bot 备份源必须是本机目录".into());
                 }
+                if !bot_db.symlink_metadata().map_err(error)?.is_file() {
+                    return Err("Bot 备份需要常规数据库文件".into());
+                }
                 let snapshot = tempfile::tempdir_in(&parent).map_err(error)?;
                 let snapshot_dir = snapshot.path().join(BOT_DIRECTORY);
                 fs::create_dir(&snapshot_dir).map_err(error)?;
                 let snapshot_db = snapshot_dir.join(BOT_DATABASE);
-                let db = open_bot_database(&bot_db)?;
-                db.busy_timeout(std::time::Duration::from_secs(5))
-                    .map_err(error)?;
-                db.execute(
-                    "VACUUM INTO ?1",
-                    [snapshot_db.to_str().ok_or("备份路径不是 UTF-8")?],
+                if snapshot_db.to_str().is_none() {
+                    return Err("备份路径不是 UTF-8".into());
+                }
+                kivio_host_core::sqlite::vacuum_into(
+                    &bot_db,
+                    &snapshot_db,
+                    kivio_host_core::sqlite::DEFAULT_BUSY_TIMEOUT,
                 )
                 .map_err(|err| format!("无法备份 Bot 数据库：{err}"))?;
                 append(&mut zip, snapshot.path(), &snapshot_db, &mut remaining)?;

@@ -19,6 +19,15 @@ const LEGACY_KEYRING_MIGRATION_ALLOWLIST = new Set([
   'src-tauri/src/provider_oauth.rs',
 ])
 
+const SQLITE_DIRECT_OPEN_ALLOWLIST = new Set([
+  'crates/kivio-host-core/src/sqlite.rs',
+  'crates/kivio-host-core/src/ownership.rs',
+])
+
+const SQLITE_DIRECT_OPEN_EXCLUDED_PREFIXES = [
+  'crates/kivio-link-server/',
+]
+
 const PROGRESS_RING_DURATION_ALLOWLIST = new Set([
   'src/chat/ContextIndicator.tsx',
   'src/chat/ExternalCliAccount.tsx',
@@ -294,6 +303,372 @@ export function checkNoNewKeyringUsage(root) {
   return violations
 }
 
+function isRustIdentChar(ch) {
+  return ch !== undefined && /[A-Za-z0-9_]/.test(ch)
+}
+
+function blankSpanPreservingNewlines(chars, source, from, to) {
+  for (let k = from; k < to; k++) {
+    chars[k] = source[k] === '\n' ? '\n' : ' '
+  }
+}
+
+function maskRustCommentsAndLiterals(source) {
+  const n = source.length
+  const out = new Array(n)
+  let i = 0
+
+  while (i < n) {
+    const ch = source[i]
+    const next = source[i + 1]
+
+    if (ch === '/' && next === '/') {
+      const start = i
+      i += 2
+      while (i < n && source[i] !== '\n') i++
+      blankSpanPreservingNewlines(out, source, start, i)
+      continue
+    }
+
+    if (ch === '/' && next === '*') {
+      const start = i
+      i += 2
+      let depth = 1
+      while (i < n && depth > 0) {
+        if (source[i] === '/' && source[i + 1] === '*') {
+          depth++
+          i += 2
+        } else if (source[i] === '*' && source[i + 1] === '/') {
+          depth--
+          i += 2
+        } else {
+          i++
+        }
+      }
+      blankSpanPreservingNewlines(out, source, start, i)
+      continue
+    }
+
+    if (
+      (ch === 'r' || ((ch === 'b' || ch === 'c') && next === 'r')) &&
+      !isRustIdentChar(source[i - 1])
+    ) {
+      const prefixLen = ch === 'r' ? 1 : 2
+      let j = i + prefixLen
+      let hashes = 0
+      while (j < n && source[j] === '#') {
+        hashes++
+        j++
+      }
+      if (j < n && source[j] === '"') {
+        const start = i
+        j++
+        while (j < n) {
+          if (source[j] === '"') {
+            let k = 0
+            while (k < hashes && source[j + 1 + k] === '#') k++
+            if (k === hashes) {
+              j += 1 + hashes
+              break
+            }
+          }
+          j++
+        }
+        blankSpanPreservingNewlines(out, source, start, j)
+        i = j
+        continue
+      }
+    }
+
+    if (ch === '"') {
+      const start = i
+      i++
+      while (i < n) {
+        if (source[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (source[i] === '"') {
+          i++
+          break
+        }
+        i++
+      }
+      blankSpanPreservingNewlines(out, source, start, i)
+      continue
+    }
+
+    if (ch === "'") {
+      if (next === '\\') {
+        const start = i
+        i += 2
+        if (i < n) i++
+        while (i < n && source[i] !== "'" && source[i] !== '\n') i++
+        if (i < n && source[i] === "'") i++
+        blankSpanPreservingNewlines(out, source, start, i)
+        continue
+      }
+      if (i + 1 < n && next !== '\n' && next !== "'") {
+        const cp = source.codePointAt(i + 1)
+        const step = cp !== undefined && cp > 0xffff ? 2 : 1
+        if (source[i + 1 + step] === "'") {
+          const end = i + 2 + step
+          blankSpanPreservingNewlines(out, source, i, end)
+          i = end
+          continue
+        }
+      }
+    }
+
+    out[i] = ch
+    i++
+  }
+
+  return out.join('')
+}
+
+function skipWs(s, pos) {
+  while (pos < s.length && /\s/.test(s[pos])) pos++
+  return pos
+}
+
+function findMatchingDelimiter(s, openIdx, openCh, closeCh) {
+  let depth = 0
+  for (let i = openIdx; i < s.length; i++) {
+    if (s[i] === openCh) depth++
+    else if (s[i] === closeCh) {
+      depth--
+      if (depth === 0) return i + 1
+    }
+  }
+  return s.length
+}
+
+function splitTopLevelCommas(expr) {
+  const parts = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < expr.length; i++) {
+    if (expr[i] === '(') depth++
+    else if (expr[i] === ')') depth--
+    else if (expr[i] === ',' && depth === 0) {
+      parts.push(expr.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(expr.slice(start))
+  return parts
+}
+
+function isTestOnlyPredicate(expr) {
+  const trimmed = expr.trim()
+  if (trimmed === 'test') return true
+  const allMatch = /^all\s*\(([\s\S]*)\)$/.exec(trimmed)
+  if (!allMatch) return false
+  return splitTopLevelCommas(allMatch[1]).some((part) => isTestOnlyPredicate(part))
+}
+
+function isTestOnlyCfgAttr(attrBody) {
+  const match = /^cfg\s*\(([\s\S]*)\)$/.exec(attrBody.trim())
+  return match ? isTestOnlyPredicate(match[1]) : false
+}
+
+function readRustIdent(s, pos) {
+  if (pos >= s.length || !/[A-Za-z_]/.test(s[pos])) return null
+  let end = pos + 1
+  while (end < s.length && /[A-Za-z0-9_]/.test(s[end])) end++
+  return { ident: s.slice(pos, end), end }
+}
+
+const RUST_SEMICOLON_ITEMS = new Set(['use', 'type', 'static', 'let'])
+const RUST_BRACE_OR_SEMICOLON_ITEMS = new Set([
+  'mod', 'fn', 'struct', 'enum', 'union', 'trait', 'impl', 'extern', 'macro_rules',
+])
+const RUST_ITEM_MODIFIERS = new Set(['default', 'async', 'unsafe'])
+
+function classifyRustAnnotatedItem(s, start) {
+  let pos = skipWs(s, start)
+  while (pos < s.length) {
+    const tok = readRustIdent(s, pos)
+    if (!tok) return 'other'
+    const { ident, end } = tok
+    if (ident === 'pub') {
+      pos = skipWs(s, end)
+      if (s[pos] === '(') pos = findMatchingDelimiter(s, pos, '(', ')')
+      pos = skipWs(s, pos)
+      continue
+    }
+    if (RUST_ITEM_MODIFIERS.has(ident)) {
+      pos = skipWs(s, end)
+      continue
+    }
+    if (ident === 'const') {
+      const nextPos = skipWs(s, end)
+      const nextTok = readRustIdent(s, nextPos)
+      if (nextTok && (nextTok.ident === 'fn' || nextTok.ident === 'unsafe' || nextTok.ident === 'extern')) {
+        pos = nextPos
+        continue
+      }
+      return 'semicolon'
+    }
+    if (RUST_SEMICOLON_ITEMS.has(ident)) return 'semicolon'
+    if (RUST_BRACE_OR_SEMICOLON_ITEMS.has(ident)) return 'item'
+    return 'other'
+  }
+  return 'other'
+}
+
+function findRustAnnotatedItemEnd(s, start) {
+  let pos = skipWs(s, start)
+  while (pos < s.length && s[pos] === '#') {
+    const bracketPos = skipWs(s, pos + 1)
+    if (s[bracketPos] === '[') {
+      pos = skipWs(s, findMatchingDelimiter(s, bracketPos, '[', ']'))
+      continue
+    }
+    break
+  }
+
+  const kind = classifyRustAnnotatedItem(s, pos)
+  let paren = 0
+  let bracket = 0
+  let brace = 0
+
+  while (pos < s.length) {
+    const ch = s[pos]
+    if (paren === 0 && bracket === 0 && brace === 0) {
+      if (kind === 'semicolon') {
+        if (ch === ';') return pos + 1
+      } else if (kind === 'item') {
+        if (ch === ';') return pos + 1
+        if (ch === '{') return findMatchingDelimiter(s, pos, '{', '}')
+      } else {
+        if (ch === ';') return pos + 1
+        if (ch === ',') return pos + 1
+        if (ch === '}') return pos
+        if (ch === ':' && s[pos + 1] === ':' && s[pos + 2] === '<') {
+          pos = findMatchingDelimiter(s, pos + 2, '<', '>')
+          continue
+        }
+        if (ch === '{') {
+          const afterBrace = findMatchingDelimiter(s, pos, '{', '}')
+          const peek = skipWs(s, afterBrace)
+          if (s[peek] === '=' && s[peek + 1] === '>') {
+            pos = peek + 2
+            continue
+          }
+          return s[peek] === ',' ? peek + 1 : afterBrace
+        }
+      }
+    }
+
+    if (ch === '(') paren++
+    else if (ch === ')' && paren > 0) paren--
+    else if (ch === '[') bracket++
+    else if (ch === ']' && bracket > 0) bracket--
+    else if (ch === '{') brace++
+    else if (ch === '}') {
+      if (brace === 0) return pos
+      brace--
+    }
+    pos++
+  }
+
+  return s.length
+}
+
+export function stripRustCfgTest(source) {
+  const masked = maskRustCommentsAndLiterals(source)
+  const chars = [...masked]
+  const n = masked.length
+  let i = 0
+  let braceDepth = 0
+
+  while (i < n) {
+    const ch = masked[i]
+    if (ch === '{') {
+      braceDepth++
+      i++
+      continue
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) braceDepth--
+      i++
+      continue
+    }
+    if (ch === '#') {
+      const next = skipWs(masked, i + 1)
+      if (masked[next] === '!') {
+        const bracketPos = skipWs(masked, next + 1)
+        if (masked[bracketPos] === '[') {
+          const afterAttr = findMatchingDelimiter(masked, bracketPos, '[', ']')
+          const attrBody = masked.slice(bracketPos + 1, afterAttr - 1)
+          if (isTestOnlyCfgAttr(attrBody)) {
+            if (braceDepth === 0) {
+              blankSpanPreservingNewlines(chars, masked, i, n)
+              break
+            }
+            let end = afterAttr
+            let inner = 0
+            while (end < n) {
+              if (masked[end] === '{') inner++
+              else if (masked[end] === '}') {
+                if (inner === 0) break
+                inner--
+              }
+              end++
+            }
+            blankSpanPreservingNewlines(chars, masked, i, end)
+            i = end
+            continue
+          }
+        }
+      } else if (masked[next] === '[') {
+        const afterAttr = findMatchingDelimiter(masked, next, '[', ']')
+        const attrBody = masked.slice(next + 1, afterAttr - 1)
+        if (isTestOnlyCfgAttr(attrBody)) {
+          const end = findRustAnnotatedItemEnd(masked, afterAttr)
+          blankSpanPreservingNewlines(chars, masked, i, end)
+          i = end
+          continue
+        }
+      }
+    }
+    i++
+  }
+
+  return chars.join('')
+}
+
+export function checkSqliteOpenCentralized(root) {
+  const violations = []
+  const rsFiles = [
+    ...walkFiles(path.join(root, 'src-tauri/src'), (name) => name.endsWith('.rs')),
+    ...walkFiles(path.join(root, 'crates'), (name) => name.endsWith('.rs')),
+  ]
+  for (const file of rsFiles) {
+    const rel = relPath(root, file)
+    const segments = rel.split('/')
+    const baseName = segments[segments.length - 1]
+    if (segments.includes('target') || segments.includes('tests')) continue
+    if (baseName.endsWith('tests.rs')) continue
+    if (SQLITE_DIRECT_OPEN_ALLOWLIST.has(rel)) continue
+    if (SQLITE_DIRECT_OPEN_EXCLUDED_PREFIXES.some((prefix) => rel.startsWith(prefix))) continue
+
+    const prodOnly = stripRustCfgTest(fs.readFileSync(file, 'utf8'))
+    for (const match of prodOnly.matchAll(/\bConnection::open(?:_with_flags)?\s*\(/g)) {
+      const line = prodOnly.slice(0, match.index).split('\n').length
+      violations.push({
+        kind: 'sqlite_direct_open_forbidden',
+        file: rel,
+        line,
+        detail: 'Use kivio_host_core::sqlite helpers instead of bare Connection::open / Connection::open_with_flags in production code.',
+      })
+    }
+  }
+  return violations
+}
+
 // CLI adapters own transport and native sessions. Chat commits a turn once.
 export function checkChatExecutionOwnership(root) {
   const violations = []
@@ -324,6 +699,7 @@ export function collectEngineeringViolations(root) {
     ...checkAppStateEncapsulation(root),
     ...checkChatExecutionOwnership(root),
     ...checkNoNewKeyringUsage(root),
+    ...checkSqliteOpenCentralized(root),
     ...checkLegacyLintCeilings(root),
     ...checkMarkdownLinks(root),
   ]
@@ -352,5 +728,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     }
     process.exit(1)
   }
-  console.log('Engineering invariants passed (CSS controls, scrollbars, motion tokens, AppState encapsulation, Chat turn ownership, no OS keyring, doc links).')
+  console.log('Engineering invariants passed (CSS controls, scrollbars, motion tokens, AppState encapsulation, Chat turn ownership, no OS keyring, centralized SQLite opens, doc links).')
 }
