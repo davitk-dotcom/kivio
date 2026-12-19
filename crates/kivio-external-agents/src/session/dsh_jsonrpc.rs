@@ -189,6 +189,24 @@ impl MapSessionState {
                     );
                 }
             }
+            Some("tool/ptc-dispatch-start") => {
+                if let (Some(id), Some(name)) = (
+                    data.get("subCallId").and_then(Value::as_str),
+                    data.get("name").and_then(Value::as_str),
+                ) {
+                    let input = data.get("arguments").cloned().unwrap_or(Value::Null);
+                    self.approval_calls.insert(
+                        (session_id.to_string(), id.to_string()),
+                        (name.to_string(), input),
+                    );
+                }
+            }
+            Some("tool/ptc-dispatch") => {
+                if let Some(id) = data.get("subCallId").and_then(Value::as_str) {
+                    self.approval_calls
+                        .remove(&(session_id.to_string(), id.to_string()));
+                }
+            }
             Some("tool/result") => {
                 if let Some(id) = data
                     .pointer("/message/source/callId")
@@ -363,18 +381,18 @@ enum ReadStep {
     Fatal,
 }
 
-async fn spawn_profile(
+fn build_profile_command(
     resolved_bin: &Path,
     args: &[String],
     cwd: &Path,
-    reasoning: Option<&str>,
     sandbox: Option<&str>,
     preset: Option<&str>,
-) -> Result<DshProcess, String> {
+    launch_patch: Option<&Path>,
+) -> tokio::process::Command {
     use crate::{dsh_profile, spawn, wsl};
 
-    let launch_patch = dsh_profile::ensure_profile_ready(resolved_bin, reasoning, preset).await?;
-    let mut command = spawn::cli_command(resolved_bin);
+    let mut command = spawn::agent_cli_command(&crate::providers::dsh::DSH_AGENT_DEF, resolved_bin);
+    spawn::bypass_loopback_proxy(&mut command);
     command
         .args(args)
         .current_dir(cwd)
@@ -384,7 +402,7 @@ async fn spawn_profile(
             "DSH_AGENT_PRESET",
             dsh_profile::normalize_agent_preset(preset),
         );
-    if let Some(path) = &launch_patch {
+    if let Some(path) = launch_patch {
         command
             .arg("--patch")
             .arg(wsl::path_for_cli(resolved_bin, path));
@@ -400,6 +418,28 @@ async fn spawn_profile(
         .stderr(std::process::Stdio::piped())
         .no_console_window()
         .kill_on_drop(true);
+    command
+}
+
+async fn spawn_profile(
+    resolved_bin: &Path,
+    args: &[String],
+    cwd: &Path,
+    reasoning: Option<&str>,
+    sandbox: Option<&str>,
+    preset: Option<&str>,
+) -> Result<DshProcess, String> {
+    use crate::{dsh_profile, spawn};
+
+    let launch_patch = dsh_profile::ensure_profile_ready(resolved_bin, reasoning, preset).await?;
+    let mut command = build_profile_command(
+        resolved_bin,
+        args,
+        cwd,
+        sandbox,
+        preset,
+        launch_patch.as_deref(),
+    );
     let mut child =
         spawn::AgentChild::spawn(&mut command).map_err(|e| format!("spawn dsh: {e}"))?;
     let stderr_tail = spawn::spawn_stderr_tail(child.stderr.take());
@@ -5637,6 +5677,113 @@ mod tests {
             Some(UnifiedAgentEvent::BackgroundTask { ref task_id, ref status, summary: Some(ref text), .. })
                 if task_id == "agent-1" && status == "completed" && text == "DSH_NAMED_SUBAGENT_DONE"
         ));
+    }
+
+    #[test]
+    fn build_profile_command_bypasses_loopback_proxy_and_tags_dsh_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("custom-dsh-wrapper.cmd");
+        let cmd = build_profile_command(
+            &bin,
+            &["--profile".to_string(), "kivio".to_string()],
+            dir.path(),
+            Some("workspace-write"),
+            Some("standard"),
+            None,
+        );
+        let envs: HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let no_proxy = envs
+            .get("NO_PROXY")
+            .and_then(|v| v.as_deref())
+            .unwrap_or("");
+        assert!(no_proxy.contains("127.0.0.1"), "NO_PROXY={no_proxy}");
+        assert!(no_proxy.contains("localhost"), "NO_PROXY={no_proxy}");
+        let marker = envs
+            .get("KIVIO_INTERNAL_CLI_RESOURCE")
+            .and_then(|v| v.as_deref())
+            .unwrap_or("");
+        assert!(marker.starts_with(r#"["dsh","#), "marker={marker}");
+    }
+
+    #[test]
+    fn prepare_approval_input_correlates_ptc_nested_dispatches() {
+        let mut state = MapSessionState::default();
+        let mut start = json!({
+            "method": "session.event",
+            "params": {
+                "sessionId": "sess-1",
+                "event": {
+                    "type": "tool/ptc-dispatch-start",
+                    "data": {
+                        "rootCallId": "call_1",
+                        "parentCallId": "call_1",
+                        "subCallId": "call_1:ptc:1",
+                        "name": "pwsh",
+                        "arguments": {
+                            "command": "npm test",
+                            "justification": "Run unit tests outside workspace"
+                        }
+                    }
+                }
+            }
+        });
+        state.prepare_approval_input(&mut start);
+
+        let mut approval = json!({
+            "method": APPROVAL_METHOD,
+            "params": {
+                "sessionId": "sess-1",
+                "callId": "call_1:ptc:1",
+                "toolName": "pwsh",
+                "reason": "Escalation requested"
+            }
+        });
+        state.prepare_approval_input(&mut approval);
+        assert_eq!(approval["params"]["input"]["command"], "npm test");
+        assert_eq!(
+            approval["params"]["input"]["justification"],
+            "Run unit tests outside workspace"
+        );
+        assert_eq!(
+            approval["params"]["input"]["approvalReason"],
+            "Escalation requested"
+        );
+
+        let mut finish = json!({
+            "method": "session.event",
+            "params": {
+                "sessionId": "sess-1",
+                "event": {
+                    "type": "tool/ptc-dispatch",
+                    "data": {
+                        "subCallId": "call_1:ptc:1",
+                        "name": "pwsh",
+                        "isError": false
+                    }
+                }
+            }
+        });
+        state.prepare_approval_input(&mut finish);
+
+        let mut after = json!({
+            "method": APPROVAL_METHOD,
+            "params": {
+                "sessionId": "sess-1",
+                "callId": "call_1:ptc:1",
+                "toolName": "pwsh"
+            }
+        });
+        state.prepare_approval_input(&mut after);
+        assert!(after["params"].get("input").is_none());
     }
 }
 

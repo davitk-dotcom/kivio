@@ -968,6 +968,63 @@ fn format_tool_approval_summary_highlights_run_command() {
     assert!(!summary.detail.contains("\"command\""));
 }
 
+#[test]
+fn format_tool_approval_summary_highlights_dsh_pwsh_and_run_code() {
+    let pwsh = ToolCallRecord {
+        id: "call_pwsh".to_string(),
+        name: "pwsh".to_string(),
+        source: "external_cli".to_string(),
+        server_id: None,
+        arguments: r#"{"command":"pnpm test","justification":"Run test suite outside sandbox"}"#
+            .to_string(),
+        status: ToolCallStatus::Pending,
+        result_preview: None,
+        error: None,
+        duration_ms: None,
+        started_at: None,
+        completed_at: None,
+        round: 1,
+        sensitive: true,
+        artifacts: Vec::new(),
+        trace_id: None,
+        span_id: None,
+        structured_content: None,
+    };
+    let pwsh_summary = format_tool_approval_summary(&pwsh);
+    assert_eq!(pwsh_summary.target.as_deref(), Some("pnpm test"));
+    assert!(pwsh_summary.detail.contains("pnpm test"));
+    assert!(pwsh_summary
+        .detail
+        .contains("Run test suite outside sandbox"));
+
+    let run_code = ToolCallRecord {
+        id: "call_ptc".to_string(),
+        name: "run_code".to_string(),
+        source: "external_cli".to_string(),
+        server_id: None,
+        arguments: r#"{"description":"Build project artifacts","code":"await tools.bash({ command: 'cargo build' })","approvalReason":"Escalation to workspace-write"}"#.to_string(),
+        status: ToolCallStatus::Pending,
+        result_preview: None,
+        error: None,
+        duration_ms: None,
+        started_at: None,
+        completed_at: None,
+        round: 1,
+        sensitive: true,
+        artifacts: Vec::new(),
+        trace_id: None,
+        span_id: None,
+        structured_content: None,
+    };
+    let ptc_summary = format_tool_approval_summary(&run_code);
+    assert_eq!(
+        ptc_summary.target.as_deref(),
+        Some("Build project artifacts")
+    );
+    assert!(ptc_summary.detail.contains("cargo build"));
+    assert!(ptc_summary.detail.contains("Escalation to workspace-write"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn third_party_schedule_approval_accepts_late_decisions_and_withdraws_on_cancel() {
     use super::interaction::{chat_confirm_tool_call, request_tool_approval_outcome};

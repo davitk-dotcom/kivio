@@ -1,6 +1,6 @@
 import { useExternalAgents } from '../externalRuntimeCatalog'
 import { useEffect, useState } from 'react'
-import { Code2, Eye, FilePen, Layers, ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Terminal, Wand2, Zap } from 'lucide-react'
+import { Code2, Eye, FilePen, Layers, MessageSquare, ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Terminal, Wand2, Zap } from 'lucide-react'
 import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 import { chatApi, type DshAgentPresetOption } from '../api'
 import type { AgentRuntimeConfig, DetectedExternalAgent } from '../types'
@@ -34,13 +34,20 @@ export interface PermissionModes {
   current: string
 }
 
-/** dsh 四档 Agent 模式 —— 仅 `externalAgentId === 'dsh'` 时显示，画在权限胶囊左边。 */
+/** dsh 内置 Agent 模式 —— 仅 `externalAgentId === 'dsh'` 时显示，画在权限胶囊左边。 */
 export const DSH_PRESET_OPTIONS: ModeOption[] = [
   {
     value: 'standard',
     label: '标准模式',
     description: '完整编码 Agent · Full coding agent',
     icon: Sparkles,
+    tone: 'neutral',
+  },
+  {
+    value: 'chat',
+    label: '对话模式',
+    description: '仅联网对话 · Web search and chat only',
+    icon: MessageSquare,
     tone: 'neutral',
   },
   {

@@ -1488,7 +1488,7 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             name @ ("bash" | "run_command" | "write_stdin" | "open_url" | "write" | "edit" | "read"
             | "write_file" | "edit_file" | "read_file" | "notebookedit" | "exitplanmode"
             | "enterplanmode" | "shell" | "apply_patch" | "glob" | "grep" | "powershell"
-            | "exec_command" | "commandexecution" | "mcp tool approval"),
+            | "pwsh" | "run_code" | "exec_command" | "commandexecution" | "mcp tool approval"),
             _,
         ) => name,
         (name, _) if name == crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => name,
@@ -1514,8 +1514,8 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 lines.push(format!("任务：{}", truncate_chars(&task, 600)));
             }
         }
-        "bash" | "run_command" | "write_stdin" | "shell" | "powershell" | "exec_command"
-        | "commandexecution" => {
+        "bash" | "run_command" | "write_stdin" | "shell" | "powershell" | "pwsh"
+        | "exec_command" | "commandexecution" => {
             if let Some(command) = field(&[
                 "command",
                 "CommandLine",
@@ -1540,7 +1540,25 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             ]) {
                 lines.push(format!("Working directory: {cwd}"));
             }
-            if let Some(reason) = field(&["reason"]) {
+            if let Some(reason) = field(&["justification", "reason", "approvalReason"]) {
+                lines.push(truncate_chars(&reason, 400));
+            }
+        }
+        "run_code" => {
+            if let Some(description) = field(&["description"]) {
+                target = Some(truncate_chars(
+                    description.lines().next().unwrap_or(&description),
+                    120,
+                ));
+                lines.push(description);
+            }
+            if let Some(code) = field(&["code"]) {
+                if target.is_none() {
+                    target = Some(truncate_chars(code.lines().next().unwrap_or(&code), 120));
+                }
+                lines.push(truncate_chars(&code, 800));
+            }
+            if let Some(reason) = field(&["justification", "reason", "approvalReason"]) {
                 lines.push(truncate_chars(&reason, 400));
             }
         }
@@ -1600,7 +1618,7 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                     lines.push(truncate_chars(&patch, 800));
                 }
             }
-            if let Some(reason) = field(&["reason"]) {
+            if let Some(reason) = field(&["justification", "reason", "approvalReason"]) {
                 lines.push(truncate_chars(&reason, 400));
             }
             if matches!(normalized_name, "edit" | "edit_file") {

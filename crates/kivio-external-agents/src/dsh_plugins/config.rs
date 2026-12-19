@@ -126,24 +126,9 @@ fn patch_configs(text: &str) -> Result<Mapping, String> {
     Ok(configs)
 }
 
-// Before the profile has been initialized, use the raw rows shipped by the rc.5
-// base bundle. Schema defaults apply only when the entry has no raw value.
+// Before the profile has been initialized, use the raw rows shipped by the base
+// bundle. Schema defaults apply only when the entry has no raw value.
 fn bundle_settings(profile: &Path) -> Result<Mapping, String> {
-    let mut inherited = Mapping::new();
-    if !cfg!(windows) {
-        inherited.insert(
-            yaml_key("shell"),
-            serde_yaml::to_value(serde_json::json!({"timeoutMs": 60000})).unwrap(),
-        );
-    }
-    inherited.insert(
-        yaml_key("agent-loop"),
-        serde_yaml::to_value(serde_json::json!({"agents": []})).unwrap(),
-    );
-    inherited.insert(
-        yaml_key("web-search-deepseek"),
-        serde_yaml::to_value(serde_json::json!({"apiKeyEnv":"DEEPSEEK_API_KEY"})).unwrap(),
-    );
     let executable = crate::overrides::custom_path("dsh")
         .or_else(|| {
             std::env::split_paths(&std::env::var_os("PATH")?)
@@ -151,7 +136,22 @@ fn bundle_settings(profile: &Path) -> Result<Mapping, String> {
                 .find(|path| path.is_file())
         })
         .and_then(|path| path.canonicalize().ok());
-    for path in bundle_patch_files(profile, executable.as_deref()) {
+    let files = bundle_patch_files(profile, executable.as_deref());
+    let mut inherited = Mapping::new();
+    if files.is_empty() {
+        if !cfg!(windows) {
+            inherited.insert(
+                yaml_key("shell"),
+                serde_yaml::to_value(serde_json::json!({"timeoutMs": 60000})).unwrap(),
+            );
+        }
+        inherited.insert(
+            yaml_key("web-search-deepseek"),
+            serde_yaml::to_value(serde_json::json!({"apiKeyEnv":"DEEPSEEK_API_KEY"})).unwrap(),
+        );
+        return Ok(inherited);
+    }
+    for path in files {
         inherited.extend(cached_bundle_settings(&path)?);
     }
     Ok(inherited)

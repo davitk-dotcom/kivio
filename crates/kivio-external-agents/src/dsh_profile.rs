@@ -42,6 +42,7 @@ const PROFILE_NPMRC: &str = "registry=https://registry.npmjs.org/\n\
 
 /// dsh web 把这些 host 平面工具关掉，改由 agent preset 按会话组装。
 const HOST_PLANE_TOOL_IDS: &[&str] = &[
+    "tool-plugin-manager",
     "tool-bash",
     "tool-pwsh",
     "tool-jobs",
@@ -58,6 +59,7 @@ const HOST_PLANE_TOOL_IDS: &[&str] = &[
     "tool-subagent-control",
     "tool-subagent",
     "tool-subagent-fork",
+    "workflow-ptc",
     "tool-workflow",
     "agent-instructions",
     "tool-todo",
@@ -80,7 +82,8 @@ pub fn profile_dir() -> Option<PathBuf> {
 const USER_PRESET_DIR: &str = ".agent-presets";
 const COMPOSITION_FILE: &str = "agent.cordis.yml";
 const METADATA_FILE: &str = "preset.yml";
-const BUILTIN_PRESET_IDS: &[&str] = &["standard", "ptc", "minimal", "cordis"];
+const BUILTIN_PRESET_IDS: &[&str] = &["standard", "chat", "ptc", "minimal", "cordis"];
+const REQUIRED_BUILTIN_PRESET_IDS: &[&str] = &["standard", "ptc", "minimal", "cordis"];
 
 /// 底栏胶囊里一条用户 preset（官方四档由前端写死，不走这条）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,20 +205,52 @@ pub fn chat_dsh_list_agent_presets() -> Vec<DshAgentPresetOption> {
     list_user_agent_presets()
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ProfilePatchCompat {
+    /// DSH < 0.3.0 did not declare `agent-preset-registry` in `@deepseek-ai/dsh-base`.
+    insert_preset_registry: bool,
+    /// DSH < 0.3.0 split host inspect providers into `@deepseek-ai/dsh-tool-cordis/host`.
+    insert_cordis_inspect_providers: bool,
+}
+
+fn detect_profile_patch_compat(profile: &Path) -> ProfilePatchCompat {
+    let Some(web_patch) = package_dir(profile, "@deepseek-ai/dsh-web-app")
+        .map(|dir| dir.join(PATCH_FILE))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+    else {
+        return ProfilePatchCompat::default();
+    };
+    ProfilePatchCompat {
+        insert_preset_registry: web_patch.contains("@deepseek-ai/dsh-agent-preset-registry"),
+        insert_cordis_inspect_providers: web_patch.contains("@deepseek-ai/dsh-tool-cordis/host"),
+    }
+}
+
 /// Profile bundle applied before DSH's editable profile and home patches.
+#[cfg(test)]
 fn render_patch() -> String {
+    render_patch_with_compat(ProfilePatchCompat::default())
+}
+
+fn render_patch_with_compat(compat: ProfilePatchCompat) -> String {
     let mut out =
         String::from("- id: hmr\n  disabled: true\n- id: session-title-llm\n  disabled: true\n");
     for id in HOST_PLANE_TOOL_IDS {
         out.push_str(&format!("- id: {id}\n  disabled: true\n"));
     }
+    if !compat.insert_preset_registry {
+        out.push_str(
+            "- id: agent-preset-registry\n  disabled: false\n  config:\n    default: standard\n",
+        );
+    }
+    out.push_str("- insert:\n");
+    if compat.insert_preset_registry {
+        out.push_str(
+            "    - id: agent-preset-registry\n      name: '@deepseek-ai/dsh-agent-preset-registry'\n      config:\n        default: standard\n",
+        );
+    }
     out.push_str(
-        r#"- insert:
-    - id: agent-preset-registry
-      name: '@deepseek-ai/dsh-agent-preset-registry'
-      config:
-        default: standard
-    - id: subagent-model-selection-settings
+        r#"    - id: subagent-model-selection-settings
       name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
     - id: workspace
       name: '@deepseek-ai/dsh-workspace'
@@ -223,12 +258,14 @@ fn render_patch() -> String {
       name: '@deepseek-ai/dsh-schedule'
     - id: cordis-host-runner
       name: '@deepseek-ai/dsh-cordis-host-runner'
-    - id: cordis-inspect-providers
-      name: '@deepseek-ai/dsh-tool-cordis/host'
-    - id: kivio-dsh-jsonrpc-bridge
-      name: './kivio-dsh-bridge.mjs'
 "#,
     );
+    if compat.insert_cordis_inspect_providers {
+        out.push_str(
+            "    - id: cordis-inspect-providers\n      name: '@deepseek-ai/dsh-tool-cordis/host'\n",
+        );
+    }
+    out.push_str("    - id: kivio-dsh-jsonrpc-bridge\n      name: './kivio-dsh-bridge.mjs'\n");
     out
 }
 
@@ -240,8 +277,16 @@ fn append_preset_declarations(
     let package = package_dir(profile, "@deepseek-ai/dsh-web-app").expect("scoped package");
     for id in BUILTIN_PRESET_IDS {
         let path = package.join("presets").join(format!("{id}.patch.yml"));
-        let declaration = std::fs::read_to_string(&path)
-            .map_err(|e| format!("读取 dsh preset {id} 失败：{e}"))?;
+        let declaration = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !REQUIRED_BUILTIN_PRESET_IDS.contains(id) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("读取 dsh preset {id} 失败：{e}")),
+        };
         out.push('\n');
         out.push_str(&declaration);
         out.push('\n');
@@ -592,6 +637,30 @@ async fn dsh_core_version(bin: &Path) -> Result<String, String> {
         .ok_or_else(|| "无法确定 dsh core 版本，不能安全安装匹配的 profile SDK".to_string())
 }
 
+fn ensure_builtin_preset_available(
+    profile: &Path,
+    preset: Option<&str>,
+    core_version: &str,
+) -> Result<(), String> {
+    let Some(raw) = preset.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let id = if raw == "code" { "ptc" } else { raw };
+    if !BUILTIN_PRESET_IDS.contains(&id) || REQUIRED_BUILTIN_PRESET_IDS.contains(&id) {
+        return Ok(());
+    }
+    let exists = package_dir(profile, "@deepseek-ai/dsh-web-app")
+        .map(|pkg| pkg.join("presets").join(format!("{id}.patch.yml")))
+        .is_some_and(|path| path.is_file());
+    if exists {
+        Ok(())
+    } else {
+        Err(format!(
+            "当前 DeepSeek Harness（{core_version}）不支持「{id}」预设，请先升级到 0.3.0 及以上版本，或切换其他预设模式。"
+        ))
+    }
+}
+
 /// Install the matching SDK, prepare the shared profile, and return the
 /// invocation's private overlay. Its owner keeps it until the child exits.
 pub async fn ensure_profile_ready(
@@ -609,6 +678,7 @@ pub async fn ensure_profile_ready(
     if !packages_match_core(&dir, &core_version) {
         install_packages(bin, &core_version, &home).await?;
     }
+    ensure_builtin_preset_available(&dir, preset, &core_version)?;
     let config = crate::overrides::agent_config("dsh").unwrap_or_default();
     write_profile_bundle(&home, &dir, &config.providers)?;
     if preset.is_none()
@@ -646,7 +716,7 @@ fn write_profile_bundle(
 ) -> Result<(), String> {
     let _guard = super::provider_profile::lock_native_config()?;
     let bundle = dir.join(PROFILE_BUNDLE);
-    let mut patch = render_patch();
+    let mut patch = render_patch_with_compat(detect_profile_patch_compat(dir));
     append_preset_declarations(&mut patch, dir, &home.join(USER_PRESET_DIR))?;
     write_generated_file(&bundle.join(BRIDGE_FILENAME), BRIDGE_SOURCE)?;
     write_generated_file(&bundle.join(PATCH_FILE), &patch)?;
@@ -905,18 +975,27 @@ fn configure_profile_install(
     command.env("DSH_HOME", home);
 }
 
-async fn install_packages(bin: &Path, core_version: &str, home: &Path) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
-
+fn build_install_packages_command(
+    bin: &Path,
+    core_version: &str,
+    home: &Path,
+    providers: &[ExternalCliProvider],
+) -> tokio::process::Command {
     // Let dsh choose its package manager: Desktop carries its own pnpm.
     // Installation never needs model credentials. Build a clean command so pnpm and dependency
     // lifecycle scripts cannot inherit the active Kivio provider API key.
-    let mut command = tokio::process::Command::new(bin);
+    let mut command = if let Some(target) = crate::wsl::parse_wsl_target(bin) {
+        crate::wsl::wsl_exec_command(&target)
+    } else {
+        tokio::process::Command::new(bin)
+    };
     crate::spawn::strip_parent_session_env(&mut command);
     crate::installer::pin_official_npm_registry(&mut command);
-    let config = crate::overrides::agent_config("dsh").unwrap_or_default();
-    configure_profile_install(&mut command, &config.providers, home);
-    command.env("PATH", crate::installer::node_install_path());
+    let cli_home = crate::wsl::path_for_cli(bin, home);
+    configure_profile_install(&mut command, providers, &cli_home);
+    if !crate::wsl::is_wsl_target(bin) {
+        command.env("PATH", crate::installer::node_install_path());
+    }
     let package_specs = versioned_package_specs(core_version);
     #[cfg(unix)]
     {
@@ -935,6 +1014,14 @@ async fn install_packages(bin: &Path, core_version: &str, home: &Path) -> Result
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .no_console_window();
+    command
+}
+
+async fn install_packages(bin: &Path, core_version: &str, home: &Path) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+
+    let config = crate::overrides::agent_config("dsh").unwrap_or_default();
+    let mut command = build_install_packages_command(bin, core_version, home, &config.providers);
 
     let mut child = crate::spawn::AgentChild::spawn(&mut command)
         .map_err(|e| format!("无法执行 dsh plugin：{e}"))?;
@@ -1041,11 +1128,45 @@ mod tests {
         assert!(yml.contains("- insert:"));
         assert!(yml.contains("name: './kivio-dsh-bridge.mjs'"));
         assert!(yml.contains("id: kivio-dsh-jsonrpc-bridge"));
-        assert!(yml.contains("name: '@deepseek-ai/dsh-agent-preset-registry'"));
-        assert!(yml.contains("default: standard"));
+        assert!(yml.contains("- id: agent-preset-registry\n  disabled: false\n  config:\n    default: standard"));
+        assert!(!yml.contains("@deepseek-ai/dsh-tool-cordis/host"));
         assert!(yml.contains("name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'"));
         assert!(yml.contains("name: '@deepseek-ai/dsh-workspace'"));
         assert!(yml.contains("- id: tool-bash\n  disabled: true"));
+        assert!(yml.contains("- id: workflow-ptc\n  disabled: true"));
+    }
+
+    #[test]
+    fn patch_compat_adapts_to_legacy_and_modern_dsh_web_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let web_app = package_dir(dir.path(), "@deepseek-ai/dsh-web-app").unwrap();
+        std::fs::create_dir_all(&web_app).unwrap();
+
+        // DSH 0.3.0+ web-app enables base's agent-preset-registry and drops dsh-tool-cordis/host.
+        std::fs::write(
+            web_app.join(PATCH_FILE),
+            "- id: agent-preset-registry\n  disabled: false\n  config:\n    default: standard\n",
+        )
+        .unwrap();
+        let modern = detect_profile_patch_compat(dir.path());
+        assert!(!modern.insert_preset_registry);
+        assert!(!modern.insert_cordis_inspect_providers);
+        let modern_yml = render_patch_with_compat(modern);
+        assert!(modern_yml.contains("- id: agent-preset-registry\n  disabled: false"));
+        assert!(!modern_yml.contains("@deepseek-ai/dsh-tool-cordis/host"));
+
+        // DSH 0.2.2 web-app inserted both agent-preset-registry and cordis-inspect-providers.
+        std::fs::write(
+            web_app.join(PATCH_FILE),
+            "- insert:\n    - id: cordis-inspect-providers\n      name: '@deepseek-ai/dsh-tool-cordis/host'\n    - id: agent-preset-registry\n      name: '@deepseek-ai/dsh-agent-preset-registry'\n",
+        )
+        .unwrap();
+        let legacy = detect_profile_patch_compat(dir.path());
+        assert!(legacy.insert_preset_registry);
+        assert!(legacy.insert_cordis_inspect_providers);
+        let legacy_yml = render_patch_with_compat(legacy);
+        assert!(legacy_yml.contains("name: '@deepseek-ai/dsh-agent-preset-registry'"));
+        assert!(legacy_yml.contains("name: '@deepseek-ai/dsh-tool-cordis/host'"));
     }
 
     #[test]
@@ -1192,6 +1313,7 @@ mod tests {
     #[test]
     fn bridge_source_owns_resume_cancel_and_parent_cleanup() {
         assert!(BRIDGE_SOURCE.contains("ctx.agents.resume"));
+        assert!(BRIDGE_SOURCE.contains("Context?.root ? ctx[Context.root] : ctx.root"));
         assert!(BRIDGE_SOURCE.contains("agent.cancel({ kind: 'user' })"));
         assert!(BRIDGE_SOURCE.contains("process.ppid !== parentPid"));
         assert!(BRIDGE_SOURCE.contains("input.once('end', onInputClosed)"));
@@ -1430,6 +1552,7 @@ mod tests {
         assert_eq!(normalize_agent_preset(Some("")), "standard");
         assert_eq!(normalize_agent_preset(Some("default")), "standard");
         assert_eq!(normalize_agent_preset(Some("code")), "ptc");
+        assert_eq!(normalize_agent_preset(Some("chat")), "chat");
         assert_eq!(normalize_agent_preset(Some("minimal")), "minimal");
         assert_eq!(normalize_agent_preset(Some("cordis")), "cordis");
         assert_eq!(normalize_agent_preset(Some("missing-custom")), "standard");
@@ -1614,5 +1737,49 @@ mod tests {
     fn profile_npmrc_pins_official_registry() {
         assert!(PROFILE_NPMRC.contains("registry=https://registry.npmjs.org/"));
         assert!(PROFILE_NPMRC.contains("@deepseek-ai:registry=https://registry.npmjs.org/"));
+    }
+
+    #[test]
+    fn optional_chat_preset_rejects_legacy_dsh_and_allows_modern_dsh() {
+        let dir = tempfile::tempdir().unwrap();
+        let presets = dir
+            .path()
+            .join("node_modules/@deepseek-ai/dsh-web-app/presets");
+        std::fs::create_dir_all(&presets).unwrap();
+
+        let err = ensure_builtin_preset_available(dir.path(), Some("chat"), "0.2.2-rc.5")
+            .expect_err("legacy DSH without chat.patch.yml should fail clearly");
+        assert!(err.contains("0.2.2-rc.5"), "{err}");
+        assert!(err.contains("0.3.0"), "{err}");
+        assert!(ensure_builtin_preset_available(dir.path(), Some("standard"), "0.2.2-rc.5").is_ok());
+
+        std::fs::write(presets.join("chat.patch.yml"), "- insert: []\n").unwrap();
+        assert!(ensure_builtin_preset_available(dir.path(), Some("chat"), "0.3.0-rc.4").is_ok());
+    }
+
+    #[test]
+    fn install_packages_command_translates_wsl_bin_and_dsh_home() {
+        let bin = Path::new(r"\\wsl$\Ubuntu\usr\local\bin\dsh");
+        let home = Path::new(r"C:\Users\demo\.dsh");
+        let cmd = build_install_packages_command(bin, "0.3.0-rc.4", home, &[]);
+        assert_eq!(cmd.as_std().get_program(), std::ffi::OsStr::new("wsl.exe"));
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("DSH_HOME").and_then(|v| v.as_deref()),
+            Some("/mnt/c/Users/demo/.dsh")
+        );
+        assert!(
+            !envs.contains_key("PATH"),
+            "WSL install must not clobber Linux PATH with Windows node_install_path"
+        );
     }
 }
