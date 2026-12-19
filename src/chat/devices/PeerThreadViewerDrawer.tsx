@@ -134,14 +134,22 @@ export function PeerThreadViewerDrawer({
 
   const [messages, setMessages] = useState<PeerRelayThreadMessage[]>([])
   const messagesRef = useRef<PeerRelayThreadMessage[]>([])
-  messagesRef.current = messages
   const [hasMoreHistory, setHasMoreHistory] = useState(false)
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [remoteTitle, setRemoteTitle] = useState<string | null>(null)
   const [liveStateKey, setLiveStateKey] = useState<string | null>(null)
   const remoteTitleRef = useRef<string | null>(null)
-  remoteTitleRef.current = remoteTitle
+
+  const updateMessages = useCallback((next: PeerRelayThreadMessage[]) => {
+    messagesRef.current = next
+    setMessages(next)
+  }, [])
+
+  const updateRemoteTitle = useCallback((next: string | null) => {
+    remoteTitleRef.current = next
+    setRemoteTitle(next)
+  }, [])
 
   const [liveEntries, setLiveEntries] = useState<LiveStreamEntry[]>([])
   const [streamPhase, setStreamPhase] = useState<'connecting' | 'live' | 'stale' | 'error'>(
@@ -171,8 +179,7 @@ export function PeerThreadViewerDrawer({
         const nextMessages = cursor
           ? [...page.messages, ...messagesRef.current]
           : [...page.messages]
-        messagesRef.current = nextMessages
-        setMessages(nextMessages)
+        updateMessages(nextMessages)
         setHasMoreHistory(page.hasMore)
         setNextCursor(page.nextCursor)
         void savePeerThreadSnapshot({
@@ -187,7 +194,7 @@ export function PeerThreadViewerDrawer({
         if (activeTargetKeyRef.current !== reqKey) return
         if (isPeerThreadDeletedError(error)) {
           void removePeerThreadSnapshot(reqEnv, reqThread)
-          setMessages([])
+          updateMessages([])
           setHasMoreHistory(false)
           setNextCursor(null)
           setLiveStateKey(reqKey)
@@ -199,16 +206,16 @@ export function PeerThreadViewerDrawer({
         }
       }
     },
-    [target],
+    [target, updateMessages],
   )
 
   useEffect(() => {
     if (!target) {
-      setMessages([])
+      updateMessages([])
       setLiveEntries([])
       setExpandedItems({})
       setErrorMessage(null)
-      setRemoteTitle(null)
+      updateRemoteTitle(null)
       setLiveStateKey(null)
       return
     }
@@ -222,7 +229,7 @@ export function PeerThreadViewerDrawer({
 
     const discardDeletedThread = () => {
       void removePeerThreadSnapshot(target.environmentId, target.threadId)
-      setMessages([])
+      updateMessages([])
       setHasMoreHistory(false)
       setNextCursor(null)
       setLiveStateKey(reqKey)
@@ -240,10 +247,10 @@ export function PeerThreadViewerDrawer({
     setStreamPhase('connecting')
     setErrorMessage(null)
     if (reconnectNonce === 0) {
-      setMessages([])
+      updateMessages([])
       setHasMoreHistory(false)
       setNextCursor(null)
-      setRemoteTitle(null)
+      updateRemoteTitle(null)
       setLiveEntries([])
       setExpandedItems({})
       setLiveStateKey(null)
@@ -269,10 +276,12 @@ export function PeerThreadViewerDrawer({
           if (event.item.kind === 'snapshot') {
             const snap = normalizePeerRelaySnapshot(event.item.snapshot)
             const nextTitle = snap.title || null
-            setRemoteTitle(nextTitle)
-            setLiveStateKey(reqKey)
+            updateRemoteTitle(nextTitle)
+            const persistedMessages =
+              snap.messages.length > 0 ? snap.messages : messagesRef.current
             if (snap.messages.length > 0) {
-              setMessages(snap.messages)
+              updateMessages(snap.messages)
+              setLiveStateKey(reqKey)
             }
             const nextHasMore =
               snap.hasMoreHistory !== undefined || snap.nextHistoryCursor !== null
@@ -286,12 +295,12 @@ export function PeerThreadViewerDrawer({
               setHasMoreHistory(nextHasMore)
               setNextCursor(nextHistoryCursor ?? null)
             }
-            if (snap.messages.length > 0 || nextTitle) {
+            if (snap.messages.length > 0 || (nextTitle && persistedMessages.length > 0)) {
               void savePeerThreadSnapshot({
                 environmentId: target.environmentId,
                 threadId: target.threadId,
                 title: nextTitle,
-                messages: snap.messages,
+                messages: persistedMessages,
                 ...(nextHasMore !== undefined ? { hasMoreHistory: nextHasMore } : {}),
                 ...(nextHistoryCursor !== undefined ? { nextCursor: nextHistoryCursor } : {}),
               })
@@ -305,8 +314,7 @@ export function PeerThreadViewerDrawer({
             const nextMessages = prev.some((m) => m.id === msg.id)
               ? prev.map((m) => (m.id === msg.id ? msg : m))
               : [...prev, msg]
-            messagesRef.current = nextMessages
-            setMessages(nextMessages)
+            updateMessages(nextMessages)
             void savePeerThreadSnapshot({
               environmentId: target.environmentId,
               threadId: target.threadId,
@@ -344,10 +352,10 @@ export function PeerThreadViewerDrawer({
         }
         activeSubscriptionId = sub.subscriptionId
         const snapTitle = sub.snapshot?.title || null
-        if (snapTitle) setRemoteTitle(snapTitle)
+        if (snapTitle) updateRemoteTitle(snapTitle)
         if (sub.snapshot?.messages?.length) {
           setLiveStateKey(reqKey)
-          setMessages(sub.snapshot.messages)
+          updateMessages(sub.snapshot.messages)
           setHasMoreHistory(Boolean(sub.snapshot.hasMoreHistory))
           setNextCursor(sub.snapshot.nextHistoryCursor ?? null)
           void savePeerThreadSnapshot({
@@ -377,7 +385,7 @@ export function PeerThreadViewerDrawer({
         void peerThreadRelayApi.unsubscribe(activeSubscriptionId).catch(() => {})
       }
     }
-  }, [loadHistoryPage, reconnectNonce, target])
+  }, [loadHistoryPage, reconnectNonce, target, updateMessages, updateRemoteTitle])
 
   const handleInspectItem = async (itemId: string) => {
     if (!target || expandedItems[itemId]) return

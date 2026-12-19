@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { peerThreadRelayApi } from '../../api/peerHandoffContracts'
+import { peerThreadRelayApi, type PeerThreadStreamEventPayload } from '../../api/peerHandoffContracts'
 import {
   createBrowserEnvironmentCacheStorage,
   type EnvironmentAuxiliaryCacheStorage,
@@ -221,5 +221,115 @@ describe('peerThreadViewerStore IndexedDB thread snapshot wiring', () => {
     await Promise.resolve()
 
     expect(getPeerThreadCachedSnapshot()).toBeNull()
+  })
+
+  it('preserves cached/loaded messages on title-only snapshot and keeps messagesRef synced before immediate stream events', async () => {
+    await savePeerThreadSnapshot({
+      environmentId: 'env-sync',
+      threadId: 'thread-sync',
+      title: 'Initial Cached Title',
+      messages: [{ id: 'm-0', role: 'assistant', content: 'Persisted baseline message' }],
+    })
+    resetPeerThreadViewerStoreForTests({ keepStorage: true })
+
+    let emitEvent!: (event: PeerThreadStreamEventPayload) => void
+    const historyDeferred = deferred<Awaited<ReturnType<typeof peerThreadRelayApi.history>>>()
+
+    vi.spyOn(peerThreadRelayApi, 'history').mockReturnValue(historyDeferred.promise)
+    vi.spyOn(peerThreadRelayApi, 'onStreamEvent').mockImplementation(async (listener) => {
+      emitEvent = listener
+      return () => {}
+    })
+    vi.spyOn(peerThreadRelayApi, 'subscribe').mockResolvedValue({
+      subscriptionId: 'sub-sync',
+      label: 'Remote Sync',
+      snapshot: {
+        threadId: 'thread-sync',
+        title: 'Initial Cached Title',
+        messages: [],
+      },
+    })
+    vi.spyOn(peerThreadRelayApi, 'unsubscribe').mockResolvedValue({ stopped: true })
+
+    openPeerThreadViewer({ environmentId: 'env-sync', threadId: 'thread-sync' })
+    render(<PeerThreadViewerDrawer lang="en" />)
+
+    expect(await screen.findByText('Persisted baseline message')).toBeInTheDocument()
+
+    // 1. Title-only snapshot (empty messages) before history resolves must NOT wipe cached messages
+    await act(async () => {
+      emitEvent({
+        subscriptionId: 'sub-sync',
+        environmentId: 'env-sync',
+        threadId: 'thread-sync',
+        item: {
+          kind: 'snapshot',
+          snapshot: { threadId: 'thread-sync', title: 'Renamed Title', messages: [] },
+        },
+      })
+    })
+    expect(screen.getByText('Persisted baseline message')).toBeInTheDocument()
+    const storage = createBrowserEnvironmentCacheStorage()
+    const afterTitleOnly = await storage.loadThread<CachedPeerThreadSnapshot>(
+      'env-sync',
+      'thread-sync',
+    )
+    expect(afterTitleOnly?.messages.map((m) => m.content)).toEqual(['Persisted baseline message'])
+
+    // 2. Snapshot with messages immediately followed (same synchronous tick) by an event message
+    // must keep BOTH messages without dropping the snapshot due to stale messagesRef.
+    await act(async () => {
+      emitEvent({
+        subscriptionId: 'sub-sync',
+        environmentId: 'env-sync',
+        threadId: 'thread-sync',
+        item: {
+          kind: 'snapshot',
+          snapshot: {
+            threadId: 'thread-sync',
+            title: 'Snapshot Title',
+            messages: [{ id: 'm-1', role: 'assistant', content: 'Snapshot message 1' }],
+          },
+        },
+      })
+      emitEvent({
+        subscriptionId: 'sub-sync',
+        environmentId: 'env-sync',
+        threadId: 'thread-sync',
+        item: {
+          kind: 'event',
+          message: { id: 'm-2', role: 'assistant', content: 'Follow-up message 2' },
+        },
+      })
+    })
+
+    expect(await screen.findByText('Snapshot message 1')).toBeInTheDocument()
+    const articles = screen.getAllByRole('article').map((el) => el.textContent ?? '')
+    expect(articles).toEqual([
+      expect.stringContaining('Snapshot message 1'),
+      expect.stringContaining('Follow-up message 2'),
+    ])
+
+    // 3. Title-only snapshot AFTER live messages loaded updates title while keeping live messages
+    await act(async () => {
+      emitEvent({
+        subscriptionId: 'sub-sync',
+        environmentId: 'env-sync',
+        threadId: 'thread-sync',
+        item: {
+          kind: 'snapshot',
+          snapshot: { threadId: 'thread-sync', title: 'Final Title', messages: [] },
+        },
+      })
+    })
+    const storedFinal = await storage.loadThread<CachedPeerThreadSnapshot>(
+      'env-sync',
+      'thread-sync',
+    )
+    expect(storedFinal?.title).toBe('Final Title')
+    expect(storedFinal?.messages.map((m) => m.content)).toEqual([
+      'Snapshot message 1',
+      'Follow-up message 2',
+    ])
   })
 })
