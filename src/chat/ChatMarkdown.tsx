@@ -71,6 +71,7 @@ import { readThemeKey, readThemeToken, useThemeKey } from './chatTheme'
 import { getConversationTransitionSnapshot } from './conversationTransitionStore'
 import { api } from '../api/tauri'
 import { copyToClipboard } from '../utils/clipboard'
+import { LRUCache } from '../utils/lruCache'
 import { Button, IconButton } from '../components/Button'
 import { kbOpenSource } from './knowledge/knowledgeBase'
 import { notifyError } from '../components/appNoticeStore'
@@ -353,10 +354,20 @@ function rulesForLanguage(language: string, code = ''): TokenRule[] {
 
 // 高亮结果缓存：键 = 语言 + 源码。虚拟列表会卸载屏外气泡，往回翻或切回同一会话时同一批
 // 代码块会整批重新挂载 —— 一个大对话里有两百多个代码块，重扫 + 重建元素数组不便宜。
-// 与 mermaidSvgCache / texCache 同一模式：用外部 Map 而非 useMemo（React 可能丢弃 useMemo）。
+// 与 mermaidSvgCache / texCache 同一模式：用外部 LRU 而非 useMemo（React 可能丢弃 useMemo），
+// 同时约束条目数与近似字节预算，避免巨型代码块把堆撑大或挤空普通条目。
 // React 元素是不可变描述符，跨挂载复用安全。
-const highlightCache = new Map<string, ReactNode[]>()
 const HIGHLIGHT_CACHE_MAX = 400
+const HIGHLIGHT_CACHE_MAX_BYTES = 6 * 1024 * 1024
+const HIGHLIGHT_CACHE_MAX_ENTRY_BYTES = HIGHLIGHT_CACHE_MAX_BYTES / 4
+const HIGHLIGHT_CACHE_ENTRY_OVERHEAD_BYTES = 64
+const HIGHLIGHT_SPAN_OVERHEAD_BYTES = 128
+const HIGHLIGHT_PLAIN_TOKEN_OVERHEAD_BYTES = 16
+const highlightCache = new LRUCache<ReactNode[]>(
+  HIGHLIGHT_CACHE_MAX,
+  HIGHLIGHT_CACHE_MAX_BYTES,
+  HIGHLIGHT_CACHE_MAX_ENTRY_BYTES,
+)
 
 // 导出给 dock 文件查看器复用（逐行调用，块注释跨行会降级——查看器场景可接受）。
 // 流式增长块不走这里：每个 delta 全文都变，扫描和 span 会在主线程上反复重建，
@@ -365,23 +376,46 @@ const HIGHLIGHT_CACHE_MAX = 400
 export function highlightCode(code: string, language: string) {
   const key = `${language}\n${code}`
   const cached = highlightCache.get(key)
-  if (cached) {
-    // LRU：命中挪到队尾。
-    highlightCache.delete(key)
-    highlightCache.set(key, cached)
-    return cached
+  if (cached !== undefined) return cached
+
+  const tokens = scanTokens(code, rulesForLanguage(language, code))
+  let tokenOverhead = 0
+  const rendered: ReactNode[] = new Array(tokens.length)
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]
+    if (token.className) {
+      tokenOverhead += HIGHLIGHT_SPAN_OVERHEAD_BYTES
+      rendered[index] = <span key={index} className={token.className}>{token.text}</span>
+    } else {
+      tokenOverhead += HIGHLIGHT_PLAIN_TOKEN_OVERHEAD_BYTES
+      rendered[index] = token.text
+    }
   }
-  const rendered = scanTokens(code, rulesForLanguage(language, code)).map((token, index) => (
-    token.className
-      ? <span key={index} className={token.className}>{token.text}</span>
-      : token.text
-  ))
-  highlightCache.set(key, rendered)
-  if (highlightCache.size > HIGHLIGHT_CACHE_MAX) {
-    const oldest = highlightCache.keys().next().value
-    if (oldest !== undefined) highlightCache.delete(oldest)
-  }
+  const approximateBytes = HIGHLIGHT_CACHE_ENTRY_OVERHEAD_BYTES + (key.length + code.length) * 2 + tokenOverhead
+  highlightCache.set(key, rendered, approximateBytes)
   return rendered
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- 测试清理辅助，热更新损失可接受
+export function clearHighlightCache(): void {
+  highlightCache.clear()
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- 测试与诊断辅助，热更新损失可接受
+export function getHighlightCacheStats(): {
+  size: number
+  totalBytes: number
+  maxEntries: number
+  maxBytes: number
+  maxEntryBytes: number
+} {
+  return {
+    size: highlightCache.size,
+    totalBytes: highlightCache.totalBytes,
+    maxEntries: HIGHLIGHT_CACHE_MAX,
+    maxBytes: HIGHLIGHT_CACHE_MAX_BYTES,
+    maxEntryBytes: HIGHLIGHT_CACHE_MAX_ENTRY_BYTES,
+  }
 }
 
 function normalizeCodeBlockText(code: string): string {
