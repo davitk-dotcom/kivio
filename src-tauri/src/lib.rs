@@ -90,8 +90,6 @@ use std::time::Duration;
 use plugin_link::PluginLink;
 #[cfg(feature = "desktop")]
 use tauri::Manager;
-#[cfg(feature = "desktop")]
-use tauri::State;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 use tauri_plugin_autostart::MacosLauncher;
 #[cfg(feature = "desktop")]

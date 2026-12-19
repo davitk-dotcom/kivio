@@ -1018,7 +1018,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             && !chat_mode
             && !plan_mode
             && !builder_mode
-            && !is_brain
             && arm.is_none()
         {
             crate::chat::orchestration::append_native_tools(
@@ -1026,7 +1025,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 Some(&conversation.id),
                 &mut tools,
             );
-        } else if !chat_mode && !plan_mode && !builder_mode && !is_brain && arm.is_none() {
+        } else if !chat_mode && !plan_mode && !builder_mode && arm.is_none() {
             // Even when shell execution is disabled, a delegated child turn must still be able
             // to submit its requested structured output.
             if app
@@ -1044,7 +1043,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             crate::scheduled_tasks::tools::append_tools(app, &conversation.id, &mut tools);
         }
         if !builder_mode
-            && !is_brain
             && arm.is_none()
             && !(conversation.bot_id.is_some()
                 && (chat_mode

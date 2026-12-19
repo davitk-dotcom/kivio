@@ -12,7 +12,6 @@ pub use kivio_work::bots::tools::*;
 
 use super::items::{self, SaveBotItemArgs};
 use super::peer::{self, PeerReplyKind, PeerSendArgs};
-use super::routing::SendDestination;
 use super::types::{BotCreateInput, BotItemLinkKind, BotItemQuestion, BotItemStatus};
 
 fn has_any_bots(app: &AppHandle) -> bool {

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use crate::host::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Manager};
 use axum::{
     body::{to_bytes, Body},
     extract::State,
@@ -49,9 +49,8 @@ mod webhook;
 mod workflow_hooks;
 mod workspace;
 
-use crate::chat::orchestration::{Caller, Tool};
+use crate::chat::orchestration::Caller;
 use catalog::{CatalogCall, ToolCatalog};
-pub(crate) use catalog::{TOOL_CALL, TOOL_SEARCH};
 
 pub(crate) const SERVER_NAME: &str = "Kivio-server";
 pub(crate) const MAX_BODY: usize = 256 * 1024;
@@ -867,6 +866,7 @@ impl Backend for AppBackend {
         mut output: ToolOutput,
         deadline: Instant,
     ) -> Result<ToolOutput, String> {
+        #[allow(irrefutable_let_patterns)]
         if let Self::Chat {
             app,
             conversation_id,
@@ -891,6 +891,7 @@ impl Backend for AppBackend {
     }
 
     fn revoke(&self) {
+        #[allow(irrefutable_let_patterns)]
         if let Self::Chat {
             files,
             previews,
@@ -1817,6 +1818,7 @@ impl<B: Backend> Drop for PendingCall<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::orchestration::Tool;
     use tokio::sync::Notify;
 
     const CHAT_TOOL_NAMES: [&str; 3] = ["html_render", "tool_search", "tool_call"];
@@ -2442,7 +2444,7 @@ mod tests {
             );
         }
         assert_eq!(
-            call_tool(&client, &antigravity, "html_render", json!({})).await["error"]["code"],
+            call_tool(&client, &antigravity, "kivio_ask_user", json!({})).await["error"]["code"],
             -32602
         );
     }
@@ -2469,7 +2471,7 @@ mod tests {
         initialize(&client, &chat).await;
         initialize(&client, &peer).await;
         for (credential, tool_count, forbidden) in
-            [(&chat, 3, "kivio_send_message"), (&peer, 2, "html_render")]
+            [(&chat, 3, "kivio_ask_user"), (&peer, 2, "kivio_ask_user")]
         {
             let listed: Value = post(
                 &client,
