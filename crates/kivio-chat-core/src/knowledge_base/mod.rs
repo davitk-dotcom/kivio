@@ -93,17 +93,27 @@ pub fn is_backup_sidecar(relative: &Path) -> bool {
 /// Checkpoint any SQLite WAL/journal sidecars under `kb_dir` before zipping so
 /// every archived `store*.db` is self-contained.
 pub fn checkpoint_for_backup(kb_dir: &Path) -> Result<(), String> {
-    if !kb_dir.is_dir() {
-        return Ok(());
+    let kb_meta = match fs::symlink_metadata(kb_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("stat {}: {err}", kb_dir.display())),
+    };
+    if !kb_meta.file_type().is_dir() {
+        return Err(format!(
+            "知识库备份源必须是本机目录 / Knowledge base backup source must be a regular directory: {}",
+            kb_dir.display()
+        ));
     }
     for entry in fs::read_dir(kb_dir).map_err(|e| format!("read knowledge_base dir: {e}"))? {
         let entry = entry.map_err(|e| format!("read knowledge_base entry: {e}"))?;
         let dir = entry.path();
-        if !entry
+        let entry_type = entry
             .file_type()
-            .map_err(|e| format!("stat {}: {e}", dir.display()))?
-            .is_dir()
-        {
+            .map_err(|e| format!("stat {}: {e}", dir.display()))?;
+        if entry_type.is_symlink() {
+            return Err(format!("不能备份符号链接：{}", dir.display()));
+        }
+        if !entry_type.is_dir() {
             continue;
         }
         for child in fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
@@ -111,6 +121,15 @@ pub fn checkpoint_for_backup(kb_dir: &Path) -> Result<(), String> {
             let path = child.path();
             if !is_index_file(&path) {
                 continue;
+            }
+            let child_type = child
+                .file_type()
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if !child_type.is_file() {
+                return Err(format!(
+                    "知识库备份需要常规数据库文件 / Knowledge base index must be a regular non-symlink file: {}",
+                    path.display()
+                ));
             }
             let wal = path.with_extension("db-wal");
             let shm = path.with_extension("db-shm");

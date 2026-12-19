@@ -173,8 +173,12 @@ test('allows excluded SQLite owner files, link-server crate, and dedicated test 
     'src-tauri/src/chat/tests.rs': 'fn t() { let _ = Connection::open("x"); }\n',
     'crates/kivio-chat-core/tests/integration.rs': 'fn t() { let _ = rusqlite::Connection::open("x"); }\n',
     'src-tauri/src/chat/tests/helpers.rs': 'fn t() { let _ = Connection::open_with_flags("x", f); }\n',
+    'src-tauri/src/protests.rs': 'pub fn run(p: &Path) { let _ = Connection::open(p); }\n',
   })
-  assert.deepEqual(checkSqliteOpenCentralized(root), [])
+  assert.deepEqual(
+    checkSqliteOpenCentralized(root).map(({ file, line }) => ({ file, line })),
+    [{ file: 'src-tauri/src/protests.rs', line: 1 }],
+  )
 })
 
 test('ignores #[cfg(test)] items while catching production code before and after tricky braces/comments/strings', () => {

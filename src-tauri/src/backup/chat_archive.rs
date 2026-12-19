@@ -1056,4 +1056,71 @@ mod tests {
         assert!(!root.exists());
         assert!(!stage_path(&root).exists());
     }
+
+    #[test]
+    fn export_rejects_symlinked_knowledge_base_without_checkpointing_target() {
+        use crate::chat::knowledge_base::{store, DocStatus, KnowledgeDocument};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = workspace.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let target_db = outside.join("store.db");
+        let conn = store::open_db(&target_db).unwrap();
+        conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        store::insert_doc(
+            &conn,
+            &KnowledgeDocument {
+                id: "doc_outside".into(),
+                name: "outside.md".into(),
+                size_bytes: 5,
+                hash: "h".into(),
+                chunk_count: 0,
+                status: DocStatus::Ready,
+                error: None,
+                created_at: 1,
+                source_url: None,
+            },
+        )
+        .unwrap();
+        let target_wal = target_db.with_extension("db-wal");
+        let wal_len_before = fs::metadata(&target_wal).unwrap().len();
+        assert!(wal_len_before > 0);
+
+        // 1. Symlinked store.db inside a real knowledge_base/<kb_id> directory.
+        let source_file_link = workspace.path().join("source_file_link");
+        let kb_dir = source_file_link.join("knowledge_base/kb_link");
+        fs::create_dir_all(&kb_dir).unwrap();
+        let link_db = kb_dir.join("store.db");
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&target_db, &link_db).is_ok();
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&target_db, &link_db).is_ok();
+        if file_linked {
+            // Also place a dummy sidecar next to the link so checkpoint_for_backup would attempt a checkpoint.
+            fs::write(kb_dir.join("store.db-wal"), b"marker").unwrap();
+            let archive = workspace.path().join("file_link.zip");
+            assert!(export(&source_file_link, &archive).is_err());
+            assert!(!archive.exists());
+            assert_eq!(fs::metadata(&target_wal).unwrap().len(), wal_len_before);
+        }
+
+        // 2. Symlinked top-level knowledge_base directory.
+        let outside_kb_root = workspace.path().join("outside_kb_root");
+        fs::create_dir_all(outside_kb_root.join("kb_real")).unwrap();
+        let source_dir_link = workspace.path().join("source_dir_link");
+        fs::create_dir_all(&source_dir_link).unwrap();
+        let link_kb_dir = source_dir_link.join("knowledge_base");
+        #[cfg(unix)]
+        let dir_linked = std::os::unix::fs::symlink(&outside_kb_root, &link_kb_dir).is_ok();
+        #[cfg(windows)]
+        let dir_linked = std::os::windows::fs::symlink_dir(&outside_kb_root, &link_kb_dir).is_ok();
+        if dir_linked {
+            let archive = workspace.path().join("dir_link.zip");
+            assert!(export(&source_dir_link, &archive).is_err());
+            assert!(!archive.exists());
+        }
+
+        drop(conn);
+    }
 }

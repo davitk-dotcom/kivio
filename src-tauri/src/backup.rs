@@ -291,4 +291,71 @@ mod tests {
         assert!(!root.exists());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
+
+    #[test]
+    fn legacy_configuration_backup_ignores_removed_fields_and_preserves_user_hotkeys() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings_json = serde_json::to_value(crate::settings::Settings::default()).unwrap();
+        let obj = settings_json.as_object_mut().unwrap();
+        obj.insert("hotkey".into(), serde_json::json!("CommandOrControl+Alt+T"));
+        obj["screenshotTranslation"]["hotkey"] = serde_json::json!("CommandOrControl+Shift+A");
+        obj["lens"]["hotkey"] = serde_json::json!("CommandOrControl+Shift+G");
+        obj.insert(
+            "voice".into(),
+            serde_json::json!({
+                "channel": "codex",
+                "liveProviderId": "p_live",
+                "orchestratorProviderId": "p_orch",
+                "orchestratorModel": "gpt-4o"
+            }),
+        );
+        obj.insert(
+            "desktopPet".into(),
+            serde_json::json!({ "enabled": true, "theme": "pixel" }),
+        );
+        obj.insert(
+            "extensions".into(),
+            serde_json::json!({ "enabled": ["kivio-study"] }),
+        );
+
+        let zip_path = temp.path().join("legacy-config.zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            archive.start_file("settings.json", opts).unwrap();
+            serde_json::to_writer(
+                &mut archive,
+                &serde_json::json!({ "settings": settings_json }),
+            )
+            .unwrap();
+            archive
+                .start_file("conversations/assistants.json", opts)
+                .unwrap();
+            archive.write_all(br#"{"assistants":[]}"#).unwrap();
+            archive.start_file("conversations/sets.json", opts).unwrap();
+            archive.write_all(br#"{"sets":[]}"#).unwrap();
+            archive.start_file("provider-oauth.json", opts).unwrap();
+            archive.write_all(b"{}").unwrap();
+            // Extra entry from a removed feature must be ignored cleanly.
+            archive.start_file("extensions/study.json", opts).unwrap();
+            archive.write_all(br#"{"legacy":true}"#).unwrap();
+            archive.finish().unwrap();
+        }
+
+        let imported = read_configuration(&zip_path).unwrap();
+        let parsed: crate::settings::Settings =
+            serde_json::from_value(imported["settings"].clone()).unwrap();
+        let sanitized = crate::settings::sanitize_settings(parsed);
+        assert_eq!(sanitized.hotkey, "CommandOrControl+Alt+T");
+        assert_eq!(
+            sanitized.screenshot_translation.hotkey,
+            "CommandOrControl+Shift+A"
+        );
+        assert_eq!(sanitized.lens.hotkey, "CommandOrControl+Shift+G");
+
+        let reserialized = serde_json::to_value(&sanitized).unwrap();
+        assert!(reserialized.get("voice").is_none());
+        assert!(reserialized.get("desktopPet").is_none());
+        assert!(reserialized.get("extensions").is_none());
+    }
 }

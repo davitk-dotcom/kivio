@@ -118,7 +118,50 @@ fn sqlite_error(code: std::ffi::c_int, message: String) -> rusqlite::Error {
 
 #[cfg(unix)]
 fn ensure_owner_only_file(path: &Path, create_if_missing: bool) -> rusqlite::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    fn open_existing_regular(path: &Path) -> rusqlite::Result<fs::File> {
+        let link_meta = fs::symlink_metadata(path).map_err(|err| {
+            sqlite_error(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                format!("stat existing sqlite file {}: {err}", path.display()),
+            )
+        })?;
+        if !link_meta.file_type().is_file() {
+            return Err(sqlite_error(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                format!(
+                    "sqlite path must be a regular non-symlink file: {}",
+                    path.display()
+                ),
+            ));
+        }
+        let file = fs::File::open(path).map_err(|open_err| {
+            sqlite_error(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                format!("open existing sqlite file {}: {open_err}", path.display()),
+            )
+        })?;
+        let fd_meta = file.metadata().map_err(|err| {
+            sqlite_error(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                format!("stat opened sqlite file {}: {err}", path.display()),
+            )
+        })?;
+        if !fd_meta.is_file()
+            || fd_meta.dev() != link_meta.dev()
+            || fd_meta.ino() != link_meta.ino()
+        {
+            return Err(sqlite_error(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                format!(
+                    "sqlite path changed during open (refusing symlink): {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(file)
+    }
 
     // SQLite creates new files with 0644 by default and derived `-journal`/`-wal`/`-shm`
     // sidecars inherit the main DB mode. Atomically pre-create or tighten to 0600 before
@@ -131,13 +174,9 @@ fn ensure_owner_only_file(path: &Path, create_if_missing: bool) -> rusqlite::Res
             .open(path)
         {
             Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => fs::File::open(path)
-                .map_err(|open_err| {
-                    sqlite_error(
-                        rusqlite::ffi::SQLITE_CANTOPEN,
-                        format!("open existing sqlite file {}: {open_err}", path.display()),
-                    )
-                })?,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                open_existing_regular(path)?
+            }
             Err(err) => {
                 return Err(sqlite_error(
                     rusqlite::ffi::SQLITE_CANTOPEN,
@@ -146,12 +185,7 @@ fn ensure_owner_only_file(path: &Path, create_if_missing: bool) -> rusqlite::Res
             }
         }
     } else {
-        fs::File::open(path).map_err(|err| {
-            sqlite_error(
-                rusqlite::ffi::SQLITE_CANTOPEN,
-                format!("open existing sqlite file {}: {err}", path.display()),
-            )
-        })?
+        open_existing_regular(path)?
     };
 
     let metadata = file.metadata().map_err(|err| {
@@ -178,11 +212,70 @@ fn ensure_owner_only_file(path: &Path, create_if_missing: bool) -> rusqlite::Res
     Ok(())
 }
 
+/// Validates that `path` is a regular non-symlink file and resolves only its parent
+/// directory (leaving the leaf filename un-dereferenced so `SQLITE_OPEN_NOFOLLOW`
+/// atomically enforces `O_NOFOLLOW` on the final component even under symlinked parents
+/// such as macOS `/var` -> `/private/var`).
+fn resolve_regular_file_nofollow(path: &Path) -> rusqlite::Result<std::path::PathBuf> {
+    let metadata = fs::symlink_metadata(path).map_err(|err| {
+        sqlite_error(
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            format!("stat sqlite source {}: {err}", path.display()),
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(sqlite_error(
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            format!(
+                "sqlite source must be a regular non-symlink file: {}",
+                path.display()
+            ),
+        ));
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        sqlite_error(
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            format!("sqlite source missing file name: {}", path.display()),
+        )
+    })?;
+    let canonical_parent = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.canonicalize().map_err(|err| {
+            sqlite_error(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                format!(
+                    "canonicalize parent directory for sqlite source {}: {err}",
+                    path.display()
+                ),
+            )
+        })?,
+        None => std::env::current_dir()
+            .and_then(|cwd| cwd.canonicalize())
+            .map_err(|err| {
+                sqlite_error(
+                    rusqlite::ffi::SQLITE_CANTOPEN,
+                    format!(
+                        "canonicalize working directory for sqlite source {}: {err}",
+                        path.display()
+                    ),
+                )
+            })?,
+    };
+    Ok(canonical_parent.join(file_name))
+}
+
 fn enable_wal_with_retry(conn: &Connection, busy_timeout: Duration) -> rusqlite::Result<()> {
     let deadline = Instant::now() + busy_timeout;
     loop {
-        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
-            Ok(()) => return Ok(()),
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(sqlite_error(
+                    rusqlite::ffi::SQLITE_IOERR,
+                    format!("failed to enable WAL journal mode (SQLite returned '{mode}')"),
+                ));
+            }
             Err(err)
                 if err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
                     && Instant::now() < deadline =>
@@ -275,36 +368,17 @@ pub fn open_owned_readonly(path: &Path, busy_timeout: Duration) -> rusqlite::Res
 ///
 /// Security & safety checks:
 /// - Verifies `path` is a regular, non-symlink file via `symlink_metadata`.
-/// - Canonicalizes `path` and opens with
-///   `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`.
+/// - Canonicalizes only the parent directory and joins the original leaf filename so
+///   `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW` atomically
+///   enforces `O_NOFOLLOW` on the final component without breaking under symlinked parents.
 /// - Sets `busy_timeout` and `PRAGMA temp_store = MEMORY`. Never creates files or runs write PRAGMAs.
 pub fn open_owned_readonly_nofollow(
     path: &Path,
     busy_timeout: Duration,
 ) -> rusqlite::Result<Connection> {
-    let metadata = fs::symlink_metadata(path).map_err(|err| {
-        sqlite_error(
-            rusqlite::ffi::SQLITE_CANTOPEN,
-            format!("stat sqlite source {}: {err}", path.display()),
-        )
-    })?;
-    if !metadata.file_type().is_file() {
-        return Err(sqlite_error(
-            rusqlite::ffi::SQLITE_CANTOPEN,
-            format!(
-                "sqlite source must be a regular non-symlink file: {}",
-                path.display()
-            ),
-        ));
-    }
-    let canonical = path.canonicalize().map_err(|err| {
-        sqlite_error(
-            rusqlite::ffi::SQLITE_CANTOPEN,
-            format!("canonicalize sqlite source {}: {err}", path.display()),
-        )
-    })?;
+    let resolved = resolve_regular_file_nofollow(path)?;
     let conn = Connection::open_with_flags(
-        canonical,
+        resolved,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -339,32 +413,116 @@ pub fn open_owned_wal_for_recovery_read(
     Ok(conn)
 }
 
+fn sidecar_path_for(base: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+/// Returns `true` when `path` is an existing SQLite database whose 100-byte header
+/// records WAL mode (write/read version byte == 2) AND neither `-wal` nor `-shm`
+/// currently exists on disk (i.e. the external DB was cleanly closed).
+fn is_cleanly_closed_wal_db(path: &Path) -> bool {
+    use std::io::Read;
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 20];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    if &header[..16] != b"SQLite format 3\0" || (header[18] != 2 && header[19] != 2) {
+        return false;
+    }
+    let wal_absent = matches!(sidecar_path_for(path, "-wal").try_exists(), Ok(false));
+    let shm_absent = matches!(sidecar_path_for(path, "-shm").try_exists(), Ok(false));
+    wal_absent && shm_absent
+}
+
+fn encode_sqlite_uri_path(raw: &str) -> String {
+    let mut encoded = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded
+}
+
+/// Converts a filesystem path into a `file:` SQLite URI with `?mode=ro&immutable=1`.
+fn sqlite_immutable_ro_uri(path: &Path) -> Option<String> {
+    let abs = path.canonicalize().ok()?;
+    let raw = abs.to_str()?;
+    #[cfg(windows)]
+    let uri_body = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", encode_sqlite_uri_path(&unc.replace('\\', "/")))
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        format!("///{}", encode_sqlite_uri_path(&local.replace('\\', "/")))
+    } else if let Some(unc) = raw.strip_prefix(r"\\") {
+        format!("//{}", encode_sqlite_uri_path(&unc.replace('\\', "/")))
+    } else {
+        format!("///{}", encode_sqlite_uri_path(&raw.replace('\\', "/")))
+    };
+    #[cfg(not(windows))]
+    let uri_body = format!("//{}", encode_sqlite_uri_path(raw));
+    Some(format!("file:{uri_body}?mode=ro&immutable=1"))
+}
+
 /// Opens an external (non-Kivio-owned) SQLite database strictly read-only.
 ///
 /// Iron rules:
-/// - Strictly `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` (never `CREATE`, never `URI`).
-/// - Never creates files or directories.
+/// - Never creates files or directories (including `-wal`/`-shm` sidecars in third-party dirs).
 /// - Never changes file permissions (`chmod`).
 /// - Never executes write PRAGMAs.
 /// - Always configures `busy_timeout`.
+/// - Preserves live WAL visibility when `-wal` or `-shm` exists; uses a percent-encoded
+///   `file:` URI with `?mode=ro&immutable=1` for cleanly closed WAL-mode databases so SQLite
+///   does not create and leak `-wal`/`-shm` sidecars into writable third-party directories
+///   (and reads cleanly on read-only directories).
 pub fn open_external_readonly(path: &Path, busy_timeout: Duration) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn = if is_cleanly_closed_wal_db(path) {
+        if let Some(uri) = sqlite_immutable_ro_uri(path) {
+            Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )?
+        } else {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        }
+    } else {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    };
     conn.busy_timeout(busy_timeout)?;
     Ok(conn)
 }
 
 /// Flushes WAL frames into the main SQLite database file and truncates the `-wal` file.
 ///
-/// Opens without `SQLITE_OPEN_CREATE`. Fails with [`ErrorCode::DatabaseBusy`] if another
-/// connection prevents a complete `TRUNCATE` checkpoint (`busy != 0` or
-/// `log >= 0 && checkpointed != log`).
+/// Security & safety checks:
+/// - Verifies `path` is a regular, non-symlink file via `symlink_metadata`, resolves only the
+///   parent directory, and opens with `SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`
+///   (never `SQLITE_OPEN_CREATE`).
+/// - Fails with [`ErrorCode::DatabaseBusy`] if another connection prevents a complete
+///   `TRUNCATE` checkpoint (`busy != 0` or `log >= 0 && checkpointed != log`).
 pub fn checkpoint_wal_truncate(path: &Path, busy_timeout: Duration) -> rusqlite::Result<()> {
+    let resolved = resolve_regular_file_nofollow(path)?;
     let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        resolved,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.busy_timeout(busy_timeout)?;
     let (busy, log, checkpointed): (i64, i64, i64) =
@@ -387,10 +545,14 @@ pub fn checkpoint_wal_truncate(path: &Path, busy_timeout: Duration) -> rusqlite:
 ///
 /// Security & safety checks:
 /// - Verifies `source` is a regular, non-symlink file via `symlink_metadata`.
-/// - Canonicalizes `source` and opens with
+/// - Canonicalizes only the parent directory of `source` and opens with
 ///   `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`.
 /// - Configures `busy_timeout` before running `VACUUM INTO ?1`.
-/// - On Unix, tightens `destination` permissions to `0600` after creation.
+/// - On Unix, tightens `destination` permissions to `0600` after creation (propagating errors).
+///
+/// Precondition: because `source` is opened strictly read-only, a crashed WAL-mode database
+/// with an orphaned uncheckpointed `-wal` and missing `-shm` requires prior RW recovery (or
+/// [`checkpoint_wal_truncate`]); otherwise SQLite returns `SQLITE_READONLY_RECOVERY`.
 pub fn vacuum_into(
     source: &Path,
     destination: &Path,
@@ -406,7 +568,12 @@ pub fn vacuum_into(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(destination, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(destination, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            sqlite_error(
+                rusqlite::ffi::SQLITE_PERM,
+                format!("set 0600 permissions on {}: {err}", destination.display()),
+            )
+        })?;
     }
 
     Ok(())
@@ -902,6 +1069,201 @@ mod tests {
                 );
                 assert!(!link_dest.exists());
             }
+        }
+    }
+
+    #[test]
+    fn resolve_regular_file_nofollow_allows_symlinked_parent_and_rejects_leaf_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_parent = dir.path().join("real_parent");
+        fs::create_dir(&real_parent).unwrap();
+        let db_path = real_parent.join("store.sqlite3");
+        {
+            let rw = open_owned_rw(&db_path, OwnedSqliteOptions::wal()).unwrap();
+            rw.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (11);")
+                .unwrap();
+        }
+
+        // Symlinked parent directory (modeling macOS /var -> /private/var) must work.
+        let parent_link = dir.path().join("parent_link");
+        #[cfg(unix)]
+        let parent_linked = std::os::unix::fs::symlink(&real_parent, &parent_link).is_ok();
+        #[cfg(windows)]
+        let parent_linked = std::os::windows::fs::symlink_dir(&real_parent, &parent_link).is_ok();
+        if parent_linked {
+            let via_parent_link = parent_link.join("store.sqlite3");
+            let ro = open_owned_readonly_nofollow(&via_parent_link, DEFAULT_BUSY_TIMEOUT).unwrap();
+            let val: i64 = ro.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+            assert_eq!(val, 11);
+        }
+
+        // Leaf symlink must be rejected by both open_owned_readonly_nofollow and checkpoint_wal_truncate.
+        let leaf_link = real_parent.join("leaf_link.sqlite3");
+        #[cfg(unix)]
+        let leaf_linked = std::os::unix::fs::symlink(&db_path, &leaf_link).is_ok();
+        #[cfg(windows)]
+        let leaf_linked = std::os::windows::fs::symlink_file(&db_path, &leaf_link).is_ok();
+        if leaf_linked {
+            assert!(open_owned_readonly_nofollow(&leaf_link, DEFAULT_BUSY_TIMEOUT).is_err());
+            assert!(checkpoint_wal_truncate(&leaf_link, DEFAULT_BUSY_TIMEOUT).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_owned_rw_rejects_symlink_without_chmodding_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.sqlite3");
+        fs::write(&target, b"").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let link = dir.path().join("link.sqlite3");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = open_owned_rw(&link, OwnedSqliteOptions::wal()).unwrap_err();
+        assert!(
+            err.to_string().contains("non-symlink"),
+            "unexpected symlink error: {err}"
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "target permissions must not be modified through symlink"
+        );
+    }
+
+    #[test]
+    fn external_readonly_wal_live_clean_and_readonly_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // (a) Live WAL external DB: must observe uncheckpointed WAL updates and reject writes.
+        let live_db = dir.path().join("live_ext.db");
+        let writer = Connection::open(&live_db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                 INSERT INTO items VALUES (1, 'committed');",
+            )
+            .unwrap();
+        let ro_live = open_external_readonly(&live_db, Duration::from_secs(2)).unwrap();
+        let v1: String = ro_live
+            .query_row("SELECT v FROM items WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v1, "committed");
+        writer
+            .execute("INSERT INTO items VALUES (2, 'in_wal')", [])
+            .unwrap();
+        let v2: String = ro_live
+            .query_row("SELECT v FROM items WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v2, "in_wal");
+        assert_eq!(
+            ro_live
+                .execute("INSERT INTO items VALUES (3, 'nope')", [])
+                .unwrap_err()
+                .sqlite_error_code(),
+            Some(ErrorCode::ReadOnly)
+        );
+        drop(ro_live);
+        drop(writer);
+
+        // (b) Cleanly closed WAL external DB in writable directory (no -wal, no -shm on disk).
+        let clean_wal = sidecar_path(&live_db, "-wal");
+        let clean_shm = sidecar_path(&live_db, "-shm");
+        assert!(
+            !clean_wal.exists() && !clean_shm.exists(),
+            "expected clean WAL close to remove sidecars"
+        );
+        let ro_clean = open_external_readonly(&live_db, Duration::from_secs(2)).unwrap();
+        let count: i64 = ro_clean
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let wal_during = clean_wal.exists();
+        let shm_during = clean_shm.exists();
+        drop(ro_clean);
+        let wal_after = clean_wal.exists();
+        let shm_after = clean_shm.exists();
+        assert!(
+            !wal_during && !shm_during && !wal_after && !shm_after,
+            "external_readonly created sidecar files on cleanly closed WAL DB: wal_during={wal_during}, shm_during={shm_during}, wal_after={wal_after}, shm_after={shm_after}"
+        );
+
+        // (c) Cleanly closed WAL DB whose path contains URI-special chars (#, %, spaces, CJK).
+        let special_dir = dir.path().join("中文 dir #1 %20");
+        fs::create_dir_all(&special_dir).unwrap();
+        let special_db = special_dir.join("ext #hash %pct.db");
+        {
+            let seed = Connection::open(&special_db).unwrap();
+            seed.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE kv (k TEXT PRIMARY KEY);
+                 INSERT INTO kv VALUES ('ok');",
+            )
+            .unwrap();
+        }
+        assert!(!sidecar_path(&special_db, "-wal").exists());
+        assert!(!sidecar_path(&special_db, "-shm").exists());
+        let ro_special = open_external_readonly(&special_db, Duration::from_secs(2)).unwrap();
+        let val: String = ro_special
+            .query_row("SELECT k FROM kv", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "ok");
+        drop(ro_special);
+        assert!(!sidecar_path(&special_db, "-wal").exists());
+        assert!(!sidecar_path(&special_db, "-shm").exists());
+
+        // (d) Read-only file / unwritable directory handling.
+        let mut perms = fs::metadata(&live_db).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&live_db, perms).unwrap();
+        let ro_readonly = open_external_readonly(&live_db, Duration::from_secs(2)).unwrap();
+        let ro_count: i64 = ro_readonly
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ro_count, 2);
+        drop(ro_readonly);
+        assert!(!clean_wal.exists());
+        assert!(!clean_shm.exists());
+
+        // Restore writable bit so tempdir cleanup succeeds on Windows.
+        let mut restore = fs::metadata(&live_db).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        restore.set_readonly(false);
+        let _ = fs::set_permissions(&live_db, restore);
+
+        // (e) Unwritable directory on Unix: cleanly closed WAL reads without creating sidecars;
+        // uncheckpointed orphaned -wal without -shm fails cleanly without creating files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = dir.path().join("unwritable_dir");
+            fs::create_dir(&ro_dir).unwrap();
+            let ro_db = ro_dir.join("clean_wal.db");
+            {
+                let seed = Connection::open(&ro_db).unwrap();
+                seed.execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     CREATE TABLE t (x INTEGER);
+                     INSERT INTO t VALUES (9);",
+                )
+                .unwrap();
+            }
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_conn = open_external_readonly(&ro_db, Duration::from_secs(2)).unwrap();
+            let x: i64 = ro_conn
+                .query_row("SELECT x FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(x, 9);
+            drop(ro_conn);
+            assert!(!sidecar_path(&ro_db, "-wal").exists());
+            assert!(!sidecar_path(&ro_db, "-shm").exists());
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 }

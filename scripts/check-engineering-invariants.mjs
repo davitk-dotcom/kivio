@@ -651,7 +651,7 @@ export function checkSqliteOpenCentralized(root) {
     const segments = rel.split('/')
     const baseName = segments[segments.length - 1]
     if (segments.includes('target') || segments.includes('tests')) continue
-    if (baseName.endsWith('tests.rs')) continue
+    if (/(^|_)tests\.rs$/.test(baseName)) continue
     if (SQLITE_DIRECT_OPEN_ALLOWLIST.has(rel)) continue
     if (SQLITE_DIRECT_OPEN_EXCLUDED_PREFIXES.some((prefix) => rel.startsWith(prefix))) continue
 
