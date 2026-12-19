@@ -334,7 +334,6 @@ const READ_ONLY_COMMAND_EXACT = new Set([
   'plugins_list_cached',
   'plugin_packages_list',
   'plugin_marketplaces_list',
-  'extensions_list',
   'mobile_catalog',
   'media_station_list',
   'media_station_read',

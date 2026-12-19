@@ -65,7 +65,6 @@ export const LEGACY_SHADCN_RESTYLE_FILES = [
 ]
 
 export const LEGACY_SHADCN_RAW_COLOR_FILES = [
-  'extensions/study/ui/ReadingCenter.tsx',
   'src/Lens.tsx',
   'src/chat/subagents/AgentAvatar.tsx',
   'src/chat/AskUserBlock.tsx',
@@ -277,7 +276,7 @@ export default [
     },
   },
   {
-    files: ['src/**/*.{ts,tsx}', 'extensions/**/*.{ts,tsx}'],
+    files: ['src/**/*.{ts,tsx}'],
     ignores: ['**/*.test.{ts,tsx}', '**/*.spec.{ts,tsx}', 'src/components/dialogQueue.ts'],
     rules: {
       'no-restricted-globals': [
@@ -296,7 +295,7 @@ export default [
     },
   },
   {
-    files: ['src/**/*.tsx', 'extensions/**/*.tsx'],
+    files: ['src/**/*.tsx'],
     ignores: ['**/*.test.tsx', '**/*.spec.tsx'],
     rules: {
       'no-restricted-imports': [

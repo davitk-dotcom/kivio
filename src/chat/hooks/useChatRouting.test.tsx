@@ -103,8 +103,6 @@ describe('useChatRouting 分支顺序', () => {
     ['#chat/automations', 'automations'],
     ['#chat/automations/a%2Fb', 'automations'],
     ['#chat/schedules', 'schedules'],
-    ['#chat/extensions/study', 'extensions'],
-    ['#chat/reading', 'extensions'],
     ['#chat/onboarding', 'onboarding'],
   ]
 
@@ -117,7 +115,13 @@ describe('useChatRouting 分支顺序', () => {
     })
   }
 
-  it.each(['#chat/artifacts', '#chat/artifacts/old-item?tab=files'])('removed Works route %s returns to an empty chat', (hash) => {
+  it.each([
+    '#chat/artifacts',
+    '#chat/artifacts/old-item?tab=files',
+    '#chat/reading',
+    '#chat/extensions',
+    '#chat/extensions/study',
+  ])('removed route %s returns to an empty chat', (hash) => {
     const { onViewChange, onLoadConversation, onResetConversation } = setup(hash)
     expect(window.location.hash).toBe('#chat')
     expect(onViewChange).toHaveBeenCalledWith('conversation')
@@ -136,7 +140,6 @@ describe('useChatRouting 分支顺序', () => {
     ['#chat/plugins/market%2Fone', '#chat/settings?tab=plugins&pluginId=market%2Fone', { tab: 'plugins', pluginId: 'market/one' }],
     ['#chat/skill', '#chat/settings?tab=plugins&section=skill', { tab: 'plugins', section: 'skill' }],
     ['#chat/mcp', '#chat/settings?tab=plugins&section=mcp', { tab: 'plugins', section: 'mcp' }],
-    ['#chat/extensions', '#chat/settings?tab=plugins&section=extensions', { tab: 'plugins', section: 'extensions' }],
     ['#chat/sessions', '#chat/settings?tab=sessions', { tab: 'sessions' }],
   ] as const)('replaces %s in history and restores its selection on remount', (legacy, canonical, selection) => {
     window.history.replaceState({ retained: true }, '', legacy)

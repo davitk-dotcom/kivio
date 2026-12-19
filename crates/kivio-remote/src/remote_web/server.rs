@@ -2515,12 +2515,11 @@ pub const DEFAULT_VITE_ADDR: &str = "127.0.0.1:5713";
 async fn vite_path_allowed(project: &Path, relative: &str) -> bool {
     const ROOTS: &[&str] = &[
         "src",
-        "extensions",
         "node_modules",
         "public",
         "src-tauri/resources/experts",
     ];
-    if relative.is_empty() || relative == "index.html" || relative.starts_with("pdfjs/") {
+    if relative.is_empty() || relative == "index.html" {
         return true;
     }
     if matches!(relative, "@vite/client" | "@react-refresh") {

@@ -28,19 +28,17 @@
     "mcp",
     "knowledge",
     "notes",
-    "reading",
-    "media",
-    "extensions"
+    "media"
   ],
   "cases": [
     {
-      "name": "reading preview",
+      "name": "removed reading preview",
       "raw": "#chat/reading",
       "path": "chat/reading",
       "kind": "reading",
       "decodedConversationId": null,
-      "rememberable": true,
-      "restorable": true
+      "rememberable": false,
+      "restorable": false
     },
     {
       "name": "media station",
@@ -277,13 +275,13 @@
       "restorable": false
     },
     {
-      "name": "bundled extension",
+      "name": "removed bundled extension",
       "raw": "#chat/extensions/study",
       "path": "chat/extensions/study",
       "kind": "extensions",
       "decodedConversationId": null,
-      "rememberable": true,
-      "restorable": true
+      "rememberable": false,
+      "restorable": false
     }
   ]
 }

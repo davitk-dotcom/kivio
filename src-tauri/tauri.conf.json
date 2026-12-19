@@ -35,8 +35,7 @@
     "resources": {
       "resources/skills": "skills",
       "resources/plugins": "plugins",
-      "../docs/licenses": "licenses",
-      "resources/word": "word"
+      "../docs/licenses": "licenses"
     },
     "windows": {
       "nsis": {

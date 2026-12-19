@@ -6,9 +6,6 @@ import standaloneCode from 'ajv/dist/standalone'
 import { _ } from 'ajv/dist/compile/codegen'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
-import { readFileSync, readdirSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
 
 /** Compile generated schemas in Node; the WebView CSP forbids runtime code generation. */
 function chatProtocolValidators(): Plugin {
@@ -35,56 +32,6 @@ function chatProtocolValidators(): Plugin {
       ajv.addSchema(eventSchema, 'event')
       ajv.addSchema(syncSchema, 'sync')
       return standaloneCode(ajv, { validateEvent: 'event', validateSync: 'sync' })
-    },
-  }
-}
-
-/** Serve and bundle PDF.js resources locally; filenames must retain their CMap names. */
-function pdfResources(): Plugin {
-  const dirs = new Set(['cmaps', 'standard_fonts', 'wasm'])
-  let rootDir: string | null = null
-  const getRoot = () => {
-    rootDir ??= dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'))
-    return rootDir
-  }
-  const cache = new Map<string, Buffer | null>()
-  const readAsset = (key: string): Buffer | null => {
-    if (cache.has(key)) return cache.get(key) ?? null
-    const slash = key.indexOf('/')
-    if (slash <= 0 || key.includes('..') || key.includes('\\')) return null
-    const dir = key.slice(0, slash)
-    const file = key.slice(slash + 1)
-    if (!dirs.has(dir) || !file || file.includes('/')) return null
-    try {
-      const data = readFileSync(join(getRoot(), dir, file))
-      cache.set(key, data)
-      return data
-    } catch {
-      cache.set(key, null)
-      return null
-    }
-  }
-  return {
-    name: 'pdfjs-local-resources',
-    configureServer(server) {
-      server.middlewares.use('/pdfjs', (request, response, next) => {
-        const key = new URL(request.url ?? '/', 'http://localhost').pathname.slice(1)
-        const data = readAsset(key)
-        if (!data) { next(); return }
-        response.setHeader('Content-Type', key.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream')
-        response.end(data)
-      })
-    },
-    generateBundle() {
-      const root = getRoot()
-      for (const directory of dirs) {
-        for (const name of readdirSync(join(root, directory))) {
-          // 现代桌面 WebView（WKWebView / WebView2）完整支持 WASM，无需打包 441 KiB 的纯 JS 回退版。
-          if (directory === 'wasm' && name === 'openjpeg_nowasm_fallback.js') continue
-          const source = readFileSync(join(root, directory, name))
-          this.emitFile({ type: 'asset', fileName: `pdfjs/${directory}/${name}`, source })
-        }
-      }
     },
   }
 }
@@ -135,7 +82,7 @@ function noImmutableDevDepsCache(): Plugin {
 // https://vitejs.dev/config/
 export default defineConfig({
   base: './',
-  plugins: [chatProtocolValidators(), pdfResources(), noImmutableDevDepsCache(), react(), chunkCycleGuard()],
+  plugins: [chatProtocolValidators(), noImmutableDevDepsCache(), react(), chunkCycleGuard()],
   build: {
     target: 'esnext',
   },
@@ -150,9 +97,8 @@ export default defineConfig({
     environment: 'node',
     environmentMatchGlobs: [
       ['src/**/*.test.tsx', 'jsdom'],
-      ['extensions/**/*.test.tsx', 'jsdom'],
     ],
-    include: ['src/**/*.{test,spec}.{ts,tsx}', 'extensions/**/*.{test,spec}.{ts,tsx}'],
+    include: ['src/**/*.{test,spec}.{ts,tsx}'],
     setupFiles: ['./src/test/setup.ts'],
   },
 })

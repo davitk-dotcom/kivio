@@ -10,6 +10,7 @@ import {
   isChatKnowledgeCenterPath,
   isChatNotesPath,
   isChatReadingPath,
+  isChatExtensionsPath,
   isChatArtifactsPath,
   isChatMediaPath,
   isChatOnboardingRoute,
@@ -105,11 +106,6 @@ export function useChatRouting({
         onViewChange('knowledge')
         return
       }
-      if (isChatReadingPath(path) || path.startsWith('chat/extensions/')) {
-        onLeaveConversation()
-        onViewChange('extensions')
-        return
-      }
       if (isChatNotesPath(path)) {
         onLeaveConversation()
         onViewChange('notes')
@@ -137,7 +133,7 @@ export function useChatRouting({
         onLeaveConversation()
         onViewChange('conversation')
         onResetConversation()
-        if (isChatArtifactsPath(path)) setHash('#chat')
+        if (isChatArtifactsPath(path) || isChatReadingPath(path) || isChatExtensionsPath(path)) setHash('#chat')
         return
       }
       onViewChange('conversation')
@@ -252,20 +248,6 @@ export function useChatRouting({
   const openExtensionsItem = useCallback((item: ChatExtensionsNavItem) => {
     if (item === 'tasks') {
       openTasksCenter()
-      return
-    }
-    if (item === 'extensions') {
-      openPluginsSettings('extensions')
-      return
-    }
-    if (item.startsWith('extension:')) {
-      onViewChange('extensions')
-      syncNonConversationRoute(`#chat/extensions/${item.slice('extension:'.length)}`)
-      return
-    }
-    if (item === 'reading') {
-      onViewChange('extensions')
-      syncNonConversationRoute('#chat/reading')
       return
     }
     if (item === 'media') {

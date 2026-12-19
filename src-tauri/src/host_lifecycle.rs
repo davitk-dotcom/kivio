@@ -1,7 +1,7 @@
 //! Services used by both process entry points. Only the directory owner starts workers.
 use crate::{
     api::shared_http_client,
-    app_mcp, bots, chat, connectors, dock, extensions, external_agents,
+    app_mcp, bots, chat, connectors, dock, external_agents,
     host::{self, Emitter, Manager},
     host_startup, host_wiring, im, kivio_link, network_proxy, notes, offline_models, peer_handoff,
     rapidocr, remote_web, settings,
@@ -276,7 +276,6 @@ fn wire_peer_handoff_into_gateway(
 
 pub(crate) fn shutdown_host_workers(app_handle: &host::AppHandle) {
     let state = app_handle.state::<AppState>();
-    host::async_runtime::block_on(extensions::shutdown());
     // 自动化先于 MCP：运行中的图可能正跑 agent loop（依赖 MCP/供应商）或
     // 命令节点（Child 靠 kill_on_drop 收尸）。先标记取消、限时等收尾，
     // 此时运行时还活着，select! 的取消分支才来得及 drop 掉 Child。

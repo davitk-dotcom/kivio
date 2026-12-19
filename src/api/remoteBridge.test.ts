@@ -701,7 +701,6 @@ describe('Remote Web Tauri bridge', () => {
       'media_station_reference',
       'kivio_command_status',
       'plugins_list',
-      'extensions_list',
       'dock_terminal_write',
       'dock_terminal_resize',
     ]) {

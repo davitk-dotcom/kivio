@@ -110,7 +110,6 @@ they need no separate installation or per-skill registration. Keep these mapping
 "resources": {
   "resources/skills": "skills",
   "resources/plugins": "plugins",
-  "resources/word": "word",
   "../docs/licenses": "licenses"
 }
 ```

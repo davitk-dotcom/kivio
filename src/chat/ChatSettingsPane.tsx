@@ -1,9 +1,8 @@
 import { lazy, memo, Profiler, Suspense, useCallback, type ProfilerOnRenderCallback, type Ref } from 'react'
 import type { MarketPlugin } from '../api/market'
 import type { Lang } from '../components/i18n'
-import { ExtensionCenter } from '../extensions/public/host'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
-import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
+import { SettingsNavFooter, type ConversationSelectionScope } from './Sidebar'
 import { PluginCenterHeading, type PluginSection } from './market/PluginCenterHeading'
 import type { ConversationListItem, ConversationSearchHit } from './types'
 
@@ -54,7 +53,6 @@ export interface ChatSettingsPaneProps {
   selectedPluginId: string | null
   onSelectPlugin: (pluginId: string | null) => void
   onOpenPluginsSettings: (section: PluginSection) => void
-  onOpenExtensionsItem: (item: ExtensionsNavItem) => void
   onSkillsChanged: () => void
   onMarketUse: (plugin: MarketPlugin) => Promise<void>
   dockWorkdir: string
@@ -87,7 +85,6 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
   selectedPluginId,
   onSelectPlugin,
   onOpenPluginsSettings,
-  onOpenExtensionsItem,
   onSkillsChanged,
   onMarketUse,
   dockWorkdir,
@@ -133,12 +130,6 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
           conversationId={currentConversationId}
           heading={<PluginCenterHeading value="mcp" onChange={onOpenPluginsSettings} />}
         />
-      ) : pluginSection === 'extensions' ? (
-        <ExtensionCenter
-          heading={<PluginCenterHeading value="extensions" onChange={onOpenPluginsSettings} />}
-          id={null}
-          onOpen={(id) => onOpenExtensionsItem(`extension:${id}`)}
-        />
       ) : (
         <MarketPage
           heading={<PluginCenterHeading value="plugins" onChange={onOpenPluginsSettings} />}
@@ -153,7 +144,6 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
     currentConversationId,
     dockWorkdir,
     onMarketUse,
-    onOpenExtensionsItem,
     onOpenPluginsSettings,
     onSelectPlugin,
     onSkillsChanged,

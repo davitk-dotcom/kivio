@@ -26,9 +26,6 @@ pub mod commands;
 mod computer_control;
 pub mod connectors;
 pub mod dock;
-#[path = "../../extensions/sdk/native.rs"]
-mod extension_sdk;
-mod extensions;
 pub mod external_agents;
 pub mod fonts;
 mod host_startup;
@@ -61,8 +58,6 @@ pub mod prompts;
 pub mod provider_oauth;
 pub mod provider_request;
 pub mod rapidocr;
-#[path = "../../extensions/study/native/mod.rs"]
-pub mod reading;
 pub mod remote_web;
 #[cfg(feature = "desktop")]
 pub mod replace_translation;
@@ -438,7 +433,6 @@ pub fn run() {
             install_runtime(&host, settings, usage_dir);
             if !reusing_local_daemon {
                 chat::gc::sweep_conversation_side_artifacts(&host);
-                extensions::resume(host.clone());
             }
             app.manage(voice_codex::VoiceCodexService::default());
             install_host_work(&host, &app_data_dir, desktop_ownership_guard.as_ref())?;
@@ -529,12 +523,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(|invoke| {
-            if extensions::owns_command(invoke.message.command()) {
-                return extensions::invoke(invoke);
-            }
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-            extensions::extensions_list,
-            extensions::extensions_set_enabled,
             html_preview::create_html_preview,
             html_preview::release_html_preview,
             provider_oauth::provider_oauth_start,

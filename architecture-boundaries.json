@@ -129,31 +129,6 @@
       "paths": [
         "src/vite-env.d.ts"
       ]
-    },
-    {
-      "name": "extensions",
-      "role": "feature",
-      "purpose": "Bundled extension discovery, lifecycle, hooks and management",
-      "paths": [
-        "src/extensions/**"
-      ]
-    },
-    {
-      "name": "extension-sdk",
-      "role": "sdk",
-      "purpose": "Versioned public host capabilities for bundled extensions",
-      "checkStaticTypeCycles": true,
-      "paths": [
-        "extensions/sdk/**"
-      ]
-    },
-    {
-      "name": "study",
-      "role": "feature",
-      "purpose": "Optional Study extension including reader, native services and Word integration",
-      "paths": [
-        "extensions/study/**"
-      ]
     }
   ],
   "existingViolations": []

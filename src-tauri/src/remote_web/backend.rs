@@ -623,7 +623,6 @@ async fn dispatch_direct_rust_command(
             let state = app.state::<crate::state::AppState>();
             ok_result(crate::updates::check_github_latest_release(state).await)
         }
-        "extensions_list" => ok_result(crate::extensions::extensions_list(app).await),
         "usage_get_stats" => {
             ok_result(crate::usage::usage_get_stats(app, opt_arg(&args, "query", "query")?).await)
         }

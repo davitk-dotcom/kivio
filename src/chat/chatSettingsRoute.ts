@@ -21,14 +21,13 @@ export function getChatSettingsRoute(hash: string): ChatSettingsRoute | null {
     case 'sessions': return { tab: 'sessions' }
     case 'skill': return { tab: 'plugins', section: 'skill' }
     case 'mcp': return { tab: 'plugins', section: 'mcp' }
-    case 'extensions': return path === 'chat/extensions' ? { tab: 'plugins', section: 'extensions' } : null
     case 'plugins': return { tab: 'plugins', pluginId: decodeChatRouteId('chat/plugins/', path) }
     case 'settings': {
       const query = new URLSearchParams(hash.split('?')[1])
       const tab = parseSettingsTab(query.get('tab') ?? decodeChatRouteId('chat/settings/', path)) ?? 'chat'
       if (tab !== 'plugins') return { tab }
       const section = query.get('section')
-      if (section === 'skill' || section === 'mcp' || section === 'extensions') return { tab, section }
+      if (section === 'skill' || section === 'mcp') return { tab, section }
       return { tab, pluginId: query.get('pluginId') }
     }
     default: return null

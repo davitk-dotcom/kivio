@@ -1,16 +1,12 @@
 import { lazy, memo, Suspense, type ProfilerOnRenderCallback, type Ref } from 'react'
 import type { MarketPlugin } from '../api/market'
 import type { Lang } from '../components/i18n'
-import { ExtensionCenter } from '../extensions/public/host'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
 import { ChatSettingsPane } from './ChatSettingsPane'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
-import type { InputBarProps } from './InputBar'
-import type { MessageListProps } from './MessageList'
-import { ModelSelector } from './ModelSelector'
-import type { ConversationSelectionScope, ExtensionsNavItem } from './Sidebar'
+import type { ConversationSelectionScope } from './Sidebar'
 import { WindowControls } from './WindowControls'
-import { PluginCenterHeading, type PluginSection } from './market/PluginCenterHeading'
+import type { PluginSection } from './market/PluginCenterHeading'
 import {
   chatTitlebarMacInsetClass,
   chatTitlebarRowClass,
@@ -22,10 +18,8 @@ import type { RegisterTaskLeaveGuard } from './scheduledTasks/ScheduledTaskEdito
 import type {
   ChatAssistant,
   ChatProject,
-  Conversation,
   ConversationListItem,
   ConversationSearchHit,
-  PendingAttachment,
   SkillMeta,
 } from './types'
 
@@ -52,22 +46,6 @@ const NotesCenter = lazy(() => import('./notes/NotesCenter').then((module) => ({
 const TasksCenter = lazy(() => import('./scheduledTasks/TasksCenter').then((module) => ({
   default: module.TasksCenter,
 })))
-
-export interface ExtensionChatHostProps {
-  inputBarProps: InputBarProps
-  messageListProps: MessageListProps
-  onCreateConversation: (name: string) => Promise<Conversation>
-  onActivateConversation: (id: string | null) => Promise<void>
-  onSend: (
-    conversation: Conversation,
-    content: string,
-    attachments: PendingAttachment[],
-    onAccepted?: () => void,
-  ) => Promise<boolean>
-  activeProviderId: string
-  activeModel: string
-  onModelChange: (providerId: string, model: string) => void
-}
 
 export interface ChatCenterViewportProps {
   chatView: Exclude<ChatView, 'conversation'>
@@ -116,10 +94,6 @@ export interface ChatCenterViewportProps {
   onApplyAssistant: (assistantId: string | null) => unknown
   // Media
   onOpenChatSettings: () => void
-  // Extensions / Reading
-  extensionId: string | null
-  onOpenExtensionsItem: (item: ExtensionsNavItem) => void
-  extensionChatHost?: ExtensionChatHostProps
   // Tasks (Schedules / Automations)
   onNewProjectChat: (project: ChatProject) => void
   workspaceRefreshKey: number
@@ -172,9 +146,6 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
   onStartBuilderChat,
   onApplyAssistant,
   onOpenChatSettings,
-  extensionId,
-  onOpenExtensionsItem,
-  extensionChatHost,
   onNewProjectChat,
   workspaceRefreshKey,
   waitingConversations,
@@ -255,7 +226,6 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
         selectedPluginId={selectedPluginId}
         onSelectPlugin={onSelectPlugin}
         onOpenPluginsSettings={onOpenPluginsSettings}
-        onOpenExtensionsItem={onOpenExtensionsItem}
         onSkillsChanged={onSkillsChanged}
         onMarketUse={onMarketUse}
         dockWorkdir={dockWorkdir}
@@ -305,49 +275,6 @@ export const ChatCenterViewport = memo(function ChatCenterViewport({
         <Suspense fallback={null}>
           <MediaStation onOpenSettings={onOpenChatSettings} />
         </Suspense>
-      </div>
-    )
-  }
-
-  if (chatView === 'extensions' || chatView === 'reading') {
-    return (
-      <div key="center" className="chat-center-page relative flex min-h-0 min-w-0 flex-1 flex-col">
-        <ExtensionCenter
-          heading={<PluginCenterHeading value="extensions" onChange={onOpenExtensionsItem} />}
-          id={extensionId}
-          onOpen={(id) => onOpenExtensionsItem(`extension:${id}`)}
-          host={extensionChatHost ? {
-            headerControls: usesNativeTitlebar && sidebarCollapsed ? (
-              <div
-                className={`chat-titlebar-row ${chatTitlebarRowClass} ${chatTitlebarMacInsetClass} chat-titlebar-row--collapsed-mac`}
-                data-tauri-drag-region
-              >
-                <ChatTitlebarActions
-                  sidebarExpanded={false}
-                  onToggleSidebar={onExpandSidebar}
-                  onNewConversation={onNewConversation}
-                />
-              </div>
-            ) : undefined,
-            inputBarProps: extensionChatHost.inputBarProps,
-            messageListProps: extensionChatHost.messageListProps,
-            onCreateConversation: extensionChatHost.onCreateConversation,
-            onActivateConversation: extensionChatHost.onActivateConversation,
-            onSend: extensionChatHost.onSend,
-            selectedModel: {
-              providerId: extensionChatHost.activeProviderId,
-              model: extensionChatHost.activeModel,
-            },
-            modelControls: (
-              <ModelSelector
-                portal
-                currentProviderId={extensionChatHost.activeProviderId}
-                currentModel={extensionChatHost.activeModel}
-                onModelChange={extensionChatHost.onModelChange}
-              />
-            ),
-          } : undefined}
-        />
       </div>
     )
   }

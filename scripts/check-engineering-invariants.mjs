@@ -63,7 +63,7 @@ function stripJsComments(text) {
 
 export function checkCssInvariants(root) {
   const violations = []
-  const cssFiles = ['src', 'extensions']
+  const cssFiles = ['src']
     .flatMap((dir) => walkFiles(path.join(root, dir), (name) => name.endsWith('.css')))
 
   for (const file of cssFiles) {
@@ -111,7 +111,7 @@ export function checkCssInvariants(root) {
 
 export function checkTsMotionAndScrollbarInvariants(root) {
   const violations = []
-  const tsFiles = ['src', 'extensions'].flatMap((dir) =>
+  const tsFiles = ['src'].flatMap((dir) =>
     walkFiles(
       path.join(root, dir),
       (name) => /\.[cm]?tsx?$/.test(name) && !/\.(?:test|spec)\.[cm]?tsx?$/.test(name),

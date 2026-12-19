@@ -76,8 +76,13 @@ export function isChatKnowledgeCenterPath(path: string): boolean {
   return chatRouteKind(path) === 'knowledge'
 }
 
+/** 已移除的阅读/扩展页：仅保留旧链接识别，回退到聊天。 */
 export function isChatReadingPath(path: string): boolean {
   return chatRouteKind(path) === 'reading'
+}
+
+export function isChatExtensionsPath(path: string): boolean {
+  return chatRouteKind(path) === 'extensions'
 }
 
 export function isChatNotesPath(path: string): boolean {
@@ -122,13 +127,12 @@ export function setHash(next: string): void {
 }
 
 /** 扩展中心页导航高亮：只跟当前 view 走，设置页不算。 */
-export type ChatExtensionsNavItem = 'extensions' | `extension:${string}` | 'assistants' | 'skill' | 'mcp' | 'knowledge' | 'notes' | 'reading' | 'tasks' | 'plugins' | 'media'
+export type ChatExtensionsNavItem = 'assistants' | 'skill' | 'mcp' | 'knowledge' | 'notes' | 'tasks' | 'plugins' | 'media'
 
 export function extensionsNavItemForView(chatView: string): ChatExtensionsNavItem | null {
   if (chatView === 'media') return 'media'
   if (chatView === 'assistants') return 'assistants'
   if (chatView === 'knowledge') return 'knowledge'
-  if (chatView === 'reading') return 'reading'
   if (chatView === 'notes') return 'notes'
   if (chatView === 'automations' || chatView === 'schedules') return 'tasks'
   return null

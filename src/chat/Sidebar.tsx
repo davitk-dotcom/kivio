@@ -226,7 +226,6 @@ export interface SidebarProps {
   onOpenUsage: () => void
   settingsActive?: boolean
   extensionsActive?: ExtensionsNavItem | null
-  extensionEntries?: Array<{ id: `extension:${string}`; name: string }>
   collapsed: boolean
   onToggleCollapsed: () => void
   /** 展开态宽度。拖拽过程只写 CSS 变量，松手才回传。 */
@@ -400,11 +399,9 @@ export function SettingsNavFooter({ lang, onOpenSettings, onSelectLang, onOpenUs
 
 
 function ExtensionsNav({
-  entries,
   activeItem,
   onSelectItem,
 }: {
-  entries: Array<{ id: `extension:${string}`; name: string }>
   activeItem?: ExtensionsNavItem | null
   onSelectItem: (item: ExtensionsNavItem) => void
 }) {
@@ -443,7 +440,7 @@ function ExtensionsNav({
       </button>
       {expanded && (
         <div className="ml-[12px] mt-0.5 grid grid-cols-2 gap-x-1">
-          {[...extensionSubItems, ...entries.map(entry => ({ id: entry.id, label: () => entry.name, icon: ExtensionsIcon }))].map((item) => {
+          {extensionSubItems.map((item) => {
             const active = activeItem === item.id
             const Icon = item.icon
             return (
@@ -451,7 +448,7 @@ function ExtensionsNav({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectItem(item.id)}
-                className={`kv-nav-motion ${item.id.startsWith('extension:') ? 'col-span-2 ' : ''}flex items-center gap-2 rounded-md py-1.5 pl-2 pr-1 text-left text-[13px] transition-colors ${
+                className={`kv-nav-motion flex items-center gap-2 rounded-md py-1.5 pl-2 pr-1 text-left text-[13px] transition-colors ${
                   active
                     ? 'font-medium text-neutral-900'
                     : 'text-neutral-700 hover:bg-neutral-900/[0.04] hover:text-neutral-900'
@@ -525,7 +522,6 @@ export const Sidebar = memo(function Sidebar({
   onOpenUsage,
   settingsActive = false,
   extensionsActive = null,
-  extensionEntries = [],
   collapsed,
   onToggleCollapsed,
   width = SIDEBAR_DEFAULT_WIDTH,
@@ -1644,7 +1640,6 @@ export const Sidebar = memo(function Sidebar({
           </div>
         )}
         <ExtensionsNav
-          entries={extensionEntries}
           activeItem={extensionsActive === 'tasks' ? null : extensionsActive}
           onSelectItem={onOpenExtensionsItem}
         />

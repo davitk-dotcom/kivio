@@ -206,7 +206,6 @@ jobs:
           workspaces: src-tauri -> target
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: npm run build:word
       - id: sidecar
         run: npm run build:swift
       - name: Rust workspace crate tests

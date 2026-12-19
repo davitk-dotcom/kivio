@@ -1,7 +1,7 @@
 //! Window-independent execution host. The main thread owns startup, shutdown
 //! and the exit code. No secondary event loop drives the HTTP or Chat runtime.
 use crate::{
-    app_data, chat, extensions,
+    app_data, chat,
     host::{self, ensure_async_runtime, Manager},
     host_lifecycle::*,
     host_startup, host_wiring, im, kivio_link, path_env, remote_web, state, usage,
@@ -62,7 +62,6 @@ fn serve(
     chat::gc::sweep_conversation_side_artifacts(app);
     install_host_work(app, &app_data_dir, Some(&guard))?;
     let gateway = install_host_services(app, &app_data_dir, guard, "headless")?;
-    extensions::resume(app.clone());
     start_host_workers(app);
     let bound = host::async_runtime::block_on(gateway.start_with_override_config(remote_cfg))
         .map_err(std::io::Error::other)?;

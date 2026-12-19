@@ -345,7 +345,6 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     local_admin_rpc("kivio_preview_tunnel_open", false),
     local_admin_rpc("kivio_preview_tunnel_close", false),
     // ── LocalAdminOnly (desktop-IPC-only host administration, never RPC-dispatched) ──
-    local_admin_ipc("extensions_set_enabled", false),
     local_admin_ipc("webdav_load", true),
     local_admin_ipc("webdav_save", false),
     local_admin_ipc("webdav_test", false),
@@ -468,7 +467,6 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     session_basic("test_web_search", false),
     session_basic("network_proxy_test", false),
     session_basic("check_github_latest_release", true),
-    session_basic("extensions_list", true),
     session_basic("usage_get_stats", true),
     session_basic("usage_clear", false),
     session_basic("usage_sync_cli", false),

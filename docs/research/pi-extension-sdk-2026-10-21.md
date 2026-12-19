@@ -12,4 +12,4 @@ Kivio 采用版本化清单、统一 SDK、带类型的双向生命周期 Hook�
 
 首版不复制 Pi 的全部事件，也不新增通用字符串事件总线。只提供实际接入的 activated / beforeDisable / deactivated。第三方源码作者可以按相同目录与 SDK 编写扩展；原生包仍需显式编译注册。在线包安装、权限隔离和独立更新另需真实需求与安全边界。
 
-实现入口：仓库 [extensions](../../extensions/README.md)。工程规范仍以 [统一工程规范](../engineering-standards.md) 为唯一规则入口。
+实现入口：原仓库 `extensions/`（已移除）。工程规范仍以 [统一工程规范](../engineering-standards.md) 为唯一规则入口。

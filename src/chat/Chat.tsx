@@ -1,5 +1,4 @@
 import { createPortal } from 'react-dom'
-import { catalog, initializeExtensions, extensionIdForPath, useExtensions, useExtensionPath } from '../extensions/public/host'
 import { memo, Profiler, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { flushSync } from 'react-dom'
 import type { ConversationSelectionScope, ExtensionsNavItem } from './Sidebar'
@@ -9,7 +8,7 @@ import type { DeviceWorkbenchTarget } from './devices/DeviceWorkbench'
 import { DeviceInboxContext, useDeviceInbox } from './devices/deviceNotifications'
 import { SidebarDeviceProvider } from './devices/SidebarDevices'
 import { ChatSidebarBinding, type WindowPanels } from './ChatSidebarBinding'
-import { ChatCenterViewport, type ExtensionChatHostProps } from './ChatCenterViewport'
+import { ChatCenterViewport } from './ChatCenterViewport'
 import { ChatGlobalOverlays } from './ChatGlobalOverlays'
 import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
@@ -49,7 +48,6 @@ import {
   isChatAssistantCenterPath,
   isChatKnowledgeCenterPath,
   isChatNotesPath,
-  isChatReadingPath,
   isChatMediaPath,
   isChatOnboardingRoute,
   isChatAutomationsPath,
@@ -210,7 +208,6 @@ function setStreamError(error: string): void {
 }
 
 type SendMessageOptions = {
-  embedded?: boolean
   planMessageId?: string
   botDirectReplyTo?: string
   forceNewConversation?: boolean
@@ -244,7 +241,6 @@ export default function Chat(props: ChatProps) {
   const closeDrawer = sidebarLayout.closeMobileDrawer
   useLayoutEffect(() => { closeDrawer() }, [view, closeDrawer])
   useChatPerfLongTaskProbe()
-  useEffect(() => { void initializeExtensions().catch(() => {}) }, [])
   const { onContentReady } = props
   const contentReady = useRef(false)
   const emitReady = useCallback(() => {
@@ -290,18 +286,15 @@ const ChatEditor = memo(function ChatEditor({
   const [view] = useState(environmentView)
   const [chatApi] = useState(() => view.environmentId ? chatApiFor(view) : standaloneApi)
   useChatPerfRenderProbe('Chat', { view: hashPath() })
-  const extensions = useExtensions()
   const [dockToolbarHost, setDockToolbarHost] = useState<HTMLDivElement | null>(null)
   const [imageViewerToolbarHost, setImageViewerToolbarHost] = useState<HTMLDivElement | null>(null)
   const [automationToolbarHost, setAutomationToolbarHost] = useState<HTMLDivElement | null>(null)
-  const extensionId = extensionIdForPath(useExtensionPath())
   const [chatView, setChatView] = useState<ChatView>(() => {
     const path = hashPath()
     if (isChatOnboardingRoute(path)) return 'onboarding'
     if (getChatSettingsRoute(window.location.hash)) return 'settings'
     if (isChatAssistantCenterPath(path)) return 'assistants'
     if (isChatKnowledgeCenterPath(path)) return 'knowledge'
-    if (isChatReadingPath(path) || path.startsWith('chat/extensions/')) return 'extensions'
     if (isChatNotesPath(path)) return 'notes'
     if (isChatMediaPath(path)) return 'media'
     if (isChatAutomationsPath(path)) return 'automations'
@@ -1146,7 +1139,7 @@ const ChatEditor = memo(function ChatEditor({
   const pluginSection = 'section' in settingsRoute ? settingsRoute.section : 'plugins'
   const selectedPluginId = 'pluginId' in settingsRoute ? settingsRoute.pluginId : null
   const selectPlugin = useCallback((pluginId: string | null) => openSettingsRoute({ tab: 'plugins', pluginId }), [openSettingsRoute])
-  const extensionsActive = chatView === 'extensions' && extensionId && extensions.enabled.includes(extensionId) ? `extension:${extensionId}` as const : extensionsNavItemForView(chatView)
+  const extensionsActive = extensionsNavItemForView(chatView)
 
   const updateExperience = useChatUpdateExperience({
     chatView,
@@ -2064,7 +2057,7 @@ const ChatEditor = memo(function ChatEditor({
     if (!options.forceNewConversation && !options.conversationOverride && transition.loading
       && transition.targetConversationId !== currentConversationIdRef.current) return false
     if (!options.forceNewConversation && target && resumingIdRef.current === target.id) return false
-    const attachmentSkillId = options.embedded ? null : resolveSendSkillId(
+    const attachmentSkillId = resolveSendSkillId(
       enabledSkills,
       options.skillId !== undefined ? options.skillId : options.forceNewConversation ? null : effectiveSkillId,
       usesChatRuntime,
@@ -2078,27 +2071,27 @@ const ChatEditor = memo(function ChatEditor({
         forceNew: Boolean(options.forceNewConversation),
         providerId: activeProviderId,
         model: activeModel,
-        groupOwner: options.embedded ? null : selectedProject?.environmentId ?? selectedProject?.environment_id ?? selectedSet?.environmentId,
-        projectName: options.embedded ? null : selectedProject?.name ?? null,
-        projectId: options.embedded ? null : selectedProject?.id ?? null,
-        setId: options.embedded ? null : selectedSet?.id ?? null,
+        groupOwner: selectedProject?.environmentId ?? selectedProject?.environment_id ?? selectedSet?.environmentId,
+        projectName: selectedProject?.name ?? null,
+        projectId: selectedProject?.id ?? null,
+        setId: selectedSet?.id ?? null,
         draft: {
-          agentRuntime: options.embedded ? BUILTIN_AGENT_RUNTIME : draftAgentRuntime,
-          knowledgeBaseIds: options.embedded || (currentConversation && !options.forceNewConversation)
+          agentRuntime: draftAgentRuntime,
+          knowledgeBaseIds: currentConversation && !options.forceNewConversation
             ? [] : draftKnowledgeBaseIds,
-          forceKnowledgeSearch: options.embedded ? false : draftForceKnowledgeSearch,
-          additionalDirectories: options.embedded ? [] : draftAdditionalDirectories,
+          forceKnowledgeSearch: draftForceKnowledgeSearch,
+          additionalDirectories: draftAdditionalDirectories,
           thinkingLevel: draftThinkingLevel,
           webSearchMode: draftWebSearchMode,
           rememberedWebSearchMode: loadLastWebSearchMode(),
-          replyModels: options.embedded ? [] : draftReplyModels,
-          worktree: options.embedded ? false : draftWorktree,
-          repository: options.embedded ? undefined : repositories.relative,
+          replyModels: draftReplyModels,
+          worktree: draftWorktree,
+          repository: repositories.relative,
         },
         providerOAuthTypes,
       },
       attachmentSkillId,
-      disabledReason: options.embedded ? '' : sendDisabledReason,
+      disabledReason: sendDisabledReason,
       planMessageId: options.planMessageId,
       botDirectReplyTo: options.botDirectReplyTo,
       onPartialConversation: options.onPartialConversation,
@@ -2112,25 +2105,6 @@ const ChatEditor = memo(function ChatEditor({
     effectiveSkillId, enabledSkills, usesChatRuntime, selectedProject?.id,
     selectedProject?.name, selectedProject?.environmentId, selectedProject?.environment_id, selectedSet?.id, selectedSet?.environmentId, sendDisabledReason, sendController,
   ])
-  const activateExtensionConversation = useCallback(async (id: string | null) => {
-    if (!id) { navigation.resetRouteConversation(); return }
-    // The navigation owner loads and restores the same stream; keep the extension route.
-    await navigation.loadEmbeddedConversation(id)
-  }, [navigation])
-  const extensionModelRef = useRef({ activeProviderId, activeModel })
-  useLayoutEffect(() => {
-    extensionModelRef.current = { activeProviderId, activeModel }
-  }, [activeProviderId, activeModel])
-  const createExtensionConversation = useCallback(async (name: string) => {
-    const { activeProviderId, activeModel } = extensionModelRef.current
-    const conversation = await chatApi.createConversation(activeProviderId || undefined, activeModel || undefined)
-    await chatApi.setAgentRuntime(conversation.id, BUILTIN_AGENT_RUNTIME)
-    const updated = await chatApi.updateConversation(conversation.id, { title: name })
-    refreshSidebar()
-    return updated
-  }, [chatApi, refreshSidebar])
-  const sendExtensionMessage = useCallback((conversation: Conversation, content: string, attachments: PendingAttachment[], onAccepted?: () => void) =>
-    handleSendMessage(content, attachments, { conversationOverride: conversation, embedded: true, onAccepted }), [handleSendMessage])
   // 历史预置（Lens「在 AI 客户端继续」交接）：用最新 reactive 值（provider/model/project）创建带历史的新会话。
   // 插件市场“使用”：新建对话并发出开场消息；原有单入口插件仍兼容 Skill 绑定。
   // Skill 由会话的 activeSkillId 决定（后端在对话初始化时发现技能），不依赖本地 skills 列表是否已刷新。
@@ -2212,13 +2186,6 @@ const ChatEditor = memo(function ChatEditor({
       await queueCommands.steer(conversation.id, messageId)
     }
   }, [canSteerCurrentConversation, queueCommands])
-
-  const extensionEntries = useMemo(
-    () => catalog
-      .filter((p) => extensions.enabled.includes(p.manifest.id))
-      .map((p) => ({ id: `extension:${p.manifest.id}` as const, name: p.manifest.name })),
-    [extensions.enabled],
-  )
 
   const [closedAsyncQuestions, setClosedAsyncQuestions] = useState<Record<string, string[]>>({})
   const currentConversationId = currentConversation?.id ?? ''
@@ -3245,32 +3212,6 @@ const ChatEditor = memo(function ChatEditor({
     resolvePendingSessionConsent, resolvePendingToolConfirm,
   ])
 
-  const isExtensionView = chatView === 'extensions' || chatView === 'reading'
-  const extensionChatHost = useMemo<ExtensionChatHostProps | undefined>(() => (
-    isExtensionView
-      ? {
-          inputBarProps,
-          messageListProps,
-          onCreateConversation: createExtensionConversation,
-          onActivateConversation: activateExtensionConversation,
-          onSend: sendExtensionMessage,
-          activeProviderId,
-          activeModel,
-          onModelChange: handleModelChange,
-        }
-      : undefined
-  ), [
-    activateExtensionConversation,
-    activeModel,
-    activeProviderId,
-    createExtensionConversation,
-    handleModelChange,
-    inputBarProps,
-    isExtensionView,
-    messageListProps,
-    sendExtensionMessage,
-  ])
-
   const showConversationDock = chatView === 'conversation' && !conversationOccupied
     && (!usesChatRuntime || Boolean(dock.subagent.selection) || (dockOpen && (dock.preview?.kind === 'file' || dock.tab === 'side_ask')))
   // 切往设置页或中心页时保留已挂载的 RightDock（折叠态不渲染工具栏、暂停轮询，且不强杀正在运行的 PTY 终端）。
@@ -3327,7 +3268,6 @@ const ChatEditor = memo(function ChatEditor({
       onOpenUsage={handleSidebarOpenUsage}
       settingsActive={settingsPanelActive}
       extensionsActive={extensionsActive}
-      extensionEntries={extensionEntries}
       collapsed={sidebarCollapsed || settingsPanelActive}
       onToggleCollapsed={handleCollapseSidebar}
       width={sidebarWidth}
@@ -3418,9 +3358,6 @@ const ChatEditor = memo(function ChatEditor({
             onStartBuilderChat={handleStartBuilderChat}
             onApplyAssistant={handleApplyAssistant}
             onOpenChatSettings={handleOpenChatSettings}
-            extensionId={extensionId}
-            onOpenExtensionsItem={handleSidebarOpenExtensionsItem}
-            extensionChatHost={extensionChatHost}
             onNewProjectChat={handleSidebarSelectProject}
             workspaceRefreshKey={workspaceRefreshKey}
             waitingConversations={interactionSnapshot.waitingConversations}

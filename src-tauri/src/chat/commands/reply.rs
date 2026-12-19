@@ -1189,10 +1189,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             crate::utils::language_name(&language)
         ));
         }
-        // Study sources are reference material, not set instructions.
-        if let Some(source) = crate::reading::chat::source_prompt(app, &conversation.id)? {
-            conversation_context.push_str(&format!("\n\n{source}"));
-        }
         if let Some(note) =
             crate::mcp::registry::unavailable_mcp_servers_note(&unavailable_mcp_servers)
         {

@@ -4070,7 +4070,6 @@ dependencies = [
  "kivio-tools",
  "kivio-work",
  "libc",
- "lopdf",
  "mdns-sd",
  "mime_guess",
  "notify",

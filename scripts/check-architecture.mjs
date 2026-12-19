@@ -73,7 +73,7 @@ function relativeFile(root, file) {
 }
 
 function moduleInfo(rel, config = DEFAULT_CONFIG) {
-  if (!rel.startsWith('src/') && !rel.startsWith('extensions/')) return null
+  if (!rel.startsWith('src/')) return null
   const matches = (config.modules ?? []).filter((module) => module.paths?.some((pattern) => matchesPath(pattern, rel)) && !module.exclude?.includes(rel))
   if (matches.length > 1) throw new Error(`Ambiguous Module mapping for ${rel}: ${matches.map((module) => module.name).join(', ')}`)
   if (matches.length === 0) return null
@@ -88,7 +88,7 @@ function moduleInfo(rel, config = DEFAULT_CONFIG) {
 
 /** Every resolved local TS import/re-export/dynamic-literal edge, including same-module edges. */
 function scanDependencies(root) {
-  const roots = ['src', 'extensions'].map(dir => path.join(root, dir)).filter(dir => fs.existsSync(dir))
+  const roots = ['src'].map(dir => path.join(root, dir)).filter(dir => fs.existsSync(dir))
   const options = compilerOptions(root)
   const edges = new Map()
   const sources = roots.flatMap(walk)
