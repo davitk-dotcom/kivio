@@ -1714,8 +1714,13 @@ fn kivio_server_orchestration_recovers_after_process_exit() {
             queue.resume(app);
             queue.resume(app);
             loop {
-                let job =
-                    mcp_successful(&client, &lease, "task_status", json!({"task_id":ids["queued"]})).await;
+                let job = mcp_successful(
+                    &client,
+                    &lease,
+                    "task_status",
+                    json!({"task_id":ids["queued"]}),
+                )
+                .await;
                 match job["status"].as_str().unwrap() {
                     "queued" | "running" => tokio::time::sleep(Duration::from_millis(20)).await,
                     "completed" => {
@@ -1736,10 +1741,7 @@ fn kivio_server_orchestration_recovers_after_process_exit() {
                 .collect();
             assert_eq!(
                 messages,
-                [
-                    "admitted hold marker",
-                    "queued before restart marker"
-                ]
+                ["admitted hold marker", "queued before restart marker"]
             );
         });
     });

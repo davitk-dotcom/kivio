@@ -2094,10 +2094,7 @@ pub struct ScreenshotAnnotateConfig {
 }
 
 fn default_screenshot_annotate_hotkey() -> String {
-    if is_dev_channel() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+S".to_string()
+    String::new()
 }
 
 impl Default for ScreenshotAnnotateConfig {
@@ -3953,10 +3950,7 @@ fn default_api_format() -> String {
 }
 
 fn default_hotkey() -> String {
-    if is_dev_channel() {
-        return String::new();
-    }
-    "CommandOrControl+Alt+T".to_string()
+    String::new()
 }
 
 fn default_chat_hotkey() -> String {
@@ -3974,24 +3968,15 @@ fn default_close_chat_hotkey() -> String {
 }
 
 fn default_screenshot_translation_hotkey() -> String {
-    if is_dev_channel() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+A".to_string()
+    String::new()
 }
 
 fn default_screenshot_translation_text_hotkey() -> String {
-    if is_dev_channel() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+T".to_string()
+    String::new()
 }
 
 fn default_screenshot_translation_replace_hotkey() -> String {
-    if is_dev_channel() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+R".to_string()
+    String::new()
 }
 
 /// 快速翻译结果卡默认宽度（px）。介于旧截图卡(~514)与选中文本卡(420)之间。
@@ -4000,10 +3985,7 @@ fn default_translate_card_width() -> u32 {
 }
 
 fn default_lens_hotkey() -> String {
-    if is_dev_channel() {
-        return String::new();
-    }
-    "CommandOrControl+Shift+G".to_string()
+    String::new()
 }
 
 fn default_theme() -> String {
@@ -4595,6 +4577,54 @@ mod tests {
         assert_eq!(s.screenshot_translation.hotkey, "");
         assert_eq!(s.screenshot_translation.text_hotkey, "");
         assert_eq!(s.lens.hotkey, "");
+    }
+
+    #[test]
+    fn fresh_settings_leave_auxiliary_screen_hotkeys_unassigned() {
+        let s: Settings = serde_json::from_str("{}").expect("empty settings json");
+        let s = sanitize_settings(s);
+        assert_eq!(s.hotkey, "");
+        assert_eq!(s.screenshot_translation.hotkey, "");
+        assert_eq!(s.screenshot_translation.text_hotkey, "");
+        assert_eq!(s.screenshot_translation.replace_hotkey, "");
+        assert_eq!(s.screenshot_annotate.hotkey, "");
+        assert_eq!(s.lens.hotkey, "");
+    }
+
+    #[test]
+    fn deserialize_preserves_existing_saved_screen_hotkeys() {
+        let raw = r#"{
+            "hotkey": "CommandOrControl+Alt+T",
+            "chatHotkey": "CommandOrControl+Shift+K",
+            "closeChatHotkey": "CommandOrControl+Shift+W",
+            "screenshotTranslation": {
+                "hotkey": "CommandOrControl+Shift+A",
+                "textHotkey": "CommandOrControl+Shift+T",
+                "replaceHotkey": "CommandOrControl+Shift+R"
+            },
+            "screenshotAnnotate": {
+                "hotkey": "CommandOrControl+Shift+S"
+            },
+            "lens": {
+                "hotkey": "CommandOrControl+Shift+G"
+            }
+        }"#;
+        let s: Settings = serde_json::from_str(raw).expect("saved settings json");
+        let s = sanitize_settings(s);
+        assert_eq!(s.hotkey, "CommandOrControl+Alt+T");
+        assert_eq!(s.chat_hotkey, "CommandOrControl+Shift+K");
+        assert_eq!(s.close_chat_hotkey, "CommandOrControl+Shift+W");
+        assert_eq!(s.screenshot_translation.hotkey, "CommandOrControl+Shift+A");
+        assert_eq!(
+            s.screenshot_translation.text_hotkey,
+            "CommandOrControl+Shift+T"
+        );
+        assert_eq!(
+            s.screenshot_translation.replace_hotkey,
+            "CommandOrControl+Shift+R"
+        );
+        assert_eq!(s.screenshot_annotate.hotkey, "CommandOrControl+Shift+S");
+        assert_eq!(s.lens.hotkey, "CommandOrControl+Shift+G");
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

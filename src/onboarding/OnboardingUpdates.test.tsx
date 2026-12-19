@@ -90,7 +90,7 @@ describe('onboarding matches current capabilities', () => {
   })
 
   it('records the chat shortcut and keeps explicitly cleared shortcuts empty', () => {
-    let latest: Settings = makeSettings({ hotkey: '', screenshotTranslation: { ...makeSettings().screenshotTranslation, replaceHotkey: '' } })
+    let latest: Settings = makeSettings({ closeChatHotkey: '' })
     function Setup() {
       const [settings, setSettings] = useState(latest)
       return <HotkeyStep t={i18n.zh} settings={settings} onChange={next => { latest = next; setSettings(next) }} />
@@ -100,24 +100,21 @@ describe('onboarding matches current capabilities', () => {
     fireEvent.click(within(row).getByRole('button', { name: i18n.zh.hotkeyRecord }))
     fireEvent.keyDown(window, { key: 'u', code: 'KeyU', ctrlKey: true, shiftKey: true })
     expect(latest.chatHotkey).toBe('CommandOrControl+Shift+U')
-    expect(latest.hotkey).toBe('')
-    for (const label of [i18n.zh.onboardingHotkeyTranslator, i18n.zh.onboardingHotkeyReplace]) {
-      const field = screen.getByText(label, { selector: '.onboarding-field-label' }).closest('.onboarding-form-row') as HTMLElement
-      expect(within(field).queryByRole('button', { name: i18n.zh.hotkeyClear })).not.toBeInTheDocument()
-    }
+    expect(latest.closeChatHotkey).toBe('')
+    const closeField = screen.getByText(i18n.zh.closeChatHotkeyLabel, { selector: '.onboarding-field-label' }).closest('.onboarding-form-row') as HTMLElement
+    expect(within(closeField).queryByRole('button', { name: i18n.zh.hotkeyClear })).not.toBeInTheDocument()
     fireEvent.click(within(row).getByRole('button', { name: i18n.zh.hotkeyClear }))
     expect(latest.chatHotkey).toBe('')
     expect(within(row).queryByRole('button', { name: i18n.zh.hotkeyClear })).not.toBeInTheDocument()
   })
 
-  it('reports chat search as enabled independently from Lens search', () => {
+  it('reports chat search as enabled even when Lens search is off', () => {
     const settings = makeSettings({ providers: [makeProvider()] })
     settings.lens.webSearch = { enabled: false, provider: 'tavily', tavilyApiKey: 'key', exaApiKey: '', maxResults: 5, searchDepth: 'basic' }
     render(<DoneStep t={i18n.zh} lang="zh" settings={settings} />)
     const summary = within(screen.getByText(i18n.zh.onboardingDoneSectionModels).closest('.ob-block') as HTMLElement)
     const chatRow = summary.getByText(`${i18n.zh.webSearchChatSection} · ${i18n.zh.onboardingDoneWebSearch}`).closest('.onboarding-summary-row') as HTMLElement
-    const lensRow = summary.getByText(`${i18n.zh.webSearchLensSection} · ${i18n.zh.onboardingDoneWebSearch}`).closest('.onboarding-summary-row') as HTMLElement
     expect(within(chatRow).getByText(i18n.zh.enabled)).toBeInTheDocument()
-    expect(within(lensRow).getByText(i18n.zh.onboardingDoneDisabled)).toBeInTheDocument()
+    expect(summary.queryByText(`${i18n.zh.webSearchLensSection} · ${i18n.zh.onboardingDoneWebSearch}`)).toBeNull()
   })
 })

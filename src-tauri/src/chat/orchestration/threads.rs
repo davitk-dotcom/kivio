@@ -400,13 +400,7 @@ pub(super) async fn search(
         (offset < ids.len()).then_some(offset)
     } else {
         loop {
-            let page = list_threads(
-                app,
-                offset,
-                limit - matches.len(),
-                None,
-            )
-            .await?;
+            let page = list_threads(app, offset, limit - matches.len(), None).await?;
             let rows = page["threads"].as_array().ok_or("Invalid thread page")?;
             // The list cursor also counts hidden conversations. Request one page at
             // a time so a continuation never skips matches inside a filtered page.
@@ -1738,13 +1732,7 @@ pub(super) async fn create_thread(
                 })
                 .ok_or("Model is unavailable for the selected provider")?;
             let choices = builtin_reasoning_choices(resolved_provider, resolved_model);
-            resolve_reasoning_choice(
-                Some(requested),
-                None,
-                false,
-                &choices,
-                resolved_model,
-            )?
+            resolve_reasoning_choice(Some(requested), None, false, &choices, resolved_model)?
         } else {
             None
         };

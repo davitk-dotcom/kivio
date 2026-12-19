@@ -2,7 +2,7 @@
 [package]
 name = "kivio"
 version = "4.0.9"
-description = "Kivio Desktop - Screen-level AI assistant for macOS/Windows"
+description = "Kivio Desktop - AI Agent & Coding CLI Workbench for macOS/Windows"
 authors = ["ZM"]
 license = "GPL-3.0-or-later"
 edition = "2021"

@@ -33,18 +33,6 @@ function isCustomProvider(provider: ModelProvider): boolean {
 }
 
 function resolveActiveProviderId(settings: Settings): string {
-  const screenshotId = settings.screenshotTranslation?.providerId?.trim()
-  if (screenshotId) {
-    const byScreenshot = settings.providers.find((item) => item.id === screenshotId)
-    if (byScreenshot) return byScreenshot.id
-  }
-
-  const lensId = settings.lens?.providerId?.trim()
-  if (lensId) {
-    const byLens = settings.providers.find((item) => item.id === lensId)
-    if (byLens) return byLens.id
-  }
-
   const chatId = settings.defaultModels.chat.providerId.trim()
   if (chatId) {
     const byChat = settings.providers.find((item) => item.id === chatId)
@@ -492,46 +480,6 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
                 }}
               />
               <p className="onboarding-field-hint">{t.onboardingProviderChatHint}</p>
-            </div>
-            <div className="onboarding-default-cell">
-              <span className="onboarding-field-label">{t.onboardingProviderQuickTranslateModel}</span>
-              <ModelPairSelect
-                providerId={settings.screenshotTranslation?.providerId || ''}
-                model={settings.screenshotTranslation?.model || ''}
-                providers={settings.providers}
-                className="w-full"
-                onChange={(providerId, model) => {
-                  onChange({
-                    ...settings,
-                    screenshotTranslation: {
-                      ...settings.screenshotTranslation,
-                      providerId,
-                      model,
-                    },
-                  })
-                }}
-              />
-              <p className="onboarding-field-hint">{t.onboardingProviderQuickTranslateHint}</p>
-            </div>
-            <div className="onboarding-default-cell">
-              <span className="onboarding-field-label">{t.onboardingProviderLensModel}</span>
-              <ModelPairSelect
-                providerId={settings.lens?.providerId || ''}
-                model={settings.lens?.model || ''}
-                providers={settings.providers}
-                className="w-full"
-                onChange={(providerId, model) => {
-                  onChange({
-                    ...settings,
-                    lens: {
-                      ...settings.lens,
-                      providerId,
-                      model,
-                    },
-                  })
-                }}
-              />
-              <p className="onboarding-field-hint">{t.onboardingProviderLensHint}</p>
             </div>
           </div>
         </OnboardingBlock>

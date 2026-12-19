@@ -343,7 +343,7 @@ export function OnboardingShell({ onComplete, onSkip, onSettingsChange, windowCo
       <main className="ob-stage" data-momo-region>
         <div className="ob-scroll kv-scroll custom-scrollbar" data-tauri-drag-region="false">
           <div key={`${stepId}:${lang}`} className="ob-scene" data-dir={direction}>
-            {stepId === 'welcome' ? <WelcomeStep t={t} lang={lang} /> : null}
+            {stepId === 'welcome' ? <WelcomeStep t={t} /> : null}
             {stepId === 'appearance' ? (
               <AppearanceStep t={t} lang={lang} settings={settings} onChange={updateSettings} />
             ) : null}

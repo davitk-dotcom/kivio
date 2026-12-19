@@ -1,6 +1,6 @@
 # Kivio
 
-Kivio 是一个桌面 AI 助手：屏幕级工具（划词翻译、截图 OCR、Lens 视觉问答）+ 一个完整的 agent 聊天应用。聊天既可以跑 Kivio 自己的 agent 循环，也可以由用户本机安装的外部编码 CLI 来承担。
+Kivio 是一个桌面与无头双宿主 AI Agent 工作台：统一承载内置 Agent 循环、本机外部编码 CLI 编排、数字员工 Bot 与消息渠道、定时与自动化任务，并附带可选的屏幕辅助工具（翻译、OCR、Lens 视觉问答）。
 
 ## Language
 

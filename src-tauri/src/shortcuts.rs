@@ -1364,24 +1364,24 @@ pub(crate) fn open_settings_window_for_activation(app: &AppHandle) -> Result<(),
 /// 根据语言返回托盘菜单的标签文本
 fn tray_labels(lang: &str) -> (&'static str, &'static str, &'static str, &'static str) {
     match lang {
-        "en" => ("Open AI Client", "Show Translator", "Settings", "Quit"),
-        _ => ("打开 AI 客户端", "显示翻译器", "设置", "退出"),
+        "en" => ("Open Kivio", "Settings", "Show Translator", "Quit"),
+        _ => ("打开 Kivio", "设置", "显示翻译器", "退出"),
     }
 }
 
 /// 构建托盘菜单
 fn build_tray_menu(app: &AppHandle, lang: &str) -> Result<tauri::menu::Menu<tauri::Wry>, String> {
     use tauri::menu::{Menu, MenuItem};
-    let (chat_label, show_label, settings_label, quit_label) = tray_labels(lang);
+    let (chat_label, settings_label, show_label, quit_label) = tray_labels(lang);
     let chat = MenuItem::with_id(app, "chat", chat_label, true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let show = MenuItem::with_id(app, "show", show_label, true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let settings = MenuItem::with_id(app, "settings", settings_label, true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let show = MenuItem::with_id(app, "show", show_label, true, None::<&str>)
+        .map_err(|e| e.to_string())?;
     let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    Menu::with_items(app, &[&chat, &show, &settings, &quit]).map_err(|e| e.to_string())
+    Menu::with_items(app, &[&chat, &settings, &show, &quit]).map_err(|e| e.to_string())
 }
 
 /// 设置系统托盘图标和菜单

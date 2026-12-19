@@ -188,9 +188,7 @@ impl DeveloperTool {
                 }
             }
             if github::Repository::resolve(&cwd).await? != repo {
-                return Err(
-                    "The GitHub repository or local branch changed during approval".into(),
-                );
+                return Err("The GitHub repository or local branch changed during approval".into());
             }
         }
         let result = if matches!(self, Self::PullRequestWatch | Self::PullRequestUnwatch) {

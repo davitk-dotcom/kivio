@@ -907,20 +907,20 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       ],
     },
     {
-      id: 'screen',
-      label: zh ? '屏幕工具' : 'Screen tools',
-      items: [
-        { id: 'translate' as const, label: t.tabTranslation, icon: Languages },
-        { id: 'lens' as const, label: t.lensTabLabel, icon: ScanEye },
-      ],
-    },
-    {
       id: 'data',
       label: zh ? '数据' : 'Data',
       items: [
         { id: 'sessions' as const, label: t.tabSessions, icon: LibraryBig },
         { id: 'usage' as const, label: zh ? '使用统计' : 'Usage', icon: ChartColumn },
         { id: 'backup' as const, label: zh ? '备份与同步' : 'Backup & sync', icon: CloudUpload },
+      ],
+    },
+    {
+      id: 'screen',
+      label: zh ? '屏幕工具' : 'Screen tools',
+      items: [
+        { id: 'translate' as const, label: t.tabTranslation, icon: Languages },
+        { id: 'lens' as const, label: t.lensTabLabel, icon: ScanEye },
       ],
     },
     {

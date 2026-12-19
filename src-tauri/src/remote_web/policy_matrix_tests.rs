@@ -1892,10 +1892,7 @@ async fn dual_tier_matrix_command_tiers_security_redlines_and_scoped_ceilings() 
     );
 
     // ── 2. OwnerFullDevice: LocalPhysicalOnly -> 403 local_only ──
-    for cmd in [
-        "lens_capture_region",
-        "show_device_notification",
-    ] {
+    for cmd in ["lens_capture_region", "show_device_notification"] {
         assert_local_only(
             &h.rpc_dpop(&h.owner_full, cmd, json!({}), None).await,
             &format!("owner LocalPhysicalOnly `{cmd}`"),

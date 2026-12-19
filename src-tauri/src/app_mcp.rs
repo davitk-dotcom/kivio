@@ -499,9 +499,7 @@ pub(crate) enum AppBackend {
         orchestration_grant: Option<String>,
     },
     #[cfg(test)]
-    Test {
-        scope: ToolScope,
-    },
+    Test { scope: ToolScope },
     #[cfg(test)]
     TestRender {
         attachments_dir: std::path::PathBuf,
@@ -2547,7 +2545,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoking_one_credential_cancels_only_its_requests_and_reconnection_gets_new_credentials() {
+    async fn revoking_one_credential_cancels_only_its_requests_and_reconnection_gets_new_credentials(
+    ) {
         let server = server().await;
         let peer_backend = ScopedBackend {
             scope: ToolScope::AntigravityChat,

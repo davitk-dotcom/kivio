@@ -2,7 +2,7 @@
   "name": "kivio",
   "private": true,
   "version": "4.0.9",
-  "description": "Kivio Desktop - Screen-level AI assistant for macOS and Windows",
+  "description": "Kivio Desktop - AI Agent & Coding CLI Workbench for macOS and Windows",
   "license": "GPL-3.0-or-later",
   "author": "ZM",
   "type": "module",

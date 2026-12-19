@@ -1360,9 +1360,7 @@ impl Tool {
                         return Ok(json!({"agents":agents}));
                     }
                     if args.view == ThreadListView::Projects {
-                        return Ok(
-                            json!({"projects": threads::list_projects(app)?}),
-                        );
+                        return Ok(json!({"projects": threads::list_projects(app)?}));
                     }
                     if args.view != ThreadListView::Threads {
                         return Err("Unsupported thread list view".into());

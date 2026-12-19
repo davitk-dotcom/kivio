@@ -52,7 +52,6 @@ export const LEGACY_SHADCN_RESTYLE_FILES = [
   'src/chat/scheduledTasks/ScheduledTasksCenter.tsx',
   'src/chat/scheduledTasks/WorkspaceBoard.tsx',
   'src/onboarding/ProviderSetupPanel.tsx',
-  'src/onboarding/steps/HotkeyStep.tsx',
   'src/settings/CliProviderModal.tsx',
   'src/settings/DocumentProcessingPanel.tsx',
   'src/settings/ProviderKeyList.tsx',
