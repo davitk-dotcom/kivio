@@ -1,6 +1,8 @@
 use super::*;
-use rusqlite::{Connection, OpenFlags};
+use kivio_host_core::sqlite::open_external_readonly;
+use rusqlite::Connection;
 use std::collections::HashMap;
+use std::time::Duration;
 
 pub(super) fn database_name(name: &str) -> bool {
     name == "opencode.db"
@@ -109,7 +111,7 @@ fn columns(db: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
 }
 
 pub(super) fn read_database(path: &Path) -> rusqlite::Result<History> {
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut db = open_external_readonly(path, Duration::from_secs(2))?;
     let db = db.transaction()?;
     let modern = columns(&db, "session_message")?;
     let legacy = columns(&db, "message")?;

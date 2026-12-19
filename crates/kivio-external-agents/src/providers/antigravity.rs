@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+use kivio_host_core::sqlite::open_external_readonly;
+use rusqlite::Connection;
 
 use super::super::types::{AccountProbe, AccountProtocol, CapabilitySupport, RewindStrategy};
 use super::super::types::{
@@ -105,13 +106,7 @@ fn is_regular_non_symlink(path: &Path) -> bool {
 }
 
 fn open_readonly_trajectory(path: &Path) -> Option<Connection> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(100));
-    Some(conn)
+    open_external_readonly(path, Duration::from_millis(100)).ok()
 }
 
 fn read_max_step_idx(path: &Path) -> Option<i64> {

@@ -12,7 +12,10 @@
 //! ponytail: 只导 Kivio **确实有落地通道**的四类（claude=env / codex=私有 CODEX_HOME /
 //! gemini=env / grok=原生 config.toml）。hermes 等没有注入通道的，报成跳过数而不是假装支持。
 //! 也没做 v2 `config.json` 回落：v3 的库存在就够了，缺了直接报「未找到」。
+use std::time::Duration;
+
 use kivio_host_core::settings::CliEnvVar;
+use kivio_host_core::sqlite::open_external_readonly;
 
 /// 一条可导入的供应商。**不含明文 key 的判断以外的任何加工**——`env` / `config_toml` 原样带过来，
 /// 但前端列表只展示 `has_api_key`，不把 key 回显。
@@ -119,11 +122,8 @@ fn read_providers_at(
     if !path.is_file() {
         return Err(format!("未找到 cc-switch 数据：{}", path.display()));
     }
-    let conn = rusqlite::Connection::open_with_flags(
-        &path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(|e| format!("打开 cc-switch 数据库失败：{e}"))?;
+    let conn = open_external_readonly(path, Duration::from_secs(2))
+        .map_err(|e| format!("打开 cc-switch 数据库失败：{e}"))?;
 
     let ids: Vec<&str> = selections
         .unwrap_or_default()

@@ -16,8 +16,9 @@ mod native {
         time::{Duration, Instant},
     };
 
+    use kivio_host_core::sqlite::open_external_readonly;
     use parking_lot::Mutex as SyncMutex;
-    use rusqlite::{Connection, ErrorCode, OpenFlags};
+    use rusqlite::{Connection, ErrorCode};
     use serde_json::Value;
     use tokio::{process::Command, sync::mpsc};
     use tokio_util::sync::CancellationToken;
@@ -289,13 +290,8 @@ mod native {
         read: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, String> {
         tokio::task::spawn_blocking(move || {
-            let db = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(database_error)?;
-            db.busy_timeout(Duration::from_secs(2))
-                .map_err(database_error)?;
+            let db =
+                open_external_readonly(&path, Duration::from_secs(2)).map_err(database_error)?;
             read(&db).map_err(database_error)
         })
         .await

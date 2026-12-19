@@ -2,10 +2,12 @@ mod models;
 mod wire;
 
 use super::*;
+use kivio_host_core::sqlite::open_external_readonly;
 use prost::Message;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 use wire::{GenerationRow, Retry, Step, Timestamp, Trajectory, Usage};
 
 struct Entry {
@@ -35,7 +37,7 @@ fn millis(timestamp: Option<Timestamp>) -> Option<i64> {
 }
 
 fn read(path: &Path) -> Result<Option<History>, Box<dyn std::error::Error>> {
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut db = open_external_readonly(path, Duration::from_secs(2))?;
     let tx = db.transaction()?;
     let tables = tx
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")?

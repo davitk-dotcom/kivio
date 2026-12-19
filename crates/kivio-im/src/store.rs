@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use kivio_host_core::sqlite::{open_owned_rw, OwnedSqliteOptions};
 use parking_lot::Mutex;
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -42,16 +43,8 @@ impl ImStore {
     pub fn open(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&root).map_err(|e| format!("create im root dir: {e}"))?;
         let db_path = root.join("im.sqlite");
-        let mut conn =
-            Connection::open(&db_path).map_err(|e| format!("open im.sqlite failed: {e}"))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA temp_store = MEMORY;",
-        )
-        .map_err(|e| format!("configure im.sqlite pragmas: {e}"))?;
+        let mut conn = open_owned_rw(&db_path, OwnedSqliteOptions::wal().foreign_keys(true))
+            .map_err(|e| format!("open im.sqlite failed: {e}"))?;
         init_schema(&mut conn)?;
         Ok(Self {
             inner: Arc::new(ImStoreInner {

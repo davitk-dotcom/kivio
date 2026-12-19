@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use kivio_host_core::sqlite::{open_owned_rw, OwnedSqliteOptions};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -77,17 +78,13 @@ impl BotStore {
     pub fn open(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&root).map_err(|e| format!("create bots root dir: {e}"))?;
         let db_path = root.join("bots.sqlite");
-        let mut conn =
-            Connection::open(&db_path).map_err(|e| format!("open bots.sqlite failed: {e}"))?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;",
+        let mut conn = open_owned_rw(
+            &db_path,
+            OwnedSqliteOptions::wal()
+                .foreign_keys(true)
+                .cache_size_kib(16_000),
         )
-        .map_err(|e| format!("configure bots.sqlite pragmas: {e}"))?;
+        .map_err(|e| format!("open bots.sqlite failed: {e}"))?;
         init_schema(&conn)?;
         super::peer::recover_automation_handoff_replies(&mut conn)?;
 
