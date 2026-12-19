@@ -902,6 +902,12 @@ pub(crate) fn toggle_translator_window(app: &AppHandle) {
         }
     }
 
+    show_translator_window(app, true);
+}
+
+/// 显示输入翻译窗口（热键与系统托盘共用单一入口）。
+/// macOS 必须在 `ensure_translator_window` 之前记录原前台 App，避免冷创建短暂激活 Kivio。
+fn show_translator_window(app: &AppHandle, position_near_cursor: bool) {
     #[cfg(target_os = "macos")]
     {
         let st = app.state::<AppState>();
@@ -921,6 +927,8 @@ pub(crate) fn toggle_translator_window(app: &AppHandle) {
         }
     };
 
+    apply_frameless_window_chrome(&window);
+
     #[cfg(not(target_os = "macos"))]
     let _ = window.set_always_on_top(true);
     #[cfg(target_os = "macos")]
@@ -936,8 +944,10 @@ pub(crate) fn toggle_translator_window(app: &AppHandle) {
         "window.location.hash = '#translator'; window.dispatchEvent(new HashChangeEvent('hashchange'));",
     );
 
-    let pos = get_mouse_position(app).map(|cursor| {
-        tauri::PhysicalPosition::new((cursor.x + 10.0) as i32, (cursor.y + 10.0) as i32)
+    let pos = position_near_cursor.then(|| {
+        get_mouse_position(app).map(|cursor| {
+            tauri::PhysicalPosition::new((cursor.x + 10.0) as i32, (cursor.y + 10.0) as i32)
+        })
     });
 
     #[cfg(target_os = "macos")]
@@ -945,12 +955,14 @@ pub(crate) fn toggle_translator_window(app: &AppHandle) {
         let window_for_task = window.clone();
         let app_for_task = app.clone();
         let _ = window.run_on_main_thread(move || {
-            if let Some(pos) = pos {
-                if let Err(e) = window_for_task.set_position(pos) {
-                    eprintln!("Failed to set window position: {}", e);
+            if let Some(pos_opt) = pos {
+                if let Some(pos) = pos_opt {
+                    if let Err(e) = window_for_task.set_position(pos) {
+                        eprintln!("Failed to set window position: {}", e);
+                    }
+                } else {
+                    eprintln!("Failed to get mouse position");
                 }
-            } else {
-                eprintln!("Failed to get mouse position");
             }
             // 非激活 panel：need_key=true 让翻译输入框接收键盘，但不激活 app、不切 Space。
             show_overlay_panel(&window_for_task, true);
@@ -965,12 +977,14 @@ pub(crate) fn toggle_translator_window(app: &AppHandle) {
 
     #[cfg(not(target_os = "macos"))]
     {
-        if let Some(pos) = pos {
-            if let Err(e) = window.set_position(pos) {
-                eprintln!("Failed to set window position: {}", e);
+        if let Some(pos_opt) = pos {
+            if let Some(pos) = pos_opt {
+                if let Err(e) = window.set_position(pos) {
+                    eprintln!("Failed to set window position: {}", e);
+                }
+            } else {
+                eprintln!("Failed to get mouse position");
             }
-        } else {
-            eprintln!("Failed to get mouse position");
         }
         let _ = window.show();
         let _ = window.set_focus();
@@ -1168,13 +1182,6 @@ pub(crate) fn destroy_hidden_chat_window(app: &AppHandle) {
 /// 打开独立 AI 客户端窗口。
 pub(crate) fn open_chat_window(app: &AppHandle) -> Result<(), String> {
     open_chat_route(app, None)
-}
-
-/// Open a specific conversation, including the cold-window case.
-pub(crate) fn open_chat_conversation(app: &AppHandle, conversation_id: &str) -> Result<(), String> {
-    let encoded: String =
-        url::form_urlencoded::byte_serialize(conversation_id.as_bytes()).collect();
-    open_chat_route(app, Some(&format!("chat/{}", encoded.replace('+', "%20"))))
 }
 
 fn chat_window_is_standby(window: &tauri::WebviewWindow) -> bool {
@@ -1433,29 +1440,9 @@ pub(crate) fn setup_tray(app: &AppHandle) -> Result<(), String> {
                     eprintln!("Failed to open chat window: {}", err);
                 }
             }
-            "show" => match ensure_translator_window(app) {
-                Ok(window) => {
-                    apply_frameless_window_chrome(&window);
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = window.set_always_on_top(true);
-                    #[cfg(target_os = "macos")]
-                    {
-                        let st = app.state::<AppState>();
-                        remember_frontmost_app(st.frontmost_apps().translator());
-                        ensure_overlay_panel(&window);
-                    }
-                    let _ = window.eval(
-                        "window.location.hash = '#translator'; window.dispatchEvent(new HashChangeEvent('hashchange'));",
-                    );
-                    #[cfg(target_os = "macos")]
-                    show_overlay_panel(&window, true);
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = window.show();
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = window.set_focus();
-                }
-                Err(err) => eprintln!("Failed to ensure translator window: {}", err),
-            },
+            "show" => {
+                show_translator_window(app, false);
+            }
             "settings" => {
                 if let Err(err) = open_chat_settings_window(app) {
                     eprintln!("Failed to open chat settings window: {}", err);

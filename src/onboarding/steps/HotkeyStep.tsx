@@ -20,6 +20,7 @@ type HotkeyField = {
   hint: string
   value: string
   placeholder: string
+  error?: string
   onClear: () => void
 }
 
@@ -57,6 +58,10 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
     const handleKeyDown = (event: KeyboardEvent) => {
       event.preventDefault()
       event.stopPropagation()
+      if (event.key === 'Escape') {
+        setRecordingTarget(null)
+        return
+      }
       const hotkey = buildHotkey(event)
       if (!hotkey) return
 
@@ -74,6 +79,10 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
     return () => window.removeEventListener('keydown', handleKeyDown, true)
   }, [onChange, recordingTarget, settings])
 
+  const chatKey = (settings.chatHotkey || '').trim().toLowerCase()
+  const closeChatKey = (settings.closeChatHotkey || '').trim().toLowerCase()
+  const duplicateChatHotkeys = Boolean(chatKey && closeChatKey && chatKey === closeChatKey)
+
   const fields: HotkeyField[] = [
     {
       id: 'chat',
@@ -81,6 +90,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
       hint: t.onboardingHotkeyChatHint,
       value: settings.chatHotkey || '',
       placeholder: 'CommandOrControl+Shift+K',
+      error: duplicateChatHotkeys ? t.hotkeyConflictWith.replace('{partner}', t.hotkeyScopeCloseChat) : undefined,
       onClear: () => onChange({ ...settings, chatHotkey: '' }),
     },
     {
@@ -89,6 +99,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
       hint: t.onboardingHotkeyCloseChatHint,
       value: settings.closeChatHotkey || '',
       placeholder: 'CommandOrControl+Shift+W',
+      error: duplicateChatHotkeys ? t.hotkeyConflictWith.replace('{partner}', t.hotkeyScopeChat) : undefined,
       onClear: () => onChange({ ...settings, closeChatHotkey: '' }),
     },
   ]
@@ -126,6 +137,7 @@ export function HotkeyStep({ t, settings, onChange }: HotkeyStepProps) {
                   recordingPlaceholder={t.hotkeyRecordingPlaceholder}
                   onClear={field.onClear}
                   clearLabel={t.hotkeyClear}
+                  error={field.error}
                 />
               </div>
             </OnboardingFormRow>

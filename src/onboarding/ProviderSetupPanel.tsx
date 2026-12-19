@@ -76,15 +76,21 @@ function freshPresetProvider(preset: ProviderPreset, id: string): ModelProvider 
   }
 }
 
+function isModelBindingEnabled(settings: Settings, providerId?: string, model?: string): boolean {
+  const id = providerId?.trim() ?? ''
+  const modelName = model?.trim() ?? ''
+  if (!id || !modelName) return false
+  const target = settings.providers.find((item) => item.id === id)
+  return Boolean(target && target.enabled !== false && target.enabledModels.includes(modelName))
+}
+
 function maybeAutoBindDefaults(settings: Settings, provider: ModelProvider): Settings {
   if (provider.enabledModels.length === 0) return settings
 
   const primaryModel = provider.enabledModels[0]
   const next: Settings = { ...settings }
 
-  const screenshotEmpty = !next.screenshotTranslation?.providerId?.trim()
-    || !next.screenshotTranslation?.model?.trim()
-  if (screenshotEmpty) {
+  if (!isModelBindingEnabled(next, next.screenshotTranslation?.providerId, next.screenshotTranslation?.model)) {
     next.screenshotTranslation = {
       ...next.screenshotTranslation,
       providerId: provider.id,
@@ -92,15 +98,13 @@ function maybeAutoBindDefaults(settings: Settings, provider: ModelProvider): Set
     }
   }
 
-  const chatEmpty = !next.defaultModels.chat.providerId.trim() || !next.defaultModels.chat.model.trim()
-  if (chatEmpty) {
+  if (!isModelBindingEnabled(next, next.defaultModels.chat.providerId, next.defaultModels.chat.model)) {
     next.defaultModels = { ...next.defaultModels, chat: { providerId: provider.id, model: primaryModel } }
     next.chatProviderId = provider.id
     next.chatModel = primaryModel
   }
 
-  const lensEmpty = !next.lens?.providerId?.trim() || !next.lens?.model?.trim()
-  if (lensEmpty) {
+  if (!isModelBindingEnabled(next, next.lens?.providerId, next.lens?.model)) {
     next.lens = {
       ...next.lens,
       providerId: provider.id,
@@ -549,8 +553,10 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
             onChange(updateProviderInSettings(settings, provider.id, { enabledModels: merged }))
           }}
           onRemove={(model) => {
-            onChange(updateProviderInSettings(settings, provider.id, {
-              enabledModels: provider.enabledModels.filter((item) => item !== model),
+            onChange(applyProviderDraftIntent(settings, {
+              type: 'remove-model',
+              id: provider.id,
+              model,
             }))
           }}
         />
