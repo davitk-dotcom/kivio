@@ -6,7 +6,7 @@
 
 | 层次与负责人 | 哪个信号有效 | 出错时用户还能做什么 |
 | --- | --- | --- |
-| [宿主到 Link 的隧道](../../../src-tauri/src/kivio_link/tunnel.rs) | 连接后收到环境与版本匹配的 Hello | 宿主继续本地执行。由宿主负责重新拨号，Link 回收失效的流 |
+| [宿主到 Link 的隧道](../../../crates/kivio-remote/src/kivio_link/tunnel.rs) | 连接后收到环境与版本匹配的 Hello | 宿主继续本地执行。由宿主负责重新拨号，Link 回收失效的流 |
 | [Link 接纳与设备发现](../../../crates/kivio-link-server/README.md) | WebSocket 升级成功、该握手仍有效、凭据和绑定仍匹配 | 一台设备探测慢时仍能看到其他设备。设备列表中的在线只代表隧道 |
 | [桌面连接管理](../../../src/environment-runtime/supervisor.ts)和手机端每条授权的 Session | 核对宿主身份、会话、协议后接受对应连接的响应 | 当前会话恢复前保留已经核验的只读预览。项目切换、打开选择器都不能各自再启动一条重连循环 |
 | [目录同步](../../../src/environment-runtime/shellState.ts) | 同一连接上的完整快照或序列连续、已确认同步的增量 | 目录未就绪时可保留缓存，失败提示可手动重试。探测成功不能单独解锁依赖目录的操作 |
@@ -44,7 +44,7 @@
 桌面仓库的本地回归命令如下。
 
 ```sh
-npm test -- src/environment-runtime src/chat/DeviceWorkbench.test.tsx
+npm test -- src/environment-runtime src/chat/devices/DeviceWorkbench.test.tsx
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib kivio_link::tunnel
 cargo test --locked --manifest-path crates/kivio-link-proto/Cargo.toml
 cargo test --locked --manifest-path crates/kivio-link-server/Cargo.toml

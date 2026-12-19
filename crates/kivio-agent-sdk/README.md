@@ -233,7 +233,7 @@ Run its CLI with the same explicitly supplied live environment.
 cargo run --locked --manifest-path tests/fixtures/agent-sdk-consumer/Cargo.toml
 ```
 
-Windows is the locally verified SDK platform for this prerelease. CI configures stable Rust tests and packaged consumption on Windows, macOS and Linux; current-commit three-platform runs remain unverified. The v2 live Chat smoke test used `deepseek-v4.1-flash`, executed echo once and returned `Completed`. This does not verify live Responses, Anthropic or Gemini compatibility, or desktop UI behavior. See [the v2 acceptance record](../../docs/prd/kivio-agent-sdk-v2-plan.md) and [migration guide](docs/contracts.md#migrate-from-the-initial-sdk) for the actual scope.
+Windows is the locally verified SDK platform for this prerelease. CI configures stable Rust tests and packaged consumption on Windows, macOS and Linux; current-commit three-platform runs remain unverified. The v2 live Chat smoke test used `deepseek-v4.1-flash`, executed echo once and returned `Completed`. This does not verify live Responses, Anthropic or Gemini compatibility, or desktop UI behavior. See the [migration guide](docs/contracts.md#migrate-from-the-initial-sdk) for the API contract scope.
 
 ## Inject runtime context
 

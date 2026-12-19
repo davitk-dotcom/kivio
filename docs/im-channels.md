@@ -1,6 +1,6 @@
 # 消息渠道（IM Gateway）
 
-Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯网关（领域负责人：`src-tauri/src/im/`），零外部 sidecar、免公网 IP 出站直连。一个 Bot 可同时挂载多个消息渠道（`1 Bot ↔ N Channels`），一条渠道归属一个 Bot。
+Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯网关（核心实现位于 `crates/kivio-im/`，宿主桥接与命令入口位于 `src-tauri/src/im/`），零外部 sidecar、免公网 IP 出站直连。一个 Bot 可同时挂载多个消息渠道（`1 Bot ↔ N Channels`），一条渠道归属一个 Bot。
 
 ## 入口与界面
 
@@ -74,14 +74,13 @@ Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯�
 遵循 [统一工程规范：严禁使用系统钥匙串存储凭据](engineering-standards.md#严禁使用系统钥匙串存储凭据)，IM 网关**绝对不使用系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service / Rust `keyring`）**，避免开发重编译或应用升级签名变更反复弹出系统密码框。
 
 - **非敏感元数据**：`<app_data_dir>/im/im.sqlite`（SQLite WAL），存储渠道配置、Bot 绑定、会话路由绑定、有界去重表、配对请求、轮询游标与不可逆的 SHA-256 `identity_fingerprint`（防同一上游账号重复挂载）。
-- **敏感凭据**：`<app_data_dir>/im/credentials/<credential_ref>.json`，由 `src-tauri/src/im/credentials.rs` 串行锁保护，临时文件 + `fsync` + 原子 `rename` 写入，Unix 下强制目录 `0700`、文件 `0600` 权限，严禁写入业务 SQLite、日志或前端 IPC 快照；OneBot（可选 Token）与 macOS iMessage 支持无远程密钥直连。
+- **敏感凭据**：`<app_data_dir>/im/credentials/<credential_ref>.json`，由 `crates/kivio-im/src/credentials.rs` 串行锁保护，临时文件 + `fsync` + 原子 `rename` 写入，Unix 下强制目录 `0700`、文件 `0600` 权限，严禁写入业务 SQLite、日志或前端 IPC 快照；OneBot（可选 Token）与 macOS iMessage 支持无远程密钥直连。
 
 ## 模块结构与验证
 
-- **Rust 后端**：`src-tauri/src/im/`
-  - `mod.rs`（`ImGateway` 唯一领域负责人，与 `AppState` 并列由 Tauri `manage` 托管）
-  - `types.rs` / `store.rs` / `credentials.rs` / `format.rs` / `t2i.rs` / `stt.rs` / `router.rs` / `commands.rs`
-  - `adapters/{mod,ws,feishu,wecom,wechat,qq,telegram,dingtalk,discord,slack,onebot,kook,mattermost,matrix,imessage}.rs`
+- **Rust 后端**：
+  - `crates/kivio-im/src/`（独立核心 crate）：`lib.rs`（`ImGateway` 唯一领域负责人）、`host.rs`（宿主回调契约）、`types.rs` / `store.rs` / `credentials.rs` / `format.rs` / `media.rs` / `t2i.rs` / `stt.rs` / `router.rs`、`adapters/{mod,ws,feishu,wecom,wechat,qq,telegram,dingtalk,discord,slack,onebot,kook,mattermost,matrix,imessage}.rs`
+  - `src-tauri/src/im/`（应用层适配）：`mod.rs`（宿主桥接实现与 `ImGateway` 装配）与 `commands.rs`（Tauri 命令入口）
 - **TypeScript 前端**：
   - `src/api/imContracts.ts`（命令与类型适配）
   - `src/settings/public/im.ts`（跨特性公开接口，供 `BotSettingsPanel` 挂载 `BotImSection`）
@@ -90,6 +89,7 @@ Kivio 内置面向 **Bot（数字员工）** 的纯 Rust 多平台即时通讯�
 常用验证命令：
 
 ```bash
+cargo test --manifest-path crates/kivio-im/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --lib "im::"
 npm run architecture:check
 npx vitest run src/settings/im/ImChannelsTab.test.tsx src/chat/bots/BotsWorkbench.test.tsx

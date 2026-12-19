@@ -14,4 +14,4 @@ cargo run --locked --release --manifest-path scripts/native-module-graph/Cargo.t
 
 CI 的质量任务运行 `cargo test --locked --manifest-path scripts/native-module-graph/Cargo.toml`。该测试核对夹具的源码行号与测试边，也检查实际仓库的生产源码图，防止 `app_data`、`proc`、`utils`、`path_env` 反向依赖 `chat` 或 `dock`。
 
-[实仓测试中的 `HISTORICAL_COMPONENTS`](tests/graph.rs) 记录当前 `main` 上 65 个顶层模块中待治理的 46 模块强连通分量（其余 19 个模块已位于环外）。新增分量或环外独立模块进入历史分量时，门禁会拒绝并列出新增分量及源码位置；已经拆出的模块和已经拆开的分量应在同一提交中从基线移除或拆分，测试会要求同步收紧记录。这份基线仅记录历史现状，依赖规则见[统一工程规范](../../docs/engineering-standards.md)，拆仓前必看耦合清单见[拆仓前现状审计](../../docs/research/pre-split-crate-audit.md)。
+[实仓测试中的 `HISTORICAL_COMPONENTS`](tests/graph.rs) 记录当前 `src-tauri` 顶层模块中待治理的 29 模块强连通分量（其余已拆分或独立模块均位于环外）。新增分量或环外独立模块进入历史分量时，门禁会拒绝并列出新增分量及源码位置；已经拆出的模块和已经拆开的分量应在同一提交中从基线移除或拆分，测试会要求同步收紧记录。这份基线仅记录历史现状，依赖规则见[统一工程规范](../../docs/engineering-standards.md)。
