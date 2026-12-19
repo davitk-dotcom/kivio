@@ -11,7 +11,7 @@ import {
   setComposerConversationsLocal,
 } from './composerConversationsStore'
 import { conversationTitleSource } from './conversationTitle'
-import { OpenDelegatedConversation } from './delegation'
+import { OpenDelegatedConversation } from './subagents/delegation'
 import { MessageBubble } from './MessageBubble'
 import type { ChatMessage } from './types'
 

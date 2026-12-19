@@ -27,7 +27,7 @@ import { BotChatsPanel } from '../bots/BotChatsPanel'
 import { BotSettingsPanel } from '../bots/BotSettingsPanel'
 import { findBotById, useBotsSnapshot } from '../bots/botsStore'
 import { SidebarToggleIcon } from '../SidebarToggleIcon'
-import { SubagentSidebar } from '../AgentHub'
+import { SubagentSidebar } from '../subagents/AgentHub'
 import type { ChatMessage } from '../types'
 import type { DockSubagent } from './dockPreview'
 

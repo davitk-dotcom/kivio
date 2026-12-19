@@ -6,8 +6,8 @@ import { unified } from 'unified'
 import { foldToolName } from './askUserTools'
 import { normalizeToolCallStatus } from './toolStatus'
 import { isImageArtifact } from './artifacts'
-import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
-import { parseMcpToolCall } from './mcpToolDisplay'
+import { kivioMcpInvocation, kivioMcpResult } from './centers/kivioMcpTool'
+import { parseMcpToolCall } from './centers/mcpToolDisplay'
 
 export function segmentToolCallId(segment: ChatMessageSegment): string {
   return segment.tool_call_id ?? segment.toolCallId ?? ''

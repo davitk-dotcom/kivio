@@ -1,7 +1,7 @@
 import { environmentReadScope, environmentView, type EnvironmentView } from '../api/environmentView'
 import { entityInvokeFor, invokeEntity, listen, type UnlistenFn } from '../api/environmentIpc'
-import { sessionTokenUsage } from './sessionTokenUsage'
-import { bundledExperts } from './bundledExperts'
+import { sessionTokenUsage } from './centers/sessionTokenUsage'
+import { bundledExperts } from './centers/bundledExperts'
 // Chat API 调用封装
 import { isPlaceholderTitle, optimisticConversationTitle } from './conversationTitle'
 import { estimateTokens } from '../utils/tokens'

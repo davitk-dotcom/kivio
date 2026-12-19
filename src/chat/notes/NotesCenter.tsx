@@ -19,7 +19,7 @@ import {
   settleNoteDelete,
   showNote,
 } from './notesDraftStore'
-import '../centerPages.css'
+import '../centers/centerPages.css'
 
 let noteNavigation = 0
 

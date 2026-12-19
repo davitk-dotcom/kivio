@@ -2,12 +2,12 @@ import { type ComponentType, type ReactNode, memo, useContext, useEffect, useLay
 import { useWorkDisclosure } from './workDisclosure'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { Button } from '../components/Button'
-import { ExternalSubagentEvents, SubagentTimelineEvents } from './SubagentTimelineEvents'
-import { McpActionReceipt } from './McpActionReceipt'
-import { mcpActionReceipt, type McpActionReceiptData } from './mcpActionReceipts'
+import { ExternalSubagentEvents, SubagentTimelineEvents } from './subagents/SubagentTimelineEvents'
+import { McpActionReceipt } from './centers/McpActionReceipt'
+import { mcpActionReceipt, type McpActionReceiptData } from './centers/mcpActionReceipts'
 import { AlertCircle, Brain, ChevronDown, CircleSlash, ExternalLink, ImageOff, XCircle, type LucideIcon } from 'lucide-react'
 import type { AgentTodoItem, AgentTodoState, AgentTodoStatus, ChatMessageSegment, ToolCallRecord, ToolCallStatus } from './types'
-import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
+import { ExternalSubagentRuntimeContext } from './subagents/externalSubagentMember'
 import { normalizeToolCallStatus } from './toolStatus'
 import { formatToolResultPreview } from './toolResultPreview'
 import { hasAskUserStructuredContent, isAskUserToolName } from './askUserTools'
@@ -19,7 +19,7 @@ import { webSearchCardView, type WebCitationView } from './webSearchCitations'
 import { AskUserBlock } from './AskUserBlock'
 import { ChatMarkdown } from './ChatMarkdown'
 import { messageFromKivioTool } from './artifactPresentation'
-import { kivioMcpInvocation, kivioMcpResultText, kivioMcpWorkLabel, kivioMcpWorkTarget } from './kivioMcpTool'
+import { kivioMcpInvocation, kivioMcpResultText, kivioMcpWorkLabel, kivioMcpWorkTarget } from './centers/kivioMcpTool'
 import {
   formatMcpSubtitle,
   formatMcpToolLabel,
@@ -28,7 +28,7 @@ import {
   summarizeMcpArguments,
   unwrapMcpResultText,
   type McpArgumentEntry,
-} from './mcpToolDisplay'
+} from './centers/mcpToolDisplay'
 import { CliIcon, KnowledgeIcon, LensIcon, McpIcon, MediaIcon, MemoryIcon, MixerIcon, NotesIcon, ScheduleIcon, SearchNavIcon, SessionsIcon, SkillIcon, TasksIcon, WebSearchIcon } from '../settings/public/icons'
 import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, ToolBatchIcon, ToolBrowserIcon, ToolCodeEvalIcon, ToolCopyIcon, ToolDeleteIcon, ToolEditIcon, ToolFetchIcon, ToolFlowIcon, ToolFolderIcon, ToolFolderPlusIcon, ToolGenericIcon, ToolGlobIcon, ToolGoalIcon, ToolHtmlIcon, ToolImageEditIcon, ToolImageGenIcon, ToolMonitorIcon, ToolMoveIcon, ToolNotifyIcon, ToolOutlineIcon, ToolReadIcon, ToolRouteIcon, ToolSaveIcon, ToolSendIcon, ToolStopIcon, ToolSymbolIcon, ToolTeamIcon, ToolTriggerIcon, ToolWorktreeIcon, ToolWriteIcon } from '../components/ToolActionIcons'
 import { ToolBrandIcon } from '../components/ToolBrandIcon'

@@ -19,13 +19,13 @@ import {
   type Virtualizer,
 } from '@tanstack/react-virtual'
 import type { AgentPlanState, ChatMessage, ChatToolArtifact, Conversation, ConversationContextState, DegradedAnswer } from './types'
-import { ExternalSubagentRuntimeContext } from './externalSubagentMember'
+import { ExternalSubagentRuntimeContext } from './subagents/externalSubagentMember'
 import type { QueuedMessage } from './hooks/useMessageQueue'
 import { QueuedMessages } from './QueuedMessages'
 import { isNativeTaskToolCall, isSubagentTimelineSegment, toolRecordId, userSteerId, userFollowUpId } from './segments'
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
 import { MessagePromptSenderContext } from './messagePromptSender'
-import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
+import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './subagents/delegation'
 import {
   botDirectMessageRef,
   isRetiredBotRelay,
@@ -35,14 +35,14 @@ import {
   parseBotWorkRequestId,
 } from '../api/botContracts'
 import { hasExplicitOrSubstantiveAnswer, messageBodyText } from './messageBody'
-import { kivioMcpInvocation } from './kivioMcpTool'
+import { kivioMcpInvocation } from './centers/kivioMcpTool'
 import {
   BotDirectReceiptOwners,
   BotDirectReplyTargets,
   BotWorkRequestTargets,
   directMessageReceipt,
   type BotWorkReplyReceiptData,
-} from './mcpActionReceipts'
+} from './centers/mcpActionReceipts'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
@@ -60,7 +60,7 @@ import { CompactionSummaryPanel } from './CompactionSummaryPanel'
 import { ContextClearDivider } from './ContextClearDivider'
 import { resolveCompactionBoundaries, type CompactionBoundaryView } from './compactionBoundary'
 import { resolveClearBoundaries, type ContextClearBoundaryView } from './contextClearBoundary'
-import { hasAgentPlanText } from './agentPlan'
+import { hasAgentPlanText } from './subagents/agentPlan'
 import { artifactId } from './artifactPresentation'
 import { assistantTurnSpan, foldMessageGroups, isLastAssistantTurn, occupiedReplyModels } from './messageGroups'
 import {

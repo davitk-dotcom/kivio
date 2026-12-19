@@ -27,7 +27,7 @@ import {
   derivePermissionModes,
   useDshCustomPresets,
 } from '../permissionModes'
-import { normalizeSkill, resolveSendSkillId, skillRecommendedTools, skillsForExpert } from '../skillSelection'
+import { normalizeSkill, resolveSendSkillId, skillRecommendedTools, skillsForExpert } from '../centers/skillSelection'
 import { findUnavailableRecommendedTools } from '../toolAvailability'
 import type {
   AdditionalDirectory,

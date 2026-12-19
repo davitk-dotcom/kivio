@@ -6,7 +6,7 @@ import { api, type BackgroundTaskInfo } from '../../api/tauri'
 import { subagentsApi } from '../../api/subagents'
 import { useRightDock } from '../hooks/useRightDock'
 import { requestDockDiffPreview, requestDockMarkdownPreview, requestDockPreview, requestDockSideAsk, requestDockSubagent } from './dockPreview'
-import { SubagentLifecycleEvent } from '../SubagentTimelineEvents'
+import { SubagentLifecycleEvent } from '../subagents/SubagentTimelineEvents'
 import { ChatMarkdown } from '../ChatMarkdown'
 import { RightDock } from './RightDock'
 

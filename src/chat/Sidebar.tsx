@@ -10,7 +10,7 @@ import { ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleArrowUp, FolderPlus
 import type { ChatAssistant, ChatProject, ChatSet, ConversationListItem, ConversationSearchHit } from './types'
 import { AgentIcon, ComposeIcon, ExtensionsIcon, KnowledgeIcon, MediaIcon, NotesIcon, TasksIcon, SearchNavIcon } from '../settings/public/icons'
 import { ConversationList, type SidebarWaitKind } from './ConversationList'
-import { watchPendingDelegationParents } from './delegation'
+import { watchPendingDelegationParents } from './subagents/delegation'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import type { ConversationRunMark } from './hooks/useConversationRunMarks'
 import type { ConversationWaitKind } from './runInteractionInbox'

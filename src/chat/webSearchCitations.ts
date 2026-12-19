@@ -5,7 +5,7 @@
 // 拆成独立模块（非组件），避免 ToolCallBlock.tsx 触发 react-refresh/only-export-components。
 import type { ToolCallRecord } from './types'
 import { canonicalToolName } from './segments'
-import { kivioMcpInvocation, kivioMcpResult } from './kivioMcpTool'
+import { kivioMcpInvocation, kivioMcpResult } from './centers/kivioMcpTool'
 
 export interface WebCitationView {
   /** 卡片目录里的 1-based 编号（对应答案正文里的 `[n]` 角标）。 */

@@ -21,7 +21,7 @@ import { useAssistantActions } from './hooks/useAssistantActions'
 import { createChatNavigationController } from './chatNavigationController'
 import { createConversationWindowStore } from './conversationWarmCache'
 import { EMPTY_HISTORY_DIRECTORY, isPartialConversation, mergeConversationMetadata } from './conversationHistoryWindow'
-import { keepNewerTodoState, patchTodoState } from './agentTodoState'
+import { keepNewerTodoState, patchTodoState } from './subagents/agentTodoState'
 import { keepNewerContextMeasurement } from './contextPanel'
 import { keepNewerConversationTitle, patchConversationTitle } from './conversationTitle'
 import { forgetChatReadingPosition, readingWindowAnchor } from './chatReadingPosition'
@@ -107,7 +107,7 @@ import {
   normalizeSkill,
   skillRecommendedTools,
   skillsForExpert,
-} from './skillSelection'
+} from './centers/skillSelection'
 import {
   conversationLastMessageContent,
   optimisticConversationListItem,
@@ -181,8 +181,8 @@ import { createDeviceNavigationProbe, onChatPerfProfiler, useChatPerfLongTaskPro
 import { ChatRouteKeepAlive } from './ChatRouteKeepAlive'
 import { ChatConversationPane } from './ChatConversationPane'
 import { VoiceCallContext, useVoiceCall } from './voice/useVoiceCall'
-import { GoalCard } from './GoalCard'
-import { composerGoal, useGoalDraft } from './goalPresentation'
+import { GoalCard } from './subagents/GoalCard'
+import { composerGoal, useGoalDraft } from './subagents/goalPresentation'
 import { PopoutOccupiedPlaceholder } from './popout/PopoutOccupiedPlaceholder'
 import { emptyPopoutConversation, stripConversationMessages } from './popout/conversationStub'
 import {
@@ -197,7 +197,7 @@ import { botDirectMessageRef, isBotSyntheticUserMessage } from '../api/botContra
 
 const DeviceWorkbench = lazy(() => import('./devices/DeviceWorkbench').then(m => ({ default: m.DeviceWorkbench })))
 
-const AssistantCenter = lazy(() => import('./AssistantCenter').then((module) => ({
+const AssistantCenter = lazy(() => import('./centers/AssistantCenter').then((module) => ({
   default: module.AssistantCenter,
 })))
 
@@ -227,11 +227,11 @@ const ChatMarkdown = lazy(() => import('./public/markdown').then((module) => ({
   default: module.ChatMarkdown,
 })))
 
-const SkillCenter = lazy(() => import('./SkillCenter').then((module) => ({
+const SkillCenter = lazy(() => import('./centers/SkillCenter').then((module) => ({
   default: module.SkillCenter,
 })))
 
-const McpCenter = lazy(() => import('./McpCenter').then((module) => ({
+const McpCenter = lazy(() => import('./centers/McpCenter').then((module) => ({
   default: module.McpCenter,
 })))
 

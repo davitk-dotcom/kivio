@@ -51,7 +51,7 @@ import {
   type KnowledgeLibrary,
 } from './knowledgeBase'
 import '../market/market.css'
-import '../centerPages.css'
+import '../centers/centerPages.css'
 
 const UPLOAD_EXTS = ['txt', 'text', 'log', 'csv', 'tsv', 'md', 'markdown', 'mdown', 'mkd', 'pdf', 'docx', 'xlsx', 'html', 'htm', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff', 'gif']
 

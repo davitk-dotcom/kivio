@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
 import { setBotsSnapshotLocal } from './bots/botsStore'
 import { clearComposerPluginsLocal, setComposerPluginsLocal } from './composerPluginsStore'
-import { OpenDelegatedConversation } from './delegation'
+import { OpenDelegatedConversation } from './subagents/delegation'
 import { onDockPreviewRequest } from './dock/dockPreview'
 import { clearSettledMarkdownCache, settledMarkdownCacheSize } from './settledMarkdownCache'
 

@@ -16,7 +16,7 @@ import { displayConversationTitle } from '../conversationTitle'
 import { BotAvatar } from './BotAvatar'
 import { BotDirectHistoryContext, type BotDirectHistoryTarget } from './botDirectHistoryContext'
 import { botErrorMessage, findBotById, resolveBotByRef, useBotsSnapshot } from './botsStore'
-import '../AgentHub.css'
+import '../subagents/AgentHub.css'
 import './botDirectHistory.css'
 
 const HISTORY_LIMIT = 25

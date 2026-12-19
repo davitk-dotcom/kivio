@@ -11,8 +11,8 @@ import {
   type BotItem,
   type BotSummary,
 } from '../../api/botContracts'
-import { mcpActionReceipt } from '../mcpActionReceipts'
-import { McpActionReceipt } from '../McpActionReceipt'
+import { mcpActionReceipt } from '../centers/mcpActionReceipts'
+import { McpActionReceipt } from '../centers/McpActionReceipt'
 import { BotSystemTurnCard } from '../MessageBubble'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
 import type { Conversation } from '../types'

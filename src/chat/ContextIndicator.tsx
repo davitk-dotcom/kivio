@@ -12,7 +12,7 @@ import {
 } from './contextPanel'
 import { i18n, type I18n, type Lang } from '../components/i18n'
 import type { ChatMessage, ConversationContextState, ProviderTokenUsage } from './types'
-import { sessionTokenUsage } from './sessionTokenUsage'
+import { sessionTokenUsage } from './centers/sessionTokenUsage'
 import { usePopoverMenu } from './usePopoverMenu'
 import { formatTokens } from '../utils/tokens'
 import { getSettingsCached, peekSettings, subscribeSettings } from '../api/settingsCache'

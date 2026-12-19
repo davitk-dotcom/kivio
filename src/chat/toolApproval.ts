@@ -1,6 +1,6 @@
 import type { ChatToolConfirmPayload } from '../api/tauri'
 import type { ApprovalAction } from './ApprovalCard'
-import { parseMcpToolCall } from './mcpToolDisplay'
+import { parseMcpToolCall } from './centers/mcpToolDisplay'
 
 const delegatedRuntimeApproval = 'authorize_delegated_runtime'
 

@@ -16,7 +16,7 @@ import {
   type AgentRuntimeConfig,
 } from '../api'
 import { useTauriEvent } from '../hooks/useTauriEvent'
-import { keepNewerTodoState, patchTodoState } from '../agentTodoState'
+import { keepNewerTodoState, patchTodoState } from '../subagents/agentTodoState'
 import { keepNewerContextMeasurement } from '../contextPanel'
 import { findSubagentToolIndex, mergeSubagentProgress, messageToolCalls, userPromptEventToRecord, isStreamTerminal } from '../streamApply'
 import { useAgentSelection } from '../hooks/useAgentSelection'

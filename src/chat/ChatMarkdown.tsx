@@ -42,7 +42,7 @@ import {
   useComposerConversationsSnapshot,
 } from './composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
-import { OpenDelegatedConversation } from './delegation'
+import { OpenDelegatedConversation } from './subagents/delegation'
 import { parseInlineCommandOrSkill, parseInlineFileReference, type ParsedInlineFileRef } from './slashCommands'
 import type { BotSummary } from '../api/botContracts'
 import { requestDockPreview } from './dock/dockPreview'

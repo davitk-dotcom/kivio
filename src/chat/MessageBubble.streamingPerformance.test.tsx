@@ -7,8 +7,8 @@ import { createLongRunningChatFixture } from './performanceFixtures'
 import { createStreamPreviewOwner } from './streamPreviewOwner'
 import type { CitationView } from './citations'
 import * as attachmentPreview from './attachmentPreview'
-import { kivioMcpInvocation } from './kivioMcpTool'
-import { mcpActionReceipt } from './mcpActionReceipts'
+import { kivioMcpInvocation } from './centers/kivioMcpTool'
+import { mcpActionReceipt } from './centers/mcpActionReceipts'
 import type { ChatMessage, ToolCallRecord } from './types'
 
 const markdownRender = vi.hoisted(() => vi.fn())
