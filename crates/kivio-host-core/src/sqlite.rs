@@ -16,6 +16,17 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 /// Default busy timeout for Kivio-owned SQLite connections (5 seconds).
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default page cache budget in KiB for WAL-mode Kivio-owned SQLite connections (8 MiB).
+///
+/// SQLite's built-in default is ~2 MiB (`-2000`). A negative `PRAGMA cache_size`
+/// acts as an upper bound in KiB (small databases only allocate pages they read),
+/// reducing disk page re-reads on hot WAL databases such as usage ledgers and
+/// search indexes.
+pub const DEFAULT_WAL_CACHE_SIZE_KIB: u32 = 8_192;
+
+/// Default `rusqlite` prepared statement cache capacity for Kivio-owned connections.
+pub const DEFAULT_PREPARED_STATEMENT_CACHE_CAPACITY: usize = 64;
+
 const WAL_MODE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Journaling mode for a Kivio-owned SQLite database.
@@ -60,14 +71,14 @@ impl Default for OwnedSqliteOptions {
 
 impl OwnedSqliteOptions {
     /// Preset for WAL-mode owned databases (`synchronous = NORMAL`, 5s `busy_timeout`,
-    /// `foreign_keys = ON`, `temp_store = MEMORY`).
+    /// `foreign_keys = ON`, `temp_store = MEMORY`, `cache_size = -8192`).
     pub const fn wal() -> Self {
         Self {
             journal_mode: JournalMode::Wal,
             synchronous: Some(Synchronous::Normal),
             busy_timeout: DEFAULT_BUSY_TIMEOUT,
             foreign_keys: true,
-            cache_size_kib: None,
+            cache_size_kib: Some(DEFAULT_WAL_CACHE_SIZE_KIB),
             create_if_missing: true,
         }
     }
@@ -323,6 +334,7 @@ pub fn open_owned_rw(path: &Path, options: OwnedSqliteOptions) -> rusqlite::Resu
     }
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(options.busy_timeout)?;
+    conn.set_prepared_statement_cache_capacity(DEFAULT_PREPARED_STATEMENT_CACHE_CAPACITY);
 
     let fk = if options.foreign_keys { "ON" } else { "OFF" };
     conn.execute_batch(&format!(
@@ -650,6 +662,24 @@ mod tests {
         assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
         assert_eq!(pragma_i64(&conn, "temp_store"), 2); // MEMORY
         assert_eq!(pragma_i64(&conn, "cache_size"), -16_000);
+    }
+
+    #[test]
+    fn wal_preset_applies_default_cache_size_kib_and_rollback_keeps_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("wal_default.sqlite3");
+        let wal_conn = open_owned_rw(&wal_path, OwnedSqliteOptions::wal()).unwrap();
+        assert_eq!(
+            pragma_i64(&wal_conn, "cache_size"),
+            -i64::from(DEFAULT_WAL_CACHE_SIZE_KIB)
+        );
+
+        let rollback_path = dir.path().join("rollback_default.sqlite3");
+        let rollback_conn = open_owned_rw(&rollback_path, OwnedSqliteOptions::rollback()).unwrap();
+        assert_ne!(
+            pragma_i64(&rollback_conn, "cache_size"),
+            -i64::from(DEFAULT_WAL_CACHE_SIZE_KIB)
+        );
     }
 
     #[test]

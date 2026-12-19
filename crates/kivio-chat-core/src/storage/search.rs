@@ -8,6 +8,7 @@ use crate::types::{
     Conversation, ConversationListItem, ConversationSearchHit, VOICE_ORCHESTRATOR_ASSISTANT_ID,
 };
 
+use super::search_index::FtsBodyFilter;
 use super::{conversation_file_path, load_index_or_scan, ChatDataRoot};
 
 /// 对话库查询参数（扩展 → 对话库）。
@@ -52,6 +53,14 @@ pub fn query_conversations(
     let limit = query.limit.clamp(1, 200);
     let offset = query.offset;
     let mut items = load_index_or_scan(app)?.conversations;
+    let needle = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+    let live_ids: Option<HashSet<String>> = (query.full_text && needle.is_some())
+        .then(|| items.iter().map(|c| c.id.clone()).collect());
     items.retain(|c| c.assistant_id.as_deref() != Some(VOICE_ORCHESTRATOR_ASSISTANT_ID));
 
     if !query.exclude_ids.is_empty() {
@@ -120,21 +129,34 @@ pub fn query_conversations(
         items.retain(|c| c.agent_runtime.is_external() == want_external);
     }
 
-    let needle = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase());
-
     if let Some(needle) = needle.as_deref() {
         let tokens = split_search_tokens(needle);
         let full_text = query.full_text;
+        let fts_filter = if full_text {
+            let body_candidates: Vec<&ConversationListItem> = items
+                .iter()
+                .filter(|c| !item_meta_matches(c, needle, &tokens))
+                .collect();
+            live_ids.as_ref().and_then(|ids| {
+                FtsBodyFilter::prepare(app, ids, &body_candidates, &tokens, &|| false)
+            })
+        } else {
+            None
+        };
         items.retain(|c| {
             if item_meta_matches(c, needle, &tokens) {
                 return true;
             }
-            full_text && conversation_matches_with_meta(app, c, needle, &tokens)
+            if !full_text {
+                return false;
+            }
+            if let Some(filter) = &fts_filter {
+                let required = required_body_tokens_for_item(c, needle, &tokens);
+                if !filter.might_match_body(&c.id, &required) {
+                    return false;
+                }
+            }
+            conversation_matches_with_meta(app, c, needle, &tokens)
         });
     }
 
@@ -272,16 +294,75 @@ pub fn search_conversations(
         return Ok(vec![]);
     }
     let index = load_index_or_scan(app)?;
-    Ok(search_ranked_items(
-        index.conversations,
-        query,
-        limit,
-        scope,
-        |item, needle| match_conversation_for_search(app, item, needle),
-        cancelled,
-    ))
+    let needle = query.trim().to_lowercase();
+    let tokens = split_search_tokens(&needle);
+    let live_ids: HashSet<String> = index
+        .conversations
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    let scoped: Vec<ConversationListItem> = index
+        .conversations
+        .into_iter()
+        .filter(|item| scope.includes(item))
+        .collect();
+    let ranked = rank_conversations_for_search(scoped);
+
+    let mut hits = Vec::new();
+    let mut fts_filter: Option<Option<FtsBodyFilter>> = None;
+
+    for (idx, item) in ranked.iter().enumerate() {
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        if let Some(hit) = match_conversation_meta(item.clone(), &needle, &tokens) {
+            hits.push(hit);
+            if hits.len() >= limit {
+                break;
+            }
+            continue;
+        }
+        // Lazily reconcile & query the derived FTS5 cache only on the first
+        // metadata miss so metadata-only hits never touch SQLite.
+        let filter = fts_filter.get_or_insert_with(|| {
+            let remaining_body_candidates: Vec<&ConversationListItem> = ranked[idx..]
+                .iter()
+                .filter(|candidate| !item_meta_matches(candidate, &needle, &tokens))
+                .collect();
+            FtsBodyFilter::prepare(
+                app,
+                &live_ids,
+                &remaining_body_candidates,
+                &tokens,
+                &cancelled,
+            )
+        });
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        let required = required_body_tokens_for_item(item, &needle, &tokens);
+        if let Some(filter) = filter.as_ref() {
+            if !filter.might_match_body(&item.id, &required) {
+                continue;
+            }
+        }
+        if let Some(hit) = match_conversation_body(
+            item.clone(),
+            &needle,
+            &tokens,
+            &required,
+            |id, hint| load_conversation_for_search(app, id, hint),
+        ) {
+            hits.push(hit);
+            if hits.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(hits)
 }
 
+#[cfg(test)]
 fn search_ranked_items<F>(
     items: Vec<ConversationListItem>,
     query: &str,
@@ -389,22 +470,57 @@ fn item_meta_matches(item: &ConversationListItem, needle: &str, tokens: &[&str])
     })
 }
 
-fn match_conversation_with_loader<F>(
+fn missing_meta_tokens<'a>(item: &ConversationListItem, tokens: &[&'a str]) -> Vec<&'a str> {
+    let title_lower = if crate::host::host().is_placeholder_title(&item.title) {
+        String::new()
+    } else {
+        item.title.to_lowercase()
+    };
+    let preview_lower = item.preview.to_lowercase();
+    let folder_lower = item.folder.as_deref().unwrap_or_default().to_lowercase();
+    let assistant_lower = item
+        .assistant_name
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    let model_lower = item.model.to_lowercase();
+    tokens
+        .iter()
+        .copied()
+        .filter(|tok| {
+            !title_lower.contains(tok)
+                && !preview_lower.contains(tok)
+                && !folder_lower.contains(tok)
+                && !assistant_lower.contains(tok)
+                && !model_lower.contains(tok)
+        })
+        .collect()
+}
+
+fn required_body_tokens_for_item<'a>(
+    item: &ConversationListItem,
+    needle: &'a str,
+    tokens: &[&'a str],
+) -> Vec<&'a str> {
+    if tokens.len() <= 1 {
+        vec![needle]
+    } else {
+        missing_meta_tokens(item, tokens)
+    }
+}
+
+fn match_conversation_meta(
     item: ConversationListItem,
     needle: &str,
-    mut load: F,
-) -> Option<ConversationSearchHit>
-where
-    F: FnMut(&str, &str) -> Option<Conversation>,
-{
-    let tokens = split_search_tokens(needle);
+    tokens: &[&str],
+) -> Option<ConversationSearchHit> {
     let usable_title = !crate::host::host().is_placeholder_title(&item.title);
     let title_lower = if usable_title {
         item.title.to_lowercase()
     } else {
         String::new()
     };
-    if usable_title && text_matches_tokens(&title_lower, needle, &tokens) {
+    if usable_title && text_matches_tokens(&title_lower, needle, tokens) {
         return Some(ConversationSearchHit {
             match_field: "title".into(),
             match_role: None,
@@ -414,7 +530,7 @@ where
         });
     }
     let preview_lower = item.preview.to_lowercase();
-    if text_matches_tokens(&preview_lower, needle, &tokens) {
+    if text_matches_tokens(&preview_lower, needle, tokens) {
         return Some(ConversationSearchHit {
             match_snippet: Some(make_search_snippet(&item.preview, needle)),
             match_field: "preview".into(),
@@ -424,7 +540,7 @@ where
         });
     }
     let folder_lower = item.folder.as_deref().unwrap_or_default().to_lowercase();
-    if !folder_lower.is_empty() && text_matches_tokens(&folder_lower, needle, &tokens) {
+    if !folder_lower.is_empty() && text_matches_tokens(&folder_lower, needle, tokens) {
         return Some(ConversationSearchHit {
             match_snippet: item.folder.clone(),
             match_field: "folder".into(),
@@ -438,7 +554,7 @@ where
         .as_deref()
         .unwrap_or_default()
         .to_lowercase();
-    if !assistant_lower.is_empty() && text_matches_tokens(&assistant_lower, needle, &tokens) {
+    if !assistant_lower.is_empty() && text_matches_tokens(&assistant_lower, needle, tokens) {
         return Some(ConversationSearchHit {
             match_snippet: item.assistant_name.clone(),
             match_field: "assistant".into(),
@@ -448,7 +564,7 @@ where
         });
     }
     let model_lower = item.model.to_lowercase();
-    if !model_lower.is_empty() && text_matches_tokens(&model_lower, needle, &tokens) {
+    if !model_lower.is_empty() && text_matches_tokens(&model_lower, needle, tokens) {
         return Some(ConversationSearchHit {
             match_snippet: Some(item.model.clone()),
             match_field: "model".into(),
@@ -458,7 +574,7 @@ where
         });
     }
 
-    if tokens.len() > 1 && item_meta_matches(&item, needle, &tokens) {
+    if tokens.len() > 1 && item_meta_matches(&item, needle, tokens) {
         let snippet =
             if !preview_lower.is_empty() && tokens.iter().any(|t| preview_lower.contains(t)) {
                 Some(make_search_snippet(&item.preview, needle))
@@ -473,19 +589,20 @@ where
             item,
         });
     }
+    None
+}
 
+fn match_conversation_body<F>(
+    item: ConversationListItem,
+    needle: &str,
+    tokens: &[&str],
+    missing_tokens: &[&str],
+    mut load: F,
+) -> Option<ConversationSearchHit>
+where
+    F: FnMut(&str, &str) -> Option<Conversation>,
+{
     if tokens.len() > 1 {
-        let missing_tokens: Vec<&str> = tokens
-            .iter()
-            .copied()
-            .filter(|tok| {
-                !title_lower.contains(tok)
-                    && !preview_lower.contains(tok)
-                    && !folder_lower.contains(tok)
-                    && !assistant_lower.contains(tok)
-                    && !model_lower.contains(tok)
-            })
-            .collect();
         let raw_hint = missing_tokens.first().copied().unwrap_or(needle);
         let conv = load(&item.id, raw_hint)?;
         if let Some((field, role, message_id, snippet)) = first_message_match(&conv, needle) {
@@ -497,7 +614,7 @@ where
                 match_snippet: Some(snippet),
             });
         }
-        return cross_message_token_match(&conv, &missing_tokens, needle).map(
+        return cross_message_token_match(&conv, missing_tokens, needle).map(
             |(field, role, message_id, snippet)| ConversationSearchHit {
                 item,
                 match_field: field,
@@ -520,6 +637,22 @@ where
     })
 }
 
+fn match_conversation_with_loader<F>(
+    item: ConversationListItem,
+    needle: &str,
+    load: F,
+) -> Option<ConversationSearchHit>
+where
+    F: FnMut(&str, &str) -> Option<Conversation>,
+{
+    let tokens = split_search_tokens(needle);
+    if let Some(hit) = match_conversation_meta(item.clone(), needle, &tokens) {
+        return Some(hit);
+    }
+    let required = required_body_tokens_for_item(&item, needle, &tokens);
+    match_conversation_body(item, needle, &tokens, &required, load)
+}
+
 fn conversation_matches_with_meta(
     app: &dyn ChatDataRoot,
     item: &ConversationListItem,
@@ -530,30 +663,7 @@ fn conversation_matches_with_meta(
         return load_conversation_for_search(app, &item.id, needle)
             .is_some_and(|conv| messages_match(&conv, needle));
     }
-    let title_lower = if crate::host::host().is_placeholder_title(&item.title) {
-        String::new()
-    } else {
-        item.title.to_lowercase()
-    };
-    let preview_lower = item.preview.to_lowercase();
-    let folder_lower = item.folder.as_deref().unwrap_or_default().to_lowercase();
-    let assistant_lower = item
-        .assistant_name
-        .as_deref()
-        .unwrap_or_default()
-        .to_lowercase();
-    let model_lower = item.model.to_lowercase();
-    let missing_tokens: Vec<&str> = tokens
-        .iter()
-        .copied()
-        .filter(|tok| {
-            !title_lower.contains(tok)
-                && !preview_lower.contains(tok)
-                && !folder_lower.contains(tok)
-                && !assistant_lower.contains(tok)
-                && !model_lower.contains(tok)
-        })
-        .collect();
+    let missing_tokens = missing_meta_tokens(item, tokens);
     let raw_hint = missing_tokens.first().copied().unwrap_or(needle);
     load_conversation_for_search(app, &item.id, raw_hint).is_some_and(|conv| {
         messages_match(&conv, needle)

@@ -16,6 +16,7 @@ use crate::types::{
 };
 
 mod search;
+mod search_index;
 #[cfg(test)]
 use search::{
     compare_library_items, conversation_raw_might_contain, first_message_match,

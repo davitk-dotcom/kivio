@@ -311,6 +311,7 @@ pub fn write_conversation_file(
     }
     let conv_id = conversation.id.clone();
     let persisted = write_conversation_file_at_path(&path, conversation)?;
+    super::search_index::sync_saved_conversation(app, &persisted);
     if let Some(root) = root.as_deref() {
         if !applied.is_empty() {
             crate::host::host().clear_applied_subagent_progress(root, &conv_id, &applied);
@@ -370,6 +371,7 @@ pub fn delete_conversation(app: &dyn ChatDataRoot, id: &str) -> Result<Vec<Strin
     let projection_warnings = crate::history_projection::remove_files(&path);
     index.conversations.retain(|c| c.id != id);
     save_index(app, &index)?;
+    super::search_index::sync_deleted_conversation(app, id);
 
     if let Ok(draft) = draft_journal_path(app, id) {
         let _ = fs::remove_file(draft);
