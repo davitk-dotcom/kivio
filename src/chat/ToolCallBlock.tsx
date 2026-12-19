@@ -15,7 +15,7 @@ import { antigravitySchedule, canonicalToolName, formatWorkDuration, isAcpToolCa
 import { requestDockDiffPreview, requestDockPreview } from './dock/dockPreview'
 import { DiffView } from './dock/DiffView'
 import { knowledgeSearchHits, type KbHitView } from './knowledge/knowledgeBaseHits'
-import { webSearchCardView, type WebCitationView } from './webSearchCitations'
+import { webSearchCardView, type WebCitationView } from './markdown/webSearchCitations'
 import { AskUserBlock } from './AskUserBlock'
 import { ChatMarkdown } from './ChatMarkdown'
 import { messageFromKivioTool } from './artifactPresentation'

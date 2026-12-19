@@ -1,7 +1,7 @@
 import type { Element, ElementContent, Root, RootContent } from 'hast'
 import remarkMath from 'remark-math'
 import type { MathPlugin } from 'streamdown'
-import { scheduleIdleTask } from './idleTask'
+import { scheduleIdleTask } from '../idleTask'
 
 /** remark-math 产出的公式节点在 hast 中改写为此元素，由 MarkdownMath 组件排版。 */
 export const MARKDOWN_MATH_TAG = 'kivio-math'

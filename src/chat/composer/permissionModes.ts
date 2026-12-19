@@ -1,9 +1,9 @@
-import { useExternalAgents } from './externalRuntimeCatalog'
+import { useExternalAgents } from '../externalRuntimeCatalog'
 import { useEffect, useState } from 'react'
 import { Code2, Eye, FilePen, Layers, ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Terminal, Wand2, Zap } from 'lucide-react'
-import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from './approvalPolicies'
-import { chatApi, type DshAgentPresetOption } from './api'
-import type { AgentRuntimeConfig, DetectedExternalAgent } from './types'
+import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
+import { chatApi, type DshAgentPresetOption } from '../api'
+import type { AgentRuntimeConfig, DetectedExternalAgent } from '../types'
 
 /** 胶囊配色语义：本地 CLI 档位统一 neutral；dsh 预设按各自语义着色。 */
 export type ModeTone = 'neutral' | 'emerald' | 'violet'

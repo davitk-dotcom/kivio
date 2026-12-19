@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { open } from '../api/environmentDialog'
-import { isRemoteWebSession } from '../api/remoteBridge'
+import { open } from '../../api/environmentDialog'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import { ChevronLeft, ChevronRight, FolderPlus, Folders, Paperclip, Plus, SlidersHorizontal, X } from 'lucide-react'
-import { IconButton } from '../components/Button'
+import { IconButton } from '../../components/Button'
 import { ComposerAddMenuCloseContext } from './composerAddMenuContext'
-import { usePopoverMaxHeight } from './usePopoverMaxHeight'
-import { useT } from '../components/i18n'
-import type { AdditionalDirectory } from './types'
-import { MAX_ADDITIONAL_DIRECTORIES } from './types'
-import { usePopoverMenu } from './usePopoverMenu'
+import { usePopoverMaxHeight } from '../usePopoverMaxHeight'
+import { useT } from '../../components/i18n'
+import type { AdditionalDirectory } from '../types'
+import { MAX_ADDITIONAL_DIRECTORIES } from '../types'
+import { usePopoverMenu } from '../usePopoverMenu'
 
 const PROMPT_ONLY_AGENTS = new Set(['pi', 'dsh'])
 

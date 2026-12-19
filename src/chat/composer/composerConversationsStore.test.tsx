@@ -1,6 +1,6 @@
 import { fireEvent } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render } from '../test/renderWithNotices'
+import { render } from '../../test/renderWithNotices'
 import {
   clearComposerConversationsLocal,
   findConversationMentions,
@@ -10,10 +10,10 @@ import {
   prettifyConversationMentions,
   setComposerConversationsLocal,
 } from './composerConversationsStore'
-import { conversationTitleSource } from './conversationTitle'
-import { OpenDelegatedConversation } from './subagents/delegation'
-import { MessageBubble } from './MessageBubble'
-import type { ChatMessage } from './types'
+import { conversationTitleSource } from '../conversationTitle'
+import { OpenDelegatedConversation } from '../subagents/delegation'
+import { MessageBubble } from '../MessageBubble'
+import type { ChatMessage } from '../types'
 
 describe('composerConversationsStore & conversation mentions', () => {
   beforeEach(() => {

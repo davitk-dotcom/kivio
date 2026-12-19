@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import type { ComposerEditorHandle } from './ComposerEditor'
-import { TextEditContextMenu } from '../settings/public/textEditing'
-import { copyToClipboard } from '../utils/clipboard'
-import { api } from '../api/tauri'
-import { isTauriRuntime } from './utils'
+import { TextEditContextMenu } from '../../settings/public/textEditing'
+import { copyToClipboard } from '../../utils/clipboard'
+import { api } from '../../api/tauri'
+import { isTauriRuntime } from '../utils'
 
 export type ComposerPasteTarget = {
   isCurrent: () => boolean

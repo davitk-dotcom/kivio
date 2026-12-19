@@ -11,15 +11,15 @@ import { FileIcon } from '../components/FileIcon'
 import { SkillIcon } from '../settings/public/icons'
 import { ChatAttachments } from './ChatAttachments'
 import { textWithImageReferences } from './attachmentPresentation'
-import { PastedTextEditorModal } from './PastedTextEditorModal'
-import { ComposerWorkspacePicker, type ComposerWorkspaceSelection } from './ComposerWorkspacePicker'
-import { ComposerAddMenu } from './ComposerAddMenu'
-import { useComposerContextMenu, type ComposerPasteTarget } from './useComposerContextMenu'
+import { PastedTextEditorModal } from './composer/PastedTextEditorModal'
+import { ComposerWorkspacePicker, type ComposerWorkspaceSelection } from './composer/ComposerWorkspacePicker'
+import { ComposerAddMenu } from './composer/ComposerAddMenu'
+import { useComposerContextMenu, type ComposerPasteTarget } from './composer/useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
 import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
-import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './ComposerEditor'
-import { canOptimizeComposerText } from './promptOptimize'
+import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './composer/ComposerEditor'
+import { canOptimizeComposerText } from './composer/promptOptimize'
 import { AssistantPicker } from './centers/AssistantPicker'
 import { MultiModelSelector } from './MultiModelSelector'
 import { AgentTodoIndicator } from './subagents/AgentTodoIndicator'
@@ -37,10 +37,10 @@ import {
   type ComposerToken,
   type SlashCommandDefinition,
   type SlashSkill,
-} from './slashCommands'
-import { useComposerFiles } from './useComposerFiles'
-import { isCodexGoalDraft, mapExternalCliSlashCommands } from './externalCliSlashCommands'
-import type { ModeOption, ModeTone } from './permissionModes'
+} from './composer/slashCommands'
+import { useComposerFiles } from './composer/useComposerFiles'
+import { isCodexGoalDraft, mapExternalCliSlashCommands } from './composer/externalCliSlashCommands'
+import type { ModeOption, ModeTone } from './composer/permissionModes'
 import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
 import { usePopoverMenu } from './usePopoverMenu'
@@ -51,13 +51,13 @@ import {
   formatComposerPluginMention,
   useComposerPlugins,
   type ComposerPluginItem,
-} from './composerPluginsStore'
+} from './composer/composerPluginsStore'
 import {
   formatComposerConversationMention,
   isConversationCategoryQuery,
   useComposerConversations,
   type ComposerConversationItem,
-} from './composerConversationsStore'
+} from './composer/composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
 
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'heic', 'heif']

@@ -21,7 +21,7 @@ vi.mock('./BotRuntimeFields', () => ({
   BotRuntimeFields: () => <div data-testid="bot-runtime-fields" />,
 }))
 
-vi.mock('../HtmlFrame', () => ({
+vi.mock('../markdown/HtmlFrame', () => ({
   HtmlFrame: ({ src, title, onSendPrompt }: { src: string | null; title?: string; onSendPrompt?: (p: string) => void }) => (
     <div data-testid="html-frame" data-src={src ?? ''} data-title={title ?? ''}>
       <button type="button" onClick={() => onSendPrompt?.('refresh page')}>

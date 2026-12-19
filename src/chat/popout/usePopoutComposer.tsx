@@ -1,4 +1,4 @@
-import { loadLastWebSearchMode, saveLastWebSearchMode } from '../composerPreferences'
+import { loadLastWebSearchMode, saveLastWebSearchMode } from '../composer/composerPreferences'
 import { useRefreshContextOnSettingsChange } from '../hooks/useConversationContext'
 import { conversationBotId, isPlainBlankConversation } from '../conversationFields'
 import { refreshBotsSnapshot } from '../bots/botsStore'
@@ -26,7 +26,7 @@ import {
   deriveDshPresetModes,
   derivePermissionModes,
   useDshCustomPresets,
-} from '../permissionModes'
+} from '../composer/permissionModes'
 import { normalizeSkill, resolveSendSkillId, skillRecommendedTools, skillsForExpert } from '../centers/skillSelection'
 import { findUnavailableRecommendedTools } from '../toolAvailability'
 import type {

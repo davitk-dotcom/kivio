@@ -13,7 +13,7 @@ import { useLang, useT } from '../components/i18n'
 import { chatTitlebarPillButtonClass } from './platform'
 import { usePopoverMenu } from './usePopoverMenu'
 import { initialExternalRuntime } from './lastAgentRuntime'
-import { useThinkingLevel } from './useThinkingLevel'
+import { useThinkingLevel } from './composer/useThinkingLevel'
 import {
   formatEffortLabel,
   formatServiceTierLabel,

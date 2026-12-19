@@ -2,7 +2,7 @@ import { environmentView, subscribeEnvironmentView } from '../../api/environment
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { chatApi, normalizeAgentRuntime } from '../api'
 import type { BotDirectReplyQuote } from '../composerDraft'
-import { isCodexGoalControl } from '../externalCliSlashCommands'
+import { isCodexGoalControl } from '../composer/externalCliSlashCommands'
 import { userFollowUpId, userSteerId } from '../segments'
 import type { Conversation, PendingAttachment, ContextCompactionResult } from '../types'
 

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { environmentView } from '../api/environmentView'
-import { chatApi } from './api'
-import { displayConversationTitle, isPlaceholderTitle } from './conversationTitle'
-import type { ConversationListItem, ConversationSearchHit } from './types'
+import { environmentView } from '../../api/environmentView'
+import { chatApi } from '../api'
+import { displayConversationTitle, isPlaceholderTitle } from '../conversationTitle'
+import type { ConversationListItem, ConversationSearchHit } from '../types'
 
 export interface ComposerConversationItem {
   id: string

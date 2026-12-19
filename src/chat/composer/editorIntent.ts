@@ -1,5 +1,5 @@
-import { environmentView } from '../api/environmentView'
-import { preloadEditor } from '../environment-runtime/public/index'
+import { environmentView } from '../../api/environmentView'
+import { preloadEditor } from '../../environment-runtime/public/index'
 
 // Keep only the latest pointer/keyboard destination. A quick pass through
 // the list, a touch scroll or a row removed by virtualization costs no RPC.

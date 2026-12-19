@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from 'react'
 import { draftKey, getComposerDraft, subscribeComposerDraft, type DraftTarget } from '../composerDraft'
-import { findComposerCommands } from '../slashCommands'
+import { findComposerCommands } from '../composer/slashCommands'
 import type { ChatMessage, GoalState } from '../types'
 
 const goalCommands = [{ slash: '/goal' }]

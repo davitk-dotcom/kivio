@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Eye, ShieldCheck } from 'lucide-react'
 import { deriveDshPresetModes, derivePermissionModes } from './permissionModes'
-import type { AgentRuntimeConfig, DetectedExternalAgent } from './types'
+import type { AgentRuntimeConfig, DetectedExternalAgent } from '../types'
 
 const builtinRuntime: AgentRuntimeConfig = { kind: 'builtin' }
 const chatRuntime: AgentRuntimeConfig = { kind: 'chat' }

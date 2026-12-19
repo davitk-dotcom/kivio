@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
-import type { ChatMcpServer } from '../api/tauri'
-import { createFileIconElement } from '../components/fileIconVisual'
-import { isPluginManagedServer } from '../settings/public/connectors'
-import { chatApi } from './api'
+import type { ChatMcpServer } from '../../api/tauri'
+import { createFileIconElement } from '../../components/fileIconVisual'
+import { isPluginManagedServer } from '../../settings/public/connectors'
+import { chatApi } from '../api'
 
 export type ComposerPluginKind = 'plugin' | 'mcp'
 export type ComposerPluginStatus = 'connected' | 'needs_auth' | 'disabled'

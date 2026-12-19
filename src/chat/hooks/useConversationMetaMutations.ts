@@ -1,6 +1,6 @@
 import { environmentView } from '../../api/environmentView'
 import { useCallback, useRef, type MutableRefObject } from 'react'
-import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composerPreferences'
+import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composer/composerPreferences'
 import { saveLastModel, type ChatModelBinding } from '../../data/chatModelPreference'
 import { api } from '../../api/tauri'
 import { chatApi } from '../api'

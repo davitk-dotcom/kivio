@@ -1,12 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
-import { useT } from '../components/i18n'
+import { useT } from '../../components/i18n'
 import { Code2, ExternalLink, Maximize2, X } from 'lucide-react'
-import { api } from '../api/tauri'
-import { IconButton } from '../components/Button'
-import { notifyError } from '../components/appNoticeStore'
-import { useThemeKey } from './chatTheme'
+import { api } from '../../api/tauri'
+import { IconButton } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
+import { useThemeKey } from '../chatTheme'
 import { htmlThemeCss, themedFrameUrl } from './htmlPreviewTheme'
-import { ScrollFollowingContext } from './scroll/useScrollFollow'
+import { ScrollFollowingContext } from '../scroll/useScrollFollow'
 
 const MESSAGE = 'kivioHtmlPreview'
 const MAX_PROMPT_CHARS = 4000

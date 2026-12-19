@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { LangContext } from '../components/i18n'
+import { LangContext } from '../../components/i18n'
 import { ChatHeadingOutline } from './ChatHeadingOutline'
 import { clearRememberedChatHeadingOutlineState } from './chatHeadingOutlinePersistence'
 import { outlineItemsForSource } from './markdownHeadingOutline'

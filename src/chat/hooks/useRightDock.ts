@@ -27,7 +27,7 @@ import {
   rememberDockWidth,
   rememberTreeExpanded,
 } from '../persistence'
-import { formatComposerFileMention } from '../slashCommands'
+import { formatComposerFileMention } from '../composer/slashCommands'
 import { insertTextIntoComposer } from '../composerInsert'
 import { useDockSubagent } from './useDockSubagent'
 import { useTauriEvent } from './useTauriEvent'

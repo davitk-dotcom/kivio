@@ -1,6 +1,6 @@
 import { render, waitFor } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { ChatMarkdown } from './ChatMarkdown'
+import { ChatMarkdown } from '../ChatMarkdown'
 
 // 同一文件内共享模块状态：用例按顺序覆盖“首次加载前 → 加载后 → 再次挂载”。
 describe('公式按需排版', () => {

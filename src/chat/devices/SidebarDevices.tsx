@@ -1,5 +1,5 @@
 import { orderGroupConversations } from '../conversationPins'
-import { editorIntent } from '../editorIntent'
+import { editorIntent } from '../composer/editorIntent'
 import { useMemo, type ReactNode } from 'react'
 import { useBotReturns } from '../bots/useBotReturns'
 import { ChevronRight, Layers } from 'lucide-react'

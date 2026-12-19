@@ -22,7 +22,7 @@ import {
   findComposerFileMentions,
   findInlineCommandOrSkillTokens,
   type ParsedInlineFileRef,
-} from './slashCommands'
+} from './composer/slashCommands'
 import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
@@ -40,14 +40,14 @@ import { BotAvatar } from './bots/BotAvatar'
 import { isVeryLightHex } from './bots/botAvatarUtils'
 import { BotDirectHistoryContext } from './bots/botDirectHistoryContext'
 import { findBotMentions, resolveBotByRef, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
-import { findPluginMentions, useComposerPlugins, type ComposerPluginItem } from './composerPluginsStore'
+import { findPluginMentions, useComposerPlugins, type ComposerPluginItem } from './composer/composerPluginsStore'
 import {
   findConversationMentions,
   prettifyConversationMentions,
   resolveConversationMentionTitle,
   useComposerConversationsSnapshot,
   type ComposerConversationItem,
-} from './composerConversationsStore'
+} from './composer/composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
@@ -60,11 +60,11 @@ import { resolveTurnChanges } from './turnChanges'
 import { ChatAttachments } from './ChatAttachments'
 import { ChatDotGridBackground } from './ChatDotGridBackground'
 import { ChatMarkdown, type ChatMarkdownOutlineSource, type MarkdownOutlineSourceUpdate } from './ChatMarkdown'
-import { HtmlFrame, TimelineHtmlPage } from './HtmlFrame'
+import { HtmlFrame, TimelineHtmlPage } from './markdown/HtmlFrame'
 import { McpAppFrame } from './centers/McpAppFrame'
 import { MessagePromptSenderContext } from './messagePromptSender'
 import { GeneratedFileArtifacts } from './GeneratedFileArtifacts'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 import { LiveRevealContext } from './streamReveal'
 import { artifactId, artifactPresentationFromToolCall, htmlRenderReferenceFromToolCall, isPresentationToolCall, isVisiblePresentation, kivioMessageReceiptId, mcpAppReferenceFromToolCall, messageFromKivioTool } from './artifactPresentation'
 import { referencedArtifactIds } from './artifactReferences'
@@ -74,8 +74,8 @@ import { loadAttachmentDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
 import { ChatInlineImage, CHAT_IMAGE_TILE_MAX_PX } from './ChatInlineImage'
 import { ReasoningBlock } from './ReasoningBlock'
-import { getSettledMarkdownOutline } from './settledMarkdownCache'
-import { outlineItemsForSource } from './markdownHeadingOutline'
+import { getSettledMarkdownOutline } from './markdown/settledMarkdownCache'
+import { outlineItemsForSource } from './markdown/markdownHeadingOutline'
 import { useWorkDisclosureChoice, WorkDisclosureScope } from './workDisclosure'
 import { WorkTimelineWindow } from './WorkTimelineWindow'
 import type { ChatReadingBlock } from './chatReadingPosition'

@@ -3,9 +3,9 @@
 // search_web 原生工具），structured_content.citations 是统一形状：
 //   { title, url, snippet?, published_date? }[]（n 由前端按下标 +1 赋，即卡片目录编号）。
 // 拆成独立模块（非组件），避免 ToolCallBlock.tsx 触发 react-refresh/only-export-components。
-import type { ToolCallRecord } from './types'
-import { canonicalToolName } from './segments'
-import { kivioMcpInvocation, kivioMcpResult } from './centers/kivioMcpTool'
+import type { ToolCallRecord } from '../types'
+import { canonicalToolName } from '../segments'
+import { kivioMcpInvocation, kivioMcpResult } from '../centers/kivioMcpTool'
 
 export interface WebCitationView {
   /** 卡片目录里的 1-based 编号（对应答案正文里的 `[n]` 角标）。 */

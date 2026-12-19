@@ -1,4 +1,4 @@
-import { readThemeToken } from './chatTheme'
+import { readThemeToken } from '../chatTheme'
 
 export interface HtmlThemePalette {
   dark: boolean

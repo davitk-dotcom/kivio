@@ -13,7 +13,7 @@ vi.mock('./AgentModelPicker', () => ({
     <div data-testid="agent-model-picker" data-kind={agentRuntime.kind} data-locked={String(locked)} />
   ),
 }))
-vi.mock('./PermissionPicker', () => ({
+vi.mock('./composer/PermissionPicker', () => ({
   PermissionPicker: () => <div data-testid="permission" />,
 }))
 vi.mock('./ExternalCliAccount', () => ({

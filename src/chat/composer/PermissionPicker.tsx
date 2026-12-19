@@ -1,11 +1,11 @@
 import { memo, useMemo, useRef, useState } from 'react'
 import { Check } from 'lucide-react'
-import { useT } from '../components/i18n'
+import { useT } from '../../components/i18n'
 import { derivePermissionModes } from './permissionModes'
-import { chatTitlebarIconButtonClass } from './platform'
-import { usePopoverMaxHeight } from './usePopoverMaxHeight'
-import type { AgentRuntimeConfig, DetectedExternalAgent } from './types'
-import { usePopoverMenu } from './usePopoverMenu'
+import { chatTitlebarIconButtonClass } from '../platform'
+import { usePopoverMaxHeight } from '../usePopoverMaxHeight'
+import type { AgentRuntimeConfig, DetectedExternalAgent } from '../types'
+import { usePopoverMenu } from '../usePopoverMenu'
 
 interface PermissionPickerProps {
   agentRuntime: AgentRuntimeConfig

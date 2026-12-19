@@ -2381,14 +2381,14 @@ export function chatApiFor(view?: EnvironmentView) {
     agentId: string,
     conversationId?: string | null,
     projectId?: string | null,
-  ): Promise<import('./externalCliSlashCommands').ExternalCliSlashCommandsResult> {
+  ): Promise<import('./composer/externalCliSlashCommands').ExternalCliSlashCommandsResult> {
     if (!isTauriRuntime()) {
       return { supportsSlashCommands: false, commands: [], message: 'CLI slash commands unavailable in browser preview' }
     }
     const result = await invoke<{
       success: boolean
       supportsSlashCommands: boolean
-      commands: import('./externalCliSlashCommands').ExternalCliSlashCommandDto[]
+      commands: import('./composer/externalCliSlashCommands').ExternalCliSlashCommandDto[]
       message?: string | null
     }>('chat_list_external_cli_slash_commands', {
       agentId,
@@ -2406,9 +2406,9 @@ export function chatApiFor(view?: EnvironmentView) {
     agentId?: string | null,
     conversationId?: string | null,
     projectId?: string | null,
-  ): Promise<import('./composerPluginsStore').ComposerPluginItem[]> {
+  ): Promise<import('./composer/composerPluginsStore').ComposerPluginItem[]> {
     if (!isTauriRuntime()) return []
-    return invoke<import('./composerPluginsStore').ComposerPluginItem[]>('chat_list_composer_plugins', {
+    return invoke<import('./composer/composerPluginsStore').ComposerPluginItem[]>('chat_list_composer_plugins', {
       agentId: agentId ?? null,
       conversationId: conversationId ?? null,
       projectId: projectId ?? null,

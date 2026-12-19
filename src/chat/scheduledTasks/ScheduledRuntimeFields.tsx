@@ -8,7 +8,7 @@ import type { ScheduledTaskTarget } from '../../api/scheduledTaskContracts'
 import { ModelSelector } from '../ModelSelector'
 import { withExternalModel } from '../externalModelEffort'
 import { formatEffortLabel, formatServiceTierLabel, useExternalAgents, useExternalModelCatalog } from '../externalRuntimeCatalog'
-import { deriveDshPresetModes, derivePermissionModes, useDshCustomPresets } from '../permissionModes'
+import { deriveDshPresetModes, derivePermissionModes, useDshCustomPresets } from '../composer/permissionModes'
 import type { AgentRuntimeConfig, DetectedExternalAgent } from '../types'
 
 type NewTarget = Extract<ScheduledTaskTarget, { kind: 'newConversation' }>

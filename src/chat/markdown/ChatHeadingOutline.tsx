@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type FocusEvent } from 'react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
-import { IconButton } from '../components/Button'
-import { useT } from '../components/i18n'
+import { IconButton } from '../../components/Button'
+import { useT } from '../../components/i18n'
 import {
   getRememberedChatHeadingOutlineExpanded,
   rememberChatHeadingOutlineExpanded,

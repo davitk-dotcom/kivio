@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { hostOf, isWebCitation, webSearchCardView } from './webSearchCitations'
-import type { ToolCallRecord } from './types'
+import type { ToolCallRecord } from '../types'
 
 function tool(overrides: Partial<ToolCallRecord> = {}): ToolCallRecord {
   return { id: 't', toolName: 'web_search', status: 'success', ...overrides }

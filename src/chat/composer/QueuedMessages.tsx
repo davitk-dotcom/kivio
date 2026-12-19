@@ -1,8 +1,8 @@
 import { ArrowUp, Clock3, Pencil, X } from 'lucide-react'
-import { IconButton } from '../components/Button'
-import { MessageBubble } from './MessageBubble'
-import { isQueuedSubmitted, type QueuedMessage } from './hooks/useMessageQueue'
-import { i18n, type Lang } from '../components/i18n'
+import { IconButton } from '../../components/Button'
+import { MessageBubble } from '../MessageBubble'
+import { isQueuedSubmitted, type QueuedMessage } from '../hooks/useMessageQueue'
+import { i18n, type Lang } from '../../components/i18n'
 
 interface QueuedMessagesProps {
   messages: QueuedMessage[]

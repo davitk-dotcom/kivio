@@ -35,7 +35,7 @@ import type { AgentPlanState, AgentTodoState, Conversation, GoalState, PendingAt
 import { insertTextIntoComposer } from '../composerInsert'
 import { usePopoutComposer } from './usePopoutComposer'
 import { usePopoutWorkdir } from './usePopoutWorkdir'
-import { useDetectedExternalAgents } from '../permissionModes'
+import { useDetectedExternalAgents } from '../composer/permissionModes'
 import type { ChatHookPayload } from '../../api/tauri'
 import type { Lang } from '../../components/i18n'
 

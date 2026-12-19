@@ -1,4 +1,4 @@
-vi.mock('./ComposerEditor', () => import('./ComposerEditor.testSupport'))
+vi.mock('./composer/ComposerEditor', () => import('./composer/ComposerEditor.testSupport'))
 import { selectEnvironmentView } from '../api/environmentView'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'

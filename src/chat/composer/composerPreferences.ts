@@ -1,6 +1,6 @@
-import { executionPreferenceKey } from '../api/environmentView'
-import { updateSettingsCached } from '../api/settingsCache'
-import type { ThinkingLevel, WebSearchMode } from './types'
+import { executionPreferenceKey } from '../../api/environmentView'
+import { updateSettingsCached } from '../../api/settingsCache'
+import type { ThinkingLevel, WebSearchMode } from '../types'
 
 /**
  * 顶栏 / 输入栏「记住上次选择」的前端偏好（localStorage）。与 lastAgentRuntime /

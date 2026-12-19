@@ -1,6 +1,6 @@
-import { selectEnvironmentView } from '../api/environmentView'
+import { selectEnvironmentView } from '../../api/environmentView'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { updateSettingsCached } from '../api/settingsCache'
+import { updateSettingsCached } from '../../api/settingsCache'
 import {
   LAST_THINKING_KEY,
   LAST_WEB_SEARCH_MODE_KEY,
@@ -11,7 +11,7 @@ import {
   saveLastWebSearchMode,
 } from './composerPreferences'
 
-vi.mock('../api/settingsCache', () => ({
+vi.mock('../../api/settingsCache', () => ({
   updateSettingsCached: vi.fn(),
 }))
 

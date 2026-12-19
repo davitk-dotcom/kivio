@@ -5,7 +5,7 @@ import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { useT } from '../../components/i18n'
 import { useThemeKey } from '../chatTheme'
-import { htmlThemeCss, readHtmlThemePalette, themedFrameUrl } from '../htmlPreviewTheme'
+import { htmlThemeCss, readHtmlThemePalette, themedFrameUrl } from '../markdown/htmlPreviewTheme'
 
 const KIVIO_PREVIEW_KEY = 'kivioHtmlPreview'
 const MCP_APP_PROTOCOL_VERSION = '2026-01-26'

@@ -1,7 +1,7 @@
 import { act, fireEvent, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 import { api } from '../api/tauri'
 
 vi.mock('../api/tauri', () => ({ isTauriRuntime: () => false, api: {

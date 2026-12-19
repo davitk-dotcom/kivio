@@ -1,7 +1,7 @@
 import { render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { QueuedMessages } from './QueuedMessages'
-import type { QueuedMessage } from './hooks/useMessageQueue'
+import type { QueuedMessage } from '../hooks/useMessageQueue'
 
 function queued(overrides: Partial<QueuedMessage> = {}): QueuedMessage {
   return {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { dockApi } from './dock/api'
+import { dockApi } from '../dock/api'
 
 /** Search the same effective directory and visible paths as the conversation's file tree. */
 export function useComposerFiles(query: string | null, conversationId?: string | null, projectId?: string) {

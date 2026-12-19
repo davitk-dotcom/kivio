@@ -4,7 +4,7 @@ import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { useT, type I18n } from '../components/i18n'
 import { SlidersHorizontal, Library, Globe, SearchCheck } from 'lucide-react'
 import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from './knowledge/knowledgeBase'
-import { ComposerAddMenuCloseContext } from './composerAddMenuContext'
+import { ComposerAddMenuCloseContext } from './composer/composerAddMenuContext'
 import type { ChatMcpServer } from '../api/tauri'
 import type { WebSearchMode } from './types'
 

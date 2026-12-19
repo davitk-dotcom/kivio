@@ -2,10 +2,10 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
 import { setBotsSnapshotLocal } from './bots/botsStore'
-import { clearComposerPluginsLocal, setComposerPluginsLocal } from './composerPluginsStore'
+import { clearComposerPluginsLocal, setComposerPluginsLocal } from './composer/composerPluginsStore'
 import { OpenDelegatedConversation } from './subagents/delegation'
 import { onDockPreviewRequest } from './dock/dockPreview'
-import { clearSettledMarkdownCache, settledMarkdownCacheSize } from './settledMarkdownCache'
+import { clearSettledMarkdownCache, settledMarkdownCacheSize } from './markdown/settledMarkdownCache'
 
 describe('ChatMarkdown settled cache', () => {
   it('reuses a bounded settled normalization entry across remounts', () => {

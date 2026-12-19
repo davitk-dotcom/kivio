@@ -13,10 +13,10 @@ import { toString as markdownText } from 'mdast-util-to-string'
 import { cjk } from '@streamdown/cjk'
 import remarkCjkFriendlyGfmStrikethrough from 'remark-cjk-friendly-gfm-strikethrough'
 import remarkBreaks from 'remark-breaks'
-import { markdownMathPlugin, MARKDOWN_MATH_TAG, preloadMarkdownMathWhenIdle } from './markdownMathPlugin'
-import { MarkdownMath } from './MarkdownMath'
-import { remarkLiteralUnderscore } from './markdownUtils'
-import { MarkdownErrorBoundary } from './MarkdownErrorBoundary'
+import { markdownMathPlugin, MARKDOWN_MATH_TAG, preloadMarkdownMathWhenIdle } from './markdown/markdownMathPlugin'
+import { MarkdownMath } from './markdown/MarkdownMath'
+import { remarkLiteralUnderscore } from './markdown/markdownUtils'
+import { MarkdownErrorBoundary } from './markdown/MarkdownErrorBoundary'
 import type { ChatToolArtifact } from './types'
 import { artifactDataUrl, isImageArtifact } from './artifacts'
 import { artifactReferenceId } from './artifactReferences'
@@ -34,39 +34,39 @@ import {
   resolvePluginByRef,
   useComposerPlugins,
   type ComposerPluginItem,
-} from './composerPluginsStore'
+} from './composer/composerPluginsStore'
 import {
   normalizeConversationMentionsForMarkdown,
   parseConversationMentionRef,
   resolveConversationMentionTitle,
   useComposerConversationsSnapshot,
-} from './composerConversationsStore'
+} from './composer/composerConversationsStore'
 import { PluginEntityIcon } from './PluginEntityIcon'
 import { OpenDelegatedConversation } from './subagents/delegation'
-import { parseInlineCommandOrSkill, parseInlineFileReference, type ParsedInlineFileRef } from './slashCommands'
+import { parseInlineCommandOrSkill, parseInlineFileReference, type ParsedInlineFileRef } from './composer/slashCommands'
 import type { BotSummary } from '../api/botContracts'
 import { requestDockPreview } from './dock/dockPreview'
 import { SiteIcon } from './linkSiteIcon'
 import { loadArtifactDataUrl, loadAttachmentDataUrl, loadWorkspaceImagePreview } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
-import { decodeCodexFollowupPrompt } from './codexMarkdownDirectives'
+import { decodeCodexFollowupPrompt } from './markdown/codexMarkdownDirectives'
 import { citationKey, citationMapsEqual, remarkCitations, type CitationKey, type CitationView } from './citations'
-import { citationPopoverPosition, type CitationPopoverPosition } from './citationPopover'
-import { isWebCitation } from './webSearchCitations'
+import { citationPopoverPosition, type CitationPopoverPosition } from './markdown/citationPopover'
+import { isWebCitation } from './markdown/webSearchCitations'
 import { ChatInlineImage } from './ChatInlineImage'
-import { MarkdownStreamingContext } from './markdownStreaming'
+import { MarkdownStreamingContext } from './markdown/markdownStreaming'
 import { isMessageNavigationEagerHydrate, remainingChatScrollQuietMs } from './messageNavigationStore'
 import { LiveRevealContext, useRevealedText } from './streamReveal'
-import { readSettledBlock, rememberSettledBlock } from './settledMarkdownBlocks'
-import { buildMarkdownEntry, getSettledMarkdownCacheEntry, getSettledMarkdownOutline, type SettledMarkdownCacheEntry } from './settledMarkdownCache'
+import { readSettledBlock, rememberSettledBlock } from './markdown/settledMarkdownBlocks'
+import { buildMarkdownEntry, getSettledMarkdownCacheEntry, getSettledMarkdownOutline, type SettledMarkdownCacheEntry } from './markdown/settledMarkdownCache'
 import {
   outlineItemsForSource,
   type MarkdownHeadingOutlineItem,
-} from './markdownHeadingOutline'
+} from './markdown/markdownHeadingOutline'
 import { ScrollFollowingContext } from './scroll/useScrollFollow'
 import { ChatHeavyIsland } from './ChatHeavyIsland'
 import { contentRevision } from './messageListVirtualization'
-import { HtmlFrame, TimelineHtmlPage } from './HtmlFrame'
+import { HtmlFrame, TimelineHtmlPage } from './markdown/HtmlFrame'
 import { readThemeKey, readThemeToken, useThemeKey } from './chatTheme'
 import { getConversationTransitionSnapshot } from './conversationTransitionStore'
 import { api } from '../api/tauri'
@@ -76,7 +76,7 @@ import { kbOpenSource } from './knowledge/knowledgeBase'
 import { notifyError } from '../components/appNoticeStore'
 import { CliCommandReport } from './CliCommandReport'
 import { parseCliReport } from './cliCommandReportData'
-import { isSvgSource, readSvgPreview } from './svgPreview'
+import { isSvgSource, readSvgPreview } from './markdown/svgPreview'
 
 interface ChatMarkdownProps {
   content: string

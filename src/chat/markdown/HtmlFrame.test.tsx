@@ -1,9 +1,9 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HtmlFrame } from './HtmlFrame'
-import { api } from '../api/tauri'
+import { api } from '../../api/tauri'
 
-vi.mock('../api/tauri', () => ({ api: {
+vi.mock('../../api/tauri', () => ({ api: {
   openExternal: vi.fn(async () => {}),
   createHtmlPreview: vi.fn(async () => ({ id: 'dialog-id', url: 'kivio-preview://localhost/dialog-id' })),
   releaseHtmlPreview: vi.fn(async () => {}),

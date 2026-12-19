@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { peekSettingsSnapshot, subscribeSettingsSnapshot } from '../api/settingsCache'
-import { environmentReadScope, environmentView, subscribeReadScope } from '../api/environmentView'
-import { api, type ThinkingCapabilities } from '../api/tauri'
-import { useModelDatabase } from '../data/useModelDatabase'
-import type { ThinkingLevel } from './types'
+import { peekSettingsSnapshot, subscribeSettingsSnapshot } from '../../api/settingsCache'
+import { environmentReadScope, environmentView, subscribeReadScope } from '../../api/environmentView'
+import { api, type ThinkingCapabilities } from '../../api/tauri'
+import { useModelDatabase } from '../../data/useModelDatabase'
+import type { ThinkingLevel } from '../types'
 
 // 固定项 + 各等级标签（英文，跨语言更通用）。具体显示哪些等级由后端按模型库决定。
 const LABELS: Record<string, string> = {

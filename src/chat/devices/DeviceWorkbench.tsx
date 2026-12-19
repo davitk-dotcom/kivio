@@ -3,7 +3,7 @@ import {
   ArrowUpRight, CalendarClock, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Inbox, LayoutGrid,
   MessageSquare, MessagesSquare, RefreshCw, ShieldCheck, X, type LucideIcon,
 } from 'lucide-react'
-import { editorIntent } from '../editorIntent'
+import { editorIntent } from '../composer/editorIntent'
 import './DeviceWorkbench.css'
 import { i18n } from '../../components/i18n'
 import { formatRelativeTime } from '../sessionLibrary/format'

@@ -34,10 +34,10 @@ import {
   derivePermissionModes,
   useDshCustomPresets,
   type ModeOption,
-} from '../permissionModes'
+} from '../composer/permissionModes'
 import type { AgentRuntimeConfig, DetectedExternalAgent, ThinkingLevel } from '../types'
 import { usePopoverMenu } from '../usePopoverMenu'
-import { useThinkingLevel } from '../useThinkingLevel'
+import { useThinkingLevel } from '../composer/useThinkingLevel'
 import type { ExternalModelServiceTier } from '../../api/externalCliSettings'
 import './bots.css'
 

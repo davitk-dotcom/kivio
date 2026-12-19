@@ -1,7 +1,7 @@
 import { act, renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { chatApi } from '../api'
-import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composerPreferences'
+import { persistLastChatModelToSettings, saveLastThinkingLevel, saveLastWebSearchMode } from '../composer/composerPreferences'
 import { saveLastModel } from '../../data/chatModelPreference'
 import { saveLastAgentRuntime } from '../lastAgentRuntime'
 import type { AgentRuntimeConfig, Conversation } from '../types'
@@ -18,7 +18,7 @@ vi.mock('../api', () => ({
     continueGoal: vi.fn(),
   },
 }))
-vi.mock('../composerPreferences', () => ({
+vi.mock('../composer/composerPreferences', () => ({
   persistLastChatModelToSettings: vi.fn(async () => {}),
   saveLastThinkingLevel: vi.fn(),
   saveLastWebSearchMode: vi.fn(),

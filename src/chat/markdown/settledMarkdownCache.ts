@@ -1,8 +1,8 @@
 import { parseMarkdownIntoBlocks } from 'streamdown'
 import { normalizeMarkdownForRender, preserveLocalMarkdownLinks } from './markdownUtils'
 import { normalizeCodexDirectivesForMarkdown } from './codexMarkdownDirectives'
-import { normalizeLegacyCliReport } from './cliCommandReportData'
-import { inlineArtifactReferenceLinks } from './artifactReferences'
+import { normalizeLegacyCliReport } from '../cliCommandReportData'
+import { inlineArtifactReferenceLinks } from '../artifactReferences'
 import {
   parseMarkdownHeadingOutlineFromBlocks,
   type ParsedMarkdownHeading,

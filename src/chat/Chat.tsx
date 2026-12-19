@@ -84,7 +84,7 @@ import {
 import type { AssistantStreamStats, MessageListProps } from './MessageList'
 import type { InputBarProps } from './InputBar'
 import { useExternalAgents } from './externalRuntimeCatalog'
-import { deriveDshPresetModes, derivePermissionModes, useDshCustomPresets } from './permissionModes'
+import { deriveDshPresetModes, derivePermissionModes, useDshCustomPresets } from './composer/permissionModes'
 import { ContextIndicator } from './ContextIndicator'
 import {
   agentRuntimesEqual,
@@ -101,7 +101,7 @@ import {
   loadLastThinkingLevel,
   loadLastWebSearchMode,
   persistLastChatModelToSettings,
-} from './composerPreferences'
+} from './composer/composerPreferences'
 import {
   resolveSendSkillId,
   normalizeSkill,

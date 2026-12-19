@@ -3,7 +3,7 @@
 // react-refresh/only-export-components。
 import type { ToolCallRecord } from './types'
 import { knowledgeSearchHits, type KbHitView } from './knowledge/knowledgeBaseHits'
-import { isWebCitation, webSearchCardView, type WebCitationRef } from './webSearchCitations'
+import { isWebCitation, webSearchCardView, type WebCitationRef } from './markdown/webSearchCitations'
 
 /** 答案正文 `[n]` 角标可查到的来源：知识库命中（KB）或联网搜索来源（web）。 */
 export type CitationView = KbHitView | WebCitationRef
