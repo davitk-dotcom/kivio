@@ -45,8 +45,6 @@ pub(crate) use developer::{dock_pr_watch, load_linked_pull_requests, LinkedPullR
 pub(crate) mod gemini_questions;
 pub(crate) mod peers;
 pub(crate) mod stdio;
-#[cfg(test)]
-mod voice_tests;
 mod webhook;
 mod workflow_hooks;
 mod workspace;
@@ -214,21 +212,18 @@ pub(crate) enum ToolScope {
     Chat,
     AntigravityChat,
     GeminiChat,
-    Voice,
 }
 
 impl ToolScope {
     fn body_limit(self) -> usize {
         match self {
             Self::Chat | Self::AntigravityChat | Self::GeminiChat => MAX_CHAT_BODY,
-            Self::Voice => MAX_BODY,
         }
     }
 
     fn timeout_message(self) -> &'static str {
         match self {
             Self::Chat | Self::AntigravityChat | Self::GeminiChat => CHAT_TIMEOUT_MESSAGE,
-            Self::Voice => "Voice tool timed out; its outcome may be unknown",
         }
     }
 }
@@ -503,10 +498,6 @@ pub(crate) enum AppBackend {
         previews: html_render::live::PreviewBook,
         orchestration_grant: Option<String>,
     },
-    Voice {
-        app: AppHandle,
-        session_id: String,
-    },
     #[cfg(test)]
     Test {
         scope: ToolScope,
@@ -520,7 +511,6 @@ pub(crate) enum AppBackend {
 impl AppBackend {
     fn conversation_id(&self) -> Option<&str> {
         match self {
-            Self::Voice { .. } => None,
             Self::Chat {
                 conversation_id, ..
             } => Some(conversation_id),
@@ -557,7 +547,6 @@ impl Backend for AppBackend {
     }
     fn scope(&self) -> ToolScope {
         match self {
-            Self::Voice { .. } => ToolScope::Voice,
             Self::Chat {
                 client: ChatMcpClient::Gemini(_),
                 ..
@@ -586,7 +575,6 @@ impl Backend for AppBackend {
 
     fn deferred_tools(&self) -> Vec<Value> {
         match self {
-            Self::Voice { app, .. } => voice_deferred_tools(app),
             Self::Chat {
                 app,
                 conversation_id,
@@ -677,7 +665,6 @@ impl Backend for AppBackend {
 
     async fn call(&self, name: &str, arguments: &Value) -> Result<ToolOutput, String> {
         match self {
-            Self::Voice { app, .. } => execute_voice_tool(app, name, arguments).await,
             Self::Chat {
                 client: ChatMcpClient::Gemini(questions),
                 ..
@@ -922,18 +909,7 @@ impl Backend for AppBackend {
         }
     }
 
-    fn working(&self, count: usize) {
-        if let Self::Voice { app, session_id } = self {
-            let _ = app.emit(
-                "voice-codex-event",
-                json!({
-                    "sessionId": session_id,
-                    "type": "working",
-                    "count": count,
-                }),
-            );
-        }
-    }
+    fn working(&self, _count: usize) {}
 }
 
 fn chat_tool_output(
@@ -1169,83 +1145,6 @@ pub(crate) async fn issue_chat_credential(
             previews: html_render::live::PreviewBook::default(),
             orchestration_grant: crate::chat::orchestration::credential_grant(app, conversation_id)
                 .or_else(|| active_workflow_bot_grant(app, conversation_id)),
-        })
-        .await
-}
-
-fn voice_deferred_tools(app: &AppHandle) -> Vec<Value> {
-    if app
-        .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
-        .is_none()
-    {
-        return Vec::new();
-    }
-    let mut tools: Vec<Value> = Tool::definitions(false).collect();
-    if crate::bots::try_service(app).is_some() {
-        tools.push(crate::bots::tools::mcp_bot_send_definition());
-    }
-    tools
-}
-
-async fn execute_voice_tool(
-    app: &AppHandle,
-    name: &str,
-    arguments: &Value,
-) -> Result<ToolOutput, String> {
-    if name == crate::bots::tools::BOT_SEND_TOOL {
-        return crate::bots::tools::execute_voice_bot_tool(app, arguments)
-            .await
-            .map(Into::into);
-    }
-    let tool = Tool::find(name).ok_or("Unknown orchestration tool")?;
-    let value = tool.call(app, Caller::Voice, arguments.clone()).await?;
-    Ok(value.into())
-}
-
-pub(crate) fn native_voice_gateway(name: &str) -> crate::mcp::types::ChatToolDefinition {
-    let mut definition = catalog::discovery_definitions(ToolScope::Voice, false)
-        .into_iter()
-        .find(|tool| tool["name"] == name)
-        .expect("registered discovery tool");
-    let schema = definition["inputSchema"].take();
-    crate::mcp::types::native_orchestration_tool(
-        name,
-        definition["description"].as_str().unwrap(),
-        schema,
-    )
-}
-
-pub(crate) async fn call_native_voice_gateway(
-    app: &AppHandle,
-    source: &str,
-    name: &str,
-    arguments: &Value,
-) -> Result<String, String> {
-    let conversation = crate::chat::repository::repository(app)
-        .get(app, source)
-        .await
-        .map_err(crate::chat::repository::repository_error)?;
-    if !crate::chat::voice_orchestrator::is_brain_conversation(&conversation) {
-        return Err("Voice orchestration requires the voice orchestration conversation".into());
-    }
-    let catalog = ToolCatalog::new(ToolScope::Voice, voice_deferred_tools(app));
-    match catalog.resolve(name, arguments)? {
-        CatalogCall::Search(query) => Ok(catalog.search(query).text),
-        CatalogCall::Names(query) => Ok(catalog.names(query).text),
-        CatalogCall::Invoke { name, arguments } => {
-            Ok(execute_voice_tool(app, name, arguments).await?.text)
-        }
-    }
-}
-
-pub(crate) async fn issue_voice_credential(
-    app: &AppHandle,
-    session_id: &str,
-) -> Result<McpCredential, String> {
-    app.state::<KivioServer>()
-        .issue(AppBackend::Voice {
-            app: app.clone(),
-            session_id: session_id.to_string(),
         })
         .await
 }
@@ -1969,7 +1868,7 @@ mod tests {
         }
 
         fn deferred_tools(&self) -> Vec<Value> {
-            if self.workspace_tools || matches!(self.scope, ToolScope::Voice) {
+            if self.workspace_tools {
                 Tool::definitions(false).collect()
             } else {
                 Vec::new()
@@ -2447,13 +2346,13 @@ mod tests {
                 ..backend("gemini")
             })
             .unwrap();
-        let voice = server
+        let antigravity = server
             .issue(ScopedBackend {
-                scope: ToolScope::Voice,
-                ..backend("voice")
+                scope: ToolScope::AntigravityChat,
+                ..backend("antigravity")
             })
             .unwrap();
-        for credential in [&chat, &gemini, &voice] {
+        for credential in [&chat, &gemini, &antigravity] {
             initialize(&client, credential).await;
         }
 
@@ -2544,41 +2443,35 @@ mod tests {
                 -32602
             );
         }
-        for (name, arguments) in [
-            ("tool_call", json!({"name":"html_preview","arguments":{}})),
-            ("html_preview", json!({})),
-        ] {
-            assert_eq!(
-                call_tool(&client, &voice, name, arguments).await["error"]["code"],
-                -32602,
-                "{name}"
-            );
-        }
+        assert_eq!(
+            call_tool(&client, &antigravity, "html_render", json!({})).await["error"]["code"],
+            -32602
+        );
     }
 
     #[tokio::test]
-    async fn shared_service_isolates_tools_and_limits_and_keeps_chat_alive_after_hangup() {
+    async fn shared_service_isolates_tools_and_keeps_chat_alive_after_peer_credential_revoke() {
         let service = KivioServer::default();
         let temp = tempfile::tempdir().unwrap();
         let conversation = format!("mcp-shared-{}", uuid::Uuid::new_v4());
-        let (chat, voice) = tokio::join!(
+        let (chat, peer) = tokio::join!(
             service.issue(AppBackend::TestRender {
                 attachments_dir: temp.path().to_path_buf(),
                 conversation_id: conversation.clone(),
             }),
             service.issue(AppBackend::Test {
-                scope: ToolScope::Voice
+                scope: ToolScope::AntigravityChat
             }),
         );
         let chat = chat.unwrap();
-        let voice = voice.unwrap();
-        assert_eq!(chat.url, voice.url);
-        assert_ne!(chat.authorization, voice.authorization);
+        let peer = peer.unwrap();
+        assert_eq!(chat.url, peer.url);
+        assert_ne!(chat.authorization, peer.authorization);
         let client = client();
         initialize(&client, &chat).await;
-        initialize(&client, &voice).await;
+        initialize(&client, &peer).await;
         for (credential, tool_count, forbidden) in
-            [(&chat, 3, "kivio_send_message"), (&voice, 2, "html_render")]
+            [(&chat, 3, "kivio_send_message"), (&peer, 2, "html_render")]
         {
             let listed: Value = post(
                 &client,
@@ -2608,32 +2501,13 @@ mod tests {
             .unwrap();
             assert_eq!(denied["error"]["code"], -32602);
         }
-        // The same valid body exceeds only the voice credential's limit.
-        let large_ping = json!({"jsonrpc":"2.0", "id":4, "method":"ping",
-            "params":{"padding":" ".repeat(MAX_BODY)}});
-        assert_eq!(
-            post(&client, &voice, large_ping.clone())
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
-        assert_eq!(
-            post(&client, &chat, large_ping)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
 
         let revoked_request = post(
             &client,
-            &voice,
+            &peer,
             json!({"jsonrpc":"2.0", "id":5, "method":"ping"}),
         );
-        drop(voice);
+        drop(peer);
         assert_eq!(
             revoked_request.send().await.unwrap().status(),
             StatusCode::UNAUTHORIZED
@@ -2644,7 +2518,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0", "id":6, "method":"tools/call",
                 "params":{"name":"html_render", "arguments":{
-                    "html":"<p>chat survives hangup</p>", "title":"After hangup", "height":480
+                    "html":"<p>chat survives revoke</p>", "title":"After revoke", "height":480
                 }}
             }),
         )
@@ -2660,34 +2534,35 @@ mod tests {
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(temp.path().join(format!("{id}.html"))).unwrap(),
-            "<p>chat survives hangup</p>"
+            "<p>chat survives revoke</p>"
         );
         service.shutdown();
         assert!(html_render::take_pending_render(&conversation, id).is_none());
         assert!(service
             .issue(AppBackend::Test {
-                scope: ToolScope::Voice
+                scope: ToolScope::Chat
             })
             .await
             .is_err());
     }
 
     #[tokio::test]
-    async fn hangup_cancels_only_voice_requests_and_reconnection_gets_new_credentials() {
+    async fn revoking_one_credential_cancels_only_its_requests_and_reconnection_gets_new_credentials() {
         let server = server().await;
-        let voice_backend = ScopedBackend {
-            scope: ToolScope::Voice,
-            ..backend("voice")
+        let peer_backend = ScopedBackend {
+            scope: ToolScope::AntigravityChat,
+            workspace_tools: true,
+            ..backend("peer")
         };
         let chat_backend = backend("chat");
-        let voice = server.issue(voice_backend.clone()).unwrap();
+        let peer = server.issue(peer_backend.clone()).unwrap();
         let chat = server.issue(chat_backend.clone()).unwrap();
         let client = client();
-        initialize(&client, &voice).await;
+        initialize(&client, &peer).await;
         initialize(&client, &chat).await;
         let mut tasks = Vec::new();
         for (credential, backend, tool) in [
-            (&voice, &voice_backend, "kivio_thread_list"),
+            (&peer, &peer_backend, "kivio_thread_list"),
             (&chat, &chat_backend, "html_preview"),
         ] {
             let request = post(
@@ -2703,11 +2578,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let old_token = voice.authorization.clone();
-        drop(voice);
-        let voice_task = tasks.remove(0);
+        let old_token = peer.authorization.clone();
+        drop(peer);
+        let peer_task = tasks.remove(0);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), voice_task)
+            tokio::time::timeout(Duration::from_secs(3), peer_task)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2716,7 +2591,7 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert!(!tasks[0].is_finished());
-        let reconnected = server.issue(voice_backend).unwrap();
+        let reconnected = server.issue(peer_backend).unwrap();
         assert_eq!(reconnected.url, chat.url);
         assert_ne!(reconnected.authorization, old_token);
         initialize(&client, &reconnected).await;
@@ -2734,7 +2609,7 @@ mod tests {
         .json()
         .await
         .unwrap();
-        assert_eq!(result["result"]["content"][0]["text"], "voice");
+        assert_eq!(result["result"]["content"][0]["text"], "peer");
         drop(chat);
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), tasks.remove(0))
@@ -2753,10 +2628,10 @@ mod tests {
 
         let server = server().await;
         let chat = server.issue(backend("chat")).unwrap();
-        let voice = server
+        let peer = server
             .issue(ScopedBackend {
-                scope: ToolScope::Voice,
-                ..backend("voice")
+                scope: ToolScope::GeminiChat,
+                ..backend("gemini")
             })
             .unwrap();
         let mut socket = TcpStream::connect(
@@ -2771,7 +2646,7 @@ mod tests {
             .await
             .unwrap();
         server.shutdown();
-        for credential in [&chat, &voice] {
+        for credential in [&chat, &peer] {
             assert!(*credential._lease.session.shutdown.borrow());
         }
         assert!(server.issue(backend("late")).is_err());

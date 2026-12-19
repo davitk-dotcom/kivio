@@ -1,4 +1,4 @@
-import { environmentReadScope, environmentView, subscribeReadScope } from '../api/environmentView'
+import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
 import { lazy, memo, Profiler, Suspense, useEffect, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
@@ -23,9 +23,6 @@ import type { ChatImageViewerItem } from './imageViewer'
 import type { ChatHookPayload } from '../api/tauri'
 import type { Lang } from '../components/i18n'
 import { i18n } from '../components/i18n'
-import { VoiceComposerOrb } from './voice/VoiceTrigger'
-import { isRemoteWebSession } from '../api/remoteBridge'
-import { supportsNativeVoiceHelper, useEnvironmentRuntimeSnapshot } from '../environment-runtime/public/index'
 import { ConversationHandoffBanner } from './devices/ThreadHandoffModal'
 import type { Conversation } from './types'
 import { scheduleIdleTask } from './idleTask'
@@ -213,13 +210,6 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   )
   const { streaming, streamFrozen } = useStreamCoarse()
   const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || awaitingConversation ? null : currentConversationId, lang)
-  const runtimeSnapshot = useEnvironmentRuntimeSnapshot()
-  const activeEntry = runtimeSnapshot.entries.find(
-    (entry) => entry.target.environmentId === (environmentView().environmentId || runtimeSnapshot.defaultEnvironmentId),
-  )
-  const canUseNativeVoiceHelper =
-    !isRemoteWebSession() &&
-    supportsNativeVoiceHelper(activeEntry?.target)
   const isMovedReadOnly = Boolean(currentConversation?.moved_to ?? currentConversation?.movedTo)
   const effectiveInputBarProps = isMovedReadOnly
     ? { ...inputBarProps, disabled: true }
@@ -341,9 +331,6 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
             {pendingSlot}
 
-            {canUseNativeVoiceHelper && (
-              <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
-            )}
             {syncStatus}
             <InputBar {...effectiveInputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
           </>

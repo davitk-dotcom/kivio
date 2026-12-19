@@ -61,7 +61,6 @@ pub(crate) mod video;
 mod video_analysis;
 pub(crate) mod video_generation;
 mod vision;
-pub(crate) mod voice_orchestrator;
 pub mod workflow_hooks;
 pub mod workspace_board;
 

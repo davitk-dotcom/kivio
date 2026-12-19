@@ -889,7 +889,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if let Some(warning) = memory_warning.as_ref() {
             conversation.context_state.warning = Some(warning.clone());
         }
-        let is_brain = crate::chat::voice_orchestrator::is_brain_conversation(conversation);
         let tools_capable = agent_prepare::chat_tools_capable(
             &effective_chat_tools,
             settings.chat_memory.enabled,
@@ -995,9 +994,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 .unwrap_or_default();
             apply_web_search_mode_tool_filter(&mut tools, web_search_mode, &settings, attachments);
         }
-        append_voice_orchestration_tools(&mut tools, is_brain);
         crate::chat::plan_document::append_tools(&mut tools, plan_mode && !builder_mode);
-        let user_tools_available = (tools_capable || is_brain) && !tools.is_empty();
+        let user_tools_available = tools_capable && !tools.is_empty();
         agent_prepare::apply_skill_fallback_when_tools_unavailable(
             &mut effective_chat_tools,
             skill_id.as_deref(),
@@ -1817,18 +1815,6 @@ fn finish_prepared_reply<'a, 'state: 'a>(
     })
 }
 
-fn append_voice_orchestration_tools(
-    tools: &mut Vec<crate::mcp::types::ChatToolDefinition>,
-    is_brain: bool,
-) {
-    if is_brain {
-        tools.extend(
-            [crate::app_mcp::TOOL_SEARCH, crate::app_mcp::TOOL_CALL]
-                .map(crate::app_mcp::native_voice_gateway),
-        );
-    }
-}
-
 /// Preparation cancellation and agent-loop failures share the same terminal
 /// protocol and latest persisted conversation, including a concurrently paused Goal.
 async fn finish_reply_failure(
@@ -2013,41 +1999,6 @@ mod tests {
                 expected_task,
             );
         }
-    }
-
-    #[test]
-    fn orchestration_tools_are_appended_only_for_the_brain() {
-        crate::host_wiring::install_all_hosts();
-        let mut conversation: Conversation = serde_json::from_value(serde_json::json!({
-            "id": "test", "title": "test", "provider_id": "provider", "model": "model",
-            "messages": [], "created_at": 1, "updated_at": 1
-        }))
-        .unwrap();
-        let mut tools = vec![crate::mcp::types::native_web_fetch_tool()];
-        append_voice_orchestration_tools(
-            &mut tools,
-            crate::chat::voice_orchestrator::is_brain_conversation(&conversation),
-        );
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "web_fetch");
-
-        conversation.assistant_snapshot = Some(
-            serde_json::from_value(serde_json::json!({
-                "id": "asst_voice_orchestrator", "name": "Voice"
-            }))
-            .unwrap(),
-        );
-        append_voice_orchestration_tools(
-            &mut tools,
-            crate::chat::voice_orchestrator::is_brain_conversation(&conversation),
-        );
-        assert_eq!(
-            tools
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            ["web_fetch", "tool_search", "tool_call",]
-        );
     }
 
     /// 任务 07-24：Gemini 原生出图 → assistant 消息级 artifacts。转换产出 data_url 前缀 +

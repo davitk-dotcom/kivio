@@ -383,30 +383,6 @@ async fn enqueue_bot_message(
     Ok(queued.id)
 }
 
-pub(crate) async fn enqueue_voice_to_bot_conversation(
-    app: &AppHandle,
-    conversation_id: &str,
-    text: &str,
-) -> Result<Value, String> {
-    let queue = app
-        .try_state::<OrchestrationQueue>()
-        .ok_or("协作队列不可用")?;
-    let entry = Caller::Voice
-        .enqueue(
-            app,
-            &queue,
-            conversation_id,
-            text,
-            None,
-            threads::SendMode::Queue,
-            None,
-            false,
-            Default::default(),
-        )
-        .await?;
-    receipt_with_app(app, entry)
-}
-
 fn trim_nonempty(v: Option<&str>) -> Option<&str> {
     v.map(str::trim).filter(|s| !s.is_empty())
 }
@@ -552,117 +528,6 @@ pub(crate) async fn resolve_bot_runtime_for_conversation(
         model: resolved_model,
         thinking_level,
     })
-}
-
-pub(crate) async fn resolve_bot_runtime_for_voice(
-    app: &AppHandle,
-    agent: Option<&str>,
-    provider_id: Option<&str>,
-    model: Option<&str>,
-    reasoning: Option<&str>,
-) -> Result<crate::bots::types::BotRuntimeSelection, String> {
-    let agent = trim_nonempty(agent);
-    let provider_id = trim_nonempty(provider_id);
-    let model = trim_nonempty(model);
-    let reasoning = trim_nonempty(reasoning);
-    if (agent.is_none() || agent == Some("default"))
-        && provider_id.is_none()
-        && model.is_none()
-        && reasoning.is_none()
-    {
-        return Ok(crate::bots::types::BotRuntimeSelection::default());
-    }
-    let target_agent = agent.filter(|a| *a != "default").unwrap_or("kivio");
-    if target_agent == "kivio" {
-        let state = app.state::<AppState>();
-        let settings = state.settings_read();
-        let (default_provider, default_model) = settings.effective_chat_model();
-        let p = match provider_id {
-            Some(pid) => settings.providers.iter().find(|p| p.enabled && p.id == pid),
-            None => settings
-                .providers
-                .iter()
-                .find(|p| {
-                    p.enabled
-                        && p.id == default_provider
-                        && model.is_none_or(|req| p.enabled_models.iter().any(|m| m == req))
-                })
-                .or_else(|| match model {
-                    Some(req) => settings
-                        .providers
-                        .iter()
-                        .find(|p| p.enabled && p.enabled_models.iter().any(|m| m == req)),
-                    None => settings
-                        .providers
-                        .iter()
-                        .find(|p| p.enabled && !p.enabled_models.is_empty()),
-                }),
-        }
-        .ok_or("Unknown or disabled provider")?;
-        let m = match model {
-            Some(req) => p.enabled_models.iter().find(|m| m.as_str() == req),
-            None => p
-                .enabled_models
-                .iter()
-                .find(|m| **m == default_model)
-                .or_else(|| p.enabled_models.first()),
-        }
-        .ok_or("Model is unavailable for the selected provider")?;
-        let thinking_level = if let Some(requested) = reasoning {
-            let choices = threads::builtin_reasoning_choices(Some(p), m);
-            threads::resolve_reasoning_choice(Some(requested), None, false, &choices, m)?
-        } else {
-            None
-        };
-        Ok(crate::bots::types::BotRuntimeSelection {
-            follow_default: false,
-            agent_runtime: AgentRuntimeConfig::default(),
-            provider_id: Some(p.id.clone()),
-            model: Some(m.clone()),
-            thinking_level,
-        })
-    } else {
-        let def = registry::get_agent_def(target_agent)
-            .ok_or_else(|| format!("未知的外部 CLI 代理: {target_agent}"))?;
-        if !external_agent_available(def, true).await {
-            return Err(format!("指定的代理当前不可用或未安装: {target_agent}"));
-        }
-        let external_reasoning = if let Some(requested) = reasoning {
-            let catalog = threads::model_catalog(app, target_agent, None).await?;
-            let effective_model = model
-                .filter(|m| *m != "default")
-                .or_else(|| catalog["currentModel"].as_str());
-            let choices = threads::catalog_reasoning_choices(&catalog, effective_model);
-            let resolved = threads::resolve_reasoning_choice(
-                Some(requested),
-                None,
-                false,
-                &choices,
-                effective_model.unwrap_or(target_agent),
-            )?;
-            threads::finalize_external_reasoning(
-                target_agent,
-                effective_model,
-                Some(requested),
-                resolved,
-            )?
-        } else {
-            None
-        };
-        Ok(crate::bots::types::BotRuntimeSelection {
-            follow_default: false,
-            agent_runtime: AgentRuntimeConfig {
-                kind: AgentRuntimeKind::External,
-                external_agent_id: Some(target_agent.to_string()),
-                external_model: model.map(str::to_string),
-                external_reasoning,
-                ..Default::default()
-            },
-            provider_id: None,
-            model: None,
-            thinking_level: None,
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1496,7 +1361,7 @@ impl Tool {
                     }
                     if args.view == ThreadListView::Projects {
                         return Ok(
-                            json!({"projects": super::voice_orchestrator::list_projects(app)?}),
+                            json!({"projects": threads::list_projects(app)?}),
                         );
                     }
                     if args.view != ThreadListView::Threads {
@@ -1532,12 +1397,13 @@ impl Tool {
                         "next_offset": (cursor < ids.len()).then_some(cursor),
                     }));
                 }
-                use super::voice_orchestrator as voice;
                 match args.view {
                     ThreadListView::Threads => {
-                        voice::list_threads(app, args.page.offset, limit, args.project_id).await
+                        threads::list_threads(app, args.page.offset, limit, args.project_id).await
                     }
-                    ThreadListView::Projects => Ok(json!({"projects": voice::list_projects(app)?})),
+                    ThreadListView::Projects => {
+                        Ok(json!({"projects": threads::list_projects(app)?}))
+                    }
                     ThreadListView::Agents => {
                         Ok(json!({"agents": available_agents(app, None, &[]).await}))
                     }
@@ -2498,7 +2364,7 @@ fn scope_key(app: &AppHandle, thread: &Conversation) -> Result<String, String> {
 
 pub(crate) fn credential_grant(app: &AppHandle, id: &str) -> Option<String> {
     let thread = load_conversation(app, id).ok()?;
-    if thread.archived || super::voice_orchestrator::is_brain_conversation(&thread) {
+    if thread.archived || threads::is_legacy_voice_conversation(&thread) {
         return None;
     }
     credential_stamp(app, &thread).ok()
@@ -2520,7 +2386,7 @@ pub(crate) fn workspace_source(
     write: bool,
 ) -> Result<Conversation, String> {
     let thread = load_conversation(app, source)?;
-    if thread.archived || super::voice_orchestrator::is_brain_conversation(&thread) {
+    if thread.archived || threads::is_legacy_voice_conversation(&thread) {
         return Err("The conversation cannot access workspace tools".into());
     }
     if write {
@@ -2712,8 +2578,8 @@ fn assert_target_within_limits(
     if target.archived {
         return Err("The destination thread is archived".into());
     }
-    if super::voice_orchestrator::is_brain_conversation(caller)
-        || super::voice_orchestrator::is_brain_conversation(target)
+    if threads::is_legacy_voice_conversation(caller)
+        || threads::is_legacy_voice_conversation(target)
     {
         return Err("The voice orchestrator conversation cannot be targeted from chat".into());
     }
@@ -2939,7 +2805,7 @@ pub(crate) fn accessible_thread(
         return verify_target(app, queue, &source.id, thread);
     }
     let target = load_conversation(app, thread)?;
-    if super::voice_orchestrator::is_brain_conversation(&target) {
+    if threads::is_legacy_voice_conversation(&target) {
         return Err("The voice orchestrator conversation is not accessible from chat".into());
     }
     if effective_bot_scope(app, queue, source)? != effective_bot_scope(app, queue, &target)? {
@@ -3035,7 +2901,7 @@ fn verify_workspace(
                 || (caller_project.is_none() && caller.folder != target.folder)
                 || caller.worktree != target.worktree))
         || !target.additional_directories.is_empty()
-        || super::voice_orchestrator::is_brain_conversation(target)
+        || threads::is_legacy_voice_conversation(target)
     {
         return Err("The child thread's workspace or runtime has changed".into());
     }
@@ -3080,7 +2946,7 @@ fn verify_workspace(
 }
 
 fn check_voice_target(target: &Conversation) -> Result<(), String> {
-    if target.archived || super::voice_orchestrator::is_brain_conversation(target) {
+    if target.archived || threads::is_legacy_voice_conversation(target) {
         return Err("The thread cannot be controlled from voice".into());
     }
     Ok(())
@@ -3681,7 +3547,7 @@ async fn launch(
             return Err("Explicit worktree strategies require a local CLI conversation".into());
         }
         let Some(task) = task else {
-            return super::voice_orchestrator::create_thread(app, title, route, None)
+            return threads::create_thread(app, title, route, None)
                 .await
                 .map(|id| (id, None));
         };
@@ -3690,9 +3556,7 @@ async fn launch(
         }
         let admission = queue.admit_child(VOICE_OWNER, "", None, Some(task))?;
         let result = async {
-            let id =
-                super::voice_orchestrator::create_thread(app, title, route, Some(&admission.id))
-                    .await?;
+            let id = threads::create_thread(app, title, route, Some(&admission.id)).await?;
             let target = load_conversation(app, &id)?;
             check_voice_target(&target)?;
             let scope = target_scope_stamp(app, &target)?;

@@ -172,7 +172,6 @@ import {
 import { createDeviceNavigationProbe, onChatPerfProfiler, useChatPerfLongTaskProbe, useChatPerfRenderProbe } from './chatPerformanceProbe'
 import { ChatRouteKeepAlive } from './ChatRouteKeepAlive'
 import { ChatConversationPane } from './ChatConversationPane'
-import { VoiceCallContext, useVoiceCall } from './voice/useVoiceCall'
 import { GoalCard } from './subagents/GoalCard'
 import { composerGoal, useGoalDraft } from './subagents/goalPresentation'
 import { PopoutOccupiedPlaceholder } from './popout/PopoutOccupiedPlaceholder'
@@ -2692,13 +2691,6 @@ const ChatEditor = memo(function ChatEditor({
     }, { restoreCurrentRoute: false })
   }, [handleSidebarSelectConversation, handleSelectConversation, runAfterLeavingEditors])
 
-  const voiceCall = useVoiceCall({
-    providerId: activeProviderId || '',
-    model: activeModel || '',
-    lang: uiLang,
-    onDelegationComplete: refreshSidebar,
-  })
-
   const handleSidebarNewConversation = useCallback(() => {
     closeMobileDrawer()
     runAfterLeavingEditors(() => void handleNewConversation())
@@ -3277,7 +3269,6 @@ const ChatEditor = memo(function ChatEditor({
       searchOpen={searchOpen}
       onSearchOpenChange={handleSidebarSearchOpenChange}
     />
-    <VoiceCallContext.Provider value={voiceCall}>
     <AsyncQuestionsContext.Provider value={asyncQuestionsValue}>
     <Profiler id="ChatShell" onRender={onChatPerfProfiler}>
     <ChatDockTabContext.Provider value={dock.showTab}>
@@ -3488,10 +3479,6 @@ const ChatEditor = memo(function ChatEditor({
     <ChatGlobalOverlays
       lang={uiLang}
       popoutNotice={popoutNotice}
-      voiceAudioRef={voiceCall.audioRef}
-      voiceStageOpen={voiceCall.stageOpen}
-      voiceSidebarOffset={sidebarCollapsed || settingsPanelActive ? '0px' : 'var(--chat-sidebar-width, 240px)'}
-      onOpenConversation={handleSidebarSelectConversation}
       updateCardSuppressed={chatView === 'onboarding' || Boolean(updateExperience.activeHighlight)}
       activeHighlight={updateExperience.activeHighlight}
       onCloseHighlight={updateExperience.closeHighlightModal}
@@ -3504,7 +3491,6 @@ const ChatEditor = memo(function ChatEditor({
       onCloseHandoff={handleCloseHandoff}
       onHandoffCompleted={handleHandoffCompleted}
     />
-    </VoiceCallContext.Provider>
     </LangContext.Provider>
   )
 })

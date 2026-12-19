@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, type RefObject } from 'react'
+import { lazy, memo, Suspense } from 'react'
 import { AppDialogHost } from '../components/AppDialog'
 import type { Lang } from '../components/i18n'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
@@ -15,10 +15,6 @@ const DeviceWorkbench = lazy(() => import('./devices/DeviceWorkbench').then((m) 
   default: m.DeviceWorkbench,
 })))
 
-const VoiceStage = lazy(() => import('./voice/VoiceStage').then((module) => ({
-  default: module.VoiceStage,
-})))
-
 function handlePeerThreadConnect(envId: string, threadId: string) {
   openEnvironmentRoute(getSharedEnvironmentRegistry(), envId, conversationHash(threadId))
 }
@@ -26,10 +22,6 @@ function handlePeerThreadConnect(envId: string, threadId: string) {
 export interface ChatGlobalOverlaysProps {
   lang: Lang
   popoutNotice: string | null
-  voiceAudioRef: RefObject<HTMLAudioElement>
-  voiceStageOpen: boolean
-  voiceSidebarOffset: string
-  onOpenConversation: (conversationId: string) => void
   updateCardSuppressed: boolean
   activeHighlight: ReleaseHighlightEntry | null
   onCloseHighlight: () => void
@@ -50,10 +42,6 @@ export interface ChatGlobalOverlaysProps {
 export const ChatGlobalOverlays = memo(function ChatGlobalOverlays({
   lang,
   popoutNotice,
-  voiceAudioRef,
-  voiceStageOpen,
-  voiceSidebarOffset,
-  onOpenConversation,
   updateCardSuppressed,
   activeHighlight,
   onCloseHighlight,
@@ -72,16 +60,6 @@ export const ChatGlobalOverlays = memo(function ChatGlobalOverlays({
         <div className="pointer-events-none absolute bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-neutral-900/90 px-3 py-1.5 text-[12px] text-neutral-50 shadow-lg">
           {popoutNotice}
         </div>
-      )}
-      <audio ref={voiceAudioRef} autoPlay className="hidden" />
-      {voiceStageOpen && (
-        <Suspense fallback={null}>
-          <VoiceStage
-            lang={lang}
-            sidebarOffset={voiceSidebarOffset}
-            onOpenConversation={onOpenConversation}
-          />
-        </Suspense>
       )}
       <UpdateCard lang={lang} suppressed={updateCardSuppressed} />
       <ReleaseHighlightsModal

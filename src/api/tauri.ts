@@ -1355,13 +1355,6 @@ export type Settings = {
   defaultModels: DefaultModelsConfig
   /** Canonical backend responses always contain chat settings after migration. */
   chat: ChatConfig
-  voice?: {
-    /** null/absent = auto: Codex (ChatGPT subscription) when eligible, else GPT-Live. */
-    channel?: 'auto' | 'codex' | 'live' | null
-    liveProviderId?: string | null
-    orchestratorProviderId?: string | null
-    orchestratorModel?: string | null
-  } | null
   /** Canonical backend responses always contain chat memory settings after migration. */
   chatMemory: ChatMemoryConfig
   translatorPrompt?: string
@@ -1959,23 +1952,6 @@ async function onChatProtocol(
 
 // ========== API 导出 ==========
 
-export type VoiceLiveStart = {
-  sessionId: string
-  answerSdp: string
-  conversationId: string
-}
-
-export type VoiceCodexEvent = { sessionId: string } & (
-  | { type: 'active' }
-  // Codex deltas may omit the speaker; the completed item supplies it.
-  | { type: 'partial'; role?: 'user' | 'assistant'; itemId?: string; delta: string }
-  | { type: 'final'; role: 'user' | 'assistant'; itemId: string; text: string; preserveLonger?: boolean }
-  | { type: 'levels'; mic: number; speaker: number }
-  | { type: 'working'; count: number }
-  | { type: 'closed'; error?: string }
-)
-
-
 export const peerSettingsApi = {
     list: () => invoke<{
       requests: { id: string; hint: string; thread: string }[]
@@ -1998,16 +1974,6 @@ export interface McpAppOrigin {
 
 export const api = {
   onPeerReview: (listener: (kind: 'link' | 'task') => void) => on('kivio-peer-review', listener),
-  voiceLiveStart: (args: { offerSdp: string; providerId?: string | null; model?: string | null }) =>
-    invoke<VoiceLiveStart>('voice_live_start', args),
-  voiceDelegate: (args: { conversationId: string; request: string }) =>
-    invoke<string>('voice_delegate', args),
-  voiceCodexReserve: () => invoke<string>('voice_codex_reserve'),
-  voiceCodexStart: (sessionId: string) => invoke<void>('voice_codex_start', { sessionId }),
-  voiceCodexStop: (sessionId: string) => invoke<void>('voice_codex_stop', { sessionId }),
-  voiceCodexMute: (sessionId: string, muted: boolean) => invoke<void>('voice_codex_mute', { sessionId, muted }),
-  onVoiceCodexEvent: (listener: (event: VoiceCodexEvent) => void): Promise<() => void> =>
-    isTauriRuntime() ? on<VoiceCodexEvent>('voice-codex-event', listener) : Promise.resolve(() => {}),
   /** 一次状态扫描可选附带行数统计，供同工作目录的 Git 徽标共享。 */
   async dockGitSnapshot(workdir: string, includeDiffStat = false): Promise<GitSnapshot> {
     const raw = await invokeEntity<{ state: unknown; diffStat?: unknown }>('dock_git_snapshot', { workdir, includeDiffStat })

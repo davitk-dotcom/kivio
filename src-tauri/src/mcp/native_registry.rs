@@ -362,34 +362,6 @@ pub static NATIVE_TOOLS: &[NativeToolEntry] = &[
     },
     NativeToolEntry {
         load_mode: ToolLoadMode::Essential,
-        name: crate::app_mcp::TOOL_SEARCH,
-        def: || crate::app_mcp::native_voice_gateway(crate::app_mcp::TOOL_SEARCH),
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Default,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: true,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_gateway(ctx, crate::app_mcp::TOOL_SEARCH)),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
-        name: crate::app_mcp::TOOL_CALL,
-        def: || crate::app_mcp::native_voice_gateway(crate::app_mcp::TOOL_CALL),
-        enabled: |_, _, _| false,
-        parallel_safe: false,
-        timeout: ToolTimeout::Default,
-        arguments: ArgumentPolicy::Schema,
-        bypasses_approval: true,
-        read_only: false,
-        read_only_actions: &[],
-        requires_session_consent: false,
-        call: NativeToolCall::Async(|ctx| call_voice_gateway(ctx, crate::app_mcp::TOOL_CALL)),
-    },
-    NativeToolEntry {
-        load_mode: ToolLoadMode::Essential,
         name: "present_artifacts",
         def: native_present_artifacts_tool,
         enabled: |_, _, _| true,
@@ -1815,23 +1787,6 @@ fn call_save_assistant(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
     Box::pin(async move {
         let content = crate::chat::commands::create_assistant_via_builder(ctx.app, ctx.arguments)?;
         Ok(text_tool_result(content))
-    })
-}
-
-fn call_voice_gateway<'a>(ctx: NativeCallCtx<'a>, name: &'static str) -> NativeToolFuture<'a> {
-    Box::pin(async move {
-        let native = ctx
-            .native_ctx
-            .filter(|context| context.depth == 0)
-            .ok_or("Voice orchestration requires a top-level voice conversation")?;
-        crate::app_mcp::call_native_voice_gateway(
-            ctx.app,
-            &native.conversation_id,
-            name,
-            ctx.arguments,
-        )
-        .await
-        .map(text_tool_result)
     })
 }
 

@@ -74,7 +74,6 @@ export interface ExecutionEnvironmentCapabilities {
   shellOlderSettled?: boolean
   wsAckWindow?: number
   hostPhysicalTools?: boolean
-  nativeVoiceHelper?: boolean
   [key: string]: unknown
 }
 

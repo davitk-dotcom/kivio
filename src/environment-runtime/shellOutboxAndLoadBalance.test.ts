@@ -10,7 +10,6 @@ import { chooseLoadBalancedEnvironment } from './loadBalancing'
 import {
   scopedEntityKey,
   supportsHostPhysicalFeatures,
-  supportsNativeVoiceHelper,
   type ConnectionCatalogEntry,
   type PreparedConnection,
 } from './model'
@@ -466,9 +465,6 @@ describe('3-Tier ShellStream, OpeningSession Pipelining, Partial-Snapshot Guard,
     expect(scopedEntityKey('env-a', 'conv-1')).not.toBe(scopedEntityKey('env-b', 'conv-1'))
     expect(
       supportsHostPhysicalFeatures({ kind: 'Direct', environmentId: 'env-r', label: 'Remote', connectionId: 'c1' }),
-    ).toBe(false)
-    expect(
-      supportsNativeVoiceHelper({ kind: 'KivioLink', environmentId: 'env-r', label: 'Remote' }),
     ).toBe(false)
 
     const registry = new EnvironmentRegistry({

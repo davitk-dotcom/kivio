@@ -337,14 +337,6 @@ export function supportsHostPhysicalFeatures(
   return descriptor?.capabilities.hostPhysicalTools !== false
 }
 
-export function supportsNativeVoiceHelper(
-  target: ConnectionTarget | null | undefined,
-  descriptor?: ExecutionEnvironmentDescriptor | null,
-): boolean {
-  if (!target || target.kind !== 'PrimaryLocal') return false
-  return descriptor?.capabilities.nativeVoiceHelper !== false
-}
-
 /**
  * Safe fallback tier derived from connection authorization when talking to a
  * host whose WS `hello` frame omits `sessionTier`.

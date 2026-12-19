@@ -403,7 +403,7 @@ pub(crate) fn build_referenced_conversations_context(
     for item in refs {
         match load_conversation(app, &item.id) {
             Ok(conv) => {
-                if crate::chat::voice_orchestrator::is_brain_conversation(&conv) {
+                if crate::chat::orchestration::threads::is_legacy_voice_conversation(&conv) {
                     continue;
                 }
                 blocks.push(format_referenced_conversation(

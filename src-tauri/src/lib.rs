@@ -75,10 +75,6 @@ pub mod state;
 pub mod updates;
 pub mod usage;
 pub mod utils;
-#[cfg(feature = "desktop")]
-mod voice_codex;
-#[cfg(feature = "desktop")]
-mod voice_live;
 pub mod web_search;
 #[cfg(all(feature = "desktop", any(test, target_os = "macos")))]
 pub(crate) mod window_focus;
@@ -257,13 +253,6 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(autostart_plugin)
-        .on_page_load(|webview, payload| {
-            if webview.label() == "chat" && payload.event() == tauri::webview::PageLoadEvent::Started {
-                if let Some(voice) = webview.app_handle().try_state::<voice_codex::VoiceCodexService>() {
-                    voice.cancel();
-                }
-            }
-        })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == "chat" {
@@ -340,7 +329,6 @@ pub fn run() {
                 if crate::chat::popout::is_popout_label(label) {
                     crate::chat::popout::on_popout_destroyed(window.app_handle(), label);
                 } else if label == "chat" {
-                    window.app_handle().state::<voice_codex::VoiceCodexService>().cancel();
                     crate::chat::protocol::unsubscribe_label(
                         &window.app_handle().state::<AppState>(),
                         "chat",
@@ -434,7 +422,6 @@ pub fn run() {
             if !reusing_local_daemon {
                 chat::gc::sweep_conversation_side_artifacts(&host);
             }
-            app.manage(voice_codex::VoiceCodexService::default());
             install_host_work(&host, &app_data_dir, desktop_ownership_guard.as_ref())?;
             if let Some(guard) = desktop_ownership_guard {
                 install_host_services(&host, &app_data_dir, guard, "desktop")?;
@@ -541,12 +528,6 @@ pub fn run() {
             chat::media_station::media_station_read,
             chat::media_station::media_station_export,
             chat::media_station::media_station_reference,
-            voice_live::voice_live_start,
-            voice_live::voice_delegate,
-            voice_codex::voice_codex_reserve,
-            voice_codex::voice_codex_start,
-            voice_codex::voice_codex_stop,
-            voice_codex::voice_codex_mute,
             commands::get_settings,
             windows::chat_window_apply_mica,
             windows::chat_window_set_material_appearance,
@@ -1051,12 +1032,6 @@ pub fn run() {
                     api.prevent_exit();
                 } else {
                     // 真正退出：同步排干 MCP 连接池，杀掉所有持久子进程，避免孤儿进程。
-                    let voice: State<voice_codex::VoiceCodexService> = app_handle.state();
-                    if tauri::async_runtime::block_on(voice.shutdown()).is_err() {
-                        eprintln!("Voice cleanup has not completed; keeping the application alive.");
-                        api.prevent_exit();
-                        return;
-                    }
                     shutdown_host_workers(&app_handle.clone().into());
                     #[cfg(target_os = "macos")]
                     app_handle.state::<AppState>().macos_ocr.shutdown();

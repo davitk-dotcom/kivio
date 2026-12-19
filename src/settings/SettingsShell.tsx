@@ -763,13 +763,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     })
   }, [setSettings])
 
-  const updateVoice = useCallback((updates: Partial<NonNullable<SettingsData['voice']>>) => {
-    setSettings((prev) => {
-      if (!prev) return prev
-      return { ...prev, voice: { ...prev.voice, ...updates } }
-    })
-  }, [setSettings])
-
   const updateChatMemory = useCallback((updates: Partial<ChatMemoryConfig>) => {
     setSettings((prev) => {
       if (!prev) return prev
@@ -1283,7 +1276,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             {/* ===== AI 客户端标签页 ===== */}
             {activeTab === 'chat' && (
               <ChatTab
-                settings={settings}
                 t={t}
                 lang={lang}
                 chatConfig={chatConfig}
@@ -1293,7 +1285,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 chatMaxOutputSourceLabel={chatMaxOutputSourceLabel}
                 chatMaxOutputModelLabel={chatMaxOutputModelLabel}
                 onUpdateChat={updateChat}
-                onUpdateVoice={updateVoice}
                 onUpdateNativeTools={updateNativeTools}
               />
             )}

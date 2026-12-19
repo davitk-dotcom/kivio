@@ -844,7 +844,7 @@ pub(crate) async fn chat_side_ask_stream(
                 res = repo.get(&app, id) => res.ok(),
             };
             if let Some(snapshot) = snapshot_res {
-                if crate::chat::voice_orchestrator::is_brain_conversation(&snapshot) {
+                if crate::chat::orchestration::threads::is_legacy_voice_conversation(&snapshot) {
                     return Err(localize(
                         &language,
                         "语音编排对话不支持旁路提问读取",

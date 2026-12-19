@@ -10,7 +10,6 @@ export {
   isHostCredentialRefusal,
   scopedEntityKey,
   supportsHostPhysicalFeatures,
-  supportsNativeVoiceHelper,
   type ConnectionAttemptError,
   type ConnectionAttemptStage,
   type ConnectionBlockedReason,
