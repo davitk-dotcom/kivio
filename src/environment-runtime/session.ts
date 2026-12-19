@@ -5,6 +5,9 @@ import {
   readRpcResult,
   RemoteHttpError,
   UnconfirmedCommandError,
+  type ExecutionEnvironmentCapabilities,
+  type ExecutionEnvironmentDescriptor,
+  type ExecutionEnvironmentPlatform,
   type RemoteSessionTier,
   type ReportedDirectEndpoint,
 } from '../api/environmentContracts'
@@ -46,6 +49,135 @@ export interface SessionHelloPayload {
   readonly ackWindow?: number
   readonly workspaceWatch?: boolean
   readonly sessionTier?: RemoteSessionTier
+}
+
+/**
+ * Non-sensitive host configuration and capability metadata persisted in IndexedDB
+ * (`server-config` store) so reconnect/reload has the last known host profile before
+ * live handshake completes. Never includes credentials, tokens, or session IDs.
+ */
+export interface CachedServerConfig {
+  readonly environmentId: string
+  readonly label: string
+  readonly serverVersion: string
+  readonly protocolVersion?: number
+  readonly dbMigration?: string | number | null
+  readonly platform: ExecutionEnvironmentPlatform
+  readonly alwaysOn?: boolean | null
+  readonly capabilities: ExecutionEnvironmentCapabilities
+  readonly ackWindow?: number
+  readonly workspaceWatch?: boolean
+}
+
+export interface ServerConfigCacheAdapter {
+  loadServerConfig<T = unknown>(
+    environmentId: string,
+    validate?: (payload: unknown) => payload is T,
+  ): Promise<T | null>
+  saveServerConfig<T = unknown>(environmentId: string, config: T): Promise<boolean>
+}
+
+function sanitizeCapabilities(
+  capabilities: ExecutionEnvironmentCapabilities | undefined,
+): ExecutionEnvironmentCapabilities {
+  const clean: ExecutionEnvironmentCapabilities = {}
+  if (!capabilities) return clean
+  for (const [key, value] of Object.entries(capabilities)) {
+    if (
+      typeof value === 'boolean' ||
+      (typeof value === 'number' && Number.isFinite(value)) ||
+      typeof value === 'string'
+    ) {
+      clean[key] = value
+    }
+  }
+  return clean
+}
+
+export function isCachedServerConfig(value: unknown): value is CachedServerConfig {
+  if (!isRecord(value)) return false
+  if (typeof value.environmentId !== 'string' || !value.environmentId.trim()) return false
+  if (typeof value.label !== 'string') return false
+  if (typeof value.serverVersion !== 'string') return false
+  if (
+    value.protocolVersion !== undefined &&
+    (typeof value.protocolVersion !== 'number' || !Number.isFinite(value.protocolVersion))
+  ) {
+    return false
+  }
+  if (
+    value.dbMigration !== undefined &&
+    value.dbMigration !== null &&
+    typeof value.dbMigration !== 'string' &&
+    typeof value.dbMigration !== 'number'
+  ) {
+    return false
+  }
+  if (
+    !isRecord(value.platform) ||
+    typeof value.platform.os !== 'string' ||
+    typeof value.platform.arch !== 'string'
+  ) {
+    return false
+  }
+  if (
+    value.platform.machine !== undefined &&
+    value.platform.machine !== null &&
+    typeof value.platform.machine !== 'string'
+  ) {
+    return false
+  }
+  if (
+    value.alwaysOn !== undefined &&
+    value.alwaysOn !== null &&
+    typeof value.alwaysOn !== 'boolean'
+  ) {
+    return false
+  }
+  if (!isRecord(value.capabilities)) return false
+  if (
+    value.ackWindow !== undefined &&
+    (typeof value.ackWindow !== 'number' || !Number.isFinite(value.ackWindow))
+  ) {
+    return false
+  }
+  if (value.workspaceWatch !== undefined && typeof value.workspaceWatch !== 'boolean') {
+    return false
+  }
+  return true
+}
+
+export function buildCachedServerConfig(
+  descriptor: ExecutionEnvironmentDescriptor,
+  hello?: Pick<SessionHelloPayload, 'protocolVersion' | 'ackWindow' | 'workspaceWatch'>,
+): CachedServerConfig {
+  const dbMigration =
+    descriptor.dbMigration !== undefined
+      ? descriptor.dbMigration
+      : descriptor.databaseMigration !== undefined
+        ? descriptor.databaseMigration
+        : null
+  const protocolVersion =
+    hello?.protocolVersion ??
+    descriptor.protocolVersion ??
+    descriptor.orchestrationProtocolVersion
+  const ackWindow = hello?.ackWindow ?? descriptor.capabilities?.wsAckWindow
+  return {
+    environmentId: descriptor.environmentId,
+    label: descriptor.label,
+    serverVersion: descriptor.serverVersion,
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    dbMigration,
+    platform: {
+      os: descriptor.platform.os,
+      arch: descriptor.platform.arch,
+      ...(descriptor.platform.machine !== undefined ? { machine: descriptor.platform.machine } : {}),
+    },
+    ...(descriptor.alwaysOn !== undefined ? { alwaysOn: descriptor.alwaysOn } : {}),
+    capabilities: sanitizeCapabilities(descriptor.capabilities),
+    ...(typeof ackWindow === 'number' && Number.isFinite(ackWindow) ? { ackWindow } : {}),
+    ...(hello?.workspaceWatch !== undefined ? { workspaceWatch: hello.workspaceWatch } : {}),
+  }
 }
 
 /**
@@ -232,6 +364,7 @@ export interface EnvironmentRpcSession {
   getInboundFrames(): number
   isAwaitingReply(): boolean
   getSessionTier?(): RemoteSessionTier
+  getServerConfig?(): CachedServerConfig | null
   updateHttpAuthorization(nextAuth: PreparedHttpAuthorization): void
   probe(signal?: AbortSignal): Promise<void>
   sendFrame(frame: Record<string, unknown>): void
@@ -267,6 +400,8 @@ export interface OpenRpcSessionOptions {
   readonly pingTimeoutMs?: number
   readonly monotonicNow?: () => number
   readonly wallNow?: () => number
+  readonly cachedServerConfig?: CachedServerConfig | null
+  readonly serverConfigCache?: ServerConfigCacheAdapter
 }
 
 export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): EnvironmentRpcSession {
@@ -317,7 +452,43 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     { readonly requestedAtMs: number; readonly resolve: () => void; readonly reject: (err: Error) => void }
   >()
   const partBuffers = new Map<string, string[]>()
-  const ackTracker = new SlidingWindowAckTracker(prepared.descriptor?.capabilities.wsAckWindow)
+  let currentServerConfig: CachedServerConfig | null =
+    prepared.descriptor && prepared.descriptor.environmentId === prepared.environmentId
+      ? buildCachedServerConfig(prepared.descriptor)
+      : options.cachedServerConfig &&
+          options.cachedServerConfig.environmentId === prepared.environmentId
+        ? options.cachedServerConfig
+        : null
+  let liveHandshakeCompleted = false
+  let ackWindowUpdatedByLive = false
+  const initialAckWindow =
+    prepared.descriptor?.capabilities.wsAckWindow ??
+    currentServerConfig?.ackWindow ??
+    currentServerConfig?.capabilities.wsAckWindow
+  const ackTracker = new SlidingWindowAckTracker(initialAckWindow)
+
+  if (!currentServerConfig && options.serverConfigCache) {
+    void options.serverConfigCache
+      .loadServerConfig(prepared.environmentId, isCachedServerConfig)
+      .then((cached) => {
+        if (
+          closed ||
+          liveHandshakeCompleted ||
+          !cached ||
+          cached.environmentId !== prepared.environmentId
+        ) {
+          return
+        }
+        currentServerConfig = cached
+        if (!ackWindowUpdatedByLive) {
+          const cachedWindow = cached.ackWindow ?? cached.capabilities.wsAckWindow
+          if (typeof cachedWindow === 'number' && Number.isFinite(cachedWindow)) {
+            ackTracker.setWindowSize(cachedWindow)
+          }
+        }
+      })
+      .catch(() => {})
+  }
 
   let resolveReady!: (hello: SessionHelloPayload) => void
   let rejectReady!: (err: ConnectionAttemptError) => void
@@ -487,6 +658,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         })
       }
       if (typeof frame.ackWindow === 'number') {
+        ackWindowUpdatedByLive = true
         ackTracker.setWindowSize(frame.ackWindow)
       }
       const directEndpoints = Array.isArray(frame.directEndpoints)
@@ -499,7 +671,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         ? frame.sessionTier
         : deriveFallbackSessionTier(currentHttpAuth)
       sessionTier = reportedSessionTier
-      resolveReady({
+      const helloPayload: SessionHelloPayload = {
         protocolVersion: typeof frame.protocolVersion === 'number' ? frame.protocolVersion : 1,
         sessionId: typeof frame.sessionId === 'string' ? frame.sessionId : undefined,
         environmentId: reportedEnvId ?? prepared.environmentId,
@@ -508,7 +680,39 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
         ...(frame.workspaceWatch === true ? { workspaceWatch: true } : {}),
         ackWindow: typeof frame.ackWindow === 'number' ? frame.ackWindow : undefined,
         sessionTier: reportedSessionTier,
-      })
+      }
+      liveHandshakeCompleted = true
+      if (prepared.descriptor && prepared.descriptor.environmentId === prepared.environmentId) {
+        currentServerConfig = buildCachedServerConfig(prepared.descriptor, helloPayload)
+      } else if (currentServerConfig) {
+        currentServerConfig = {
+          ...currentServerConfig,
+          protocolVersion: helloPayload.protocolVersion,
+          ...(helloPayload.ackWindow !== undefined ? { ackWindow: helloPayload.ackWindow } : {}),
+          ...(helloPayload.workspaceWatch !== undefined
+            ? { workspaceWatch: helloPayload.workspaceWatch }
+            : {}),
+        }
+      } else {
+        currentServerConfig = {
+          environmentId: prepared.environmentId,
+          label: prepared.label,
+          serverVersion: 'unknown',
+          protocolVersion: helloPayload.protocolVersion,
+          platform: { os: 'unknown', arch: 'other' },
+          capabilities: {},
+          ...(helloPayload.ackWindow !== undefined ? { ackWindow: helloPayload.ackWindow } : {}),
+          ...(helloPayload.workspaceWatch !== undefined
+            ? { workspaceWatch: helloPayload.workspaceWatch }
+            : {}),
+        }
+      }
+      if (options.serverConfigCache) {
+        void options.serverConfigCache
+          .saveServerConfig(prepared.environmentId, currentServerConfig)
+          .catch(() => {})
+      }
+      resolveReady(helloPayload)
     }
 
     // 3. Session Revoked
@@ -738,6 +942,7 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
     getInboundFrames: () => inboundFrames,
     isAwaitingReply: () => awaitingReply,
     getSessionTier: () => sessionTier,
+    getServerConfig: () => currentServerConfig,
     updateHttpAuthorization(nextAuth) {
       currentHttpAuth = nextAuth
       if (!readySettled) sessionTier = deriveFallbackSessionTier(nextAuth)

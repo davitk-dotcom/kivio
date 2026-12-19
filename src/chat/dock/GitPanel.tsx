@@ -18,6 +18,7 @@ import { i18n, type Lang } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
 import { Input, TextArea } from '../../settings/public/controls'
 import { dockApi } from './api'
+import { loadCachedVcsRefs, readCachedVcsRefs } from './vcsRefsCache'
 import { ConfirmDialog } from './ConfirmDialog'
 import { DiffView } from './DiffView'
 import { GitHistory } from './GitHistory'
@@ -75,30 +76,45 @@ export function GitPanel({ workdir, active, lang, onRevealInTree }: GitPanelProp
   // 分支下拉
   const [branchOpen, setBranchOpen] = useState(false)
   usePopoverMenu(branchOpen, () => setBranchOpen(false))
-  const [branches, setBranches] = useState<GitBranchItem[] | null>(null)
+  const [branches, setBranches] = useState<GitBranchItem[] | null>(() =>
+    workdir ? readCachedVcsRefs(workdir)?.branches ?? null : null,
+  )
   const [newBranch, setNewBranch] = useState('')
 
   useEffect(() => {
-    if (!branchOpen || branches !== null || !workdir) return
+    if (!branchOpen || !workdir) return
     let cancelled = false
+    let liveArrived = false
+    const syncCached = readCachedVcsRefs(workdir)
+    if (syncCached) {
+      setBranches((prev) => prev ?? syncCached.branches)
+    } else {
+      void loadCachedVcsRefs(workdir).then((cached) => {
+        if (!cancelled && !liveArrived && cached) {
+          setBranches((prev) => prev ?? cached.branches)
+        }
+      })
+    }
     dockApi
       .gitBranches(workdir)
       .then((result) => {
+        liveArrived = true
         if (!cancelled) setBranches(result.branches)
       })
       .catch(() => {
-        if (!cancelled) setBranches([])
+        liveArrived = true
+        if (!cancelled) setBranches((prev) => prev ?? [])
       })
     return () => {
       cancelled = true
     }
-  }, [branchOpen, branches, workdir])
+  }, [branchOpen, workdir])
 
   // workdir 切换时重置本地 UI 状态。
   useEffect(() => {
     setSelectedPath(null)
     setCommitMessage('')
-    setBranches(null)
+    setBranches(workdir ? readCachedVcsRefs(workdir)?.branches ?? null : null)
     setBranchOpen(false)
     setMenu(null)
     setDiscardTarget(null)

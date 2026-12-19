@@ -34,6 +34,7 @@ type PersistedPullRequestEntry =
 
 let memory: Map<string, CachedList> | null = null
 let detailMemory: Map<string, CachedDetail> | null = null
+const freshDetailMemory = new Map<string, PullRequestDetail>()
 let hydrationPromise: Promise<void> | null = null
 let resetGeneration = 0
 const modifiedListKeys = new Set<string>()
@@ -237,6 +238,14 @@ export function readDetailCache(key: string): CachedDetail | undefined {
   return detailStore().get(key)
 }
 
+export function readFreshDetailCache(key: string): PullRequestDetail | undefined {
+  return freshDetailMemory.get(key)
+}
+
+export function writeFreshDetailCache(key: string, data: PullRequestDetail) {
+  freshDetailMemory.set(key, data)
+}
+
 export function writeDetailCache(key: string, data: PullRequestDetail, at = Date.now()) {
   detailStore().set(key, { data, at })
   modifiedDetailKeys.add(key)
@@ -336,6 +345,7 @@ export function resetPullRequestCache({ keepStorage = false } = {}) {
   resetGeneration += 1
   memory = null
   detailMemory = null
+  freshDetailMemory.clear()
   hydrationPromise = null
   modifiedListKeys.clear()
   modifiedDetailKeys.clear()

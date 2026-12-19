@@ -127,14 +127,18 @@ export {
 } from '../routes'
 
 export {
+  buildCachedServerConfig,
   CLIENT_PING_FRAME,
   DEFAULT_PING_INTERVAL_MS,
   DEFAULT_PING_TIMEOUT_MS,
   DEFAULT_SOCKET_ACK_WINDOW,
   IdleOnlyClientPingController,
+  isCachedServerConfig,
   openEnvironmentRpcSession,
   SlidingWindowAckTracker,
+  type CachedServerConfig,
   type EnvironmentRpcSession,
+  type ServerConfigCacheAdapter,
   type SessionHelloPayload,
   type WebSocketFactory,
   type WebSocketLike,
@@ -223,12 +227,14 @@ export {
 export {
   CACHE_RESUME_MAX_AGE_MS,
   canResumeShellFromCache,
+  createBrowserEnvironmentCacheStorage,
   createBrowserShellCacheStorage,
   deriveShellIdentity,
   EMPTY_SHELL_STATE,
   EnvironmentShellController,
   sameShellIdentity,
   shellCommandHistoryInvalidated,
+  type EnvironmentAuxiliaryCacheStorage,
   type EnvironmentShellState,
   type EnvironmentShellStatus,
   type ShellCacheOrigin,

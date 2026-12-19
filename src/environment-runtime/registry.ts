@@ -45,10 +45,17 @@ import {
   routesAfterSignOut,
   upsertRoute,
 } from './routes'
+import {
+  buildCachedServerConfig,
+  isCachedServerConfig,
+  type CachedServerConfig,
+} from './session'
 import { EnvironmentSupervisor, type WakeupReason } from './supervisor'
 import {
+  createBrowserEnvironmentCacheStorage,
   EMPTY_SHELL_STATE,
   EnvironmentShellController,
+  type EnvironmentAuxiliaryCacheStorage,
   type EnvironmentShellState,
 } from './shellState'
 
@@ -87,6 +94,7 @@ export interface EnvironmentRuntimeSnapshot {
   readonly resources: Readonly<
     Record<EnvironmentId, { snapshot: HostResourcesSnapshot; receivedAt: number }>
   >
+  readonly serverConfigs: Readonly<Record<EnvironmentId, CachedServerConfig>>
   readonly autoBalanceDrafts: boolean
 }
 
@@ -94,6 +102,7 @@ export interface EnvironmentRegistryOptions {
   readonly vault?: CredentialVault
   readonly auth?: EnvironmentAuthorizationService
   readonly driver?: ConnectionDriver
+  readonly envCache?: EnvironmentAuxiliaryCacheStorage
   readonly allowInsecureLearnedRoutes?: () => boolean
 }
 
@@ -101,6 +110,7 @@ export class EnvironmentRegistry {
   readonly vault: CredentialVault
   readonly auth: EnvironmentAuthorizationService
   readonly driver: ConnectionDriver
+  private readonly envCache: EnvironmentAuxiliaryCacheStorage
   private readonly allowInsecureLearnedRoutes: () => boolean
 
   private readonly entries = new Map<EnvironmentId, ConnectionCatalogEntry>()
@@ -114,6 +124,9 @@ export class EnvironmentRegistry {
     EnvironmentId,
     { snapshot: HostResourcesSnapshot; receivedAt: number }
   >()
+  private readonly serverConfigs = new Map<EnvironmentId, CachedServerConfig>()
+  private readonly serverConfigGeneration = new Map<EnvironmentId, number>()
+  private readonly serverConfigHydrations = new Map<EnvironmentId, Promise<void>>()
   private readonly writeCatalog = serializeWrites()
   private readonly serializeCloud = serializeWrites()
   private writeCloud(task: () => Promise<void>) {
@@ -161,6 +174,7 @@ export class EnvironmentRegistry {
         auth: this.auth,
         isReusingPrimaryDaemon: () => this.reusedPrimaryDaemon,
       })
+    this.envCache = options.envCache ?? createBrowserEnvironmentCacheStorage()
     this.allowInsecureLearnedRoutes =
       options.allowInsecureLearnedRoutes ??
       (() => typeof window === 'undefined' || window.location?.protocol !== 'https:')
@@ -218,6 +232,8 @@ export class EnvironmentRegistry {
       { snapshot: HostResourcesSnapshot; receivedAt: number }
     > = {}
     for (const [id, res] of this.resources) resourcesObj[id] = res
+    const serverConfigsObj: Record<EnvironmentId, CachedServerConfig> = {}
+    for (const [id, cfg] of this.serverConfigs) serverConfigsObj[id] = cfg
 
     this.snapshotCache = {
       // The launch host is derived from the catalog. Opening an entity never writes it.
@@ -233,6 +249,7 @@ export class EnvironmentRegistry {
       cloudEnvironments: this.cloudEnvironments,
       weights: weightsObj,
       resources: resourcesObj,
+      serverConfigs: serverConfigsObj,
       autoBalanceDrafts: this.autoBalanceDrafts,
     }
     return this.snapshotCache
@@ -288,6 +305,9 @@ export class EnvironmentRegistry {
         alwaysOn: localBootstrap.descriptor?.alwaysOn ?? undefined,
       }
       this.entries.set(envId, primaryEntry)
+      if (localBootstrap.descriptor) {
+        this.recordLiveServerConfig(envId, buildCachedServerConfig(localBootstrap.descriptor))
+      }
       if (this.reusedPrimaryDaemon) {
         this.ensureSupervisor(primaryEntry)
       }
@@ -335,6 +355,11 @@ export class EnvironmentRegistry {
         this.replaceAccount(stored)
         this.discover()
       }
+    }
+
+    if (this.serverConfigHydrations.size > 0) {
+      await Promise.allSettled([...this.serverConfigHydrations.values()])
+      if (this.disposed) return
     }
 
     if (typeof window !== 'undefined') {
@@ -476,10 +501,22 @@ export class EnvironmentRegistry {
         await this.persistCatalog()
         return supervisor === this.supervisors.get(envId) ? this.entries.get(envId) ?? null : null
       },
-      onHostMetadata: async ({ label, platform }) => {
+      onHostMetadata: async (descriptor) => {
         if (supervisor !== this.supervisors.get(envId)) return null
         const current = this.entries.get(envId)
         if (!current) return null
+        if (descriptor.environmentId === envId) {
+          const existing = this.serverConfigs.get(envId)
+          const liveConfig = buildCachedServerConfig(descriptor, {
+            protocolVersion: descriptor.protocolVersion ?? existing?.protocolVersion ?? 1,
+            ...(existing?.ackWindow !== undefined ? { ackWindow: existing.ackWindow } : {}),
+            ...(existing?.workspaceWatch !== undefined
+              ? { workspaceWatch: existing.workspaceWatch }
+              : {}),
+          })
+          this.recordLiveServerConfig(envId, liveConfig)
+        }
+        const { label, platform } = descriptor
         const machine = platform?.machine || current.machine
         const nextLabel = label || current.target.label
         if (current.target.label === nextLabel && current.machine === machine) return null
@@ -495,6 +532,25 @@ export class EnvironmentRegistry {
       this.states.set(envId, nextState)
       this.notify()
     })
+    supervisor.subscribeSession((liveSession) => {
+      if (!liveSession) return
+      void liveSession.ready.then(
+        (hello) => {
+          if (this.disposed || this.supervisors.get(envId)?.getSession() !== liveSession) return
+          if (hello.environmentId && hello.environmentId !== envId) return
+          const descriptor = liveSession.prepared.descriptor
+          if (descriptor && descriptor.environmentId === envId) {
+            this.recordLiveServerConfig(envId, buildCachedServerConfig(descriptor, hello))
+            return
+          }
+          const sessionConfig = liveSession.getServerConfig?.()
+          if (sessionConfig && sessionConfig.environmentId === envId) {
+            this.recordLiveServerConfig(envId, sessionConfig)
+          }
+        },
+        () => {},
+      )
+    })
     this.supervisors.set(envId, supervisor)
     const shellController = new EnvironmentShellController({
       environmentId: envId,
@@ -502,7 +558,71 @@ export class EnvironmentRegistry {
     })
     this.shellControllers.set(envId, shellController)
     void shellController.init().catch(() => {})
+    void this.ensureServerConfigHydrated(envId)
     return supervisor
+  }
+
+  private bumpServerConfigGeneration(environmentId: EnvironmentId): number {
+    const next = (this.serverConfigGeneration.get(environmentId) ?? 0) + 1
+    this.serverConfigGeneration.set(environmentId, next)
+    return next
+  }
+
+  private ensureServerConfigHydrated(environmentId: EnvironmentId): Promise<void> {
+    if (this.serverConfigs.has(environmentId)) return Promise.resolve()
+    const existing = this.serverConfigHydrations.get(environmentId)
+    if (existing) return existing
+    const generation = this.serverConfigGeneration.get(environmentId) ?? 0
+    const promise = (async () => {
+      let cached: CachedServerConfig | null = null
+      try {
+        cached = await this.envCache.loadServerConfig(environmentId, isCachedServerConfig)
+      } catch {
+        return
+      }
+      if (
+        this.disposed ||
+        !this.entries.has(environmentId) ||
+        (this.serverConfigGeneration.get(environmentId) ?? 0) !== generation
+      ) {
+        return
+      }
+      if (!cached) return
+      if (cached.environmentId !== environmentId) {
+        void this.envCache.removeServerConfig(environmentId).catch(() => {})
+        return
+      }
+      this.serverConfigs.set(environmentId, cached)
+      this.notify()
+    })().finally(() => {
+      if (this.serverConfigHydrations.get(environmentId) === promise) {
+        this.serverConfigHydrations.delete(environmentId)
+      }
+    })
+    this.serverConfigHydrations.set(environmentId, promise)
+    return promise
+  }
+
+  private recordLiveServerConfig(
+    environmentId: EnvironmentId,
+    config: CachedServerConfig,
+  ): void {
+    if (this.disposed || !this.entries.has(environmentId) || config.environmentId !== environmentId) {
+      return
+    }
+    this.bumpServerConfigGeneration(environmentId)
+    this.serverConfigs.set(environmentId, config)
+    this.notify()
+    void this.envCache.saveServerConfig(environmentId, config).catch(() => {})
+  }
+
+  private clearServerConfig(environmentId: EnvironmentId, forgetPersisted: boolean): void {
+    this.bumpServerConfigGeneration(environmentId)
+    this.serverConfigs.delete(environmentId)
+    this.serverConfigHydrations.delete(environmentId)
+    if (forgetPersisted) {
+      void this.envCache.removeServerConfig(environmentId).catch(() => {})
+    }
   }
 
   private async persistCatalog(): Promise<void> {
@@ -536,6 +656,10 @@ export class EnvironmentRegistry {
 
   getSupervisor(environmentId: EnvironmentId): EnvironmentSupervisor | undefined {
     return this.supervisors.get(environmentId)
+  }
+
+  getServerConfig(environmentId: EnvironmentId): CachedServerConfig | null {
+    return this.serverConfigs.get(environmentId) ?? null
   }
 
   async setLoadBalancingWeight(environmentId: EnvironmentId, weight: number): Promise<void> {
@@ -704,6 +828,7 @@ export class EnvironmentRegistry {
     if (this.disposed || this.entries.get(envId) !== nextEntry) {
       throw new DOMException('Pairing target changed', 'AbortError')
     }
+    this.recordLiveServerConfig(envId, buildCachedServerConfig(exchanged.descriptor))
     this.ensureSupervisor(nextEntry).retryNow()
     this.notify()
     return nextEntry
@@ -832,6 +957,7 @@ export class EnvironmentRegistry {
       this.states.delete(id)
       this.shellControllers.get(id)?.dispose({ forgetCache: true })
       this.shellControllers.delete(id)
+      this.clearServerConfig(id, persistRemoval)
       supervisor?.dispose()
     }
 
@@ -1227,6 +1353,14 @@ export class EnvironmentRegistry {
     this.cloudEnvironments = []
     this.entries.clear()
     this.resources.clear()
+    if (forgetCache) {
+      for (const envId of this.serverConfigs.keys()) {
+        void this.envCache.removeServerConfig(envId).catch(() => {})
+      }
+    }
+    this.serverConfigs.clear()
+    this.serverConfigGeneration.clear()
+    this.serverConfigHydrations.clear()
     this.snapshotCache = null
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.onNetworkChange)

@@ -1,5 +1,5 @@
 import { DeviceGlyph } from '../../components/DeviceGlyph'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ExternalLink, History, Loader2, RefreshCw, X } from 'lucide-react'
 import {
   normalizePeerRelayMessage,
@@ -17,7 +17,14 @@ import {
   getSharedEnvironmentRegistry,
   useEnvironmentRuntimeSnapshot,
 } from '../../environment-runtime/public/index'
-import { closePeerThreadViewer, usePeerThreadViewerTarget } from './peerThreadViewerStore'
+import {
+  closePeerThreadViewer,
+  isPeerThreadDeletedError,
+  removePeerThreadSnapshot,
+  savePeerThreadSnapshot,
+  usePeerThreadCachedSnapshot,
+  usePeerThreadViewerTarget,
+} from './peerThreadViewerStore'
 
 /** 75s client silent-stream watchdog (server emits 15s keepalives + 60s upstream watchdog). */
 const CLIENT_STREAM_WATCHDOG_MS = 75_000
@@ -118,13 +125,23 @@ export function PeerThreadViewerDrawer({
 }) {
   const zh = lang === 'zh'
   const target = usePeerThreadViewerTarget()
+  const cachedSnapshot = usePeerThreadCachedSnapshot()
   const runtimeSnapshot = useEnvironmentRuntimeSnapshot()
 
+  const targetKey = target ? `${target.environmentId}\0${target.threadId}` : null
+  const activeTargetKeyRef = useRef<string | null>(targetKey)
+  activeTargetKeyRef.current = targetKey
+
   const [messages, setMessages] = useState<PeerRelayThreadMessage[]>([])
+  const messagesRef = useRef<PeerRelayThreadMessage[]>([])
+  messagesRef.current = messages
   const [hasMoreHistory, setHasMoreHistory] = useState(false)
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [remoteTitle, setRemoteTitle] = useState<string | null>(null)
+  const [liveStateKey, setLiveStateKey] = useState<string | null>(null)
+  const remoteTitleRef = useRef<string | null>(null)
+  remoteTitleRef.current = remoteTitle
 
   const [liveEntries, setLiveEntries] = useState<LiveStreamEntry[]>([])
   const [streamPhase, setStreamPhase] = useState<'connecting' | 'live' | 'stale' | 'error'>(
@@ -138,21 +155,48 @@ export function PeerThreadViewerDrawer({
   const loadHistoryPage = useCallback(
     async (cursor?: string | null) => {
       if (!target) return
+      const reqEnv = target.environmentId
+      const reqThread = target.threadId
+      const reqKey = `${reqEnv}\0${reqThread}`
       setLoadingHistory(true)
       try {
         const page = await peerThreadRelayApi.history({
-          environmentId: target.environmentId,
-          threadId: target.threadId,
+          environmentId: reqEnv,
+          threadId: reqThread,
           cursor,
           limit: 20,
         })
-        setMessages((prev) => (cursor ? [...page.messages, ...prev] : [...page.messages]))
+        if (activeTargetKeyRef.current !== reqKey) return
+        setLiveStateKey(reqKey)
+        const nextMessages = cursor
+          ? [...page.messages, ...messagesRef.current]
+          : [...page.messages]
+        messagesRef.current = nextMessages
+        setMessages(nextMessages)
         setHasMoreHistory(page.hasMore)
         setNextCursor(page.nextCursor)
+        void savePeerThreadSnapshot({
+          environmentId: reqEnv,
+          threadId: reqThread,
+          title: remoteTitleRef.current ?? target.title ?? null,
+          messages: nextMessages,
+          hasMoreHistory: page.hasMore,
+          nextCursor: page.nextCursor,
+        })
       } catch (error) {
+        if (activeTargetKeyRef.current !== reqKey) return
+        if (isPeerThreadDeletedError(error)) {
+          void removePeerThreadSnapshot(reqEnv, reqThread)
+          setMessages([])
+          setHasMoreHistory(false)
+          setNextCursor(null)
+          setLiveStateKey(reqKey)
+        }
         setErrorMessage(error instanceof Error ? error.message : String(error))
       } finally {
-        setLoadingHistory(false)
+        if (activeTargetKeyRef.current === reqKey) {
+          setLoadingHistory(false)
+        }
       }
     },
     [target],
@@ -165,14 +209,24 @@ export function PeerThreadViewerDrawer({
       setExpandedItems({})
       setErrorMessage(null)
       setRemoteTitle(null)
+      setLiveStateKey(null)
       return
     }
 
+    const reqKey = `${target.environmentId}\0${target.threadId}`
     let cancelled = false
     let activeSubscriptionId: string | null = null
     let unlistenStream: (() => void) | null = null
     let watchdogTimer: ReturnType<typeof setTimeout> | null = null
     let localSeq = 0
+
+    const discardDeletedThread = () => {
+      void removePeerThreadSnapshot(target.environmentId, target.threadId)
+      setMessages([])
+      setHasMoreHistory(false)
+      setNextCursor(null)
+      setLiveStateKey(reqKey)
+    }
 
     const armWatchdog = () => {
       if (watchdogTimer !== null) clearTimeout(watchdogTimer)
@@ -186,6 +240,13 @@ export function PeerThreadViewerDrawer({
     setStreamPhase('connecting')
     setErrorMessage(null)
     if (reconnectNonce === 0) {
+      setMessages([])
+      setHasMoreHistory(false)
+      setNextCursor(null)
+      setRemoteTitle(null)
+      setLiveEntries([])
+      setExpandedItems({})
+      setLiveStateKey(null)
       void loadHistoryPage()
     }
 
@@ -207,32 +268,65 @@ export function PeerThreadViewerDrawer({
           armWatchdog()
           if (event.item.kind === 'snapshot') {
             const snap = normalizePeerRelaySnapshot(event.item.snapshot)
-            setRemoteTitle(snap.title || null)
+            const nextTitle = snap.title || null
+            setRemoteTitle(nextTitle)
+            setLiveStateKey(reqKey)
             if (snap.messages.length > 0) {
               setMessages(snap.messages)
             }
-            if (snap.hasMoreHistory !== undefined || snap.nextHistoryCursor !== null) {
-              setHasMoreHistory(Boolean(snap.hasMoreHistory))
-              setNextCursor(snap.nextHistoryCursor ?? null)
+            const nextHasMore =
+              snap.hasMoreHistory !== undefined || snap.nextHistoryCursor !== null
+                ? Boolean(snap.hasMoreHistory)
+                : undefined
+            const nextHistoryCursor =
+              snap.hasMoreHistory !== undefined || snap.nextHistoryCursor !== null
+                ? (snap.nextHistoryCursor ?? null)
+                : undefined
+            if (nextHasMore !== undefined) {
+              setHasMoreHistory(nextHasMore)
+              setNextCursor(nextHistoryCursor ?? null)
+            }
+            if (snap.messages.length > 0 || nextTitle) {
+              void savePeerThreadSnapshot({
+                environmentId: target.environmentId,
+                threadId: target.threadId,
+                title: nextTitle,
+                messages: snap.messages,
+                ...(nextHasMore !== undefined ? { hasMoreHistory: nextHasMore } : {}),
+                ...(nextHistoryCursor !== undefined ? { nextCursor: nextHistoryCursor } : {}),
+              })
             }
             return
           }
           if (event.item.kind === 'event' && event.item.message) {
             const msg = normalizePeerRelayMessage(event.item.message)
-            setMessages((prev) =>
-              prev.some((m) => m.id === msg.id)
-                ? prev.map((m) => (m.id === msg.id ? msg : m))
-                : [...prev, msg],
-            )
+            setLiveStateKey(reqKey)
+            const prev = messagesRef.current
+            const nextMessages = prev.some((m) => m.id === msg.id)
+              ? prev.map((m) => (m.id === msg.id ? msg : m))
+              : [...prev, msg]
+            messagesRef.current = nextMessages
+            setMessages(nextMessages)
+            void savePeerThreadSnapshot({
+              environmentId: target.environmentId,
+              threadId: target.threadId,
+              title: remoteTitleRef.current ?? target.title ?? null,
+              messages: nextMessages,
+            })
           }
           if (event.item.kind === 'event' && event.item.error) {
+            if (isPeerThreadDeletedError(event.item.error)) discardDeletedThread()
             setStreamPhase('error')
             setErrorMessage(event.item.error)
             return
           }
           if (event.item.kind === 'status_changed' && event.item.error) {
+            if (isPeerThreadDeletedError(event.item.error)) discardDeletedThread()
             setStreamPhase('error')
             setErrorMessage(event.item.error)
+          }
+          if (event.item.kind === 'closed' && isPeerThreadDeletedError(event.item.reason)) {
+            discardDeletedThread()
           }
           const entry = summarizeStreamPayload(event, localSeq)
           if (entry) {
@@ -249,16 +343,27 @@ export function PeerThreadViewerDrawer({
           return
         }
         activeSubscriptionId = sub.subscriptionId
-        if (sub.snapshot?.title) setRemoteTitle(sub.snapshot.title)
+        const snapTitle = sub.snapshot?.title || null
+        if (snapTitle) setRemoteTitle(snapTitle)
         if (sub.snapshot?.messages?.length) {
+          setLiveStateKey(reqKey)
           setMessages(sub.snapshot.messages)
           setHasMoreHistory(Boolean(sub.snapshot.hasMoreHistory))
           setNextCursor(sub.snapshot.nextHistoryCursor ?? null)
+          void savePeerThreadSnapshot({
+            environmentId: target.environmentId,
+            threadId: target.threadId,
+            title: snapTitle ?? target.title ?? null,
+            messages: sub.snapshot.messages,
+            hasMoreHistory: Boolean(sub.snapshot.hasMoreHistory),
+            nextCursor: sub.snapshot.nextHistoryCursor ?? null,
+          })
         }
         setStreamPhase('live')
         armWatchdog()
       } catch (error) {
         if (cancelled) return
+        if (isPeerThreadDeletedError(error)) discardDeletedThread()
         setStreamPhase('error')
         setErrorMessage(error instanceof Error ? error.message : String(error))
       }
@@ -338,6 +443,19 @@ export function PeerThreadViewerDrawer({
 
   if (!target) return null
 
+  const hasLiveData = targetKey !== null && liveStateKey === targetKey
+  const activeCached =
+    cachedSnapshot &&
+    cachedSnapshot.environmentId === target.environmentId &&
+    cachedSnapshot.threadId === target.threadId
+      ? cachedSnapshot
+      : null
+  const displayedMessages = hasLiveData ? messages : (activeCached?.messages ?? messages)
+  const displayedHasMoreHistory = hasLiveData ? hasMoreHistory : (activeCached?.hasMoreHistory ?? false)
+  const displayedNextCursor = hasLiveData ? nextCursor : (activeCached?.nextCursor ?? null)
+  const displayedTitle =
+    target.title || (hasLiveData ? remoteTitle : (remoteTitle ?? activeCached?.title)) || target.threadId
+
   const knownEntry = runtimeSnapshot.entries.find(
     (entry) => entry.target.environmentId === target.environmentId,
   )
@@ -379,7 +497,7 @@ export function PeerThreadViewerDrawer({
               </span>
             </div>
             <h3 className="mt-0.5 truncate text-sm font-semibold text-[var(--text)]">
-              {target.title || remoteTitle || target.threadId}
+              {displayedTitle}
             </h3>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -411,13 +529,13 @@ export function PeerThreadViewerDrawer({
         <div className="custom-scrollbar flex-1 space-y-3 overflow-y-auto p-4">
           {errorMessage && <ErrorNotice message={errorMessage} />}
 
-          {hasMoreHistory && (
+          {displayedHasMoreHistory && (
             <div className="flex justify-center">
               <Button
                 size="sm"
                 variant="default"
                 disabled={loadingHistory}
-                onClick={() => void loadHistoryPage(nextCursor)}
+                onClick={() => void loadHistoryPage(displayedNextCursor)}
               >
                 <History size={13} aria-hidden="true" />
                 <span>{zh ? '加载更早历史' : 'Load older messages'}</span>
@@ -425,7 +543,7 @@ export function PeerThreadViewerDrawer({
             </div>
           )}
 
-          {messages.map((msg) => (
+          {displayedMessages.map((msg) => (
             <article
               key={msg.id}
               className="rounded-xl border border-[var(--border)] bg-[var(--theme-surface-soft)] p-3 text-xs"
@@ -485,7 +603,7 @@ export function PeerThreadViewerDrawer({
             </section>
           )}
 
-          {!loadingHistory && messages.length === 0 && liveEntries.length === 0 && !errorMessage && (
+          {!loadingHistory && displayedMessages.length === 0 && liveEntries.length === 0 && !errorMessage && (
             <p className="py-8 text-center text-xs text-[var(--text-muted)]">
               {zh
                 ? '正在等待远端节点推送会话输出…'
