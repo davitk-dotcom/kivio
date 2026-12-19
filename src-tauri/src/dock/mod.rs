@@ -3,6 +3,7 @@
 //! 架构思路参考 LiveAgent 的 Right Dock，按 kivio 惯例精简重写（命令返回
 //! `Result<T, String>`，响应结构体 serde camelCase）。
 
+mod cache;
 pub mod fs;
 pub mod git;
 pub mod pull_requests;
