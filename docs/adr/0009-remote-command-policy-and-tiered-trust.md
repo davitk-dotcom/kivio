@@ -19,7 +19,7 @@ status: accepted
 
 | 命令档位（`CommandTier`） | 含义与典型能力 | 允许的调用方（`SessionTier`） |
 | :--- | :--- | :--- |
-| `LocalPhysicalOnly` (`local_physical_only`) | 依赖宿主机物理桌面窗口、硬件或 OS 本地交互的能力：Lens、划词/截图翻译、桌宠、窗口材质/弹窗、全局热键、`launch_at_startup`、macOS iMessage、`open/reveal` 本地文件/编辑器、OS 权限引导、原生语音 helper、桌面自更新。 | 仅本机桌面窗口内 IPC（永不经远端 RPC 分发） |
+| `LocalPhysicalOnly` (`local_physical_only`) | 依赖宿主机物理桌面窗口、硬件或 OS 本地交互的能力：Lens、划词/截图翻译、窗口材质/弹窗、全局热键、`launch_at_startup`、macOS iMessage、`open/reveal` 本地文件/编辑器、OS 权限引导、桌面自更新。 | 仅本机桌面窗口内 IPC（永不经远端 RPC 分发） |
 | `LocalAdminOnly` (`local_admin_only`) | 宿主机身份根与主机级管理：配对码签发、会话吊销、主令牌重置、Kivio Link 宿主配置与设备审批、本机 SSH/隧道/ClientStore、全量备份导入导出、Vault、外部 CLI 安装与宿主级 MCP 探针重载。 | `local_admin`（本机桌面端复用守护进程或宿主机 CLI） |
 | `OwnerFullDevice` (`owner_full_device`) | 宿主机开发工作流与高权限环境配置：工作区文件/Git/PR/终端写操作、项目根目录创建与修改、MCP/Hooks/LSP/工作目录/审批策略设置、画布宿主节点（`action.command` / `action.file` / `action.clipboard`）、定时任务 Shell 前置预检、自托管 IM（OneBot/Mattermost/Matrix）`serverUrl` 配置。 | `local_admin`、`owner_full_device` |
 | `SessionBasic` (`session_basic`) | 日常聊天读写、审批响应、Bot 与事项管理、项目/Git/文件只读浏览、笔记/知识库/媒体站与常规界面偏好设置。 | `local_admin`、`owner_full_device`、`session_basic`（及满足读写与 `requires_full_scope` 约束的 `scoped`） |

@@ -579,7 +579,7 @@
     max-height: calc(var(--kv-vvh, 100dvh) - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) !important;
   }
 
-  /* 11. 中心页（Tasks / Assistants / Knowledge / Notes / Media / Extensions）移动端顶栏避让与排版收敛 */
+  /* 11. 中心页（Tasks / Assistants / Knowledge / Notes / Media）移动端顶栏避让与排版收敛 */
   .chat-center-page.pt-12 {
     padding-top: calc(48px + env(safe-area-inset-top)) !important;
   }

@@ -314,7 +314,7 @@ export function connectionProjectionPhase(
 /**
  * 3-Bucket Ownership Split:
  * 1. Environment-Owned: conversations, sets, projects, bots, ImGateway channels, scheduled tasks, automations, settings CAS.
- * 2. Host-Physical: Lens, screenshot OCR, replace translation, desktop pet, global shortcuts, native voice helper.
+ * 2. Host-Physical: Lens, screenshot OCR, replace translation, global shortcuts.
  * 3. Client-Local: connection catalog, route order, DPoP keypair, UI theme/font scale, load-balancing weights.
  */
 export type EnvironmentOwnershipBucket = 'environment-owned' | 'host-physical' | 'client-local'
