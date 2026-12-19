@@ -9,8 +9,16 @@ import {
   type EnvironmentAuxiliaryCacheStorage,
 } from '../../environment-runtime/public/index'
 
-const defaultStorage = createBrowserEnvironmentCacheStorage()
-let activeStorage: EnvironmentAuxiliaryCacheStorage = defaultStorage
+let defaultStorage: EnvironmentAuxiliaryCacheStorage | null = null
+let activeStorage: EnvironmentAuxiliaryCacheStorage | null = null
+
+function getActiveStorage(): EnvironmentAuxiliaryCacheStorage {
+  if (activeStorage) return activeStorage
+  if (!defaultStorage) {
+    defaultStorage = createBrowserEnvironmentCacheStorage()
+  }
+  return defaultStorage
+}
 
 const memory = new Map<string, GitBranchesResult>()
 const keysByEnvironment = new Map<string, Set<string>>()
@@ -103,7 +111,7 @@ export async function loadCachedVcsRefs(
   const expectedReset = resetGeneration
   let cached: GitBranchesResult | null = null
   try {
-    cached = await activeStorage.loadVcsRefs<GitBranchesResult>(
+    cached = await getActiveStorage().loadVcsRefs<GitBranchesResult>(
       environmentId,
       workdir,
       isGitBranchesResult,
@@ -137,7 +145,7 @@ export async function saveCachedVcsRefs(
   }
   setMemoryEntry(environmentId, workdir, refs)
   try {
-    return await activeStorage.saveVcsRefs(environmentId, workdir, refs)
+    return await getActiveStorage().saveVcsRefs(environmentId, workdir, refs)
   } catch {
     return false
   }
@@ -153,7 +161,7 @@ export async function invalidateVcsRefs(
   envGenerations.set(environmentId, getVcsRefsGeneration(environmentId) + 1)
   clearMemoryForEnvironment(environmentId)
   try {
-    await activeStorage.clearVcsRefs(environmentId)
+    await getActiveStorage().clearVcsRefs(environmentId)
   } catch {
     // Unavailable storage must not break Git mutations.
   }
@@ -163,7 +171,7 @@ export async function invalidateVcsRefs(
 export function setVcsRefsCacheStorageForTests(
   storage: EnvironmentAuxiliaryCacheStorage | null,
 ): void {
-  activeStorage = storage ?? defaultStorage
+  activeStorage = storage
 }
 
 /** Test-only helper to clear memory cache (and optionally persisted store). */
@@ -178,7 +186,7 @@ export function resetVcsRefsCache({
   if (environmentId !== undefined) {
     envGenerations.delete(environmentId)
     clearMemoryForEnvironment(environmentId)
-    if (!keepStorage) void activeStorage.clearVcsRefs(environmentId).catch(() => {})
+    if (!keepStorage) void getActiveStorage().clearVcsRefs(environmentId).catch(() => {})
     return
   }
   const trackedEnvs = [...new Set([...keysByEnvironment.keys(), ...envGenerations.keys(), environmentView().environmentId])]
@@ -187,7 +195,7 @@ export function resetVcsRefsCache({
   envGenerations.clear()
   if (!keepStorage) {
     for (const envId of trackedEnvs) {
-      void activeStorage.clearVcsRefs(envId).catch(() => {})
+      void getActiveStorage().clearVcsRefs(envId).catch(() => {})
     }
   }
 }

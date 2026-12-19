@@ -25,8 +25,16 @@ export interface CachedPeerThreadSnapshot {
 const MAX_CACHED_MESSAGES = 60
 const MAX_MESSAGE_CONTENT_CHARS = 16_384
 
-const defaultStorage = createBrowserEnvironmentCacheStorage()
-let activeStorage: EnvironmentAuxiliaryCacheStorage = defaultStorage
+let defaultStorage: EnvironmentAuxiliaryCacheStorage | null = null
+let activeStorage: EnvironmentAuxiliaryCacheStorage | null = null
+
+function getActiveStorage(): EnvironmentAuxiliaryCacheStorage {
+  if (activeStorage) return activeStorage
+  if (!defaultStorage) {
+    defaultStorage = createBrowserEnvironmentCacheStorage()
+  }
+  return defaultStorage
+}
 
 let currentViewerTarget: PeerThreadViewerTarget | null = null
 let currentCachedSnapshot: CachedPeerThreadSnapshot | null = null
@@ -149,7 +157,7 @@ export function openPeerThreadViewer(target: PeerThreadViewerTarget): void {
   if (syncHit) return
 
   const expectedThreadGen = getThreadGeneration(key)
-  void activeStorage
+  void getActiveStorage()
     .loadThread<CachedPeerThreadSnapshot>(
       target.environmentId,
       target.threadId,
@@ -158,7 +166,7 @@ export function openPeerThreadViewer(target: PeerThreadViewerTarget): void {
     .then((loaded) => {
       if (!loaded) return
       if (loaded.environmentId !== target.environmentId || loaded.threadId !== target.threadId) {
-        void activeStorage.removeThread(target.environmentId, target.threadId).catch(() => {})
+        void getActiveStorage().removeThread(target.environmentId, target.threadId).catch(() => {})
         return
       }
       // Never let a delayed IndexedDB read overwrite newer live data or resurrect a deleted thread.
@@ -218,7 +226,7 @@ export async function savePeerThreadSnapshot(input: {
     emitViewerChange()
   }
   try {
-    return await activeStorage.saveThread(input.environmentId, input.threadId, compact)
+    return await getActiveStorage().saveThread(input.environmentId, input.threadId, compact)
   } catch {
     return false
   }
@@ -241,7 +249,7 @@ export async function removePeerThreadSnapshot(
     emitViewerChange()
   }
   try {
-    await activeStorage.removeThread(environmentId, threadId)
+    await getActiveStorage().removeThread(environmentId, threadId)
   } catch {
     // Unavailable storage must not break cleanup.
   }
@@ -307,7 +315,7 @@ export function parsePeerDelegatedThreadId(rawId: string): PeerThreadViewerTarge
 export function setPeerThreadCacheStorageForTests(
   storage: EnvironmentAuxiliaryCacheStorage | null,
 ): void {
-  activeStorage = storage ?? defaultStorage
+  activeStorage = storage
 }
 
 /** Test-only helper to reset viewer state and memory cache (optionally keeping IndexedDB). */
@@ -320,7 +328,7 @@ export function resetPeerThreadViewerStoreForTests({ keepStorage = false } = {})
   threadGenerations.clear()
   if (!keepStorage) {
     for (const entry of entries) {
-      void activeStorage.removeThread(entry.environmentId, entry.threadId).catch(() => {})
+      void getActiveStorage().removeThread(entry.environmentId, entry.threadId).catch(() => {})
     }
   }
   emitViewerChange()
