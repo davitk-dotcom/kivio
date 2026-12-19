@@ -76,12 +76,16 @@ export function CacheStorageSection({
   hostCachesAvailable?: boolean
 }) {
   const zh = lang === 'zh'
+  const zhRef = useRef(zh)
+  zhRef.current = zh
   const [hostSummary, setHostSummary] = useState<CacheStorageSummary | null>(null)
   const [clientSummary, setClientSummary] = useState<ClientCacheInspectionSummary | null>(null)
   const [loading, setLoading] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const requestIdRef = useRef(0)
+  const inspectIdRef = useRef(0)
+  const clearingRef = useRef(false)
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -94,6 +98,7 @@ export function CacheStorageSection({
   const inspect = useCallback(
     async (userInitiated: boolean) => {
       const reqId = ++requestIdRef.current
+      const inspectId = ++inspectIdRef.current
       setLoading(true)
       if (userInitiated) setStatusMessage(null)
       try {
@@ -107,15 +112,16 @@ export function CacheStorageSection({
       } catch (error) {
         if (!mountedRef.current || requestIdRef.current !== reqId) return
         if (userInitiated) {
-          notifyError(`${zh ? '读取缓存大小失败' : 'Failed to inspect caches'}: ${formatErrorMessage(error)}`)
+          const isZh = zhRef.current
+          notifyError(`${isZh ? '读取缓存大小失败' : 'Failed to inspect caches'}: ${formatErrorMessage(error)}`)
         }
       } finally {
-        if (mountedRef.current && requestIdRef.current === reqId) {
+        if (mountedRef.current && inspectIdRef.current === inspectId) {
           setLoading(false)
         }
       }
     },
-    [hostCachesAvailable, zh],
+    [hostCachesAvailable],
   )
 
   useEffect(() => {
@@ -123,7 +129,8 @@ export function CacheStorageSection({
   }, [inspect])
 
   const handleClear = useCallback(async () => {
-    if (clearing) return
+    if (clearingRef.current) return
+    clearingRef.current = true
     const reqId = ++requestIdRef.current
     setClearing(true)
     setStatusMessage(null)
@@ -136,16 +143,17 @@ export function CacheStorageSection({
       if (!mountedRef.current || requestIdRef.current !== reqId) return
       setHostSummary(nextHost)
       setClientSummary(nextClient)
-      setStatusMessage(zh ? '已清理全部可重建缓存。' : 'Rebuildable caches cleared.')
+      setStatusMessage(zhRef.current ? '已清理全部可重建缓存。' : 'Rebuildable caches cleared.')
     } catch (error) {
       if (!mountedRef.current || requestIdRef.current !== reqId) return
-      notifyError(`${zh ? '清理缓存失败' : 'Failed to clear caches'}: ${formatErrorMessage(error)}`)
+      notifyError(`${zhRef.current ? '清理缓存失败' : 'Failed to clear caches'}: ${formatErrorMessage(error)}`)
     } finally {
-      if (mountedRef.current && requestIdRef.current === reqId) {
+      clearingRef.current = false
+      if (mountedRef.current) {
         setClearing(false)
       }
     }
-  }, [clearing, hostCachesAvailable, zh])
+  }, [hostCachesAvailable])
 
   const hostBytes = hostCachesAvailable ? (hostSummary?.totalBytes ?? 0) : 0
   const clientBytes = clientSummary?.totalBytes ?? 0

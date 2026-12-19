@@ -126,4 +126,35 @@ describe('CacheStorageSection', () => {
     await user.click(screen.getByRole('button', { name: 'Clear cache' }))
     await waitFor(() => expect(notifySpy).toHaveBeenCalledWith(expect.stringContaining('permission denied')))
   })
+
+  it('does not re-inspect on language toggle and never leaves buttons stuck disabled when props change mid-clear', async () => {
+    const user = userEvent.setup()
+    let resolveClear!: (summary: CacheStorageSummary) => void
+    const clearPromise = new Promise<CacheStorageSummary>((resolve) => {
+      resolveClear = resolve
+    })
+    const getHost = vi.spyOn(tauriApi.api, 'getCacheStorageSummary').mockResolvedValue(POPULATED_HOST_SUMMARY)
+    vi.spyOn(tauriApi.api, 'clearAppCaches').mockReturnValue(clearPromise)
+    vi.spyOn(clientCacheDb, 'inspectClientCaches').mockResolvedValue(POPULATED_CLIENT_SUMMARY)
+    vi.spyOn(clientCacheDb, 'clearAllClientCaches').mockResolvedValue(undefined)
+
+    const { rerender } = render(<CacheStorageSection lang="zh" hostCachesAvailable={true} />)
+    await screen.findByText(/总计 5\.0 KB/)
+    expect(getHost).toHaveBeenCalledTimes(1)
+
+    // Language toggle should NOT re-trigger disk inspection
+    rerender(<CacheStorageSection lang="en" hostCachesAvailable={true} />)
+    expect(getHost).toHaveBeenCalledTimes(1)
+
+    // Start clearing, then toggle hostCachesAvailable mid-flight (bumping requestIdRef via re-inspect)
+    await user.click(screen.getByRole('button', { name: 'Clear cache' }))
+    expect(screen.getByRole('button', { name: 'Clearing…' })).toBeDisabled()
+    rerender(<CacheStorageSection lang="en" hostCachesAvailable={false} />)
+
+    resolveClear(EMPTY_HOST_SUMMARY)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Clear cache' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled()
+    })
+  })
 })
