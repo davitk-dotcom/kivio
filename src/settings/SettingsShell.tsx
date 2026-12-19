@@ -92,6 +92,8 @@ const UI_FONT_BASE_PX = 14
 
 export interface SettingsShellProps {
   variant: 'standalone' | 'embedded'
+  /** Embedded keep-alive visibility; false suspends global keydown capture while hidden. */
+  active?: boolean
   onClose: () => void
   onSettingsChange: () => void
   onReady?: () => void
@@ -112,7 +114,7 @@ export interface SettingsShellProps {
 }
 
 export interface SettingsShellHandle {
-  requestClose: (options?: SettingsCloseOptions) => void
+  requestClose: (options?: SettingsCloseOptions) => Promise<boolean>
 }
 
 /** 快捷键作用域。原本是组件体内的局部 type，抽 HotkeysTab 后需要跨模块共享，提到模块作用域。 */
@@ -152,7 +154,7 @@ function resolveEffectiveChatMaxOutput(settings: SettingsData, fallbackTokens: n
  * 设置面板主组件（standalone / embedded 双宿主）
  */
 export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>(function SettingsShell(
-  { variant, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
+  { variant, active = true, onClose, onSettingsChange, onReady, reserveTrafficLightSpace = false, initialTab, onTabChange, hideNav = false, navFooter, renderSessionCenter, renderPluginCenter, renderReleaseNotes, onOpenReleaseHighlights, resolveReleaseHighlightsLabel },
   ref,
 ) {
   const onSettingsChangeRef = useRef(onSettingsChange)
@@ -471,19 +473,35 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     }
   }, [saveWarning])
 
+  const closeRequestRef = useRef<Promise<boolean> | null>(null)
+
   /**
    * 关闭设置页：默认等待 flush 成功；显式 waitForSave=false 才立即退场。
+   * 返回 true 表示已放行并触发 onClose，false 表示被录制/用户取消/保存失败阻止。
    */
-  const handleCloseRequest = useCallback((options?: SettingsCloseOptions) => {
-    if (recordingTarget) return
-    void (async () => {
+  const handleCloseRequest = useCallback((options?: SettingsCloseOptions): Promise<boolean> => {
+    if (recordingTarget) return Promise.resolve(false)
+    if (closeRequestRef.current && options?.waitForSave !== false) {
+      return closeRequestRef.current
+    }
+    const run = (async (): Promise<boolean> => {
       if (themeDraft && !await confirmDialog({
         message: lang === 'zh' ? '自定义主题尚未保存。放弃编辑并关闭？' : 'The custom theme is not saved. Discard edits and close?',
         danger: true,
-      })) return
+      })) return false
       setThemeDraft(null)
-      await editorController.requestClose(onClose, options)
+      let closed = false
+      await editorController.requestClose(() => {
+        closed = true
+        onClose()
+      }, options)
+      return closed
     })()
+    closeRequestRef.current = run
+    void run.finally(() => {
+      if (closeRequestRef.current === run) closeRequestRef.current = null
+    })
+    return run
   }, [editorController, onClose, recordingTarget, themeDraft, lang])
 
   useImperativeHandle(ref, () => ({ requestClose: handleCloseRequest }), [handleCloseRequest])
@@ -500,6 +518,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
 
   // 全局键盘：Esc 关闭、Cmd/Ctrl+S 立即 flush；弹窗打开时优先处理弹窗内的 Esc
   useEffect(() => {
+    if (!active) return
     const handler = (e: KeyboardEvent) => {
       if (recordingTarget) return
       // 应用内确认框（原生 <dialog>）和自带 Esc 处理的弹窗/下拉菜单自己处理 Esc；
@@ -529,7 +548,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       }
 
       if (e.key === 'Escape') {
-        handleCloseRequest()
+        void handleCloseRequest()
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
         if (hasUnsavedChanges) void persistSettingsNow()
@@ -538,6 +557,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     window.addEventListener('keydown', handler, true)
     return () => window.removeEventListener('keydown', handler, true)
   }, [
+    active,
     handleCloseRequest,
     recordingTarget,
     confirmDeleteProviderId,

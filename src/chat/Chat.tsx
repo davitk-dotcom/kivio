@@ -717,9 +717,11 @@ const ChatEditor = memo(function ChatEditor({
       : undefined)
   }, [executionOwner, popoutOwner, readingAnchor, warmConversationCache])
 
+  const reconcilingPopoutsRef = useRef(false)
   const occupyConversationInMain = useCallback((
     conversationId: string,
     source?: Conversation | ConversationListItem | null,
+    options?: { syncRoute?: boolean },
   ) => {
     if (currentConversationRef.current?.id !== conversationId) rememberDisplayedConversation()
     invalidateConversationTransition()
@@ -735,7 +737,9 @@ const ChatEditor = memo(function ChatEditor({
     if (getStreamCoarse().streaming) {
       setStreamCoarse({ streaming: false, streamFrozen: false, cancelling: false })
     }
-    setHash(conversationHash(conversationId))
+    if (options?.syncRoute !== false) {
+      setHash(conversationHash(conversationId))
+    }
   }, [applyConversation, previewOwner, rememberDisplayedConversation])
 
   /** 后台异步结果只能更新它发起时所属的会话，不能把用户后来打开的会话顶掉。 */
@@ -1063,7 +1067,13 @@ const ChatEditor = memo(function ChatEditor({
         : 'The conversation is still updating. Open it again to retry.')
     },
     focusPopout: (conversationId) => { void chatApi.focusConversationPopout(conversationId) },
-    occupyPopout: (conversationId) => occupyConversationInMain(conversationId, currentConversationRef.current),
+    occupyPopout: (conversationId) => {
+      const path = hashPath()
+      const onConversationRoute = getRouteConversationId() !== null || path === 'chat' || path === ''
+      occupyConversationInMain(conversationId, currentConversationRef.current, {
+        syncRoute: !reconcilingPopoutsRef.current || onConversationRoute,
+      })
+    },
     prepareSelection: (focusMessageId, fresh, focusReasoning) => {
       setImageViewer(null)
       if (fresh) {
@@ -1144,15 +1154,24 @@ const ChatEditor = memo(function ChatEditor({
     chatView,
     onOpenSettingsTab: openEmbeddedSettings,
   })
+  const { markOnboardingFinished } = updateExperience
 
   const handleOnboardingExit = useCallback(() => {
-    updateExperience.markOnboardingFinished()
+    markOnboardingFinished()
     setChatView('conversation')
     syncConversationRoute(null)
-  }, [syncConversationRoute, updateExperience])
+  }, [markOnboardingFinished, syncConversationRoute])
 
   const reloadConversation = navigation.reloadConversation
   const handleSelectConversation = navigation.selectConversation
+  const reconcilePopouts = useCallback((previous: ReadonlySet<string>, next: ReadonlySet<string>) => {
+    reconcilingPopoutsRef.current = true
+    try {
+      return navigation.reconcilePopouts(previous, next)
+    } finally {
+      reconcilingPopoutsRef.current = false
+    }
+  }, [navigation])
 
   const loadDefaultModel = useCallback(async () => {
     try {
@@ -1294,8 +1313,8 @@ const ChatEditor = memo(function ChatEditor({
     if (!supportsPopouts || view !== environmentView()) return
     const change = popoutOwner.changed(payload.conversationIds)
     setExclusiveConversationIds(change.next)
-    void navigation.reconcilePopouts(change.previous, change.next)
-  }, [navigation, popoutOwner, supportsPopouts, view])
+    void reconcilePopouts(change.previous, change.next)
+  }, [reconcilePopouts, popoutOwner, supportsPopouts, view])
 
   useEffect(() => {
     if (!popoutNotice) return
@@ -1702,6 +1721,10 @@ const ChatEditor = memo(function ChatEditor({
       if (cancelled) return
       const path = hashPath()
       if (!path.startsWith('chat')) return
+      if (chatView === 'settings') {
+        openEmbeddedSettings()
+        return
+      }
       runAfterLeavingEditors(() => openEmbeddedSettings())
     }).then((dispose) => {
       if (cancelled) {
@@ -1714,7 +1737,7 @@ const ChatEditor = memo(function ChatEditor({
       cancelled = true
       unlisten?.()
     }
-  }, [openEmbeddedSettings, runAfterLeavingEditors])
+  }, [chatView, openEmbeddedSettings, runAfterLeavingEditors])
 
 
   useEffect(() => {
@@ -2104,6 +2127,9 @@ const ChatEditor = memo(function ChatEditor({
     effectiveSkillId, enabledSkills, usesChatRuntime, selectedProject?.id,
     selectedProject?.name, selectedProject?.environmentId, selectedProject?.environment_id, selectedSet?.id, selectedSet?.environmentId, sendDisabledReason, sendController,
   ])
+  const handleSendMessageRef = useRef(handleSendMessage)
+  handleSendMessageRef.current = handleSendMessage
+
   // 历史预置（Lens「在 AI 客户端继续」交接）：用最新 reactive 值（provider/model/project）创建带历史的新会话。
   // 插件市场“使用”：新建对话并发出开场消息；原有单入口插件仍兼容 Skill 绑定。
   // Skill 由会话的 activeSkillId 决定（后端在对话初始化时发现技能），不依赖本地 skills 列表是否已刷新。
@@ -2130,13 +2156,13 @@ const ChatEditor = memo(function ChatEditor({
     requireCurrentView(view)
     refreshSidebar()
     if (!navigation.commitCreatedConversation(creation, conversation)) return
-    const accepted = await handleSendMessage(marketUsePrompt(plugin), [], {
+    const accepted = await handleSendMessageRef.current(marketUsePrompt(plugin), [], {
       conversationOverride: conversation,
       skillId: null,
     })
     if (!accepted) throw new Error(uiLang === 'zh' ? '开场消息未发送，请在对话中重试。' : 'The first message was not sent. Retry in the conversation.')
   }, [chatApi,
-    view, activeModel, activeProviderId, handleSendMessage, loadSkills, navigation, refreshSidebar,
+    view, activeModel, activeProviderId, loadSkills, navigation, refreshSidebar,
     selectedProject?.id, selectedProject?.name, selectedSet?.id, uiLang, usesChatRuntime, usesExternalRuntime,
   ])
 
@@ -2747,9 +2773,13 @@ const ChatEditor = memo(function ChatEditor({
 
   const handleSidebarOpenSettings = useCallback((tab?: 'about' | 'sessions') => {
     closeMobileDrawer()
-    if (settingsPanelActive && !tab) {
+    if (settingsPanelActive) {
+      if (tab) {
+        openEmbeddedSettings(tab)
+        return
+      }
       if (settingsRef.current) {
-        settingsRef.current.requestClose()
+        void settingsRef.current.requestClose()
       } else {
         handleSettingsClose()
       }
@@ -2774,10 +2804,14 @@ const ChatEditor = memo(function ChatEditor({
 
   const handleSidebarOpenUsage = useCallback(() => {
     closeMobileDrawer()
+    if (settingsPanelActive) {
+      openEmbeddedSettings('usage')
+      return
+    }
     runAfterLeavingEditors(() => {
       openEmbeddedSettings('usage')
     })
-  }, [closeMobileDrawer, openEmbeddedSettings, runAfterLeavingEditors])
+  }, [closeMobileDrawer, openEmbeddedSettings, runAfterLeavingEditors, settingsPanelActive])
 
   const handleSidebarSearchOpenChange = useCallback((open: boolean) => {
     if (open) {
@@ -2801,26 +2835,34 @@ const ChatEditor = memo(function ChatEditor({
     try {
       const change = await popoutOwner.open(conversationId)
       setExclusiveConversationIds(change.next)
-      await navigation.reconcilePopouts(change.previous, change.next)
+      await reconcilePopouts(change.previous, change.next)
     } catch (err) {
       const message = typeof err === 'string' ? err : (err as Error).message || i18n[uiLang].chatPopoutLimit
       setPopoutNotice(message)
     }
-  }, [navigation, popoutOwner, uiLang])
+  }, [reconcilePopouts, popoutOwner, uiLang])
 
   const handleDockConversationPopout = useCallback(async (conversationId: string) => {
     try {
       const change = await popoutOwner.close(conversationId)
       setExclusiveConversationIds(change.next)
-      await navigation.reconcilePopouts(change.previous, change.next)
+      await reconcilePopouts(change.previous, change.next)
     } catch (err) {
       setPopoutNotice(typeof err === 'string' ? err : (err as Error).message || '无法收回独立窗口')
     }
-  }, [navigation, popoutOwner])
+  }, [reconcilePopouts, popoutOwner])
 
   const [handoffConversationId, setHandoffConversationId] = useState<string | null>(null)
   const handleCloseDevices = useCallback(() => setDevicesOpen(null), [])
   const handleCloseHandoff = useCallback(() => setHandoffConversationId(null), [])
+  const handlePeerThreadConnect = useCallback((envId: string, threadId: string) => {
+    runAfterLeavingEditors(() => {
+      openEnvironmentRoute(getSharedEnvironmentRegistry(), envId, conversationHash(threadId))
+    }, { restoreCurrentRoute: false })
+  }, [runAfterLeavingEditors])
+  const handleReloadConversation = useCallback((id: string) => {
+    void reloadConversation(id)
+  }, [reloadConversation])
   const handleHandoffCompleted = useCallback(() => {
     if (handoffConversationId) {
       void reloadConversation(handoffConversationId)
@@ -3391,7 +3433,7 @@ const ChatEditor = memo(function ChatEditor({
             currentConversationId={currentConversation?.id ?? null}
             currentConversation={currentConversation}
             onRetryConversation={navigation.retryConversation}
-            onReloadConversation={(id) => { void reloadConversation(id) }}
+            onReloadConversation={handleReloadConversation}
             onDismissHookWarning={handleDismissHookWarning}
             importedHistoryStale={importedHistoryStale}
             pendingSlot={resuming ? null : pendingSlot}
@@ -3404,7 +3446,7 @@ const ChatEditor = memo(function ChatEditor({
                 onCancel={handleCancelGoal}
               />
             ) : null}
-            queuedMessages={resuming ? [] : currentQueuedMessages}
+            queuedMessages={resuming ? NO_QUEUED_MESSAGES : currentQueuedMessages}
             canInsertQueuedMessage={canSteerCurrentConversation || !currentConversation || !generatingConversationIds.has(currentConversation.id)}
             onInsertQueuedMessage={handleInsertQueuedMessage}
             onRemoveQueuedMessage={handleRemoveQueuedMessage}
@@ -3486,6 +3528,7 @@ const ChatEditor = memo(function ChatEditor({
       devicesOpen={devicesOpen}
       onCloseDevices={handleCloseDevices}
       onNavigateDevice={navigateDevice}
+      onPeerThreadConnect={handlePeerThreadConnect}
       handoffConversationId={handoffConversationId}
       handoffConversationTitle={handoffConversationId ? currentConversation?.title : undefined}
       onCloseHandoff={handleCloseHandoff}

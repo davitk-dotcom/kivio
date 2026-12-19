@@ -104,7 +104,7 @@ export interface ChatCenterViewportProps {
 }
 
 /**
- * 所有非会话路由视图（引导、设置、助手、知识库、媒体、扩展、笔记、任务中心）的组合视口。
+ * 所有非会话路由视图（引导、设置、助手、知识库、媒体、笔记、任务中心）的组合视口。
  * 用 memo 隔离会话流式与输入态更新，避免无关状态变化拖累中心页重渲。
  */
 export const ChatCenterViewport = memo(function ChatCenterViewport({

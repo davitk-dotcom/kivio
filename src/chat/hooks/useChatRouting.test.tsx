@@ -121,9 +121,13 @@ describe('useChatRouting 分支顺序', () => {
     '#chat/reading',
     '#chat/extensions',
     '#chat/extensions/study',
-  ])('removed route %s returns to an empty chat', (hash) => {
+  ])('removed route %s replaces history with #chat without misparsing as a conversation', (hash) => {
+    window.history.replaceState({ preserved: true }, '', hash)
+    const entries = window.history.length
     const { onViewChange, onLoadConversation, onResetConversation } = setup(hash)
     expect(window.location.hash).toBe('#chat')
+    expect(window.history.length).toBe(entries)
+    expect(window.history.state).toEqual({ preserved: true })
     expect(onViewChange).toHaveBeenCalledWith('conversation')
     expect(onResetConversation).toHaveBeenCalledOnce()
     expect(onLoadConversation).not.toHaveBeenCalled()

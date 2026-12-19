@@ -79,15 +79,23 @@ export function useSettingsExit({
       action()
       return
     }
-    pendingAfterSettingsCloseRef.current = {
+    const entry: PendingSettingsAction = {
       action,
       restoreCurrentRoute: options?.restoreCurrentRoute ?? true,
     }
+    pendingAfterSettingsCloseRef.current = entry
     // The queued navigation fires only from SettingsShell.onClose after its
-    // canonical draft flush succeeds. On failure, keep settings and the action
-    // in place so the user can repair/retry instead of losing the draft.
-    if (settingsRef.current) settingsRef.current.requestClose()
-    else finishExit()
+    // canonical draft flush succeeds. On failure or user cancel, keep settings
+    // open and clear this entry if nothing newer replaced it.
+    if (settingsRef.current) {
+      void Promise.resolve(settingsRef.current.requestClose()).then((closed) => {
+        if (closed === false && pendingAfterSettingsCloseRef.current === entry) {
+          pendingAfterSettingsCloseRef.current = null
+        }
+      })
+    } else {
+      finishExit()
+    }
   }, [chatView, finishExit, settingsRef])
 
   return { releaseSettings, closeSettings, runAfterLeavingSettings }

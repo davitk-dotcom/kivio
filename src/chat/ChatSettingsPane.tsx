@@ -1,7 +1,8 @@
-import { lazy, memo, Profiler, Suspense, useCallback, type ProfilerOnRenderCallback, type Ref } from 'react'
+import { lazy, memo, Profiler, Suspense, useCallback, useContext, type ProfilerOnRenderCallback, type Ref } from 'react'
 import type { MarketPlugin } from '../api/market'
 import type { Lang } from '../components/i18n'
 import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
+import { ChatRouteActiveContext } from './chatRouteActiveContext'
 import { SettingsNavFooter, type ConversationSelectionScope } from './Sidebar'
 import { PluginCenterHeading, type PluginSection } from './market/PluginCenterHeading'
 import type { ConversationListItem, ConversationSearchHit } from './types'
@@ -96,6 +97,7 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
   resolveReleaseHighlightsLabel,
   onRender,
 }: ChatSettingsPaneProps) {
+  const active = useContext(ChatRouteActiveContext)
   const renderSessionCenter = useCallback((sessionLang: Lang) => (
     <Suspense fallback={null}>
       <SessionCenter
@@ -178,6 +180,7 @@ export const ChatSettingsPane = memo(function ChatSettingsPane({
           <SettingsShell
             ref={settingsRef}
             variant="embedded"
+            active={active}
             initialTab={initialTab}
             onTabChange={onTabChange}
             reserveTrafficLightSpace={reserveTrafficLightSpace}

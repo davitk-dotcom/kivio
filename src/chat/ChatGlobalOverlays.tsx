@@ -1,10 +1,8 @@
 import { lazy, memo, Suspense } from 'react'
 import { AppDialogHost } from '../components/AppDialog'
 import type { Lang } from '../components/i18n'
-import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
 import { UpdateCard } from '../settings/public/updates'
 import type { BotEndpoint } from './bots/crossDeviceDelivery'
-import { conversationHash } from './chatRoutes'
 import type { DeviceWorkbenchTarget } from './devices/DeviceWorkbench'
 import { PeerThreadViewerDrawer } from './devices/PeerThreadViewerDrawer'
 import { ThreadHandoffModal } from './devices/ThreadHandoffModal'
@@ -14,10 +12,6 @@ import type { ReleaseHighlightAction, ReleaseHighlightEntry } from './releaseHig
 const DeviceWorkbench = lazy(() => import('./devices/DeviceWorkbench').then((m) => ({
   default: m.DeviceWorkbench,
 })))
-
-function handlePeerThreadConnect(envId: string, threadId: string) {
-  openEnvironmentRoute(getSharedEnvironmentRegistry(), envId, conversationHash(threadId))
-}
 
 export interface ChatGlobalOverlaysProps {
   lang: Lang
@@ -29,6 +23,7 @@ export interface ChatGlobalOverlaysProps {
   devicesOpen: { initialBot?: BotEndpoint; inbox?: boolean } | null
   onCloseDevices: () => void
   onNavigateDevice: (target: DeviceWorkbenchTarget) => void
+  onPeerThreadConnect: (envId: string, threadId: string) => void
   handoffConversationId: string | null
   handoffConversationTitle?: string
   onCloseHandoff: () => void
@@ -36,7 +31,7 @@ export interface ChatGlobalOverlaysProps {
 }
 
 /**
- * 聊天窗口级全局浮层宿主：语音舞台、更新卡、重大更新导览、确认框、多设备工作台、
+ * 聊天窗口级全局浮层宿主：更新卡、重大更新导览、确认框、多设备工作台、
  * 跨设备会话查看抽屉、会话交接弹窗与独立窗口提示条。
  */
 export const ChatGlobalOverlays = memo(function ChatGlobalOverlays({
@@ -49,6 +44,7 @@ export const ChatGlobalOverlays = memo(function ChatGlobalOverlays({
   devicesOpen,
   onCloseDevices,
   onNavigateDevice,
+  onPeerThreadConnect,
   handoffConversationId,
   handoffConversationTitle,
   onCloseHandoff,
@@ -82,7 +78,7 @@ export const ChatGlobalOverlays = memo(function ChatGlobalOverlays({
       )}
       <PeerThreadViewerDrawer
         lang={lang}
-        onConnectedToInteract={handlePeerThreadConnect}
+        onConnectedToInteract={onPeerThreadConnect}
       />
       <ThreadHandoffModal
         open={Boolean(handoffConversationId)}

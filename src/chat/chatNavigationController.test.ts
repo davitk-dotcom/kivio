@@ -543,6 +543,20 @@ describe('chat navigation controller', () => {
     expect(reads.size).toBe(0)
   })
 
+  it.each(['#chat/schedules', '#chat/settings?tab=chat', '#chat/notes'])(
+    'reconciling popout entry while on %s does not mutate the active non-conversation hash',
+    async (nonConversationHash) => {
+      window.location.hash = nonConversationHash
+      const { controller, reads, occupyPopout, setCurrent } = setup()
+      setCurrent(conversation('a'))
+      await controller.reconcilePopouts(new Set(), new Set(['a']))
+
+      expect(occupyPopout).toHaveBeenCalledWith('a')
+      expect(reads.size).toBe(0)
+      expect(window.location.hash).toBe(nonConversationHash)
+    },
+  )
+
   it('opens a different conversation by route and does not start a duplicate read', async () => {
     const { controller, reads } = setup()
     window.location.hash = '#chat/a'

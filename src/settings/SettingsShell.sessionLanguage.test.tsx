@@ -1,11 +1,13 @@
-import { render, screen } from '@testing-library/react'
+import { createRef } from 'react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setEnvironmentCapabilities } from '../api/environmentView'
 import type { SettingsSnapshot } from '../api/tauri'
+import * as dialogQueue from '../components/dialogQueue'
 import { i18n } from '../components/i18n'
 import { makeSettings } from './tabs/testFixtures'
-import { SettingsShell } from './SettingsShell'
+import { SettingsShell, type SettingsShellHandle } from './SettingsShell'
 
 const canonical: SettingsSnapshot = {
   settings: makeSettings({ settingsLanguage: 'zh', chat: { defaultLanguage: 'zh' } as never }),
@@ -42,6 +44,7 @@ vi.mock('../api/tauri', async (importOriginal) => {
 
 describe('SettingsShell session center language slot', () => {
   afterEach(() => {
+    vi.restoreAllMocks()
     setEnvironmentCapabilities({ sessionTier: 'local_admin', hostPhysicalTools: true })
   })
 
@@ -137,5 +140,74 @@ describe('SettingsShell session center language slot', () => {
     await user.keyboard('{Escape}')
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.queryByRole('option', { name: 'English' })).toBeNull()
+  })
+
+  it('ignores Escape and Ctrl+S when hidden in keep-alive (active=false)', async () => {
+    const onClose = vi.fn()
+    render(
+      <SettingsShell
+        variant="embedded"
+        active={false}
+        onClose={onClose}
+        onSettingsChange={vi.fn()}
+        renderReleaseNotes={() => null}
+      />,
+    )
+    await screen.findByRole('button', { name: i18n.zh.tabSessions })
+
+    const esc = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })
+    window.dispatchEvent(esc)
+    const save = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true })
+    window.dispatchEvent(save)
+
+    expect(onClose).not.toHaveBeenCalled()
+    expect(save.defaultPrevented).toBe(false)
+  })
+
+  it('deduplicates concurrent requestClose calls and resolves false when theme discard is cancelled', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    const ref = createRef<SettingsShellHandle>()
+    let resolveConfirm!: (approved: boolean) => void
+    const confirmSpy = vi.spyOn(dialogQueue, 'confirmDialog').mockImplementation(
+      () => new Promise<boolean>((resolve) => { resolveConfirm = resolve }),
+    )
+
+    render(
+      <SettingsShell
+        ref={ref}
+        variant="embedded"
+        initialTab="themes"
+        onClose={onClose}
+        onSettingsChange={vi.fn()}
+        renderReleaseNotes={() => null}
+      />,
+    )
+    const createThemeButton = await screen.findByRole('button', { name: /复制为自定义主题|Duplicate theme/i })
+    await user.click(createThemeButton)
+
+    let p1!: Promise<boolean>
+    let p2!: Promise<boolean>
+    act(() => {
+      p1 = ref.current!.requestClose()
+      p2 = ref.current!.requestClose()
+    })
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      resolveConfirm(false)
+      expect(await p1).toBe(false)
+      expect(await p2).toBe(false)
+    })
+    expect(onClose).not.toHaveBeenCalled()
+
+    // Confirming later closes and resolves true when no settings edits are pending.
+    confirmSpy.mockResolvedValueOnce(true)
+    await act(async () => {
+      expect(await ref.current!.requestClose()).toBe(true)
+    })
+    expect(onClose).toHaveBeenCalledOnce()
+    // Ensure fireEvent import is used or clean: check Escape when active after theme cleared
+    fireEvent.keyDown(window, { key: 'Escape' })
   })
 })

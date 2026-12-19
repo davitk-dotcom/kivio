@@ -133,7 +133,10 @@ export function useChatRouting({
         onLeaveConversation()
         onViewChange('conversation')
         onResetConversation()
-        if (isChatArtifactsPath(path) || isChatReadingPath(path) || isChatExtensionsPath(path)) setHash('#chat')
+        if (isChatArtifactsPath(path) || isChatReadingPath(path) || isChatExtensionsPath(path)) {
+          window.history.replaceState(window.history.state, '', '#chat')
+          acceptedHashRef.current = window.location.hash
+        }
         return
       }
       onViewChange('conversation')
