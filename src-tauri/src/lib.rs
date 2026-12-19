@@ -19,6 +19,7 @@ pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
 pub mod bots;
+pub mod cache_management;
 #[cfg(feature = "desktop")]
 pub mod capture_geometry;
 pub mod chat;
@@ -542,6 +543,8 @@ pub fn run() {
             commands::export_settings,
             backup::export_chat_backup,
             backup::restore_chat_backup,
+            cache_management::get_cache_storage_summary,
+            cache_management::clear_app_caches,
             commands::import_settings,
             commands::open_settings_window,
             commands::close_translator_window,

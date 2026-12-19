@@ -833,6 +833,68 @@ export async function clearAllClientCaches(): Promise<void> {
   await Promise.all(CLIENT_CACHE_STORES.map((storeName) => clearClientCacheStore(storeName)))
 }
 
+export interface ClientCacheStoreSummary {
+  readonly store: ClientCacheStoreName
+  readonly count: number
+  readonly bytes: number
+}
+
+export interface ClientCacheInspectionSummary {
+  readonly stores: ClientCacheStoreSummary[]
+  readonly totalBytes: number
+}
+
+function summarizeRawRecords(records: Iterable<unknown>): { count: number; bytes: number } {
+  let count = 0
+  let bytes = 0
+  for (const raw of records) {
+    count += 1
+    if (isEnvelopeShape(raw)) {
+      bytes += raw.byteSize
+    } else {
+      bytes += estimateClientCacheBytes(raw) ?? 0
+    }
+  }
+  return { count, bytes }
+}
+
+function inspectFallbackStore(storeName: ClientCacheStoreName): ClientCacheStoreSummary {
+  const store = memoryFallback.get(storeName)
+  if (!store || store.size === 0) return { store: storeName, count: 0, bytes: 0 }
+  const { count, bytes } = summarizeRawRecords(store.values())
+  return { store: storeName, count, bytes }
+}
+
+/**
+ * Read-only summary of cached entry counts and approximate byte sizes across all stores.
+ * Never mutates records and degrades gracefully to zeros when IndexedDB is unavailable.
+ */
+export async function inspectClientCaches(): Promise<ClientCacheInspectionSummary> {
+  if (!isClientCacheIndexedDbAvailable()) {
+    const stores = CLIENT_CACHE_STORES.map((storeName) => inspectFallbackStore(storeName))
+    const totalBytes = stores.reduce((sum, item) => sum + item.bytes, 0)
+    return { stores, totalBytes }
+  }
+
+  const stores = await Promise.all(
+    CLIENT_CACHE_STORES.map((storeName) =>
+      enqueueStoreOp(storeName, () =>
+        withDatabase(
+          async (db) => {
+            const rows = await idbListAll(db, storeName)
+            const { count, bytes } = summarizeRawRecords(rows.map((row) => row.raw))
+            return { store: storeName, count, bytes }
+          },
+          () => inspectFallbackStore(storeName),
+        ),
+      ),
+    ),
+  )
+
+  const totalBytes = stores.reduce((sum, item) => sum + item.bytes, 0)
+  return { stores, totalBytes }
+}
+
 // --- Typed convenience helpers for environment-scoped stores ---
 
 const SERVER_CONFIG_SCHEMA_VERSION = 1

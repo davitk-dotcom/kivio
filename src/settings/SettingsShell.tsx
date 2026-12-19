@@ -13,6 +13,7 @@ import { environmentCapabilities, subscribeEnvironmentCapabilities } from '../ap
 import { isRemoteWebSession } from '../api/remoteBridge'
 import {
   api,
+  isTauriRuntime,
   type Settings as SettingsType,
   type ModelProvider,
   type ModelInfo,
@@ -61,6 +62,7 @@ import { useSettingsMemoryEditor } from './useSettingsMemoryEditor'
 import { useProviderCatalogController } from './useProviderCatalogController'
 import { useSettingsBackupController } from './useSettingsBackupController'
 import { BackupSection } from './BackupSection'
+import { CacheStorageSection } from './CacheStorageSection'
 import { useSettingsHotkeyRecorder, type HotkeyScopeKey } from './useSettingsHotkeyRecorder'
 import { useProviderModalController } from './useProviderModalController'
 import { useSettingsOnboardingController } from './useSettingsOnboardingController'
@@ -1201,6 +1203,11 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                   customDraft={customProxyDraft}
                   onCustomDraftChange={setCustomProxyDraft}
                   onUpdateSettings={updateSettings}
+                />
+
+                <CacheStorageSection
+                  lang={lang}
+                  hostCachesAvailable={isTauriRuntime() && isLocalAdmin}
                 />
 
                 <SettingsGroup title={lang === 'zh' ? '其他' : 'Other'}>

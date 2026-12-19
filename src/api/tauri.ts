@@ -93,6 +93,26 @@ export interface ThinkingCapabilities {
   offMode: 'supported' | 'upfront_only' | 'not_applicable' | 'unsupported' | 'unknown'
 }
 
+export type CacheCategoryId =
+  | 'external_cli'
+  | 'pull_requests'
+  | 'workspace_board'
+  | 'worktree_checkouts'
+  | 'shell_env'
+  | 'search_index'
+
+export interface CacheCategorySummary {
+  id: string
+  bytes: number
+  fileCount: number
+}
+
+export interface CacheStorageSummary {
+  totalBytes: number
+  totalFiles: number
+  categories: CacheCategorySummary[]
+}
+
 
 /** 是否运行在 Tauri 运行时(而非纯浏览器/SSR) */
 export const isTauriRuntime = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -2046,6 +2066,9 @@ export const api = {
   exportSettings: (path: string, share?: boolean) => invoke<void>('export_settings', { path, share }),
   exportChatBackup: (path: string) => invoke<void>('export_chat_backup', { path }),
   restoreChatBackup: (path: string, downloadId?: string) => invoke<void>('restore_chat_backup', { path, downloadId }),
+  getCacheStorageSummary: () => invoke<CacheStorageSummary>('get_cache_storage_summary'),
+  clearAppCaches: (categories?: CacheCategoryId[]) =>
+    invoke<CacheStorageSummary>('clear_app_caches', categories !== undefined ? { categories } : {}),
   importSettings: async (path: string, expectedVersion: SettingsVersion, trusted?: boolean) =>
     normalizeSettingsSnapshot(await invoke<SettingsSnapshot>('import_settings', { path, expectedVersion, trusted })),
   usageGetStats: (query?: UsageStatsQuery) =>

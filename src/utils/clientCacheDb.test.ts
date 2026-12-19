@@ -8,6 +8,8 @@ import {
   clearEnvironmentCache,
   clearVcsRefs,
   deleteClientCache,
+  estimateClientCacheBytes,
+  inspectClientCaches,
   isClientCacheIndexedDbAvailable,
   listClientCache,
   loadServerConfigCache,
@@ -509,5 +511,51 @@ describe('clientCacheDb', () => {
     expect((await readClientCache<{ input: string }>('composer-draft', 'k2', { schemaVersion: 1 }))?.payload).toEqual({
       input: 'fallback',
     })
+  })
+
+  it('inspects per-store counts and byte sizes read-only and returns zeros when IndexedDB is unavailable', async () => {
+    vi.stubGlobal('indexedDB', undefined)
+    const emptyUnavailable = await inspectClientCaches()
+    expect(emptyUnavailable.totalBytes).toBe(0)
+    expect(emptyUnavailable.stores).toHaveLength(CLIENT_CACHE_STORES.length)
+    expect(emptyUnavailable.stores.every((s) => s.count === 0 && s.bytes === 0)).toBe(true)
+
+    resetClientCacheDbForTests()
+    const blocked = createMockIndexedDb({ failOpen: true })
+    vi.stubGlobal('indexedDB', blocked.factory)
+    const emptyBlocked = await inspectClientCaches()
+    expect(emptyBlocked.totalBytes).toBe(0)
+    expect(emptyBlocked.stores.every((s) => s.count === 0 && s.bytes === 0)).toBe(true)
+
+    resetClientCacheDbForTests()
+    const mock = createMockIndexedDb()
+    vi.stubGlobal('indexedDB', mock.factory)
+    vi.stubGlobal('IDBKeyRange', mock.keyRange)
+
+    const payloadA = { title: 'alpha' }
+    const payloadB = { branches: ['main', 'dev'] }
+    await saveThreadSnapshotCache('env-1', 't1', payloadA)
+    await saveVcsRefsCache('env-1', '/repo', payloadB)
+
+    const expectedA = estimateClientCacheBytes(payloadA)!
+    const expectedB = estimateClientCacheBytes(payloadB)!
+    const summary = await inspectClientCaches()
+    expect(summary.totalBytes).toBe(expectedA + expectedB)
+    expect(summary.stores.find((s) => s.store === 'thread')).toEqual({
+      store: 'thread',
+      count: 1,
+      bytes: expectedA,
+    })
+    expect(summary.stores.find((s) => s.store === 'vcs-refs')).toEqual({
+      store: 'vcs-refs',
+      count: 1,
+      bytes: expectedB,
+    })
+
+    // Clearing removes all entries and subsequent inspection reports zeros
+    await clearAllClientCaches()
+    const cleared = await inspectClientCaches()
+    expect(cleared.totalBytes).toBe(0)
+    expect(cleared.stores.every((s) => s.count === 0 && s.bytes === 0)).toBe(true)
   })
 })
