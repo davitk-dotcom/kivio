@@ -2026,11 +2026,6 @@ export const api = {
   providerOAuthUsage: (provider: ModelProvider) => invokeEntity<ProviderOAuthUsage>('provider_oauth_usage', { provider }),
   providerOAuthDisconnect: (args: { credentialId: string; proxyMode: ProviderProxyMode }) =>
     invokeEntity<string | null>('provider_oauth_disconnect', args),
-  desktopPetGetEnabled: () => invoke<boolean>('desktop_pet_get_enabled'),
-  desktopPetSetEnabled: (enabled: boolean) =>
-    invoke<boolean>('desktop_pet_set_enabled', { enabled }),
-  onDesktopPetEnabledChanged: (listener: (enabled: boolean) => void) =>
-    on<boolean>('desktop-pet-enabled-changed', listener),
   // 设置相关
   getSettings: async () => normalizeSettingsSnapshot(await invokeEntity<SettingsSnapshot>('get_settings')),
   onKivioSettingsChanged: (listener: (event: SettingsChangedEvent) => void) =>

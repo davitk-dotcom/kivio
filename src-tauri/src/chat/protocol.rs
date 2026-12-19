@@ -379,10 +379,6 @@ pub fn unsubscribe_label(state: &AppState, label: &str) {
 }
 
 fn emit_protocol<R: crate::host::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent) {
-    #[cfg(feature = "desktop")]
-    if let Ok(desktop) = app.desktop() {
-        crate::desktop_pet::observe_protocol(desktop, &event);
-    }
     super::inbox::observe(app, &event);
     crate::chat::turn_diff::observe_protocol(&event);
     crate::im::observe_protocol(app, &event);
@@ -1188,10 +1184,6 @@ pub fn resolve_session_consent(app: &AppHandle, run_id: &str) {
         .hub()
         .resolve_session_consent(run_id);
     super::inbox::consent_resolved(app, run_id);
-    #[cfg(feature = "desktop")]
-    if let Ok(desktop) = app.desktop() {
-        crate::desktop_pet::resolve_interaction(desktop, run_id, None);
-    }
 }
 
 pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) {
@@ -1205,10 +1197,6 @@ pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) 
     state.chat_protocol().wait_changed.notify_waiters();
     if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
         queue.on_child_question_resolved(app, interaction_id);
-    }
-    #[cfg(feature = "desktop")]
-    if let Ok(desktop) = app.desktop() {
-        crate::desktop_pet::resolve_interaction(desktop, run_id, Some(interaction_id));
     }
 }
 

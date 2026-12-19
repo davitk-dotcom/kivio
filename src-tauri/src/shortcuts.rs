@@ -1369,15 +1369,6 @@ fn tray_labels(lang: &str) -> (&'static str, &'static str, &'static str, &'stati
     }
 }
 
-/// macOS / Windows 托盘里的桌宠开关文案。
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn tray_desktop_pet_label(lang: &str) -> &'static str {
-    match lang {
-        "en" => "Show Momo desktop pet",
-        _ => "显示墨墨桌宠",
-    }
-}
-
 /// 构建托盘菜单
 fn build_tray_menu(app: &AppHandle, lang: &str) -> Result<tauri::menu::Menu<tauri::Wry>, String> {
     use tauri::menu::{Menu, MenuItem};
@@ -1390,25 +1381,6 @@ fn build_tray_menu(app: &AppHandle, lang: &str) -> Result<tauri::menu::Menu<taur
         .map_err(|e| e.to_string())?;
     let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let pet = {
-        use tauri::menu::CheckMenuItem;
-        CheckMenuItem::with_id(
-            app,
-            "desktop-pet",
-            tray_desktop_pet_label(lang),
-            true,
-            crate::desktop_pet::enabled(app),
-            None::<&str>,
-        )
-        .map_err(|e| e.to_string())?
-    };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        return Menu::with_items(app, &[&chat, &show, &settings, &pet, &quit])
-            .map_err(|e| e.to_string());
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     Menu::with_items(app, &[&chat, &show, &settings, &quit]).map_err(|e| e.to_string())
 }
 
@@ -1491,11 +1463,6 @@ pub(crate) fn setup_tray(app: &AppHandle) -> Result<(), String> {
             }
             "quit" => {
                 app.exit(0);
-            }
-            "desktop-pet" => {
-                if let Err(err) = crate::desktop_pet::toggle(app) {
-                    eprintln!("Failed to toggle desktop pet: {err}");
-                }
             }
             _ => {}
         })

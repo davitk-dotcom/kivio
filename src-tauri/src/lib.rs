@@ -25,8 +25,6 @@ pub mod chat;
 pub mod commands;
 mod computer_control;
 pub mod connectors;
-#[cfg(feature = "desktop")]
-pub mod desktop_pet;
 pub mod dock;
 #[path = "../../extensions/sdk/native.rs"]
 mod extension_sdk;
@@ -459,9 +457,6 @@ pub fn run() {
                     display_hotkey_errors(&err)
                 );
             }
-            if let Err(err) = desktop_pet::initialize(&app.handle()) {
-                eprintln!("Failed to initialize desktop pet: {err}");
-            }
             if !reusing_local_daemon {
                 start_host_workers(&host);
                 crate::remote_web::install(&host);
@@ -542,8 +537,6 @@ pub fn run() {
             extensions::extensions_set_enabled,
             html_preview::create_html_preview,
             html_preview::release_html_preview,
-            desktop_pet::desktop_pet_get_enabled,
-            desktop_pet::desktop_pet_set_enabled,
             provider_oauth::provider_oauth_start,
             provider_oauth::provider_oauth_poll,
             provider_oauth::provider_oauth_cancel,
@@ -965,7 +958,6 @@ pub fn run() {
             dock::pull_requests::dock_pr_detail,
             dock::pull_requests::dock_pr_checkout,
             dock::pull_requests::dock_pr_create,
-            app_mcp::device::dock_device_control,
             html_render::live::dock_preview_control,
             dock::watch::dock_workspace_watch_set,
             dock::terminal::dock_terminal_create,
@@ -1082,13 +1074,10 @@ pub fn run() {
                     crate::plugins::stop_all_previews();
                 }
             }
-            // 桌宠只在最终退出时拆掉。ExitRequested 在用户关窗（code 为空）
-            // 和子进程清理未完成时都会 prevent_exit，那种路径进程还活着。
             tauri::RunEvent::Exit => {
                 let host = host::AppHandle::from(app_handle.clone());
                 crate::im::shutdown(&host);
                 drop(crate::remote_web::shutdown(&host));
-                desktop_pet::shutdown(app_handle);
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {

@@ -3105,7 +3105,6 @@ mod tests {
             "screenshot",
             "ocr_read",
             "computer_control_check",
-            "desktop_pet_set_enabled",
             "shortcuts_register",
             "open_devtools",
             "quit_app",
@@ -3797,11 +3796,6 @@ mod tests {
         let cookie = fixture.device().await;
         for (cmd, expected_code, expected_tier) in [
             ("lens_read_image", "local_only", Some("local_physical_only")),
-            (
-                "desktop_pet_set_enabled",
-                "local_only",
-                Some("local_physical_only"),
-            ),
             (
                 "remote_web_update_config",
                 "local_admin_only",

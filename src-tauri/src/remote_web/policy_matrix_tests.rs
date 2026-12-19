@@ -1893,7 +1893,6 @@ async fn dual_tier_matrix_command_tiers_security_redlines_and_scoped_ceilings() 
 
     // ── 2. OwnerFullDevice: LocalPhysicalOnly -> 403 local_only ──
     for cmd in [
-        "desktop_pet_get_enabled",
         "lens_capture_region",
         "show_device_notification",
     ] {

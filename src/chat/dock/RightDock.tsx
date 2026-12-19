@@ -1,9 +1,8 @@
 // Right Dock 容器：tab 条（文件树 / Git / PR / 终端 / 任务）+ 常驻面板 + 左缘拖拽调宽 + 折叠滑出。
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
-import { isEmbeddedDock } from './useDockCapabilities'
 import { createPortal } from 'react-dom'
-import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, LayoutDashboard, ListTodo, MessageCircleQuestion, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
+import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, LayoutDashboard, ListTodo, MessageCircleQuestion, MessageSquare, Monitor, Plus, Settings2, Terminal, X } from 'lucide-react'
 import { environmentReadScope, environmentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
@@ -16,7 +15,6 @@ import { useProjectDevelopment } from '../projectDevelopment'
 import { repositoryLabel, type ProjectRepositories } from './useProjectRepositories'
 import { PullRequestsPanel } from './PullRequestsPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
-import { DevicePanel } from './DevicePanel'
 import { useTerminalPreviewUrl } from './terminalPreview'
 import { PreviewPanel } from './PreviewPanel'
 import { SideAskPanel, type DockSideAskRequest } from './SideAskPanel'
@@ -43,7 +41,6 @@ export type DockTab =
   | 'pulls'
   | 'terminal'
   | 'tasks'
-  | 'devices'
   | 'preview'
 export type DockOpenTabRequest = { tab: DockTab }
 
@@ -70,7 +67,6 @@ const BASE_DOCK_ENTRIES = [
   { tab: 'pulls', key: 'p', icon: GitPullRequest, label: 'dockTabPullRequests' },
   { tab: 'terminal', key: 't', icon: Terminal, label: 'dockTabTerminal' },
   { tab: 'tasks', key: 'k', icon: Activity, label: 'dockTabTasks' },
-  { tab: 'devices', key: 'd', icon: Smartphone, label: 'dockTabDevices' },
   { tab: 'preview', key: 'v', icon: Monitor, label: 'dockTabPreview' },
 ] as const
 
@@ -314,11 +310,10 @@ function WorkspaceDock({
     [width, onWidthChange, toolbarHost],
   )
 
-  const local = isEmbeddedDock()
   const dockEntries = useMemo(
     () => (botId ? [...BOT_DOCK_ENTRIES, ...BASE_DOCK_ENTRIES] : [...BASE_DOCK_ENTRIES])
-      .filter(entry => (local || entry.tab !== 'devices') && (!chatOnly || entry.tab === 'side_ask')),
-    [botId, chatOnly, local],
+      .filter(entry => !chatOnly || entry.tab === 'side_ask'),
+    [botId, chatOnly],
   )
 
   // 启动页：没有已打开面板，或点了 + 时显示；此时所有面板都不算活动。
@@ -359,7 +354,7 @@ function WorkspaceDock({
     }
   }, [activeTab, botId, onToggleTab])
 
-  const visibleOpenTabs = openTabs.filter(tab => (local || tab !== 'devices') && (botId || !tab.startsWith('bot_')) && (!chatOnly || tab === 'side_ask' || tab === 'files' || tab === 'tasks'))
+  const visibleOpenTabs = openTabs.filter(tab => (botId || !tab.startsWith('bot_')) && (!chatOnly || tab === 'side_ask' || tab === 'files' || tab === 'tasks'))
   const effectiveActiveTab: DockTab =
     !botId && activeTab.startsWith('bot_')
       ? (visibleOpenTabs[visibleOpenTabs.length - 1] ?? 'files')
@@ -367,7 +362,7 @@ function WorkspaceDock({
         ? 'bot_items'
         : activeTab
   const showLauncher = !botId && (launcher || visibleOpenTabs.length === 0)
-  const shown = showLauncher ? null : !local && effectiveActiveTab === 'devices' ? 'files' : effectiveActiveTab
+  const shown = showLauncher ? null : effectiveActiveTab
   const filesActive = open && shown === 'files'
   const gitActive = open && shown === 'git'
   const pullsActive = open && shown === 'pulls'
@@ -683,7 +678,6 @@ function WorkspaceDock({
           />
         )}
       </div>
-      {open && shown === 'devices' && <DevicePanel conversationId={conversationId} lang={lang} />}
       {open && shown === 'preview' && <PreviewPanel conversationId={conversationId} lang={lang} workdir={repository} previewUrl={prefs?.previewUrl || suggestedUrl} />}
     </aside>
   )

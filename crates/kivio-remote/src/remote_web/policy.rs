@@ -221,8 +221,6 @@ const fn owner_full_device(
 /// classification, receipt rule, scope requirement, and dispatchability flag.
 pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     // ── LocalPhysicalOnly (desktop window / hardware / OS / clipboard / OAuth / proof) ──
-    local_physical("desktop_pet_get_enabled", true),
-    local_physical("desktop_pet_set_enabled", false),
     local_physical("provider_oauth_start", false),
     local_physical("provider_oauth_poll", true),
     local_physical("provider_oauth_cancel", false),
@@ -322,7 +320,6 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     local_physical("chat_ack_external_send", false),
     local_physical("chat_renew_external_sends", false),
     local_physical("chat_release_external_sends", false),
-    local_physical("dock_device_control", false),
     local_physical("dock_preview_control", false),
     local_physical("dock_workspace_watch_set", false),
     local_physical("computer_control_check", true),
@@ -1782,7 +1779,6 @@ mod tests {
         // LocalPhysicalOnly -> local_only for everyone (including LocalAdmin)
         for cmd in [
             "lens_read_image",
-            "desktop_pet_set_enabled",
             "show_device_notification",
             "dock_available_editors",
             "kivio_primary_local_proof",

@@ -274,7 +274,6 @@ export type RememberedDockTab =
   | 'pulls'
   | 'terminal'
   | 'tasks'
-  | 'devices'
   | 'preview'
 
 export function getRememberedDockOpen(): boolean {
@@ -298,7 +297,7 @@ export function rememberDockWidth(width: number) {
 
 export function getRememberedDockTab(): RememberedDockTab {
   const raw = getLocalStorageItem(executionPreferenceKey(CHAT_DOCK_TAB_KEY))
-  return raw === 'side_ask' || raw === 'git' || raw === 'pulls' || raw === 'terminal' || raw === 'tasks' || raw === 'devices' || raw === 'preview'
+  return raw === 'side_ask' || raw === 'git' || raw === 'pulls' || raw === 'terminal' || raw === 'tasks' || raw === 'preview'
     ? raw
     : 'files'
 }

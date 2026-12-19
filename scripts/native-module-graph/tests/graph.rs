@@ -29,7 +29,7 @@ fn edge_evidence(edge: &Value) -> String {
     )
 }
 
-// Existing non-test native dependency component (33 modules; `host`, `host_lifecycle`, `host_ipc`,
+// Existing non-test native dependency component (32 modules; `host`, `host_lifecycle`, `host_ipc`,
 // `host_wiring`, `host_startup`, `connectors`, `native_tools`, `notes`, `offline_models`,
 // `rapidocr`, `replace_translation`, `screenshot`, `windows`, `settings`, `computer_control`,
 // `network_proxy`, `opencode_free`, and `provider_request` are outside the cycle).
@@ -43,7 +43,6 @@ const HISTORICAL_COMPONENTS: &[&[&str]] = &[&[
     "bots",
     "chat",
     "commands",
-    "desktop_pet",
     "dock",
     "extension_sdk",
     "extensions",

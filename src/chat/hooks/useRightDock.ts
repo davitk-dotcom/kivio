@@ -6,7 +6,6 @@ import { notifyError } from '../../components/appNoticeStore'
 import { useT } from '../../components/i18n'
 import type { AgentRuntimeConfig } from '../api'
 import { dockApi } from '../dock/api'
-import { deviceApi } from '../dock/deviceApi'
 import { previewApi } from '../dock/previewApi'
 import {
   onDockDiffPreviewRequest,
@@ -115,10 +114,6 @@ export function useRightDock({
     setOpen(true)
     rememberDockOpen(true)
   }, [])
-
-  useEffect(() => deviceApi.subscribe(({ conversationId: changed, kind }) => {
-    if (isEmbeddedDock() && kind === 'opened' && changed === conversationId) showTab('devices')
-  }), [conversationId, showTab])
 
   useTauriEvent(previewApi.subscribe, ({ conversationId: changed, kind }) => {
     if (isEmbeddedDock() && kind === 'opened' && changed === conversationId) showTab('preview')
