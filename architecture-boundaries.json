@@ -9,7 +9,10 @@
         "src/main.tsx",
         "src/RemoteWebGate.tsx",
         "src/browserDefaults.ts",
-        "src/chat/Chat.tsx"
+        "src/chat/Chat.tsx",
+        "src/chat/ChatCenterViewport.tsx",
+        "src/chat/ChatGlobalOverlays.tsx",
+        "src/chat/ChatSettingsPane.tsx"
       ]
     },
     {
@@ -20,7 +23,10 @@
         "src/chat/**"
       ],
       "exclude": [
-        "src/chat/Chat.tsx"
+        "src/chat/Chat.tsx",
+        "src/chat/ChatCenterViewport.tsx",
+        "src/chat/ChatGlobalOverlays.tsx",
+        "src/chat/ChatSettingsPane.tsx"
       ]
     },
     {

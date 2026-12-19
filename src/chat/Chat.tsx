@@ -1,21 +1,23 @@
 import { createPortal } from 'react-dom'
-import { ExtensionCenter, catalog, initializeExtensions, extensionIdForPath, useExtensions, useExtensionPath } from '../extensions/public/host'
-import { PluginCenterHeading } from './market/PluginCenterHeading'
-import { lazy, memo, Profiler, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ProfilerOnRenderCallback, type ReactNode, type Ref } from 'react'
+import { catalog, initializeExtensions, extensionIdForPath, useExtensions, useExtensionPath } from '../extensions/public/host'
+import { memo, Profiler, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { flushSync } from 'react-dom'
-import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
+import type { ConversationSelectionScope, ExtensionsNavItem } from './Sidebar'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
 import type { BotEndpoint } from './bots/crossDeviceDelivery'
 import type { DeviceWorkbenchTarget } from './devices/DeviceWorkbench'
 import { DeviceInboxContext, useDeviceInbox } from './devices/deviceNotifications'
 import { SidebarDeviceProvider } from './devices/SidebarDevices'
-import { ChatSidebarPane, type ChatSidebarPaneProps } from './ChatSidebarPane'
+import { ChatSidebarBinding, type WindowPanels } from './ChatSidebarBinding'
+import { ChatCenterViewport, type ExtensionChatHostProps } from './ChatCenterViewport'
+import { ChatGlobalOverlays } from './ChatGlobalOverlays'
 import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
 import { getChatSettingsRoute } from './chatSettingsRoute'
 import { useChatRouting } from './hooks/useChatRouting'
 import { useSettingsExit } from './hooks/useSettingsExit'
 import { useSidebarLayout } from './hooks/useSidebarLayout'
+import { useMobileSidebarDrawer } from './hooks/useMobileSidebarDrawer'
 import { useConversationRunMarks } from './hooks/useConversationRunMarks'
 import { useAssistantActions } from './hooks/useAssistantActions'
 import { createChatNavigationController } from './chatNavigationController'
@@ -60,19 +62,14 @@ import {
 } from './chatRoutes'
 import { AsyncQuestionsContext } from './asyncQuestionsContext'
 import { ChatTitlebar } from './ChatTitlebar'
-import { WindowControls } from './WindowControls'
 import { usePanelShiftMotion } from './usePanelShiftMotion'
 import { deriveToolStatusHint, findUnavailableRecommendedTools } from './toolAvailability'
 import { useChatToolIndicator } from './hooks/useChatToolIndicator'
 import { useConversationContext, useRefreshContextOnSettingsChange } from './hooks/useConversationContext'
 import { useConversationMetaMutations } from './hooks/useConversationMetaMutations'
 import { useMessageActions } from './hooks/useMessageActions'
-import { ChatTitlebarActions } from './ChatTitlebarActions'
-import { ModelSelector } from './ModelSelector'
 import { ConversationTitlebarControls } from './ConversationTitlebarControls'
-import { PeerThreadViewerDrawer } from './devices/PeerThreadViewerDrawer'
 import { openPeerThreadViewer, parsePeerDelegatedThreadId } from './devices/peerThreadViewerStore'
-import { ThreadHandoffModal } from './devices/ThreadHandoffModal'
 import {
   captureConversationNavigation,
   completeConversationTransition,
@@ -148,11 +145,8 @@ import { getSettingsCached, subscribeSettings, updateSettingsCached } from '../a
 import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView, subscribeReadScope } from '../api/environmentView'
 import { knownChatConversationRevision, recordChatConversationRevision, setExclusiveConversationIds } from '../api/chatProtocol'
 import { notifyError, publishNotice } from '../components/appNoticeStore'
-import type { SettingsShellHandle, SettingsTab } from '../settings/public/shell'
-import { UpdateCard } from '../settings/public/updates'
+import type { SettingsShellHandle } from '../settings/public/shell'
 import { useChatUpdateExperience } from './hooks/useChatUpdateExperience'
-import { ReleaseHighlightsModal } from './releaseHighlights/ReleaseHighlightsModal'
-import { AppDialogHost } from '../components/AppDialog'
 import { confirmDialog } from '../components/dialogQueue'
 import { i18n, LangContext, type Lang } from '../components/i18n'
 import { estimateTokens } from '../utils/tokens'
@@ -195,58 +189,6 @@ import { isPlanApproval } from './toolApproval'
 import { PendingInteractionSlot } from './PendingInteractionSlot'
 import { botDirectMessageRef, isBotSyntheticUserMessage } from '../api/botContracts'
 
-const DeviceWorkbench = lazy(() => import('./devices/DeviceWorkbench').then(m => ({ default: m.DeviceWorkbench })))
-
-const AssistantCenter = lazy(() => import('./centers/AssistantCenter').then((module) => ({
-  default: module.AssistantCenter,
-})))
-
-const OnboardingShell = lazy(() => import('../onboarding/public/shell').then((module) => ({
-  default: module.OnboardingShell,
-})))
-
-const MediaStation = lazy(() => import('./media/MediaStation').then((module) => ({
-  default: module.MediaStation,
-})))
-
-const MarketPage = lazy(() => import('./market/MarketPage').then((module) => ({
-  default: module.MarketPage,
-})))
-
-const VoiceStage = lazy(() => import('./voice/VoiceStage').then((module) => ({
-  default: module.VoiceStage,
-})))
-
-const SettingsShell = lazy(() => import('../settings/public/shell').then((module) => ({
-  default: module.SettingsShell,
-})))
-const SessionCenter = lazy(() => import('./public/sessionCenter').then((module) => ({
-  default: module.SessionCenter,
-})))
-const ChatMarkdown = lazy(() => import('./public/markdown').then((module) => ({
-  default: module.ChatMarkdown,
-})))
-
-const SkillCenter = lazy(() => import('./centers/SkillCenter').then((module) => ({
-  default: module.SkillCenter,
-})))
-
-const McpCenter = lazy(() => import('./centers/McpCenter').then((module) => ({
-  default: module.McpCenter,
-})))
-
-const KnowledgeCenter = lazy(() => import('./knowledge/KnowledgeCenter').then((module) => ({
-  default: module.KnowledgeCenter,
-})))
-
-const NotesCenter = lazy(() => import('./notes/NotesCenter').then((module) => ({
-  default: module.NotesCenter,
-})))
-
-const TasksCenter = lazy(() => import('./scheduledTasks/TasksCenter').then((module) => ({
-  default: module.TasksCenter,
-})))
-
 type ChatView = import('./routeCodec').ChatView
 
 interface ChatProps {
@@ -259,87 +201,6 @@ interface ChatProps {
    */
   onContentReady?: () => void
 }
-
-/** 设置区的独立渲染边界。侧栏折叠、聊天流式状态变化不应重新执行设置页大树。 */
-const ChatSettingsPane = memo(function ChatSettingsPane({
-  settingsRef,
-  className,
-  initialTab,
-  onTabChange,
-  reserveTrafficLightSpace,
-  onClose,
-  onSettingsChange,
-  onReady,
-  renderSessionCenter,
-  renderPluginCenter,
-  lang,
-  onOpenSettings,
-  onSelectLang,
-  onOpenUsage,
-  onOpenReleaseHighlights,
-  resolveReleaseHighlightsLabel,
-  onRender,
-}: {
-  settingsRef: Ref<SettingsShellHandle>
-  className: string
-  initialTab: SettingsTab
-  onTabChange: (tab: SettingsTab) => void
-  reserveTrafficLightSpace: boolean
-  onClose: () => void
-  onSettingsChange: () => void
-  onReady: () => void
-  renderSessionCenter: (lang: Lang) => ReactNode
-  renderPluginCenter: (lang: Lang) => ReactNode
-  lang: Lang
-  onOpenSettings: (tab?: 'about') => void
-  onSelectLang: (lang: Lang) => void
-  onOpenUsage: () => void
-  onOpenReleaseHighlights: (appVersion: string) => void
-  resolveReleaseHighlightsLabel: (appVersion: string, lang: Lang) => string | undefined
-  onRender: ProfilerOnRenderCallback
-}) {
-  // 首次懒加载期间先挂好同构双栏外壳，保证半透明模式下左栏 scrim 与右栏阅读底色零闪白。
-  const fallback = (
-    <div className={className}>
-      <div
-        className={`settings-embedded kv flex min-h-0 min-w-0 flex-1${
-          reserveTrafficLightSpace ? ' settings-embedded--traffic-safe' : ''
-        }`}
-      >
-        <aside className="settings-embedded-nav" />
-        <main className="kv-content settings-embedded-main" />
-      </div>
-    </div>
-  )
-  return (
-    <Suspense fallback={fallback}>
-      <div className={className}>
-        <Profiler id="SettingsShell" onRender={onRender}>
-          <SettingsShell
-            ref={settingsRef}
-            variant="embedded"
-            initialTab={initialTab}
-            onTabChange={onTabChange}
-            reserveTrafficLightSpace={reserveTrafficLightSpace}
-            onClose={onClose}
-            onSettingsChange={onSettingsChange}
-            onReady={onReady}
-            renderSessionCenter={renderSessionCenter}
-            renderPluginCenter={renderPluginCenter}
-            navFooter={<SettingsNavFooter lang={lang} onOpenSettings={onOpenSettings} onSelectLang={onSelectLang} onOpenUsage={onOpenUsage} />}
-            renderReleaseNotes={(markdown) => (
-              <Suspense fallback={<p>{markdown}</p>}>
-                <ChatMarkdown content={markdown} />
-              </Suspense>
-            )}
-            onOpenReleaseHighlights={onOpenReleaseHighlights}
-            resolveReleaseHighlightsLabel={resolveReleaseHighlightsLabel}
-          />
-        </Profiler>
-      </div>
-    </Suspense>
-  )
-})
 
 // 设置当前视图的流式错误（写 streamingStore 的 coarse 片）。模块级函数，调用点无需进
 // useCallback 依赖。注意：与 setStreamErrorForConversation 不同，这里只改当前视图、不写
@@ -364,36 +225,6 @@ type SendMessageOptions = {
 
 /** 稳定空数组：没有排队消息时不要每次渲染都造一个新引用。 */
 const NO_QUEUED_MESSAGES: QueuedMessage[] = []
-
-interface WindowPanels {
-  sidebar: ReactNode
-  drawerOpen: boolean
-}
-
-// Keep the sidebar mounted in the window. Only republish when its inputs
-// change, so streaming updates in the editor do not rerender the window.
-const SidebarBinding = memo(function SidebarBinding({
-  setPanels, hidden, drawerOpen, showTab, ...props
-}: ChatSidebarPaneProps & {
-  setPanels: (panels: WindowPanels) => void
-  hidden: boolean
-  drawerOpen: boolean
-  showTab: React.ContextType<typeof ChatDockTabContext>
-}) {
-  useLayoutEffect(() => {
-    setPanels({
-      drawerOpen,
-      sidebar: hidden ? null : (
-        <LangContext.Provider value={props.lang}>
-          <ChatDockTabContext.Provider value={showTab}>
-            <ChatSidebarPane {...props} />
-          </ChatDockTabContext.Provider>
-        </LangContext.Provider>
-      ),
-    })
-  })
-  return null
-})
 
 // The window owns the sidebar and the title strip. Only the editor's stream,
 // draft and command leases are retired when the entity belongs to another host.
@@ -2997,40 +2828,15 @@ const ChatEditor = memo(function ChatEditor({
     setSearchOpen(false)
   }, [runAfterLeavingSettings])
 
-  // 中心页（专家/技能/MCP）去掉了整行「返回聊天」顶栏后，窗口顶部不再可拖拽；
-  // 且侧栏收起时页面上没有任何展开侧栏/离开中心页的入口（会被困住）。
-  // 用一条浮在内容 padding 区上的细拖拽带兜底：始终可拖动窗口，
-  // 侧栏收起时在带内浮出「展开侧栏 + 新建聊天」，与会话页收起态的顶栏行为一致。
-  // 带高 24px（低于各中心页 pt-7/py-6 的内容起点），不遮挡任何可交互内容；
-  // 收起态按钮行复用会话页收起态顶栏的同一套行高/缩进类（52px 行 + mac 交通灯缩进），
-  // 保证收起/展开、中心页/会话页之间按钮位置完全不跳。
-  //
-  // 仅 macOS 需要：Windows / Linux 的 ChatTitlebar 是一条常驻全宽带，
-  // 拖拽区与那两枚按钮本就在带里且不随侧栏收展移动，这条兜底带纯属重复。
-  const centerPageTopStrip = usesNativeTitlebar ? (
-    <div className="absolute inset-x-0 top-0 z-20 h-6" data-tauri-drag-region>
-      {sidebarCollapsed && (
-        <div
-          className={`chat-titlebar-row ${chatTitlebarRowClass} ${chatTitlebarMacInsetClass} chat-titlebar-row--collapsed-mac`}
-          data-tauri-drag-region
-        >
-          <ChatTitlebarActions
-            sidebarExpanded={false}
-            onToggleSidebar={() => setSidebarCollapsedPersisted(false)}
-            onNewConversation={() => void handleNewConversation()}
-          />
-        </div>
-      )}
-    </div>
-  ) : null
-
-  // 中心页为上方那条收起态按钮行让出的高度（Windows / Linux 无此行，见 centerPageTopStrip）。
-  const centerPagePadTop = usesNativeTitlebar && sidebarCollapsed ? 'pt-12' : ''
-  // 扩展中心页共用的外壳：与会话主区同款浮起卡片（见 .chat-center-page）。
-  // 六个中心页共用 key="center"：React 复用同一个 div，入场动画只在「从会话页进来」时跑一次。
-  // 各页各自 key 的话每次互切都是新节点 → 重播 opacity 0→1，中间几帧透出背景，就是那下闪。
-  const centerPageClass = `chat-motion-view-in chat-center-page relative flex min-h-0 min-w-0 flex-1 flex-col ${centerPagePadTop}`
-  const worksPageClass = `chat-center-page relative flex min-h-0 min-w-0 flex-1 flex-col ${centerPagePadTop}`
+  const handleExpandSidebar = useCallback(() => {
+    setSidebarCollapsedPersisted(false)
+  }, [setSidebarCollapsedPersisted])
+  const handleCenterNewConversation = useCallback(() => {
+    void handleNewConversation()
+  }, [handleNewConversation])
+  const handleRefreshSkills = useCallback(() => {
+    void loadSkills()
+  }, [loadSkills])
 
   const handleOpenConversationPopout = useCallback(async (conversationId: string) => {
     try {
@@ -3054,6 +2860,14 @@ const ChatEditor = memo(function ChatEditor({
   }, [navigation, popoutOwner])
 
   const [handoffConversationId, setHandoffConversationId] = useState<string | null>(null)
+  const handleCloseDevices = useCallback(() => setDevicesOpen(null), [])
+  const handleCloseHandoff = useCallback(() => setHandoffConversationId(null), [])
+  const handleHandoffCompleted = useCallback(() => {
+    if (handoffConversationId) {
+      void reloadConversation(handoffConversationId)
+    }
+    refreshSidebar()
+  }, [handoffConversationId, refreshSidebar, reloadConversation])
 
   // 会话页顶栏控件。非 mac 渲染进全宽标题栏带（单行 chrome），mac 仍留在主区 52px 顶栏。
   const conversationTitlebarControls = useMemo(() => (
@@ -3431,83 +3245,45 @@ const ChatEditor = memo(function ChatEditor({
     resolvePendingSessionConsent, resolvePendingToolConfirm,
   ])
 
+  const isExtensionView = chatView === 'extensions' || chatView === 'reading'
+  const extensionChatHost = useMemo<ExtensionChatHostProps | undefined>(() => (
+    isExtensionView
+      ? {
+          inputBarProps,
+          messageListProps,
+          onCreateConversation: createExtensionConversation,
+          onActivateConversation: activateExtensionConversation,
+          onSend: sendExtensionMessage,
+          activeProviderId,
+          activeModel,
+          onModelChange: handleModelChange,
+        }
+      : undefined
+  ), [
+    activateExtensionConversation,
+    activeModel,
+    activeProviderId,
+    createExtensionConversation,
+    handleModelChange,
+    inputBarProps,
+    isExtensionView,
+    messageListProps,
+    sendExtensionMessage,
+  ])
+
   const showConversationDock = chatView === 'conversation' && !conversationOccupied
     && (!usesChatRuntime || Boolean(dock.subagent.selection) || (dockOpen && (dock.preview?.kind === 'file' || dock.tab === 'side_ask')))
   // 切往设置页或中心页时保留已挂载的 RightDock（折叠态不渲染工具栏、暂停轮询，且不强杀正在运行的 PTY 终端）。
   const [dockMounted, setDockMounted] = useState(showConversationDock)
   if (showConversationDock && !dockMounted) setDockMounted(true)
-  const mobileDrawerVisible = isMobileViewport && !sidebarCollapsed && !settingsPanelActive && chatView !== 'onboarding'
-  useEffect(() => {
-    if (!mobileDrawerVisible) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeMobileDrawer()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [closeMobileDrawer, mobileDrawerVisible])
-  useEffect(() => {
-    if (!isMobileViewport || settingsPanelActive || chatView === 'onboarding' || (showConversationDock && dockOpen) || Boolean(activeImageViewerItem)) {
-      return
-    }
-    let startX = 0
-    let startY = 0
-    let tracking = false
-    const onTouchStart = (event: TouchEvent) => {
-      if (event.touches.length !== 1) {
-        tracking = false
-        return
-      }
-      const target = event.target as HTMLElement | null
-      if (target?.closest('pre, table, input, textarea, [data-swipe-ignore]')) {
-        tracking = false
-        return
-      }
-      const touch = event.touches[0]
-      if (!touch) return
-      if (!mobileDrawerVisible && touch.clientX > 26) {
-        tracking = false
-        return
-      }
-      startX = touch.clientX
-      startY = touch.clientY
-      tracking = true
-    }
-    const onTouchEnd = (event: TouchEvent) => {
-      if (!tracking) return
-      tracking = false
-      const touch = event.changedTouches[0]
-      if (!touch) return
-      const dx = touch.clientX - startX
-      const dy = touch.clientY - startY
-      if (Math.abs(dx) < 56 || Math.abs(dx) <= Math.abs(dy) * 1.5) return
-      if (!mobileDrawerVisible && dx > 56) {
-        setSidebarCollapsedPersisted(false)
-      } else if (mobileDrawerVisible && dx < -56) {
-        closeMobileDrawer()
-      }
-    }
-    const onTouchCancel = () => {
-      tracking = false
-    }
-    window.addEventListener('touchstart', onTouchStart, { passive: true })
-    window.addEventListener('touchend', onTouchEnd, { passive: true })
-    window.addEventListener('touchcancel', onTouchCancel, { passive: true })
-    return () => {
-      window.removeEventListener('touchstart', onTouchStart)
-      window.removeEventListener('touchend', onTouchEnd)
-      window.removeEventListener('touchcancel', onTouchCancel)
-    }
-  }, [
-    activeImageViewerItem,
-    chatView,
-    closeMobileDrawer,
-    dockOpen,
+  const mobileDrawerVisible = useMobileSidebarDrawer({
     isMobileViewport,
-    mobileDrawerVisible,
-    setSidebarCollapsedPersisted,
-    settingsPanelActive,
-    showConversationDock,
-  ])
+    sidebarCollapsed,
+    drawerDisabled: settingsPanelActive || chatView === 'onboarding',
+    swipeDisabled: (showConversationDock && dockOpen) || Boolean(activeImageViewerItem),
+    onOpen: handleExpandSidebar,
+    onClose: closeMobileDrawer,
+  })
   // 侧栏 / 右侧面板开合时，主区内容平移到新位置（只动 transform，不逐帧重排）。
   // 手机端侧栏和右侧 Dock 都是覆盖抽屉，不需要平移底层主区。
   usePanelShiftMotion(
@@ -3519,7 +3295,7 @@ const ChatEditor = memo(function ChatEditor({
   )
   return (
     <LangContext.Provider value={uiLang}>
-    <SidebarBinding
+    <ChatSidebarBinding
       setPanels={setPanels}
       drawerOpen={mobileDrawerVisible}
       hidden={chatView === 'onboarding'}
@@ -3561,10 +3337,10 @@ const ChatEditor = memo(function ChatEditor({
       searchOpen={searchOpen}
       onSearchOpenChange={handleSidebarSearchOpenChange}
     />
+    <VoiceCallContext.Provider value={voiceCall}>
     <AsyncQuestionsContext.Provider value={asyncQuestionsValue}>
     <Profiler id="ChatShell" onRender={onChatPerfProfiler}>
     <ChatDockTabContext.Provider value={dock.showTab}>
-    <VoiceCallContext.Provider value={voiceCall}>
     <BotDirectHistoryProvider botId={chatView === 'conversation' ? activeBotId : null} conversationId={currentConversation?.id ?? null}
       onOpen={dockOpen ? dock.close : undefined} onOpenTopic={handleTimelineOpenConversation}>
       {titlebar && chatView !== 'onboarding' && createPortal(
@@ -3602,72 +3378,32 @@ const ChatEditor = memo(function ChatEditor({
           activeKey={chatView === 'conversation' || chatView === 'settings' ? chatView : 'center'}
           releaseSettings={releaseSettings}
         >
-        {chatView === 'onboarding' ? (
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <Suspense fallback={null}>
-              <OnboardingShell
-                windowControls={usesNativeTitlebar ? null : <WindowControls />}
-                onComplete={handleOnboardingExit}
-                onSkip={handleOnboardingExit}
-                onSettingsChange={handleSettingsChange}
-              />
-            </Suspense>
-          </div>
-        ) : chatView === 'settings' ? (
-          <ChatSettingsPane
-            settingsRef={settingsRef}
-            className={`flex min-h-0 min-w-0 flex-1 flex-col${
-              !usesNativeTitlebar && settingsPanelActive ? ' settings-embedded-under-strip' : ''
-            }`}
-            initialTab={settingsRoute.tab}
-            onTabChange={openEmbeddedSettings}
-            reserveTrafficLightSpace={usesNativeTitlebar}
-            onClose={handleSettingsClose}
+        {chatView !== 'conversation' ? (
+          <ChatCenterViewport
+            chatView={chatView}
+            sidebarCollapsed={sidebarCollapsed}
+            onExpandSidebar={handleExpandSidebar}
+            onNewConversation={handleCenterNewConversation}
+            onOnboardingExit={handleOnboardingExit}
             onSettingsChange={handleSettingsChange}
-            onReady={emitContentReady}
-            renderSessionCenter={(lang) => (
-              <Suspense fallback={null}>
-                <SessionCenter
-                  lang={lang}
-                  currentConversationId={currentConversation?.id}
-                  generatingConversationIds={generatingConversationIds}
-                  onSelectConversation={handleSidebarSelectConversation}
-                  onConversationDeleted={handleSidebarConversationDeleted}
-                  onForceDropConversation={handleSidebarForceDropConversation}
-                  onConversationsChanged={refreshSidebar}
-                />
-              </Suspense>
-            )}
-            renderPluginCenter={() => (
-              <Suspense fallback={null}>
-                {pluginSection === 'skill' ? (
-                  <SkillCenter
-                    heading={<PluginCenterHeading value="skill" onChange={openPluginsSettings} />}
-                    onSkillsChanged={() => void loadSkills()}
-                    projectCwd={dockWorkdir || undefined}
-                  />
-                ) : pluginSection === 'mcp' ? (
-                  <McpCenter
-                    conversationId={currentConversation?.id}
-                    heading={<PluginCenterHeading value="mcp" onChange={openPluginsSettings} />}
-                  />
-                ) : pluginSection === 'extensions' ? (
-                  <ExtensionCenter
-                    heading={<PluginCenterHeading value="extensions" onChange={openPluginsSettings} />}
-                    id={null}
-                    onOpen={id => handleSidebarOpenExtensionsItem(`extension:${id}`)}
-                  />
-                ) : (
-                  <MarketPage
-                    heading={<PluginCenterHeading value="plugins" onChange={openPluginsSettings} />}
-                    selectedId={selectedPluginId}
-                    onSelectId={selectPlugin}
-                    onUse={handleMarketUse}
-                    onSkillsChanged={() => void loadSkills()}
-                  />
-                )}
-              </Suspense>
-            )}
+            settingsRef={settingsRef}
+            settingsTab={settingsRoute.tab}
+            pluginSection={pluginSection}
+            selectedPluginId={selectedPluginId}
+            onSelectPlugin={selectPlugin}
+            onOpenPluginsSettings={openPluginsSettings}
+            onOpenEmbeddedSettings={openEmbeddedSettings}
+            onSettingsClose={handleSettingsClose}
+            onContentReady={emitContentReady}
+            currentConversationId={currentConversation?.id}
+            generatingConversationIds={generatingConversationIds}
+            onSelectConversation={handleSidebarSelectConversation}
+            onConversationDeleted={handleSidebarConversationDeleted}
+            onForceDropConversation={handleSidebarForceDropConversation}
+            onRefreshSidebar={refreshSidebar}
+            onSkillsChanged={handleRefreshSkills}
+            onMarketUse={handleMarketUse}
+            dockWorkdir={dockWorkdir}
             lang={uiLang}
             onOpenSettings={handleSidebarOpenSettings}
             onSelectLang={handleSidebarSelectLang}
@@ -3675,79 +3411,23 @@ const ChatEditor = memo(function ChatEditor({
             onOpenReleaseHighlights={updateExperience.openReleaseHighlightsFromAbout}
             resolveReleaseHighlightsLabel={updateExperience.resolveReleaseHighlightsLabel}
             onRender={onChatPerfProfiler}
+            availableSkills={availableSkills}
+            currentAssistantId={currentAssistantId}
+            hasCurrentConversation={Boolean(currentConversation)}
+            onStartAssistantChat={handleStartAssistantChat}
+            onStartBuilderChat={handleStartBuilderChat}
+            onApplyAssistant={handleApplyAssistant}
+            onOpenChatSettings={handleOpenChatSettings}
+            extensionId={extensionId}
+            onOpenExtensionsItem={handleSidebarOpenExtensionsItem}
+            extensionChatHost={extensionChatHost}
+            onNewProjectChat={handleSidebarSelectProject}
+            workspaceRefreshKey={workspaceRefreshKey}
+            waitingConversations={interactionSnapshot.waitingConversations}
+            registerTasksLeaveGuard={registerTasksLeaveGuard}
+            onCreateTaskByChat={handleCreateTaskByChat}
+            automationToolbarHost={automationToolbarHost}
           />
-        ) : chatView === 'assistants' ? (
-          <div key="center" className={centerPageClass}>
-            {centerPageTopStrip}
-            <Suspense fallback={null}>
-              <AssistantCenter
-                skills={availableSkills}
-                currentAssistantId={currentAssistantId}
-                onStartAssistantChat={(assistant) => void handleStartAssistantChat(assistant)}
-                onStartBuilder={() => void handleStartBuilderChat()}
-                onApplyAssistant={currentConversation ? (assistantId) => void handleApplyAssistant(assistantId) : undefined}
-              />
-            </Suspense>
-          </div>
-        ) : chatView === 'knowledge' ? (
-          <div key="center" className={centerPageClass}>
-            {centerPageTopStrip}
-            <Suspense fallback={null}>
-              <KnowledgeCenter />
-            </Suspense>
-          </div>
-        ) : chatView === 'media' ? (
-          <div key="center" className={worksPageClass}>
-            {centerPageTopStrip}
-            <Suspense fallback={null}>
-              <MediaStation onOpenSettings={handleOpenChatSettings} />
-            </Suspense>
-          </div>
-        ) : chatView === 'extensions' || chatView === 'reading' ? (
-          <div key="center" className="chat-center-page relative flex min-h-0 min-w-0 flex-1 flex-col">
-            <ExtensionCenter heading={<PluginCenterHeading value="extensions" onChange={handleSidebarOpenExtensionsItem} />} id={extensionId} onOpen={id => handleSidebarOpenExtensionsItem(`extension:${id}`)} host={{
-              headerControls: usesNativeTitlebar && sidebarCollapsed ? (
-                <div className={`chat-titlebar-row ${chatTitlebarRowClass} ${chatTitlebarMacInsetClass} chat-titlebar-row--collapsed-mac`} data-tauri-drag-region>
-                  <ChatTitlebarActions
-                    sidebarExpanded={false}
-                    onToggleSidebar={() => setSidebarCollapsedPersisted(false)}
-                    onNewConversation={() => void handleNewConversation()}
-                  />
-                </div>
-              ) : undefined,
-              inputBarProps,
-              messageListProps,
-              onCreateConversation: createExtensionConversation,
-              onActivateConversation: activateExtensionConversation,
-              onSend: sendExtensionMessage,
-              selectedModel: { providerId: activeProviderId, model: activeModel },
-              modelControls: <ModelSelector portal currentProviderId={activeProviderId} currentModel={activeModel} onModelChange={handleModelChange} />,
-            }} />
-          </div>
-        ) : chatView === 'notes' ? (
-          <div key="center" className={centerPageClass}>
-            {centerPageTopStrip}
-            <Suspense fallback={null}>
-              <NotesCenter />
-            </Suspense>
-          </div>
-        ) : chatView === 'schedules' || chatView === 'automations' ? (
-          <div key="center" className={centerPageClass}>
-            {centerPageTopStrip}
-            <Suspense fallback={null}>
-              <TasksCenter
-                tab={chatView}
-                onOpenConversation={handleSidebarSelectConversation}
-                onNewProjectChat={handleSidebarSelectProject}
-                workspaceRefreshKey={workspaceRefreshKey}
-                activeConversationIds={generatingConversationIds}
-                waitingConversations={interactionSnapshot.waitingConversations}
-                registerLeaveGuard={registerTasksLeaveGuard}
-                onCreateByChat={handleCreateTaskByChat}
-                titlebarHost={usesNativeTitlebar ? null : automationToolbarHost}
-              />
-            </Suspense>
-          </div>
         ) : conversationOccupied ? (
           <PopoutOccupiedPlaceholder
             lang={uiLang}
@@ -3864,59 +3544,30 @@ const ChatEditor = memo(function ChatEditor({
             />
           </div>
         )}
-      {popoutNotice && (
-        <div className="pointer-events-none absolute bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-neutral-900/90 px-3 py-1.5 text-[12px] text-neutral-50 shadow-lg">
-          {popoutNotice}
-        </div>
-      )}
-      <audio ref={voiceCall.audioRef} autoPlay className="hidden" />
-      {voiceCall.stageOpen && (
-        <Suspense fallback={null}>
-          <VoiceStage
-            lang={uiLang}
-            sidebarOffset={sidebarCollapsed || settingsPanelActive ? '0px' : 'var(--chat-sidebar-width, 240px)'}
-            onOpenConversation={handleSidebarSelectConversation}
-          />
-        </Suspense>
-      )}
     </BotDirectHistoryProvider>
-    </VoiceCallContext.Provider>
     </ChatDockTabContext.Provider>
     </Profiler>
     </AsyncQuestionsContext.Provider>
-    <UpdateCard
+    <ChatGlobalOverlays
       lang={uiLang}
-      suppressed={chatView === 'onboarding' || Boolean(updateExperience.activeHighlight)}
+      popoutNotice={popoutNotice}
+      voiceAudioRef={voiceCall.audioRef}
+      voiceStageOpen={voiceCall.stageOpen}
+      voiceSidebarOffset={sidebarCollapsed || settingsPanelActive ? '0px' : 'var(--chat-sidebar-width, 240px)'}
+      onOpenConversation={handleSidebarSelectConversation}
+      updateCardSuppressed={chatView === 'onboarding' || Boolean(updateExperience.activeHighlight)}
+      activeHighlight={updateExperience.activeHighlight}
+      onCloseHighlight={updateExperience.closeHighlightModal}
+      onHighlightAction={updateExperience.handleHighlightAction}
+      devicesOpen={devicesOpen}
+      onCloseDevices={handleCloseDevices}
+      onNavigateDevice={navigateDevice}
+      handoffConversationId={handoffConversationId}
+      handoffConversationTitle={handoffConversationId ? currentConversation?.title : undefined}
+      onCloseHandoff={handleCloseHandoff}
+      onHandoffCompleted={handleHandoffCompleted}
     />
-    <ReleaseHighlightsModal
-      entry={updateExperience.activeHighlight}
-      lang={uiLang}
-      onClose={updateExperience.closeHighlightModal}
-      onAction={updateExperience.handleHighlightAction}
-    />
-    <AppDialogHost />
-    {devicesOpen && <Suspense fallback={null}>
-      <DeviceWorkbench initialInbox={devicesOpen.inbox} initialBot={devicesOpen.initialBot} lang={uiLang} onClose={() => setDevicesOpen(null)} onNavigate={navigateDevice} />
-    </Suspense>}
-    <PeerThreadViewerDrawer
-      lang={uiLang}
-      onConnectedToInteract={(envId, threadId) => {
-        openEnvironmentRoute(getSharedEnvironmentRegistry(), envId, conversationHash(threadId))
-      }}
-    />
-    <ThreadHandoffModal
-      open={Boolean(handoffConversationId)}
-      conversationId={handoffConversationId}
-      conversationTitle={currentConversation?.title}
-      lang={uiLang}
-      onClose={() => setHandoffConversationId(null)}
-      onHandoffCompleted={() => {
-        if (handoffConversationId) {
-          void reloadConversation(handoffConversationId)
-        }
-        refreshSidebar()
-      }}
-    />
+    </VoiceCallContext.Provider>
     </LangContext.Provider>
   )
 })
