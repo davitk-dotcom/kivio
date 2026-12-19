@@ -656,13 +656,13 @@ export function checkSqliteOpenCentralized(root) {
     if (SQLITE_DIRECT_OPEN_EXCLUDED_PREFIXES.some((prefix) => rel.startsWith(prefix))) continue
 
     const prodOnly = stripRustCfgTest(fs.readFileSync(file, 'utf8'))
-    for (const match of prodOnly.matchAll(/\bConnection::open(?:_with_flags)?\s*\(/g)) {
+    for (const match of prodOnly.matchAll(/\bConnection::open(?:_with_flags(?:_and_vfs)?)?\s*\(/g)) {
       const line = prodOnly.slice(0, match.index).split('\n').length
       violations.push({
         kind: 'sqlite_direct_open_forbidden',
         file: rel,
         line,
-        detail: 'Use kivio_host_core::sqlite helpers instead of bare Connection::open / Connection::open_with_flags in production code.',
+        detail: 'Use kivio_host_core::sqlite helpers instead of bare Connection::open / Connection::open_with_flags / Connection::open_with_flags_and_vfs in production code.',
       })
     }
   }

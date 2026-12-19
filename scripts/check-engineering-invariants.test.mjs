@@ -129,6 +129,7 @@ test('rejects bare Connection::open and Connection::open_with_flags in productio
       'use rusqlite::Connection;',
       'pub fn a(p: &std::path::Path) { let _ = Connection::open(p); }',
       'pub fn b(p: &std::path::Path) { let _ = rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY); }',
+      'pub fn e(p: &std::path::Path) { let _ = Connection::open_with_flags_and_vfs(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY, "unix-none"); }',
     ].join('\n'),
     'crates/kivio-work/src/bad_flags.rs': [
       'pub fn c(p: &std::path::Path) {',
@@ -158,6 +159,7 @@ test('rejects bare Connection::open and Connection::open_with_flags in productio
       { kind: 'sqlite_direct_open_forbidden', file: 'crates/kivio-work/src/bad_flags.rs', line: 7 },
       { kind: 'sqlite_direct_open_forbidden', file: 'src-tauri/src/bad_open.rs', line: 2 },
       { kind: 'sqlite_direct_open_forbidden', file: 'src-tauri/src/bad_open.rs', line: 3 },
+      { kind: 'sqlite_direct_open_forbidden', file: 'src-tauri/src/bad_open.rs', line: 4 },
     ],
   )
 })

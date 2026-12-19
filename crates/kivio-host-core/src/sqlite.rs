@@ -271,6 +271,49 @@ pub fn open_owned_readonly(path: &Path, busy_timeout: Duration) -> rusqlite::Res
     Ok(conn)
 }
 
+/// Opens a Kivio-owned regular SQLite file read-only without following symlinks.
+///
+/// Security & safety checks:
+/// - Verifies `path` is a regular, non-symlink file via `symlink_metadata`.
+/// - Canonicalizes `path` and opens with
+///   `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`.
+/// - Sets `busy_timeout` and `PRAGMA temp_store = MEMORY`. Never creates files or runs write PRAGMAs.
+pub fn open_owned_readonly_nofollow(
+    path: &Path,
+    busy_timeout: Duration,
+) -> rusqlite::Result<Connection> {
+    let metadata = fs::symlink_metadata(path).map_err(|err| {
+        sqlite_error(
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            format!("stat sqlite source {}: {err}", path.display()),
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(sqlite_error(
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            format!(
+                "sqlite source must be a regular non-symlink file: {}",
+                path.display()
+            ),
+        ));
+    }
+    let canonical = path.canonicalize().map_err(|err| {
+        sqlite_error(
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            format!("canonicalize sqlite source {}: {err}", path.display()),
+        )
+    })?;
+    let conn = Connection::open_with_flags(
+        canonical,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(busy_timeout)?;
+    conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
+    Ok(conn)
+}
+
 /// Opens a Kivio-owned WAL database for crash-recovery reads.
 ///
 /// Tries `SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_NO_MUTEX` (without `CREATE`) first so SQLite can
@@ -353,41 +396,11 @@ pub fn vacuum_into(
     destination: &Path,
     busy_timeout: Duration,
 ) -> rusqlite::Result<()> {
-    let metadata = fs::symlink_metadata(source).map_err(|err| {
-        sqlite_error(
-            rusqlite::ffi::SQLITE_CANTOPEN,
-            format!("stat VACUUM INTO source {}: {err}", source.display()),
-        )
-    })?;
-    if !metadata.file_type().is_file() {
-        return Err(sqlite_error(
-            rusqlite::ffi::SQLITE_CANTOPEN,
-            format!(
-                "VACUUM INTO source must be a regular non-symlink file: {}",
-                source.display()
-            ),
-        ));
-    }
-    let canonical_source = source.canonicalize().map_err(|err| {
-        sqlite_error(
-            rusqlite::ffi::SQLITE_CANTOPEN,
-            format!(
-                "canonicalize VACUUM INTO source {}: {err}",
-                source.display()
-            ),
-        )
-    })?;
     let dest_str = destination
         .to_str()
         .ok_or_else(|| rusqlite::Error::InvalidPath(destination.to_path_buf()))?;
 
-    let conn = Connection::open_with_flags(
-        canonical_source,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    conn.busy_timeout(busy_timeout)?;
+    let conn = open_owned_readonly_nofollow(source, busy_timeout)?;
     conn.execute("VACUUM INTO ?1", [dest_str])?;
 
     #[cfg(unix)]
@@ -624,6 +637,53 @@ mod tests {
         assert_eq!(val, 42);
         let write_err = ro.execute("INSERT INTO t VALUES (99)", []).unwrap_err();
         assert_eq!(write_err.sqlite_error_code(), Some(ErrorCode::ReadOnly));
+    }
+
+    #[test]
+    fn owned_readonly_nofollow_reads_regular_file_and_rejects_non_regular_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sqlite3");
+        assert!(open_owned_readonly_nofollow(&missing, DEFAULT_BUSY_TIMEOUT).is_err());
+        assert!(!missing.exists());
+
+        let db_path = dir.path().join("regular.sqlite3");
+        {
+            let rw = open_owned_rw(&db_path, OwnedSqliteOptions::wal()).unwrap();
+            rw.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (7);")
+                .unwrap();
+        }
+        let ro = open_owned_readonly_nofollow(&db_path, DEFAULT_BUSY_TIMEOUT).unwrap();
+        assert_eq!(pragma_i64(&ro, "temp_store"), 2);
+        let val: i64 = ro.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(val, 7);
+        let write_err = ro.execute("INSERT INTO t VALUES (8)", []).unwrap_err();
+        assert_eq!(write_err.sqlite_error_code(), Some(ErrorCode::ReadOnly));
+        drop(ro);
+
+        // Reject directory source.
+        assert!(open_owned_readonly_nofollow(dir.path(), DEFAULT_BUSY_TIMEOUT).is_err());
+
+        // Reject symlink source.
+        let link = dir.path().join("regular_link.sqlite3");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&db_path, &link).unwrap();
+            let err = open_owned_readonly_nofollow(&link, DEFAULT_BUSY_TIMEOUT).unwrap_err();
+            assert!(
+                err.to_string().contains("non-symlink"),
+                "unexpected symlink error: {err}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&db_path, &link).is_ok() {
+                let err = open_owned_readonly_nofollow(&link, DEFAULT_BUSY_TIMEOUT).unwrap_err();
+                assert!(
+                    err.to_string().contains("non-symlink"),
+                    "unexpected symlink error: {err}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

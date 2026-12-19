@@ -65,9 +65,8 @@ fn open_bot_database(path: &Path) -> Result<rusqlite::Connection, String> {
     if !path.symlink_metadata().map_err(error)?.is_file() {
         return Err("Bot 备份需要常规数据库文件".into());
     }
-    let path = path.canonicalize().map_err(error)?;
-    kivio_host_core::sqlite::open_owned_readonly(
-        &path,
+    kivio_host_core::sqlite::open_owned_readonly_nofollow(
+        path,
         kivio_host_core::sqlite::DEFAULT_BUSY_TIMEOUT,
     )
     .map_err(|err| format!("无法读取 Bot 数据库：{err}"))
