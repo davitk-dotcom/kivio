@@ -5,7 +5,11 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use kivio_host_core::sqlite::{
+    open_owned_readonly, open_owned_rw, open_owned_wal_for_recovery_read, OwnedSqliteOptions,
+    DEFAULT_BUSY_TIMEOUT,
+};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::{protocol, ChatRunEvent, ChatRunSnapshot, Header, Record, RecordRef, RecoveredStream};
 
@@ -29,7 +33,7 @@ impl Store {
         // unreadable journal if the process dies during the very first write.
         let temporary = tempfile::NamedTempFile::new_in(directory)?;
         {
-            let mut connection = Connection::open(temporary.path())?;
+            let mut connection = open_owned_rw(temporary.path(), OwnedSqliteOptions::rollback())?;
             let tx = connection.transaction()?;
             tx.execute_batch(
                 "CREATE TABLE events(sequence INTEGER PRIMARY KEY, record TEXT NOT NULL);
@@ -56,12 +60,11 @@ impl Store {
             tx.commit()?;
         }
         temporary.persist_noclobber(path)?;
-        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        connection.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-4000;",
+        let connection = open_owned_rw(
+            path,
+            OwnedSqliteOptions::wal()
+                .cache_size_kib(4_000)
+                .create_if_missing(false),
         )?;
         Ok(Self {
             connection,
@@ -71,7 +74,7 @@ impl Store {
 
     pub(super) fn text_reader(&self) -> StoreResult<TextReader> {
         let path = self.connection.path().ok_or("Missing run history path")?;
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = open_owned_readonly(Path::new(path), DEFAULT_BUSY_TIMEOUT)?;
         db.execute_batch("BEGIN")?;
         // BEGIN is deferred. Pin the WAL view while the hub still owns the live cursor.
         db.query_row(
@@ -291,14 +294,7 @@ fn load_text(db: &Connection, snapshot: &mut ChatRunSnapshot) -> StoreResult<()>
 }
 
 pub(super) fn read(path: &Path) -> StoreResult<RecoveredStream> {
-    // WAL-mode journals need read-write open so SQLite can run `walIndexRecover`
-    // after an abrupt crash/reboot where `-wal` has uncheckpointed frames without `-shm`.
-    // Fall back to read-only only when the underlying file or filesystem is read-only.
-    let mut db = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
-        Ok(conn) => conn,
-        Err(_) => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
-    };
-    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
+    let mut db = open_owned_wal_for_recovery_read(path, DEFAULT_BUSY_TIMEOUT)?;
     let tx = db.transaction()?;
     let (header, state): (String, String) = tx.query_row(
         "SELECT header,metadata FROM run_projection WHERE id=1",

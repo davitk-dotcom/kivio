@@ -14,7 +14,10 @@
 use std::path::Path;
 use std::sync::Once;
 
-use rusqlite::{Connection, OpenFlags};
+use kivio_host_core::sqlite::{
+    checkpoint_wal_truncate, open_owned_rw, OwnedSqliteOptions, DEFAULT_BUSY_TIMEOUT,
+};
+use rusqlite::{Connection, ErrorCode};
 
 use super::{DocStatus, KnowledgeChunk, KnowledgeDocument};
 
@@ -45,19 +48,10 @@ pub fn embedding_to_blob(v: &[f32]) -> Vec<u8> {
 /// table is created separately once the embedding dim is known.
 pub fn open_db(path: &Path) -> Result<Connection, String> {
     ensure_vec_extension();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create kb dir: {e}"))?;
-    }
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-    )
-    .map_err(|e| format!("open store.db: {e}"))?;
+    let conn = open_owned_rw(path, OwnedSqliteOptions::wal())
+        .map_err(|e| format!("open store.db: {e}"))?;
     conn.execute_batch(
-        "PRAGMA busy_timeout=5000;
-         PRAGMA journal_mode=WAL;
-         PRAGMA foreign_keys=ON;
-         CREATE TABLE IF NOT EXISTS documents (
+        "CREATE TABLE IF NOT EXISTS documents (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -96,22 +90,16 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
 /// before archiving. Fails if another connection blocks a full TRUNCATE checkpoint.
 pub(crate) fn checkpoint_wal(path: &Path) -> Result<(), String> {
     ensure_vec_extension();
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|e| format!("open {} for backup: {e}", path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_millis(500))
-        .map_err(|e| format!("set busy timeout for {}: {e}", path.display()))?;
-    let (busy, log, checkpointed): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .map_err(|e| format!("checkpoint {}: {e}", path.display()))?;
-    if busy != 0 || (log >= 0 && checkpointed < log) {
-        return Err(format!(
-            "知识库数据库正在被占用，请稍后重试备份 / Knowledge base database is busy: {}",
-            path.display()
-        ));
-    }
-    Ok(())
+    checkpoint_wal_truncate(path, DEFAULT_BUSY_TIMEOUT).map_err(|e| {
+        if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+            format!(
+                "知识库数据库正在被占用，请稍后重试备份 / Knowledge base database is busy: {}",
+                path.display()
+            )
+        } else {
+            format!("checkpoint {}: {e}", path.display())
+        }
+    })
 }
 
 /// Whether a column exists on a table (for idempotent migration).
@@ -1159,5 +1147,48 @@ mod tests {
             "deleted document still returned by retrieval: {:?}",
             hits
         );
+    }
+
+    #[test]
+    fn checkpoint_wal_flushes_pending_wal_frames_into_main_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let wal_path = path.with_extension("db-wal");
+
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        insert_doc(
+            &conn,
+            &KnowledgeDocument {
+                id: "doc_wal".into(),
+                name: "wal.md".into(),
+                size_bytes: 5,
+                hash: "h1".into(),
+                chunk_count: 1,
+                status: DocStatus::Ready,
+                error: None,
+                source_url: None,
+                created_at: 1,
+            },
+        )
+        .unwrap();
+        assert!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "expected pending WAL frames before checkpoint"
+        );
+
+        checkpoint_wal(&path).unwrap();
+        drop(conn);
+
+        if wal_path.exists() {
+            assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+        }
+        let copy_path = dir.path().join("copy.db");
+        std::fs::copy(&path, &copy_path).unwrap();
+        let verify = open_db(&copy_path).unwrap();
+        let docs = load_docs(&verify).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].id, "doc_wal");
     }
 }

@@ -10,6 +10,9 @@ use std::time::UNIX_EPOCH;
 
 use kivio_agent_sdk::model::types::ModelArtifact;
 use kivio_host_core::chat_types::{ToolCallRecord, ToolCallStatus};
+use kivio_host_core::sqlite::{
+    open_owned_readonly, open_owned_rw, OwnedSqliteOptions, DEFAULT_BUSY_TIMEOUT,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -129,11 +132,7 @@ pub fn settled_message_digest(app: &dyn ChatDataRoot, id: &str, revision: u64) -
             [i64::try_from(revision).ok()?], |r| r.get(0)).ok();
     }
     let source_stamp = stamp(&File::open(&source).ok()?).ok()?;
-    let db = Connection::open_with_flags(
-        database_path(&source),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
+    let db = open_owned_readonly(&database_path(&source), DEFAULT_BUSY_TIMEOUT).ok()?;
     db.query_row("SELECT lower(hex(messages)) FROM projection_digests JOIN snapshot USING(singleton) WHERE source=?1 AND revision=?2",
         params![source_stamp, revision as i64], |r| r.get(0)).ok()
 }
@@ -194,29 +193,7 @@ pub fn stamp(file: &File) -> Result<String> {
 }
 
 fn open_database(path: &Path) -> Result<Connection> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        // SQLite otherwise creates new files with 0644. Its rollback journal
-        // inherits the database mode, so secure even an old file before opening it.
-        let file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => File::open(path)?,
-            Err(e) => return Err(e.into()),
-        };
-        if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    let db = Connection::open(path)?;
-    db.execute_batch(
-        "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000;",
-    )?;
+    let db = open_owned_rw(path, OwnedSqliteOptions::rollback().cache_size_kib(4_000))?;
     schema(&db)?;
     Ok(db)
 }
@@ -1375,5 +1352,62 @@ mod tests {
             assert!(view.tool_result("m1", "tool", &hash).is_err());
             Ok(())
         });
+    }
+
+    #[test]
+    fn settled_message_digest_waits_for_lock_and_keeps_rollback_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let conv_dir = root.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let id = "conv_lock_digest";
+        let json_path = conv_dir.join(format!("{id}.json"));
+        let mut doc = source(vec![message(0, "user"), message(1, "assistant")]);
+        doc["id"] = json!(id);
+        doc["revision"] = json!(3);
+        let content = doc.to_string();
+        std::fs::write(&json_path, &content).unwrap();
+        record_write(&json_path, &content).unwrap();
+
+        let db_path = database_path(&json_path);
+        assert!(!db_path.with_extension("sqlite3-wal").exists());
+        assert!(!db_path.with_extension("sqlite3-shm").exists());
+
+        let expected = settled_message_digest(&root, id, 3).expect("expected initial digest");
+
+        // Hold an exclusive lock briefly; settled_message_digest must wait via busy_timeout
+        // rather than silently returning None.
+        let blocker = open_database(&db_path).unwrap();
+        let mode: String = blocker
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(mode.to_lowercase(), "wal");
+        blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let barrier_bg = std::sync::Arc::clone(&barrier);
+        let handle = std::thread::spawn(move || {
+            barrier_bg.wait();
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            blocker.execute_batch("ROLLBACK;").unwrap();
+            drop(blocker);
+        });
+
+        barrier.wait();
+        let under_lock = settled_message_digest(&root, id, 3);
+        handle.join().unwrap();
+        assert_eq!(under_lock, Some(expected));
+
+        // Primary conversation_db must also stay in single-file rollback journal mode.
+        let primary_path = conv_dir.join("conv_primary_mode.sqlite3");
+        conversation_db::write(&primary_path, &content).unwrap();
+        let primary_reader = conversation_db::reader(&primary_path).unwrap();
+        let primary_mode: String = primary_reader
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(primary_mode.to_lowercase(), "wal");
+        assert!(!primary_path.with_extension("sqlite3-wal").exists());
+        assert!(!primary_path.with_extension("sqlite3-shm").exists());
     }
 }
