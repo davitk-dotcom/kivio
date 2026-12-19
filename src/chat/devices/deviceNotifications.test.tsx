@@ -1,16 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { listen } from '@tauri-apps/api/event'
-import { invokeOnEnvironment, showDeviceNotification, type EnvironmentRegistry } from '../environment-runtime/public/index'
-import { pruneBrowserPush } from '../api/browserPush'
-import { getNotices } from '../components/appNoticeStore'
+import { invokeOnEnvironment, showDeviceNotification, type EnvironmentRegistry } from '../../environment-runtime/public/index'
+import { pruneBrowserPush } from '../../api/browserPush'
+import { getNotices } from '../../components/appNoticeStore'
 import { createDeviceInbox, type DeviceNotice } from './deviceNotifications'
 
 vi.mock('@tauri-apps/api/event', async original => ({
   ...await original<typeof import('@tauri-apps/api/event')>(), listen: vi.fn(),
 }))
 
-vi.mock('../environment-runtime/public/index', async original => ({
-  ...await original<typeof import('../environment-runtime/public/index')>(),
+vi.mock('../../environment-runtime/public/index', async original => ({
+  ...await original<typeof import('../../environment-runtime/public/index')>(),
   invokeOnEnvironment: vi.fn(), showDeviceNotification: vi.fn(),
 }))
 

@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { Crepe } from '@milkdown/crepe'
 import '@milkdown/crepe/theme/common/style.css'
 import '@milkdown/crepe/theme/frame.css'
-import '../styles/notes-editor.css'
+import '../../styles/notes-editor.css'
 
 /**
  * Obsidian 风格的一体化写作面：Milkdown Crepe 提供 markdown 原生 live-preview

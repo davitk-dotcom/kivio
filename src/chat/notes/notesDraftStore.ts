@@ -1,5 +1,5 @@
-import { api, type Note, type NoteEdit } from '../api/tauri'
-import { createWindowStore } from '../utils/windowStore'
+import { api, type Note, type NoteEdit } from '../../api/tauri'
+import { createWindowStore } from '../../utils/windowStore'
 
 /** Debounce for typing. Leaving the page flushes immediately and does not wait this out. */
 export const NOTE_SAVE_DEBOUNCE_MS = 800

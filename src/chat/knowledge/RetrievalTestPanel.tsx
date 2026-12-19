@@ -2,11 +2,11 @@
 // 分阶段展示向量/关键词命中、融合、重排(含降级)、阈值/去重淘汰与耗时。
 import { useState } from 'react'
 import { Check, Copy, Search } from 'lucide-react'
-import { copyToClipboard } from '../utils/clipboard'
-import { useT } from '../components/i18n'
-import { Button } from '../components/Button'
-import { ErrorNotice } from '../components/AppNotice'
-import { TextArea } from '../settings/public/controls'
+import { copyToClipboard } from '../../utils/clipboard'
+import { useT } from '../../components/i18n'
+import { Button } from '../../components/Button'
+import { ErrorNotice } from '../../components/AppNotice'
+import { TextArea } from '../../settings/public/controls'
 import {
   kbRetrievalTest,
   type KnowledgeLibrary,

@@ -1,4 +1,4 @@
-import { DeviceGlyph } from '../components/DeviceGlyph'
+import { DeviceGlyph } from '../../components/DeviceGlyph'
 import { useEffect, useState } from 'react'
 import { ArrowRightLeft, CheckCircle2, ExternalLink, FolderGit2, Loader2, ShieldAlert, X } from 'lucide-react'
 import {
@@ -6,17 +6,17 @@ import {
   peerLinksApi,
   type PeerHandoffStartResult,
   type PeerHandoffTargetOption,
-} from '../api/peerHandoffContracts'
-import { ErrorNotice } from '../components/AppNotice'
-import { notifyError } from '../components/appNoticeStore'
-import { Button, IconButton } from '../components/Button'
-import type { Lang } from '../components/i18n'
+} from '../../api/peerHandoffContracts'
+import { ErrorNotice } from '../../components/AppNotice'
+import { notifyError } from '../../components/appNoticeStore'
+import { Button, IconButton } from '../../components/Button'
+import type { Lang } from '../../components/i18n'
 import {
   getSharedEnvironmentRegistry,
   useEnvironmentRuntimeSnapshot,
-} from '../environment-runtime/public/index'
-import { Input, Select, TextArea, Toggle } from '../settings/public/controls'
-import type { Conversation } from './types'
+} from '../../environment-runtime/public/index'
+import { Input, Select, TextArea, Toggle } from '../../settings/public/controls'
+import type { Conversation } from '../types'
 
 export function ConversationHandoffBanner({
   conversation,

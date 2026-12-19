@@ -1,12 +1,12 @@
-import { render } from '../test/renderWithNotices'
+import { render } from '../../test/renderWithNotices'
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { MediaStation, resetMediaWindowForTests } from './MediaStation'
-import { mediaStationApi, type MediaJob } from '../api/mediaStation'
-import { getSettingsCached } from '../api/settingsCache'
-import type { Settings } from '../api/tauri'
-import { confirmDialog } from '../components/dialogQueue'
-import { seedModelDatabase } from '../data/modelMatching'
+import { mediaStationApi, type MediaJob } from '../../api/mediaStation'
+import { getSettingsCached } from '../../api/settingsCache'
+import type { Settings } from '../../api/tauri'
+import { confirmDialog } from '../../components/dialogQueue'
+import { seedModelDatabase } from '../../data/modelMatching'
 
 seedModelDatabase({
   _meta: { version: 'test' },
@@ -15,12 +15,12 @@ seedModelDatabase({
   'doubao-seedance-2-5-260628': { displayName: 'Library video fixture', contextWindow: 0, maxOutput: 0, capabilities: { videoGeneration: true } },
 })
 
-vi.mock('../api/mediaStation', () => ({ mediaStationApi: { list: vi.fn(), start: vi.fn(), cancel: vi.fn(), resume: vi.fn(), read: vi.fn(), export: vi.fn(), reference: vi.fn(), delete: vi.fn() } }))
-vi.mock('../api/settingsCache', () => ({ getSettingsCached: vi.fn() }))
-vi.mock('../api/tauri', () => ({ isTauriRuntime: () => true }))
-vi.mock('../components/i18n', () => ({ useLang: () => 'zh' }))
+vi.mock('../../api/mediaStation', () => ({ mediaStationApi: { list: vi.fn(), start: vi.fn(), cancel: vi.fn(), resume: vi.fn(), read: vi.fn(), export: vi.fn(), reference: vi.fn(), delete: vi.fn() } }))
+vi.mock('../../api/settingsCache', () => ({ getSettingsCached: vi.fn() }))
+vi.mock('../../api/tauri', () => ({ isTauriRuntime: () => true }))
+vi.mock('../../components/i18n', () => ({ useLang: () => 'zh' }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
-vi.mock('../components/dialogQueue', () => ({ confirmDialog: vi.fn() }))
+vi.mock('../../components/dialogQueue', () => ({ confirmDialog: vi.fn() }))
 
 const openHistory = async () => fireEvent.click(await screen.findByRole('button', { name: /创作记录/ }))
 

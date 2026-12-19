@@ -1,4 +1,4 @@
-import { DeviceGlyph } from '../components/DeviceGlyph'
+import { DeviceGlyph } from '../../components/DeviceGlyph'
 import { useCallback, useEffect, useState } from 'react'
 import { ExternalLink, History, Loader2, RefreshCw, X } from 'lucide-react'
 import {
@@ -8,15 +8,15 @@ import {
   peerThreadRelayApi,
   type PeerRelayThreadMessage,
   type PeerThreadStreamEventPayload,
-} from '../api/peerHandoffContracts'
-import { ErrorNotice } from '../components/AppNotice'
-import { notifyError } from '../components/appNoticeStore'
-import { Button, IconButton } from '../components/Button'
-import type { Lang } from '../components/i18n'
+} from '../../api/peerHandoffContracts'
+import { ErrorNotice } from '../../components/AppNotice'
+import { notifyError } from '../../components/appNoticeStore'
+import { Button, IconButton } from '../../components/Button'
+import type { Lang } from '../../components/i18n'
 import {
   getSharedEnvironmentRegistry,
   useEnvironmentRuntimeSnapshot,
-} from '../environment-runtime/public/index'
+} from '../../environment-runtime/public/index'
 import { closePeerThreadViewer, usePeerThreadViewerTarget } from './peerThreadViewerStore'
 
 /** 75s client silent-stream watchdog (server emits 15s keepalives + 60s upstream watchdog). */

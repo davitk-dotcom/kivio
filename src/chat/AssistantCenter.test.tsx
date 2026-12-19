@@ -44,7 +44,7 @@ vi.mock('./api', () => ({
     duplicateAssistant: mocks.duplicate,
   },
 }))
-vi.mock('./knowledgeBase', () => ({
+vi.mock('./knowledge/knowledgeBase', () => ({
   kbListLibraries: async () => [{ id: 'kb_a', name: 'Product docs' }, { id: 'kb_b', name: 'Support FAQ' }],
 }))
 vi.mock('../api/tauri', () => ({

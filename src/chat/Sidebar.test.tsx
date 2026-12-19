@@ -13,7 +13,7 @@ import { AppNoticeHost } from '../components/AppNotice'
 import { dismissNotice, getNotices } from '../components/appNoticeStore'
 import { Sidebar, type SidebarProps } from './Sidebar'
 import { getSharedEnvironmentRegistry, normalizeShellSnapshot } from '../environment-runtime/public/index'
-import * as sidebarDevices from './useSidebarDevices'
+import * as sidebarDevices from './devices/useSidebarDevices'
 import type { ChatProject, Conversation, ConversationListItem } from './types'
 
 vi.mock('../api/settingsCache', () => ({

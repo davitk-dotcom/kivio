@@ -1,16 +1,16 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore } from 'react'
 import { listen } from '@tauri-apps/api/event'
-import { isRemoteWebSession } from '../api/remoteBridge'
-import { closeBrowserNotices, pruneBrowserPush } from '../api/browserPush'
+import { isRemoteWebSession } from '../../api/remoteBridge'
+import { closeBrowserNotices, pruneBrowserPush } from '../../api/browserPush'
 import { hostPush, observeBrowserPush, type PushAddress } from './devicePush'
-import { deviceLabels } from '../components/deviceLabels'
-import { dismissNotice, publishNotice } from '../components/appNoticeStore'
+import { deviceLabels } from '../../components/deviceLabels'
+import { dismissNotice, publishNotice } from '../../components/appNoticeStore'
 import {
   getSharedEnvironmentRegistry, invokeOnEnvironment, scopedEntityKey, showDeviceNotification,
   type EnvironmentRegistry, type EnvironmentRpcSession,
-} from '../environment-runtime/public/index'
+} from '../../environment-runtime/public/index'
 import type { DeviceWorkbenchTarget } from './DeviceWorkbench'
-import { isChatWindowViewing } from './notificationView'
+import { isChatWindowViewing } from '../notificationView'
 
 const changed = 'device-notifications-changed'
 const labels = {

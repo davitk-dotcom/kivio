@@ -5,7 +5,7 @@ import { unified } from 'unified'
 const openExternal = vi.fn(() => Promise.resolve())
 const openLocalFile = vi.fn(() => Promise.resolve())
 const kbOpenSource = vi.hoisted(() => vi.fn(() => Promise.resolve()))
-vi.mock('./knowledgeBase', () => ({ kbOpenSource }))
+vi.mock('./knowledge/knowledgeBase', () => ({ kbOpenSource }))
 vi.mock('../api/tauri', () => ({
   api: {
     get openExternal() {

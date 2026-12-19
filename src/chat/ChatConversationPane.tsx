@@ -26,7 +26,7 @@ import { i18n } from '../components/i18n'
 import { VoiceComposerOrb } from './voice/VoiceTrigger'
 import { isRemoteWebSession } from '../api/remoteBridge'
 import { supportsNativeVoiceHelper, useEnvironmentRuntimeSnapshot } from '../environment-runtime/public/index'
-import { ConversationHandoffBanner } from './ThreadHandoffModal'
+import { ConversationHandoffBanner } from './devices/ThreadHandoffModal'
 import type { Conversation } from './types'
 import { scheduleIdleTask } from './idleTask'
 

@@ -2,7 +2,7 @@
 // 所以悬停灵感、切换比例、开始生成与结果显影读起来是同一张画布在变化。
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { Film, ImageOff, Images, LoaderCircle } from 'lucide-react'
-import { mediaStationApi, type MediaJob, type MediaKind } from '../api/mediaStation'
+import { mediaStationApi, type MediaJob, type MediaKind } from '../../api/mediaStation'
 import { IdeaArt, type IdeaArtName } from './MediaIdeaArt'
 import { ratioOf } from './mediaFormat'
 

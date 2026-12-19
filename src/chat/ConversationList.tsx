@@ -14,9 +14,9 @@ import {
   Moon,
   Pin,
 } from 'lucide-react'
-import { useSidebarDisclosure, type DeviceThread } from './useSidebarDevices'
-import type { DeviceDirectory } from './DeviceWorkbenchData'
-import { DeviceThreadLink, SidebarDeviceGlyph, type NavigateDevice } from './SidebarDevices'
+import { useSidebarDisclosure, type DeviceThread } from './devices/useSidebarDevices'
+import type { DeviceDirectory } from './devices/DeviceWorkbenchData'
+import { DeviceThreadLink, SidebarDeviceGlyph, type NavigateDevice } from './devices/SidebarDevices'
 import { buildForkGroups, type ForkConversationGroup } from './forkTree'
 import type { ChatProject, ChatSet, ConversationListItem } from './types'
 import { i18n, type I18n, type Lang } from '../components/i18n'

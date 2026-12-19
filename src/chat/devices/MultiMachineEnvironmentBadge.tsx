@@ -1,9 +1,9 @@
-import { environmentView } from '../api/environmentView'
-import { DeviceColorDot, DeviceEmblem } from '../components/DeviceGlyph'
-import { deviceLabels } from '../components/deviceLabels'
-import { useLang } from '../components/i18n'
-import { useEnvironmentRuntimeSnapshot } from '../environment-runtime/public/index'
-import type { ChatProject } from './types'
+import { environmentView } from '../../api/environmentView'
+import { DeviceColorDot, DeviceEmblem } from '../../components/DeviceGlyph'
+import { deviceLabels } from '../../components/deviceLabels'
+import { useLang } from '../../components/i18n'
+import { useEnvironmentRuntimeSnapshot } from '../../environment-runtime/public/index'
+import type { ChatProject } from '../types'
 
 export function ProjectEnvironmentBadge({
   project,

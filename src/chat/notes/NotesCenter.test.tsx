@@ -1,8 +1,8 @@
 import { act, fireEvent, screen } from '@testing-library/react'
-import { render } from '../test/renderWithNotices'
+import { render } from '../../test/renderWithNotices'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NotesCenter } from './NotesCenter'
-import type { Note, NoteEdit } from '../api/tauri'
+import type { Note, NoteEdit } from '../../api/tauri'
 import { NOTE_SAVE_DEBOUNCE_MS, resetNoteDraftStore, showNote } from './notesDraftStore'
 
 const mocks = vi.hoisted(() => ({
@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
   },
   persisted: null as Note | null,
 }))
-vi.mock('../api/tauri', () => ({
+vi.mock('../../api/tauri', () => ({
   isTauriRuntime: () => true,
   api: {
     notesList: async () => [{ ...mocks.persisted, preview: 'original' }],
@@ -55,11 +55,11 @@ vi.mock('@milkdown/crepe', () => ({
     destroy() {}
   },
 }))
-vi.mock('../components/i18n', () => {
+vi.mock('../../components/i18n', () => {
   const translations = new Proxy({}, { get: (_object, key) => String(key) })
   return { useT: () => translations, useLang: () => 'zh' }
 })
-vi.mock('./dock/workspaceActivity', () => ({
+vi.mock('../dock/workspaceActivity', () => ({
   workspaceActivity: { isAvailable: () => true, subscribe: () => () => {} },
 }))
 

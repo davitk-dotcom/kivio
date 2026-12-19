@@ -23,12 +23,12 @@ import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
 import * as targetedCommands from '../../environment-runtime/targetedCommand'
 import { getSharedEnvironmentRegistry, normalizeShellSnapshot } from '../../environment-runtime/public/index'
-import { SidebarDeviceProvider } from '../SidebarDevices'
+import { SidebarDeviceProvider } from '../devices/SidebarDevices'
 import { SidebarBotsSection } from './SidebarBotsSection'
 import { setBotsSnapshotLocal } from './botsStore'
-import { kbListLibraries } from '../knowledgeBase'
+import { kbListLibraries } from '../knowledge/knowledgeBase'
 
-vi.mock('../knowledgeBase', () => ({
+vi.mock('../knowledge/knowledgeBase', () => ({
   kbListLibraries: vi.fn(async () => []),
   onKbIndex: vi.fn(async () => () => {}),
 }))

@@ -1,4 +1,4 @@
-import type { MediaKind } from '../api/mediaStation'
+import type { MediaKind } from '../../api/mediaStation'
 import type { IdeaArtName } from './MediaIdeaArt'
 
 export type Idea = { art: IdeaArtName; ratio: string; title: readonly [string, string]; prompt: readonly [string, string] }

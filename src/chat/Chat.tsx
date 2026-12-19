@@ -6,9 +6,9 @@ import { flushSync } from 'react-dom'
 import { SettingsNavFooter, type ConversationSelectionScope, type ExtensionsNavItem } from './Sidebar'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
 import type { BotEndpoint } from './bots/crossDeviceDelivery'
-import type { DeviceWorkbenchTarget } from './DeviceWorkbench'
-import { DeviceInboxContext, useDeviceInbox } from './deviceNotifications'
-import { SidebarDeviceProvider } from './SidebarDevices'
+import type { DeviceWorkbenchTarget } from './devices/DeviceWorkbench'
+import { DeviceInboxContext, useDeviceInbox } from './devices/deviceNotifications'
+import { SidebarDeviceProvider } from './devices/SidebarDevices'
 import { ChatSidebarPane, type ChatSidebarPaneProps } from './ChatSidebarPane'
 import { marketUsePrompt } from './market/marketModel'
 import type { MarketPlugin } from '../api/market'
@@ -70,9 +70,9 @@ import { useMessageActions } from './hooks/useMessageActions'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { ModelSelector } from './ModelSelector'
 import { ConversationTitlebarControls } from './ConversationTitlebarControls'
-import { PeerThreadViewerDrawer } from './PeerThreadViewerDrawer'
-import { openPeerThreadViewer, parsePeerDelegatedThreadId } from './peerThreadViewerStore'
-import { ThreadHandoffModal } from './ThreadHandoffModal'
+import { PeerThreadViewerDrawer } from './devices/PeerThreadViewerDrawer'
+import { openPeerThreadViewer, parsePeerDelegatedThreadId } from './devices/peerThreadViewerStore'
+import { ThreadHandoffModal } from './devices/ThreadHandoffModal'
 import {
   captureConversationNavigation,
   completeConversationTransition,
@@ -195,7 +195,7 @@ import { isPlanApproval } from './toolApproval'
 import { PendingInteractionSlot } from './PendingInteractionSlot'
 import { botDirectMessageRef, isBotSyntheticUserMessage } from '../api/botContracts'
 
-const DeviceWorkbench = lazy(() => import('./DeviceWorkbench').then(m => ({ default: m.DeviceWorkbench })))
+const DeviceWorkbench = lazy(() => import('./devices/DeviceWorkbench').then(m => ({ default: m.DeviceWorkbench })))
 
 const AssistantCenter = lazy(() => import('./AssistantCenter').then((module) => ({
   default: module.AssistantCenter,
@@ -205,7 +205,7 @@ const OnboardingShell = lazy(() => import('../onboarding/public/shell').then((mo
   default: module.OnboardingShell,
 })))
 
-const MediaStation = lazy(() => import('./MediaStation').then((module) => ({
+const MediaStation = lazy(() => import('./media/MediaStation').then((module) => ({
   default: module.MediaStation,
 })))
 
@@ -235,11 +235,11 @@ const McpCenter = lazy(() => import('./McpCenter').then((module) => ({
   default: module.McpCenter,
 })))
 
-const KnowledgeCenter = lazy(() => import('./KnowledgeCenter').then((module) => ({
+const KnowledgeCenter = lazy(() => import('./knowledge/KnowledgeCenter').then((module) => ({
   default: module.KnowledgeCenter,
 })))
 
-const NotesCenter = lazy(() => import('./NotesCenter').then((module) => ({
+const NotesCenter = lazy(() => import('./notes/NotesCenter').then((module) => ({
   default: module.NotesCenter,
 })))
 

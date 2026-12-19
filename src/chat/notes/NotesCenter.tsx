@@ -1,15 +1,15 @@
-import { FolderIcon as Folder, FolderIcon as FolderOpen } from '../components/FileIcon'
-import { ErrorNotice } from '../components/AppNotice'
+import { FolderIcon as Folder, FolderIcon as FolderOpen } from '../../components/FileIcon'
+import { ErrorNotice } from '../../components/AppNotice'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useWindowStore } from '../utils/windowStore'
+import { useWindowStore } from '../../utils/windowStore'
 import { ArrowLeft, Check, ChevronLeft, FolderInput, FolderPlus, NotebookPen, Pencil, Plus, Trash2 } from 'lucide-react'
-import { api, isTauriRuntime, type NoteMeta } from '../api/tauri'
-import { isRemoteWebSession } from '../api/remoteBridge'
-import { Button, IconButton } from '../components/Button'
-import { SearchInput } from '../settings/public/controls'
-import { workspaceActivity } from './dock/workspaceActivity'
-import { useT } from '../components/i18n'
-import { confirmDialog } from '../components/dialogQueue'
+import { api, isTauriRuntime, type NoteMeta } from '../../api/tauri'
+import { isRemoteWebSession } from '../../api/remoteBridge'
+import { Button, IconButton } from '../../components/Button'
+import { SearchInput } from '../../settings/public/controls'
+import { workspaceActivity } from '../dock/workspaceActivity'
+import { useT } from '../../components/i18n'
+import { confirmDialog } from '../../components/dialogQueue'
 import {
   discardNoteDraft,
   editNoteDraft,
@@ -19,7 +19,7 @@ import {
   settleNoteDelete,
   showNote,
 } from './notesDraftStore'
-import './centerPages.css'
+import '../centerPages.css'
 
 let noteNavigation = 0
 

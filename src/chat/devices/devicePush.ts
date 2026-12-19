@@ -1,9 +1,9 @@
 import {
   pushPermissionChanged, pushScript, subscribeBrowserPush, supportsBrowserPush, removeBrowserPush,
-} from '../api/browserPush'
-import { isRemoteWebSession } from '../api/remoteBridge'
-import { subscribeSettings } from '../api/settingsCache'
-import { invokeOnEnvironment } from '../environment-runtime/public/index'
+} from '../../api/browserPush'
+import { isRemoteWebSession } from '../../api/remoteBridge'
+import { subscribeSettings } from '../../api/settingsCache'
+import { invokeOnEnvironment } from '../../environment-runtime/public/index'
 
 export type PushAddress = { environmentId: string; id: string }
 

@@ -1,10 +1,10 @@
-import { ErrorNotice } from '../components/AppNotice'
-import { FileIcon } from '../components/FileIcon'
-import { useModelDatabase } from '../data/useModelDatabase'
+import { ErrorNotice } from '../../components/AppNotice'
+import { FileIcon } from '../../components/FileIcon'
+import { useModelDatabase } from '../../data/useModelDatabase'
 // 知识库中心页（扩展 → 知识库）：与任务/插件中心同级同语汇的独立页面。
 // 库列表卡片网格 + 库详情（导入/进度/重建）+ 检索测试 + RAG 设置。
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import { open } from '../api/environmentDialog'
+import { open } from '../../api/environmentDialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   AlertCircle,
@@ -25,14 +25,14 @@ import {
   type KnowledgeBaseConfig,
   type ModelProvider,
   type Settings,
-} from '../api/tauri'
-import { getSettingsCached, updateSettingsCached } from '../api/settingsCache'
-import { Button, IconButton } from '../components/Button'
-import { confirmDialog } from '../components/dialogQueue'
-import { Input, Select } from '../settings/public/controls'
-import { resolveModelInfo } from '../data/modelMatching'
-import { KnowledgeRagPanel } from '../settings/public/knowledge'
-import { useLang, useT } from '../components/i18n'
+} from '../../api/tauri'
+import { getSettingsCached, updateSettingsCached } from '../../api/settingsCache'
+import { Button, IconButton } from '../../components/Button'
+import { confirmDialog } from '../../components/dialogQueue'
+import { Input, Select } from '../../settings/public/controls'
+import { resolveModelInfo } from '../../data/modelMatching'
+import { KnowledgeRagPanel } from '../../settings/public/knowledge'
+import { useLang, useT } from '../../components/i18n'
 import { RetrievalTestPanel } from './RetrievalTestPanel'
 import {
   kbCreateLibrary,
@@ -50,8 +50,8 @@ import {
   type KnowledgeDocument,
   type KnowledgeLibrary,
 } from './knowledgeBase'
-import './market/market.css'
-import './centerPages.css'
+import '../market/market.css'
+import '../centerPages.css'
 
 const UPLOAD_EXTS = ['txt', 'text', 'log', 'csv', 'tsv', 'md', 'markdown', 'mdown', 'mkd', 'pdf', 'docx', 'xlsx', 'html', 'htm', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff', 'gif']
 

@@ -1,7 +1,7 @@
-import { api } from '../api/tauri'
-import type { ConversationPin } from './conversationPins'
-import { deviceLabels, distinguish } from '../components/deviceLabels'
-import type { ScheduledTasksSnapshot, ScheduledTask } from '../api/scheduledTaskContracts'
+import { api } from '../../api/tauri'
+import type { ConversationPin } from '../conversationPins'
+import { deviceLabels, distinguish } from '../../components/deviceLabels'
+import type { ScheduledTasksSnapshot, ScheduledTask } from '../../api/scheduledTaskContracts'
 import {
   editorOwner,
   invokeOnEnvironment,
@@ -9,7 +9,7 @@ import {
   type ConnectionTarget,
   type EnvironmentRegistry,
   type ShellSnapshot,
-} from '../environment-runtime/public/index'
+} from '../../environment-runtime/public/index'
 
 export interface PendingInteraction {
   conversationId: string

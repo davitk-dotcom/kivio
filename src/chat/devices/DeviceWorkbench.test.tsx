@@ -3,13 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   botCommands, buildCrossMachineProjectGroups, getSharedEnvironmentRegistry, invokeOnEnvironment, normalizeShellSnapshot,
   preloadEditor, type EnvironmentRegistry, type ShellSnapshot,
-} from '../environment-runtime/public/index'
+} from '../../environment-runtime/public/index'
 import { observeDeviceWorkbench, type DeviceDirectory } from './DeviceWorkbenchData'
 import { DeviceWorkbench } from './DeviceWorkbench'
 import { createDeviceInbox, DeviceInboxContext } from './deviceNotifications'
 
-vi.mock('../environment-runtime/public/index', async importOriginal => ({
-  ...await importOriginal<typeof import('../environment-runtime/public/index')>(),
+vi.mock('../../environment-runtime/public/index', async importOriginal => ({
+  ...await importOriginal<typeof import('../../environment-runtime/public/index')>(),
   botCommands: vi.fn(),
   preloadEditor: vi.fn(),
   getSharedEnvironmentRegistry: vi.fn(),

@@ -1,4 +1,4 @@
-import type { DeviceDirectory } from '../DeviceWorkbenchData'
+import type { DeviceDirectory } from '../devices/DeviceWorkbenchData'
 import { invokeOnEnvironment, sha256Base64Url, transferBaseUrl } from '../../environment-runtime/public/index'
 import type { BotSummary } from '../../api/botContracts'
 import type { ChatMessage, Conversation } from '../types'

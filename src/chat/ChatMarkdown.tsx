@@ -72,7 +72,7 @@ import { getConversationTransitionSnapshot } from './conversationTransitionStore
 import { api } from '../api/tauri'
 import { copyToClipboard } from '../utils/clipboard'
 import { Button, IconButton } from '../components/Button'
-import { kbOpenSource } from './knowledgeBase'
+import { kbOpenSource } from './knowledge/knowledgeBase'
 import { notifyError } from '../components/appNoticeStore'
 import { CliCommandReport } from './CliCommandReport'
 import { parseCliReport } from './cliCommandReportData'

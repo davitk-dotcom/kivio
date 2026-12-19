@@ -3,23 +3,23 @@ import {
   ArrowUpRight, CalendarClock, ChevronRight, CircleAlert, CircleCheck, CircleHelp, Inbox, LayoutGrid,
   MessageSquare, MessagesSquare, RefreshCw, ShieldCheck, X, type LucideIcon,
 } from 'lucide-react'
-import { editorIntent } from './editorIntent'
+import { editorIntent } from '../editorIntent'
 import './DeviceWorkbench.css'
-import { i18n } from '../components/i18n'
-import { formatRelativeTime } from './sessionLibrary/format'
-import { scheduleSummary } from './scheduledTasks/scheduleSummary'
-import { DeviceEmblem, DeviceGlyph } from '../components/DeviceGlyph'
-import { DeviceBotAvatar } from './bots/DeviceBotAvatar'
-import { Button, IconButton } from '../components/Button'
+import { i18n } from '../../components/i18n'
+import { formatRelativeTime } from '../sessionLibrary/format'
+import { scheduleSummary } from '../scheduledTasks/scheduleSummary'
+import { DeviceEmblem, DeviceGlyph } from '../../components/DeviceGlyph'
+import { DeviceBotAvatar } from '../bots/DeviceBotAvatar'
+import { Button, IconButton } from '../../components/Button'
 import {
   botCommands,
   getSharedEnvironmentRegistry,
   scopedEntityKey, type ShellBotRow,
-} from '../environment-runtime/public/index'
-import { SearchInput } from '../settings/public/controls'
-import { notifyError } from '../components/appNoticeStore'
-import { workbenchBots, type BotEndpoint } from './bots/crossDeviceDelivery'
-import { CrossDeviceBots } from './bots/crossDeviceBots'
+} from '../../environment-runtime/public/index'
+import { SearchInput } from '../../settings/public/controls'
+import { notifyError } from '../../components/appNoticeStore'
+import { workbenchBots, type BotEndpoint } from '../bots/crossDeviceDelivery'
+import { CrossDeviceBots } from '../bots/crossDeviceBots'
 import { noticeLabel, useDeviceNotices, type DeviceNotice } from './deviceNotifications'
 import { observeDeviceWorkbench, type DeviceDirectory, type DeviceTask } from './DeviceWorkbenchData'
 

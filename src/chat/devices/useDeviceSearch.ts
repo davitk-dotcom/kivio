@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { invokeOnEnvironment } from '../environment-runtime/public/index'
+import { invokeOnEnvironment } from '../../environment-runtime/public/index'
 import type { DeviceDirectory } from './DeviceWorkbenchData'
-import type { ConversationSearchHit, ConversationSearchScope } from './types'
+import type { ConversationSearchHit, ConversationSearchScope } from '../types'
 
 function scopeFor(host: DeviceDirectory, scope: string): ConversationSearchScope | undefined {
   const data = host.snapshot

@@ -8,7 +8,7 @@ import { BotUsageSection } from './BotUsageSection'
 import { BotVaultSection } from './BotVaultSection'
 import { setBotsSnapshotLocal } from './botsStore'
 
-vi.mock('../knowledgeBase', () => ({
+vi.mock('../knowledge/knowledgeBase', () => ({
   kbListLibraries: vi.fn(async () => []),
   onKbIndex: vi.fn(async () => () => {}),
 }))

@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { getSharedEnvironmentRegistry, scopedEntityKey, useEditorOwner, type ShellThreadRow } from '../environment-runtime/public/index'
+import { getSharedEnvironmentRegistry, scopedEntityKey, useEditorOwner, type ShellThreadRow } from '../../environment-runtime/public/index'
 import { observeDeviceWorkbench, type DeviceDirectory } from './DeviceWorkbenchData'
 
 const noSubscription = () => () => {}

@@ -1,9 +1,9 @@
 // 单个作品的详情、动作与灯箱。最近一次生成与创作记录的灯箱共用这些部件，行为只有一处实现。
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronLeft, ChevronRight, Copy, Download, ImagePlus, Play, RefreshCw, Trash2, X } from 'lucide-react'
-import type { MediaJob } from '../api/mediaStation'
-import { Button, IconButton } from '../components/Button'
-import { copyToClipboard } from '../utils/clipboard'
+import type { MediaJob } from '../../api/mediaStation'
+import { Button, IconButton } from '../../components/Button'
+import { copyToClipboard } from '../../utils/clipboard'
 import { MediaCanvas, RatioGlyph, jobCanvas, type Text } from './MediaCanvas'
 import { dayLabel, timeLabel } from './mediaFormat'
 

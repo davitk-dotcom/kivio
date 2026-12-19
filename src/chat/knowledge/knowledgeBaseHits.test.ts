@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { knowledgeSearchHits } from './knowledgeBaseHits'
-import type { ToolCallRecord } from './types'
+import type { ToolCallRecord } from '../types'
 
 function record(partial: Partial<ToolCallRecord>): ToolCallRecord {
   return { tool_name: 'knowledge_search', status: 'success', ...partial } as ToolCallRecord

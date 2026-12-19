@@ -1,7 +1,7 @@
 // 知识库（RAG）前端 API：库 CRUD、文档导入/列举/删除、索引进度事件。
 // 后端命令在 src-tauri/src/chat/knowledge_base/。
-import { invokeEntity as invoke, listen, type UnlistenFn } from '../api/environmentIpc'
-import { isTauriRuntime } from '../api/tauri'
+import { invokeEntity as invoke, listen, type UnlistenFn } from '../../api/environmentIpc'
+import { isTauriRuntime } from '../../api/tauri'
 
 export interface KnowledgeLibrary {
   id: string
