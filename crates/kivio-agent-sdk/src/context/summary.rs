@@ -95,17 +95,24 @@ fn message_groups<'a>(messages: impl Iterator<Item = (usize, &'a Value)>) -> (us
         // Older desktop sessions bound each tool follow-up to its assistant UI message.
         let tool_follow_up =
             message["_tool_follow_up"] == true || (tool_owner.is_some() && owner == tool_owner);
+        let is_turn_input = matches!(role, Some("user" | "developer"));
         if groups.is_empty()
             || role == Some("assistant")
-            || (after_assistant && role == Some("user") && !tool_follow_up)
+            || (after_assistant && is_turn_input && !tool_follow_up)
         {
             groups.push(index);
         }
         if role == Some("tool") {
             after_assistant = true;
             tool_owner = owner;
-        } else if role == Some("assistant") || !tool_follow_up {
-            after_assistant = role == Some("assistant");
+        } else if role == Some("assistant") {
+            after_assistant = true;
+            tool_owner = None;
+        } else if role == Some("user") && !tool_follow_up {
+            after_assistant = false;
+            tool_owner = None;
+        } else if !tool_follow_up && role != Some("developer") {
+            after_assistant = false;
             tool_owner = None;
         }
     }
@@ -283,8 +290,10 @@ pub fn has_compactable_history(messages: &[RuntimeMessage]) -> bool {
     for message in body {
         let role = message.role();
         if role == Some(ModelRole::Assistant)
-            || (matches!(previous, Some(ModelRole::Tool | ModelRole::Assistant))
-                && role == Some(ModelRole::User))
+            || (matches!(
+                previous,
+                Some(ModelRole::Tool | ModelRole::Assistant | ModelRole::Developer)
+            ) && matches!(role, Some(ModelRole::User | ModelRole::Developer)))
         {
             return true;
         }
@@ -420,7 +429,12 @@ pub async fn summarize_history_with_budget(
             let follow_ups = history[runtime_end..]
                 .iter()
                 .rev()
-                .take_while(|message| message.role() == Some(ModelRole::User))
+                .take_while(|message| {
+                    matches!(
+                        message.role(),
+                        Some(ModelRole::User | ModelRole::Developer)
+                    )
+                })
                 .count();
             runtime_end = history.len() - follow_ups;
         }
@@ -1287,5 +1301,29 @@ mod tests {
         history.splice(plan.covered, plan.replacement);
         assert!(history.ends_with(&[retained, correction]));
         assert_eq!(original.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn developer_notice_after_large_assistant_turn_does_not_fuse_next_user_turn() {
+        let history = vec![
+            RuntimeMessage::system("system"),
+            RuntimeMessage::from("first task"),
+            RuntimeMessage::text(ModelRole::Assistant, "large answer ".repeat(1_200)),
+            RuntimeMessage::text(ModelRole::Developer, "<subagent-result>done</subagent-result>"),
+            RuntimeMessage::from("next user question"),
+        ];
+        let mut options = SummaryOptions::new("summary-provider", "model", 8_000);
+        options.automatic = true;
+        options.options.max_tokens = 1_024;
+        let budget = HistoryBudget::new(6_976, 6_000, 0, &|messages| {
+            estimate_request_tokens(messages, "model")
+        });
+        let result =
+            summarize_history_with_budget(&Summary, &options, &history, None, None, None, Some(budget))
+                .await
+                .expect("compaction succeeds");
+        let (plan, _) = result.expect("history must be compactable across developer notice");
+        assert!(plan.covered.end <= 4);
+        assert_eq!(history.last().unwrap().text_content(), "next user question");
     }
 }

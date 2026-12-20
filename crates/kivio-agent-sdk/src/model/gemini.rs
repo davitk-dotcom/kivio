@@ -648,8 +648,11 @@ fn gemini_parts_from_message(
                 source_provider_id,
                 path,
             } => {
-                let same_origin =
-                    source_model == model && source_provider_id.as_deref() == provider_id;
+                let same_origin = source_model == model
+                    && !source_provider_id
+                        .as_deref()
+                        .zip(provider_id)
+                        .is_some_and(|(source, target)| source != target);
                 if same_origin && message.role == ModelRole::Assistant {
                     if path.is_some()
                         && part["inlineData"]["data"]

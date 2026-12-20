@@ -554,11 +554,15 @@ pub async fn decode_anthropic_stream(
     let mut content_blocks = AnthropicContentAccumulator::default();
     let mut full = String::new();
     let mut reasoning_full = String::new();
+    struct ActiveToolUse {
+        id: String,
+        name: String,
+        input_parts: Vec<String>,
+        initial_input: Value,
+    }
     let mut tool_calls = Vec::new();
-    let mut current_tool_id = String::new();
-    let mut current_tool_name = String::new();
-    let mut current_tool_input_parts: Vec<String> = Vec::new();
-    let mut current_tool_initial_input = serde_json::json!({});
+    let mut active_tools: std::collections::BTreeMap<u64, ActiveToolUse> =
+        std::collections::BTreeMap::new();
     let mut finish_reason = FinishReason::new(FinishKind::Stop, "");
     let mut usage: Option<ModelUsage> = None;
     // 内置搜索引用（查询输入可能分多帧到达）。
@@ -585,40 +589,52 @@ pub async fn decode_anthropic_stream(
                     reasoning_full.push_str(&thinking);
                     sink.emit(StreamPart::ReasoningDelta { delta: thinking })?;
                 }
-                Some(AnthropicSseEvent::ToolUseStart { id, name, input }) => {
+                Some(AnthropicSseEvent::ToolUseStart {
+                    index,
+                    id,
+                    name,
+                    input,
+                }) => {
+                    let id = if id.is_empty() {
+                        format!("toolu_kivio_idx_{index}")
+                    } else {
+                        id
+                    };
                     let name = mapped_tool_name(&name, map_tool_name);
                     sink.emit(StreamPart::ToolCallStart {
                         id: id.clone(),
                         name: name.clone(),
                     })?;
-                    current_tool_id = id;
-                    current_tool_name = name;
-                    current_tool_initial_input = input;
-                    current_tool_input_parts.clear();
+                    active_tools.insert(
+                        index,
+                        ActiveToolUse {
+                            id,
+                            name,
+                            input_parts: Vec::new(),
+                            initial_input: input,
+                        },
+                    );
                 }
-                Some(AnthropicSseEvent::ToolInputDelta(json)) => {
-                    if !current_tool_id.is_empty() {
+                Some(AnthropicSseEvent::ToolInputDelta { index, json }) => {
+                    if let Some(active) = active_tools.get_mut(&index) {
                         sink.emit(StreamPart::ToolCallDelta {
-                            id: current_tool_id.clone(),
+                            id: active.id.clone(),
                             delta: json.clone(),
                         })?;
-                        current_tool_input_parts.push(json);
+                        active.input_parts.push(json);
                     }
                 }
-                Some(AnthropicSseEvent::ContentBlockStop) => {
-                    if !current_tool_id.is_empty() {
+                Some(AnthropicSseEvent::ContentBlockStop { index }) => {
+                    if let Some(active) = active_tools.remove(&index) {
                         let call = assemble_tool_call_from_stream(
-                            &current_tool_id,
-                            &current_tool_name,
-                            &current_tool_input_parts,
-                            &current_tool_initial_input,
+                            &active.id,
+                            &active.name,
+                            &active.input_parts,
+                            &active.initial_input,
                         );
                         sink.emit(StreamPart::ToolCallDone { call: call.clone() })?;
                         tool_calls.push(call);
                     }
-                    current_tool_id.clear();
-                    current_tool_name.clear();
-                    current_tool_input_parts.clear();
                 }
                 Some(AnthropicSseEvent::WebSearch(ws)) => {
                     sink.emit(StreamPart::WebSearch {
@@ -1307,7 +1323,13 @@ impl AnthropicContentAccumulator {
         match value["type"].as_str().unwrap_or_default() {
             "content_block_start" => {
                 if let Some(block) = value.get("content_block") {
-                    self.blocks.insert(index, block.clone());
+                    let mut block = block.clone();
+                    if block["type"].as_str() == Some("tool_use")
+                        && block["id"].as_str().unwrap_or_default().is_empty()
+                    {
+                        block["id"] = Value::String(format!("toolu_kivio_idx_{index}"));
+                    }
+                    self.blocks.insert(index, block);
                 }
             }
             "content_block_delta" => {
@@ -1384,12 +1406,18 @@ enum AnthropicSseEvent {
     TextDelta(String),
     ThinkingDelta(String),
     ToolUseStart {
+        index: u64,
         id: String,
         name: String,
         input: Value,
     },
-    ToolInputDelta(String),
-    ContentBlockStop,
+    ToolInputDelta {
+        index: u64,
+        json: String,
+    },
+    ContentBlockStop {
+        index: u64,
+    },
     /// 内置搜索的服务端块（`server_tool_use` 查询 / `web_search_tool_result` 结果），
     /// 完整随 `content_block_start` 到达，尽力收集来源；解析不到即无此事件。
     WebSearch(BuiltinWebSearch),
@@ -1416,9 +1444,11 @@ fn anthropic_event(value: &Value) -> Option<AnthropicSseEvent> {
             model_usage_from_anthropic_value(value.get("message")?).map(AnthropicSseEvent::Usage)
         }
         "content_block_start" => {
+            let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
             let block = value.get("content_block")?;
             match block.get("type").and_then(|value| value.as_str()) {
                 Some("tool_use") => Some(AnthropicSseEvent::ToolUseStart {
+                    index,
                     input: block
                         .get("input")
                         .cloned()
@@ -1474,17 +1504,20 @@ fn anthropic_event(value: &Value) -> Option<AnthropicSseEvent> {
                     .and_then(|value| value.as_str())
                     .filter(|value| !value.is_empty())
                     .map(|thinking| AnthropicSseEvent::ThinkingDelta(thinking.to_string())),
-                "input_json_delta" => Some(AnthropicSseEvent::ToolInputDelta(
-                    delta
+                "input_json_delta" => Some(AnthropicSseEvent::ToolInputDelta {
+                    index: value.get("index").and_then(Value::as_u64).unwrap_or(0),
+                    json: delta
                         .get("partial_json")
                         .and_then(|value| value.as_str())
                         .unwrap_or_default()
                         .to_string(),
-                )),
+                }),
                 _ => None,
             }
         }
-        "content_block_stop" => Some(AnthropicSseEvent::ContentBlockStop),
+        "content_block_stop" => Some(AnthropicSseEvent::ContentBlockStop {
+            index: value.get("index").and_then(Value::as_u64).unwrap_or(0),
+        }),
         "message_delta" => {
             let reason = value
                 .get("delta")
@@ -1872,6 +1905,8 @@ fn finish_reason_from_anthropic_stop_reason(reason: &str) -> FinishReason {
     let kind = match reason {
         "tool_use" => FinishKind::ToolCalls,
         "max_tokens" => FinishKind::Length,
+        "model_context_window_exceeded" => FinishKind::ContextOverflow,
+        "refusal" => FinishKind::ContentFilter,
         "pause_turn" => FinishKind::PauseTurn,
         _ => FinishKind::Stop,
     };
@@ -2672,7 +2707,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_anthropic_sse_event(events[5]),
-            Some(AnthropicSseEvent::ContentBlockStop)
+            Some(AnthropicSseEvent::ContentBlockStop { .. })
         ));
         assert!(matches!(
             parse_anthropic_sse_event(events[6]),
@@ -2682,7 +2717,7 @@ mod tests {
         let input_parts = events[3..=4]
             .iter()
             .filter_map(|event| match parse_anthropic_sse_event(event) {
-                Some(AnthropicSseEvent::ToolInputDelta(delta)) => Some(delta),
+                Some(AnthropicSseEvent::ToolInputDelta { json, .. }) => Some(json),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -2696,5 +2731,14 @@ mod tests {
         assert_eq!(call.function_name, "web_search");
         assert_eq!(call.arguments["query"], "kivio");
         assert!(call.arguments_parse_error.is_none());
+
+        assert_eq!(
+            finish_reason_from_anthropic_stop_reason("model_context_window_exceeded").kind,
+            FinishKind::ContextOverflow
+        );
+        assert_eq!(
+            finish_reason_from_anthropic_stop_reason("refusal").kind,
+            FinishKind::ContentFilter
+        );
     }
 }

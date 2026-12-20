@@ -8,7 +8,7 @@ This reference describes the SDK v2 working API (not yet published). [The README
 
 Rustdoc lists the exported items. Other public modules contain lower-level stream, protocol, and loop helpers. Their visibility does not provide a stable compatibility guarantee during this alpha. Private and `pub(crate)` modules are implementation details. Consumers use the crate dependency and public imports, rather than compiling SDK source files directly.
 
-The application owns desktop IPC, settings, OAuth, credential lookup and rotation, billing, Skill source selection and activation policy, Todo, OMP sub-agents, session storage, and UI approval. Those capabilities do not appear automatically in another host. SDK Skill discovery and MCP tool clients are explicit Cargo features.
+The application owns desktop IPC, settings, OAuth, credential lookup and rotation, billing, Skill source selection and activation policy, Todo, OMP sub-agents, session storage, and UI approval. Those capabilities do not appear automatically in another host. SDK Skill discovery (`skills`), workspace coding tools (`coding`), and MCP tool clients (`mcp`) are explicit Cargo features.
 
 The existing hosts keep their admission and persistence owners while sharing the core:
 
@@ -146,7 +146,7 @@ Repeated rapid refills can pause proactive summaries. The early threshold alone 
 
 Compaction records retain original entries, the replaced origins and the first retained origin. Repeated compaction can cover an earlier summary, but cannot split its replacement or a tool call/result round. `ContextUpdate::SendView` records an explicit context reset. `transform_context` is temporary request shaping and creates no history entry. Run-specific system prompt changes affect the projection without rewriting its source entry.
 
-The core checkpoints the original history, then passes the compacted candidate to `SessionPolicy::checkpoint_compaction` before installing it and reporting completion. A failed checkpoint leaves the prior context in place. Admitted checkpoint inputs retain their append/persisted distinction. The budget policy checks the resulting context again after those inputs arrive. Summary reminders precede the unchanged retained tail, so retained message identity stays intact. Skill instructions removed by compaction must be loaded again through the authorized Skill tool.
+The core checkpoints the original history, then passes the compacted candidate to `SessionPolicy::checkpoint_compaction` before installing it and reporting completion. A failed checkpoint leaves the prior context in place. Summary reminders precede the unchanged retained tail, so retained message identity stays intact. Skill instructions removed by compaction must be loaded again through the authorized Skill tool.
 
 The desktop journals the compacted branch and its summary metadata for the active run. If the process exits before the reply is saved, recovery can use that checkpoint to continue from the same compacted history.
 
@@ -176,7 +176,11 @@ The same frozen schema validates arguments before host authorization and before 
 
 `McpCallFailure::replay_safe` distinguishes a rejected local send from an unknown response-phase outcome. The SDK has no general replay loop. The pinned Streamable HTTP transport retains its existing single session-expiration recovery for an MCP session rejected with HTTP 404. Other HTTP errors, dropped responses, timeouts and cancellation do not authorize automatic replay. A remote tool error that mentions OAuth is not evidence that the tool did not execute.
 
-`AgentSession::set_tools` is admitted only when idle. A run captures both definitions and executors together before it starts, so a refreshed server catalog cannot change its tool set mid-run. This is also the publication mechanism for a reloaded Skill catalog.
+`AgentSession::set_tools` is admitted only when idle. A run captures both definitions and executors together before it starts, so a refreshed server catalog cannot change its tool set mid-run. The same `AgentSession::set_tools` mechanism updates a live idle session after Skill or MCP refreshes.
+
+## Coding tools
+
+The `coding` feature adds `coding::CodingToolConfig` and `coding::register_coding_tools` (`read`, `write`, `edit`, `glob`, `grep`, `bash`) behind explicit host workspace configuration and `ToolAuthorization`. Default-feature consumers do not pull its filesystem traversal, diff, or Unicode normalization dependencies (`ignore`, `similar`, `unicode-normalization`). Path resolution stays bounded to the configured workspace roots and rejects credential or symlink escapes; hosts still own interactive approval and sandbox policy.
 
 | MCP surface | SDK support |
 |---|---|

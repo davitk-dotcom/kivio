@@ -138,7 +138,7 @@ impl BudgetState {
         }
     }
     pub fn accepts(&self, before: usize, after: usize, budget: usize) -> bool {
-        after < before && after <= post_compaction_limit(budget)
+        after < before && after <= budget
     }
     pub fn failed(&mut self) {
         self.failures = self.failures.saturating_add(1);
