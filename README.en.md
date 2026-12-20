@@ -11,7 +11,7 @@
 [![Engine](https://img.shields.io/badge/engine-Tauri%202%20%2B%20Rust-ea580c?style=flat-square)](https://tauri.app/)
 [![Installer](https://img.shields.io/badge/installer-~33%20MiB-0d9488?style=flat-square)](https://github.com/ZMGID/kivio/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ZMGID/kivio/total?style=flat-square&color=0ea5e9)](https://github.com/ZMGID/kivio/releases/latest)
-[![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)](LICENSE)
 
 [简体中文](README.md) · **English** · [Release Notes](docs/releases/v4.0.9.md) · [Changelog](https://github.com/ZMGID/kivio/releases)
 
@@ -207,4 +207,4 @@ Issues and PRs are welcome (for larger features, please open an issue first; see
 
 ## License
 
-[GPL-3.0-or-later](LICENSE) © ZM
+[MIT](LICENSE) © ZM

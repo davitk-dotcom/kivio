@@ -2,7 +2,7 @@
 
 `kivio-agent-sdk` runs a model and tool loop in a Rust host without Tauri or the Kivio application. The desktop application uses this same crate through a path dependency.
 
-Version `0.1.0-alpha.1` is a source-consumed prerelease under [GPL-3.0-or-later](LICENSE). SDK v2 names the design iteration, not a published `2.0` release. This repository does not publish the crate as part of the migration or change its license. Public APIs can change between prereleases; pin a repository commit and keep your lockfile. External distribution requires a separate license-suitability decision by the project owner. No minimum supported Rust version is promised; local verification used Rust 1.96.0 on Windows.
+Version `0.1.0-alpha.1` is a source-consumed prerelease under [MIT](LICENSE). SDK v2 names the design iteration, not a published `2.0` release. This repository does not publish the crate to a package registry. Public APIs can change between prereleases; pin a repository commit and keep your lockfile. No minimum supported Rust version is promised; local verification used Rust 1.96.0 on Windows.
 
 ## Run the examples without credentials
 

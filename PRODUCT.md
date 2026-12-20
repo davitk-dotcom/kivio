@@ -56,7 +56,7 @@ web
 - `docs/im-channels.md`：消息渠道（IM Gateway）架构、13 大平台协议能力、对话化路由与本地凭据隔离说明。
 - `docs/screenshots/chat-client.png`、`docs/screenshots/settings.png`、`docs/screenshots/screenshot-translation.png`、`docs/screenshots/lens-formula-extraction.gif`：现有产品展示素材；不假定这些素材与当前界面逐像素一致。
 - `docs/releases/`（当前至 `v4.0.9`）：已有版本记录。
-- `LICENSE`：现有 GPL-3.0-or-later 许可依据。
+- `LICENSE`：现有 MIT 许可依据。
 - 本次未确认客户评价、量化效率提升、竞争排名或性能基准；后续设计不得将其编造成证明材料。
 
 ## Product Principles

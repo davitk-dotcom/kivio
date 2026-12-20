@@ -5,7 +5,7 @@ resolver = "2"
 name = "kivio-agent-sdk"
 version = "0.1.0-alpha.1"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "MIT"
 description = "Host-independent agent runtime with Chat, Responses, Anthropic and Gemini providers"
 
 [features]
