@@ -36,6 +36,7 @@ pub(super) struct HostBackend(pub AppHandle);
 async fn shell_conversations(
     app: &AppHandle,
     ids: Option<HashSet<String>>,
+    include_archived: bool,
 ) -> ApiResult<Vec<ShellConversationRow>> {
     let repo = crate::chat::repository::repository(app);
     let items = match ids {
@@ -54,7 +55,7 @@ async fn shell_conversations(
             .collect();
         Ok(items
             .iter()
-            .filter(|item| !item.archived)
+            .filter(|item| include_archived || !item.archived)
             .map(|item| super::build_shell_row_for_item(&app, item, &pins))
             .collect())
     })
@@ -145,6 +146,10 @@ impl RemoteBackend for HostBackend {
         listen_event(&self.0, event, handler)
     }
 
+    fn report_viewing(&self, connection_key: &str, conversation_id: Option<&str>) {
+        crate::chat::notification_viewing::report_remote_view(connection_key, conversation_id);
+    }
+
     fn build_shell_snapshot<'a>(
         &'a self,
         snapshot_sequence: u64,
@@ -153,7 +158,7 @@ impl RemoteBackend for HostBackend {
     ) -> BoxFuture<'a, ApiResult<ShellSnapshot>> {
         Box::pin(async move {
             let app = self.0.clone();
-            let all_threads = shell_conversations(&app, None).await?;
+            let all_threads = shell_conversations(&app, None, true).await?;
             let (projects, sets, bots) = run_blocking(move || {
                 let projects = crate::chat::storage::get_projects(&app)
                     .map_err(|_| ApiError::internal())?
@@ -208,7 +213,7 @@ impl RemoteBackend for HostBackend {
             if ids.len() <= 1 {
                 return Ok(Vec::new());
             }
-            shell_conversations(&self.0, Some(ids)).await
+            shell_conversations(&self.0, Some(ids), false).await
         })
     }
 
@@ -227,7 +232,7 @@ impl RemoteBackend for HostBackend {
             }
             let mut rows = ChangedRows::new();
             if let Some(ids) = wanted.remove(&Conversation) {
-                for row in shell_conversations(&self.0, Some(ids)).await? {
+                for row in shell_conversations(&self.0, Some(ids), true).await? {
                     rows.insert((Conversation, row.id.clone()), shell_value(row)?);
                 }
             }
@@ -913,6 +918,13 @@ async fn dispatch_direct_rust_command(
                 opt_arg(&args, "anchorMessageId", "anchor_message_id")?,
                 opt_arg(&args, "deferToolResults", "defer_tool_results")?,
                 opt_arg(&args, "markViewed", "mark_viewed")?,
+            )
+            .await,
+        ),
+        "chat_mark_conversation_viewed" => ok_result(
+            crate::chat::commands::catalog::chat_mark_conversation_viewed(
+                app,
+                req_arg(&args, "conversationId", "conversation_id")?,
             )
             .await,
         ),

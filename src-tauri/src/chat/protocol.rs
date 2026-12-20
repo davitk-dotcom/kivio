@@ -213,6 +213,26 @@ impl ChatProtocolState {
             .then(|| (snapshot.status.clone(), snapshot.message_id.clone()))
     }
 
+    pub(crate) fn has_running_run(&self, conversation_id: &str) -> bool {
+        self.hub().has_running_run(conversation_id)
+    }
+
+    pub(crate) fn running_conversation_ids(&self) -> Vec<String> {
+        self.hub().running_conversation_ids()
+    }
+
+    pub(crate) fn conversation_run_summary(
+        &self,
+        conversation_id: &str,
+    ) -> ChatConversationRunSummary {
+        self.hub().conversation_run_summary(conversation_id)
+    }
+
+    pub(crate) fn forget_conversation(&self, conversation_id: &str) {
+        self.hub().forget_conversation(conversation_id);
+        self.wait_changed.notify_waiters();
+    }
+
     pub(crate) fn has_pending_input(&self, thread: &str) -> bool {
         self.hub().runs.values().any(|r| {
             r.snapshot.conversation_id == thread
@@ -351,11 +371,43 @@ pub fn unsubscribe_label(state: &AppState, label: &str) {
     state.chat_protocol().subscribers().remove(label);
 }
 
+fn emit_protocol_with_hub<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    hub: &ChatProtocolHub,
+    event: ChatProtocolEvent,
+) {
+    let summary = matches!(event, ChatProtocolEvent::Run(_))
+        .then(|| hub.conversation_run_summary(event.conversation_id()));
+    emit_protocol_inner(app, event, summary);
+}
+
 fn emit_protocol<R: crate::host::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent) {
+    let summary = if matches!(event, ChatProtocolEvent::Run(_)) {
+        app.try_state::<AppState>().and_then(|st| {
+            // Never block if a caller already holds `hub` on the current thread.
+            match st.chat_protocol().hub.try_lock() {
+                Ok(hub) => Some(hub.conversation_run_summary(event.conversation_id())),
+                Err(std::sync::TryLockError::Poisoned(err)) => {
+                    Some(err.into_inner().conversation_run_summary(event.conversation_id()))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            }
+        })
+    } else {
+        None
+    };
+    emit_protocol_inner(app, event, summary);
+}
+
+fn emit_protocol_inner<R: crate::host::Runtime>(
+    app: &AppHandle<R>,
+    event: ChatProtocolEvent,
+    summary: Option<ChatConversationRunSummary>,
+) {
     super::inbox::observe(app, &event);
     crate::chat::turn_diff::observe_protocol(&event);
     crate::im::observe_protocol(app, &event);
-    crate::remote_web::observe_protocol(app, &event);
+    crate::remote_web::observe_protocol(app, &event, summary);
     crate::peer_handoff::observe_protocol(app, &event);
     #[cfg(debug_assertions)]
     notify_protocol_debug_sink(&event);
@@ -453,15 +505,15 @@ pub fn register_run<R: crate::host::Runtime>(
     base_revision: u64,
 ) {
     let state = app.state::<AppState>();
-    let event = state.chat_protocol().hub().register_with_recovery(
+    let mut hub = state.chat_protocol().hub();
+    if let Some(event) = hub.register_with_recovery(
         conversation_id,
         run_id,
         message_id,
         base_revision,
         None,
-    );
-    if let Some(event) = event {
-        emit_protocol(app, ChatProtocolEvent::Run(event));
+    ) {
+        emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(event));
     }
 }
 
@@ -505,7 +557,7 @@ pub(super) fn register_reply_run<R: crate::host::Runtime>(
         return Err("Chat run is already registered".into());
     };
     hub.runs.get_mut(run_id).expect("just registered").journal = Some(journal);
-    emit_protocol(app, ChatProtocolEvent::Run(event));
+    emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(event));
     Ok(())
 }
 
@@ -541,7 +593,7 @@ fn fail_journalled_run<R: crate::host::Runtime>(app: &AppHandle<R>, run_id: &str
         if !run.journal_failed {
             // Host-tool delivery can be the first journal writer to fail.
             if let Ok(envelope) = hub.push(run_id, journal_failure_note()) {
-                emit_protocol(app, ChatProtocolEvent::Run(envelope));
+                emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope));
             }
         }
         conversation_id
@@ -584,7 +636,7 @@ fn schedule_delta_flush<R: crate::host::Runtime>(app: &AppHandle<R>, run_id: &st
                 run.flush_scheduled = false;
             }
             if let Some(envelope) = hub.flush_pending_delta(&run_id) {
-                emit_protocol(&app, ChatProtocolEvent::Run(envelope));
+                emit_protocol_with_hub(&app, &hub, ChatProtocolEvent::Run(envelope));
             }
         })
         .await;
@@ -619,7 +671,7 @@ pub fn emit_run_event<R: crate::host::Runtime>(
             Ok(pending) => match hub.buffer_delta(run_id, pending) {
                 Ok((envelopes, schedule_flush)) => {
                     for envelope in envelopes {
-                        emit_protocol(app, ChatProtocolEvent::Run(envelope));
+                        emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope));
                     }
                     schedule = schedule_flush;
                     None
@@ -629,14 +681,14 @@ pub fn emit_run_event<R: crate::host::Runtime>(
             Err(event) => {
                 // 非 delta 事件必须先把缓冲按原顺序入库，seq 才与到达顺序一致。
                 if let Some(envelope) = hub.flush_pending_delta(run_id) {
-                    emit_protocol(app, ChatProtocolEvent::Run(envelope));
+                    emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope));
                 }
                 Some(event)
             }
         };
         if let Some(event) = passthrough {
             match hub.push(run_id, event) {
-                Ok(envelope) => emit_protocol(app, ChatProtocolEvent::Run(envelope)),
+                Ok(envelope) => emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope)),
                 Err(error) => eprintln!("Failed to record chat protocol event: {error}"),
             }
         }
@@ -723,7 +775,7 @@ fn place_subagent_activity(
     };
     let run_id = hub.dispatching_run(conversation_id, origin_run_id, &entry.parent_tool_call_id)?;
     if let Some(envelope) = hub.flush_pending_delta(&run_id) {
-        emit_protocol(app, ChatProtocolEvent::Run(envelope));
+        emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope));
     }
     let snapshot = &hub.runs.get(&run_id)?.snapshot;
     let message_id = snapshot.message_id.clone();
@@ -759,7 +811,7 @@ fn place_subagent_activity(
             },
         )
         .ok()?;
-    emit_protocol(app, ChatProtocolEvent::Run(envelope));
+    emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope));
     Some(message_id)
 }
 
@@ -1035,10 +1087,10 @@ fn emit_run_event_or_live_now(
         .is_some_and(|run| run.terminal_at.is_none())
     {
         if let Some(envelope) = hub.flush_pending_delta(run_id) {
-            emit_protocol(app, ChatProtocolEvent::Run(envelope));
+            emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope));
         }
         match hub.push(run_id, event) {
-            Ok(envelope) => emit_protocol(app, ChatProtocolEvent::Run(envelope)),
+            Ok(envelope) => emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope)),
             Err(error) => eprintln!("Failed to record chat protocol event: {error}"),
         }
     } else {
@@ -1061,26 +1113,26 @@ pub fn emit_hook_failed(
         event,
         message,
     };
-    let result = app
-        .state::<AppState>()
-        .chat_protocol()
-        .hub()
-        .push(run_id, event.clone());
-    match result {
-        Ok(envelope) => emit_protocol(app, ChatProtocolEvent::Run(envelope)),
-        Err(_) => emit_protocol(
-            app,
-            ChatProtocolEvent::Run(ChatRunEventEnvelope {
-                protocol_version: CHAT_PROTOCOL_VERSION,
-                scope: ChatProtocolScope::Run,
-                conversation_id: conversation_id.to_string(),
-                run_id: run_id.to_string(),
-                message_id: String::new(),
-                seq: 0,
-                base_revision: 0,
-                event,
-            }),
-        ),
+    let state = app.state::<AppState>();
+    let mut hub = state.chat_protocol().hub();
+    match hub.push(run_id, event.clone()) {
+        Ok(envelope) => emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(envelope)),
+        Err(_) => {
+            drop(hub);
+            emit_protocol(
+                app,
+                ChatProtocolEvent::Run(ChatRunEventEnvelope {
+                    protocol_version: CHAT_PROTOCOL_VERSION,
+                    scope: ChatProtocolScope::Run,
+                    conversation_id: conversation_id.to_string(),
+                    run_id: run_id.to_string(),
+                    message_id: String::new(),
+                    seq: 0,
+                    base_revision: 0,
+                    event,
+                }),
+            );
+        }
     }
 }
 
@@ -1144,19 +1196,30 @@ impl<R: crate::host::Runtime> Drop for RegisteredRunGuard<R> {
 
 pub fn withdraw_tool_approval<R: crate::host::Runtime>(app: &AppHandle<R>, interaction_id: &str) {
     let state = app.state::<AppState>();
-    let mut hub = state.chat_protocol().hub();
-    let event = hub.withdraw_tool_approval(interaction_id);
-    if let Some(event) = event {
-        emit_protocol(app, ChatProtocolEvent::Run(event));
+    {
+        let mut hub = state.chat_protocol().hub();
+        if let Some(event) = hub.withdraw_tool_approval(interaction_id) {
+            emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(event));
+        }
     }
+    state.chat_protocol().wait_changed.notify_waiters();
 }
 
 pub fn resolve_session_consent(app: &AppHandle, run_id: &str) {
-    app.state::<AppState>()
-        .chat_protocol()
-        .hub()
-        .resolve_session_consent(run_id);
-    super::inbox::consent_resolved(app, run_id);
+    let state = app.state::<AppState>();
+    let resolved = {
+        let mut hub = state.chat_protocol().hub();
+        if let Some(event) = hub.resolve_session_consent(run_id) {
+            emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(event));
+            true
+        } else {
+            false
+        }
+    };
+    if !resolved {
+        super::inbox::consent_resolved(app, run_id);
+    }
+    state.chat_protocol().wait_changed.notify_waiters();
 }
 
 pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) {
@@ -1164,7 +1227,7 @@ pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) 
     {
         let mut hub = state.chat_protocol().hub();
         if let Some(event) = hub.resolve_user_prompt(run_id, interaction_id) {
-            emit_protocol(app, ChatProtocolEvent::Run(event));
+            emit_protocol_with_hub(app, &hub, ChatProtocolEvent::Run(event));
         }
     }
     state.chat_protocol().wait_changed.notify_waiters();

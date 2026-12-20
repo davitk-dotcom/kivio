@@ -862,7 +862,7 @@ impl ConversationRepository {
             conversation.updated_at = chrono::Local::now().timestamp();
             let persisted = super::storage::write_conversation_file(app, conversation)?;
             let item = ConversationListItem::from(&persisted);
-            changed_items.push(item.clone());
+            changed_items.push((item.clone(), persisted.revision));
             if let Some(position) = index
                 .conversations
                 .iter()
@@ -1221,6 +1221,7 @@ impl ConversationRepository {
         // 读侧的 `load_index_or_scan` 只读不写（否则会绕开这把锁 lost update），所以残缺索引
         // 的落盘自愈只能在这里发生：这一步既拿到了对账过的索引，末尾的 save_index 又把它写回。
         let item = ConversationListItem::from(&persisted);
+        let committed_revision = persisted.revision;
         let path = super::storage::conversation_file_path(app, &persisted.id)?;
         publish_conversation_index(persisted, &path, || {
             let app_for_index = app.clone();
@@ -1230,6 +1231,7 @@ impl ConversationRepository {
                     let mut index = super::storage::load_index_or_scan(&app_for_index)?;
                     let mut delegation_metadata_changed = false;
                     let catalog_changed;
+                    let mut shell_content_changed = false;
                     let is_created;
                     let shell_item = item.clone();
                     if let Some(position) = index
@@ -1258,7 +1260,11 @@ impl ConversationRepository {
                             || current.project_id != item.project_id
                             || current.folder != item.folder
                             || current.set_id != item.set_id
-                            || current.bot_id != item.bot_id;
+                            || current.bot_id != item.bot_id
+                            || current.worktree != item.worktree;
+                        shell_content_changed = !catalog_changed
+                            && (current.preview != item.preview
+                                || current.message_count != item.message_count);
                         index.conversations[position] = item;
                     } else {
                         is_created = true;
@@ -1271,6 +1277,17 @@ impl ConversationRepository {
                             item: &shell_item,
                             created: is_created,
                             delegation_changed: delegation_metadata_changed,
+                            revision: committed_revision,
+                        });
+                    } else if shell_content_changed {
+                        app_for_index.publish(RepositoryEvent::ShellUpdated {
+                            item: &shell_item,
+                            revision: committed_revision,
+                        });
+                    } else {
+                        app_for_index.publish(RepositoryEvent::BodyUpdated {
+                            item: &shell_item,
+                            revision: committed_revision,
                         });
                     }
                     Ok(())
@@ -1576,6 +1593,12 @@ mod tests {
                     } else {
                         item.title.clone()
                     })
+                }
+                RepositoryEvent::BodyUpdated { item, revision } => {
+                    self.published
+                        .lock()
+                        .unwrap()
+                        .push(format!("body:{}:{revision}", item.id));
                 }
                 RepositoryEvent::GoalPaused(chat) => {
                     self.published.lock().unwrap().push(chat.id.clone())
@@ -2141,6 +2164,33 @@ mod tests {
         assert!(
             current.updated_at >= before,
             "mutate_expected-style writes refresh updated_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_only_mutation_publishes_body_updated_with_committed_revision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = TestHost {
+            root: tmp.path().to_owned(),
+            published: Arc::default(),
+        };
+        let repo = ConversationRepository::default();
+        let initial = repo.create(&host, conversation()).await.unwrap();
+        assert_eq!(initial.revision, 1);
+
+        // Mutate a conversation body field (`thinking_level`) that alters neither catalog metadata
+        // nor message_count/preview: repository MUST still publish `BodyUpdated` with revision 2.
+        let updated = repo
+            .mutate(&host, &initial.id, |c| {
+                c.thinking_level = Some("high".into());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.revision, 2);
+        assert_eq!(
+            host.published.lock().unwrap().as_slice(),
+            ["created:conv_test", "body:conv_test:2"]
         );
     }
 }

@@ -129,6 +129,68 @@ pub struct ChatProtocolHub {
 }
 
 impl ChatProtocolHub {
+    pub fn has_running_run(&self, conversation_id: &str) -> bool {
+        self.runs
+            .values()
+            .any(|run| run.snapshot.conversation_id == conversation_id && run.terminal_at.is_none())
+    }
+
+    pub fn running_conversation_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .runs
+            .values()
+            .filter(|run| run.terminal_at.is_none())
+            .map(|run| run.snapshot.conversation_id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    pub fn conversation_run_summary(&self, conversation_id: &str) -> ChatConversationRunSummary {
+        let mut is_running = false;
+        let mut has_approval = false;
+        let mut has_consent = false;
+        let mut has_input = false;
+        for run in self.runs.values() {
+            if run.snapshot.conversation_id != conversation_id || run.terminal_at.is_some() {
+                continue;
+            }
+            is_running = true;
+            for pending in &run.snapshot.pending_interactions {
+                match pending {
+                    ChatPendingInteractionSnapshot::ToolApprovalRequested { .. } => {
+                        has_approval = true;
+                    }
+                    ChatPendingInteractionSnapshot::SessionConsentRequested => {
+                        has_consent = true;
+                    }
+                    ChatPendingInteractionSnapshot::UserPromptRequested { .. } => {
+                        has_input = true;
+                    }
+                }
+            }
+        }
+        let wait_kind = if has_approval {
+            Some("approval")
+        } else if has_consent {
+            Some("consent")
+        } else if has_input {
+            Some("input")
+        } else {
+            None
+        };
+        ChatConversationRunSummary {
+            is_running,
+            wait_kind,
+        }
+    }
+
+    pub fn forget_conversation(&mut self, conversation_id: &str) {
+        self.runs
+            .retain(|_, run| run.snapshot.conversation_id != conversation_id);
+    }
+
     /// The live run that dispatched a sub-agent: its own run, or the live run whose
     /// message holds the dispatching `task` call. Lifecycle events never move into a
     /// later, unrelated run; once the dispatching turn ended there is no live owner.
@@ -506,16 +568,23 @@ impl ChatProtocolHub {
         .ok()
     }
 
-    pub fn resolve_session_consent(&mut self, run_id: &str) {
-        let Some(run) = self.runs.get_mut(run_id) else {
-            return;
-        };
-        run.snapshot.pending_interactions.retain(|pending| {
-            !matches!(
-                pending,
-                ChatPendingInteractionSnapshot::SessionConsentRequested
-            )
-        });
+    pub fn resolve_session_consent(&mut self, run_id: &str) -> Option<ChatRunEventEnvelope> {
+        let pending = self
+            .runs
+            .get(run_id)?
+            .snapshot
+            .pending_interactions
+            .iter()
+            .any(|pending| {
+                matches!(
+                    pending,
+                    ChatPendingInteractionSnapshot::SessionConsentRequested
+                )
+            });
+        if !pending {
+            return None;
+        }
+        self.push(run_id, ChatRunEvent::SessionConsentResolved).ok()
     }
 
     pub fn resolve_user_prompt(
@@ -731,6 +800,14 @@ pub fn fold_snapshot(snapshot: &mut ChatRunSnapshot, event: &ChatRunEvent, recov
         ChatRunEvent::SessionConsentRequested => snapshot
             .pending_interactions
             .push(ChatPendingInteractionSnapshot::SessionConsentRequested),
+        ChatRunEvent::SessionConsentResolved => {
+            snapshot.pending_interactions.retain(|pending| {
+                !matches!(
+                    pending,
+                    ChatPendingInteractionSnapshot::SessionConsentRequested
+                )
+            });
+        }
         ChatRunEvent::ToolApprovalRequested {
             interaction_id,
             tool_call_id,
@@ -1199,6 +1276,7 @@ mod tests {
                 "planState": {"mode": "plan", "status": "draft", "plan": "step", "updatedAt": 1}
             }),
             serde_json::json!({"type": "session_consent_requested"}),
+            serde_json::json!({"type": "session_consent_resolved"}),
             serde_json::json!({
                 "type": "tool_approval_requested", "interactionId": "approve-1", "toolCallId": "tool", "name": "shell",
                 "source": "native", "serverId": null, "target": "repo",
@@ -2134,7 +2212,14 @@ mod tests {
             .unwrap();
         }
 
-        hub.resolve_session_consent("run");
+        let consent_resolved = hub
+            .resolve_session_consent("run")
+            .expect("consent resolution must reach live clients");
+        assert!(matches!(
+            consent_resolved.event,
+            ChatRunEvent::SessionConsentResolved
+        ));
+        assert!(hub.resolve_session_consent("run").is_none());
         let resolved = hub
             .resolve_user_prompt("run", "interaction-1")
             .expect("resolution must reach live clients");
@@ -2174,7 +2259,14 @@ mod tests {
             vec![ChatPendingInteractionSnapshot::SessionConsentRequested]
         );
 
-        hub.resolve_session_consent("run");
+        let consent_resolved = hub
+            .resolve_session_consent("run")
+            .expect("consent resolution must reach live clients");
+        assert!(matches!(
+            consent_resolved.event,
+            ChatRunEvent::SessionConsentResolved
+        ));
+        assert!(hub.resolve_session_consent("run").is_none());
         assert!(hub.runs["run"].snapshot.pending_interactions.is_empty());
     }
 

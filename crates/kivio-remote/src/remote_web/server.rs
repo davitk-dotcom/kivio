@@ -62,8 +62,10 @@ const COMMAND_SEQ_HEADER: &str = "x-kivio-command-sequence";
 const COMMAND_DEDUP_HEADER: &str = "x-kivio-command-deduplicated";
 const CSP: &str = concat!(
     "default-src 'self'; style-src 'self' 'unsafe-inline'; ",
-    "img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; ",
-    "font-src 'self' data:; worker-src 'self' blob:; frame-src 'self' blob:; ",
+    "img-src 'self' http://*:*/api/v1/asset https://*:*/api/v1/asset http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/ https: data: blob:; ",
+    "media-src 'self' http://*:*/api/v1/asset https://*:*/api/v1/asset http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/ https: data: blob:; ",
+    "font-src 'self' data:; worker-src 'self' blob:; ",
+    "frame-src 'self' blob: http://*:*/api/v1/assets/ https://*:*/api/v1/assets/ http://*:*/api/v1/preview https://*:*/api/v1/preview http://*:*/api/v1/preview/ https://*:*/api/v1/preview/ http://*:*/t/ https://*:*/t/ http://*:*/kivio-link/ https://*:*/kivio-link/; ",
     // Hostnames and ports are user-selected. Restrict network access to the protocol paths.
     // CSP matches http sources against https too. Keep the HTML preview sandbox separate.
     "connect-src 'self' http://*:*/api/v1/ http://*:*/oauth/token http://*:*/oauth/device http://*:*/t/ http://*:*/kivio-link/ ",
@@ -1351,8 +1353,9 @@ async fn shell_bootstrap(
             PlannedShellResume::Events {
                 sequence,
                 through_sequence,
-                items,
+                mut items,
             } => {
+                enrich_partial_conversation_events(state, &mut items).await;
                 return Ok(ShellBootstrap {
                     body: json!({"mode":"events", "sequence":sequence, "throughSequence":through_sequence, "events":items}),
                     sequence: through_sequence,
@@ -1946,8 +1949,15 @@ async fn run_socket(
     close_socket(&mut socket, revoked).await;
 }
 
-fn event_allowed(event: &str) -> bool {
-    const PREFIXES: &[&str] = &[
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemoteEventAudience {
+    LocalWindowOnly,
+    RemoteSubscribed,
+    Denied,
+}
+
+fn classify_remote_event(event: &str) -> RemoteEventAudience {
+    const REMOTE_PREFIXES: &[&str] = &[
         "chat-",
         "bots-",
         "im-",
@@ -1961,27 +1971,59 @@ fn event_allowed(event: &str) -> bool {
         "notes-",
         "thread-workflows-",
     ];
-    event.len() <= 100
-        && event.bytes().all(|byte| {
+    if event.is_empty()
+        || event.len() > 100
+        || !event.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b':')
         })
-        && !matches!(
-            event,
-            "chat-open-request" | "chat-popout-scope-changed" | "chat-popouts-changed"
-        )
-        && (matches!(
-            event,
-            "remote-web-changed"
-                | "device-notifications-changed"
-                | "usage-changed"
-                | "app-update-changed"
-                | "model-database-changed"
-                | "subagent-irc"
-                | "extensions-changed"
-                | "external-agents-updated"
-                | "external-cli-account-updated"
-                | "mcp-server-state"
-        ) || PREFIXES.iter().any(|prefix| event.starts_with(prefix)))
+    {
+        return RemoteEventAudience::Denied;
+    }
+    if matches!(
+        event,
+        "chat-open-request"
+            | "chat-open-conversation"
+            | "chat-external-send-ready"
+            | "chat-popout-scope-changed"
+            | "chat-popouts-changed"
+    ) {
+        return RemoteEventAudience::LocalWindowOnly;
+    }
+    if matches!(
+        event,
+        "remote-web-changed"
+            | "device-notifications-changed"
+            | "bot-peer-changed"
+            | "bot-direct-message-changed"
+            | "usage-changed"
+            | "app-update-changed"
+            | "model-database-changed"
+            | "subagent-irc"
+            | "extensions-changed"
+            | "external-agents-updated"
+            | "external-cli-account-updated"
+            | "mcp-server-state"
+    ) || REMOTE_PREFIXES.iter().any(|prefix| event.starts_with(prefix))
+    {
+        RemoteEventAudience::RemoteSubscribed
+    } else {
+        RemoteEventAudience::Denied
+    }
+}
+
+fn event_allowed(event: &str) -> bool {
+    classify_remote_event(event) == RemoteEventAudience::RemoteSubscribed
+}
+
+struct ViewingLeaseGuard<'a> {
+    backend: &'a dyn RemoteBackend,
+    key: String,
+}
+
+impl Drop for ViewingLeaseGuard<'_> {
+    fn drop(&mut self) {
+        self.backend.report_viewing(&self.key, None);
+    }
 }
 
 #[derive(Default)]
@@ -2020,6 +2062,85 @@ impl ShellSubscriptionState {
     }
 }
 
+fn is_partial_conversation_event(ev: &ShellStoredEvent) -> bool {
+    if ev.aggregate_kind != ShellAggregateKind::Conversation || ev.aggregate_id.is_empty() {
+        return false;
+    }
+    let lower = ev.event_type.to_ascii_lowercase();
+    if lower.ends_with("deleted")
+        || lower.ends_with("removed")
+        || ev.payload.get("deleted").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    let Some(obj) = ev.payload.as_object() else {
+        return false;
+    };
+    let row = obj.get("row").and_then(Value::as_object).unwrap_or(obj);
+    !(row.get("title").is_some_and(Value::is_string)
+        && (row.contains_key("createdAt") || row.contains_key("created_at")))
+}
+
+fn merge_shell_conversation_event_payload(ev: &mut ShellStoredEvent, resolved_row: &Value) {
+    let Some(base_map) = resolved_row.as_object() else {
+        return;
+    };
+    let mut merged = base_map.clone();
+    if let Some(patch_map) = ev.payload.as_object() {
+        for (k, v) in patch_map {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    if ev.event_type.to_ascii_lowercase().contains("patch") {
+        ev.event_type = "conversation.updated".to_owned();
+    }
+    ev.payload = Value::Object(merged);
+}
+
+async fn enrich_partial_conversation_events(
+    state: &ServerState,
+    items: &mut [ShellStoredEvent],
+) {
+    let mut wanted_ids = HashSet::new();
+    for item in items.iter() {
+        if is_partial_conversation_event(item) {
+            wanted_ids.insert(item.aggregate_id.clone());
+        }
+    }
+    if wanted_ids.is_empty() {
+        return;
+    }
+    let lookup: Vec<kivio_host_core::shell::ShellAggregateChange> = wanted_ids
+        .into_iter()
+        .map(|aggregate_id| kivio_host_core::shell::ShellAggregateChange {
+            aggregate_kind: ShellAggregateKind::Conversation,
+            aggregate_id,
+            event_type: "conversation.deleted".into(),
+            sequence: 1,
+            subagent_sequence: 0,
+            acknowledged_sequence: 0,
+            subagent_created_sequence: 0,
+        })
+        .collect();
+    let Ok(Some(resolved)) = state.backend.resolve_shell_change_rows(&lookup).await else {
+        return;
+    };
+    let by_id: HashMap<String, Value> = resolved
+        .into_iter()
+        .filter_map(|entry| entry.row.map(|row| (entry.aggregate_id, row)))
+        .collect();
+    if by_id.is_empty() {
+        return;
+    }
+    for item in items.iter_mut() {
+        if is_partial_conversation_event(item) {
+            if let Some(row) = by_id.get(&item.aggregate_id) {
+                merge_shell_conversation_event_payload(item, row);
+            }
+        }
+    }
+}
+
 async fn emit_live_shell_event(
     socket: &mut WebSocket,
     state: &ServerState,
@@ -2029,44 +2150,80 @@ async fn emit_live_shell_event(
     if ev.sequence <= sub.last_sent_seq {
         return Ok(());
     }
+    let was_known = sub.known_client_ids.contains(&ev.aggregate_id);
+    if !was_known
+        && ev.aggregate_kind == ShellAggregateKind::Conversation
+        && !ev.aggregate_id.is_empty()
+        && !is_partial_conversation_event(ev)
+    {
+        sub.known_client_ids.insert(ev.aggregate_id.clone());
+    }
     if sub.omit_idle_subagents
         && ev.aggregate_kind == ShellAggregateKind::Conversation
         && (ev.is_subagent_created
             || ev.event_type == "conversation.run_started"
             || ev.event_type == "conversation.subagent_updated")
     {
-        let lineage = state
-            .backend
-            .shell_lineage_rows(&ev.aggregate_id)
-            .await
-            .map_err(|_| ())?;
-        let ancestors = wakeup_ancestor_backfill(&ev.aggregate_id, &lineage, &sub.known_client_ids);
-        if !ancestors.is_empty() {
-            for row in &ancestors {
-                sub.known_client_ids.insert(row.id.clone());
+        if let Ok(lineage) = state.backend.shell_lineage_rows(&ev.aggregate_id).await {
+            let ancestors =
+                wakeup_ancestor_backfill(&ev.aggregate_id, &lineage, &sub.known_client_ids);
+            if !ancestors.is_empty() {
+                for row in &ancestors {
+                    sub.known_client_ids.insert(row.id.clone());
+                }
+                send_possibly_chunked_value(
+                    socket,
+                    &json!({
+                        "type": "shell_ancestor_backfill",
+                        "wokenConversationId": ev.aggregate_id,
+                        "sequence": ev.sequence,
+                        "ancestors": ancestors,
+                    }),
+                    sub.chunk_bytes,
+                )
+                .await?;
             }
-            send_possibly_chunked_value(
-                socket,
-                &json!({
-                    "type": "shell_ancestor_backfill",
-                    "wokenConversationId": ev.aggregate_id,
-                    "sequence": ev.sequence,
-                    "ancestors": ancestors,
-                }),
-                sub.chunk_bytes,
-            )
-            .await?;
         }
-        sub.known_client_ids.insert(ev.aggregate_id.clone());
     }
 
+    let mut enriched: Option<ShellStoredEvent> = None;
+    if is_partial_conversation_event(ev) && (!was_known || sub.omit_idle_subagents) {
+        let lookup = [kivio_host_core::shell::ShellAggregateChange {
+            aggregate_kind: ShellAggregateKind::Conversation,
+            aggregate_id: ev.aggregate_id.clone(),
+            event_type: "conversation.deleted".into(),
+            sequence: ev.sequence,
+            subagent_sequence: 0,
+            acknowledged_sequence: 0,
+            subagent_created_sequence: 0,
+        }];
+        if let Ok(Some(mut resolved)) = state.backend.resolve_shell_change_rows(&lookup).await {
+            if let Some(row) = resolved.pop().and_then(|r| r.row) {
+                let is_subagent = row
+                    .get("isSubagent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || row
+                        .get("parentConversationId")
+                        .is_some_and(Value::is_string);
+                if !was_known || (sub.omit_idle_subagents && is_subagent) {
+                    let mut copy = ev.clone();
+                    merge_shell_conversation_event_payload(&mut copy, &row);
+                    enriched = Some(copy);
+                }
+                sub.known_client_ids.insert(ev.aggregate_id.clone());
+            }
+        }
+    }
+
+    let wire_ev = enriched.as_ref().unwrap_or(ev);
     sub.last_sent_seq = ev.sequence;
     send_possibly_chunked_value(
         socket,
         &json!({
             "type": "shell_event",
             "sequence": ev.sequence,
-            "event": ev,
+            "event": wire_ev,
         }),
         sub.chunk_bytes,
     )
@@ -2101,10 +2258,16 @@ async fn relay(
     .await?;
 
     let (tx, mut host_events) = mpsc::channel(128);
+    let (rpc_tx, mut rpc_results) = mpsc::channel::<Value>(64);
+    let rpc_permits = Arc::new(tokio::sync::Semaphore::new(32));
     let overflow = CancellationToken::new();
     let mut listeners = EventSubscriptions::default();
     let mut workspace_rx: Option<mpsc::Receiver<Value>> = None;
     let mut shell_sub: Option<ShellSubscriptionState> = None;
+    let view_guard = ViewingLeaseGuard {
+        backend: state.backend.as_ref(),
+        key: format!("ws:{}", Uuid::new_v4()),
+    };
 
     loop {
         tokio::select! {
@@ -2199,6 +2362,21 @@ async fn relay(
                             }
                         }
                         "workspace_unwatch" => workspace_rx = None,
+                        "report_view" => {
+                            let viewing = parsed
+                                .get("viewing")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let cid = viewing
+                                .then(|| {
+                                    parsed
+                                        .get("conversationId")
+                                        .or_else(|| parsed.get("conversation_id"))
+                                        .and_then(Value::as_str)
+                                })
+                                .flatten();
+                            view_guard.backend.report_viewing(&view_guard.key, cid);
+                        }
                         "listen" => {
                             let event = parsed.get("event").and_then(Value::as_str).ok_or(())?.to_owned();
                             if event == "device-notifications-changed" && !session.has_full_environment_access() {
@@ -2291,35 +2469,53 @@ async fn relay(
                                 .and_then(Value::as_str)
                                 .map(str::to_owned);
 
-                            match execute_rpc_with_receipts(state, session, cmd, args, command_id, None).await {
-                                Ok((body, seq, deduplicated)) => {
-                                    let val = match body {
-                                        RpcBody::Json(text) => {
-                                            serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))
-                                        }
-                                        RpcBody::Raw(bytes) => {
-                                            use base64::{engine::general_purpose::STANDARD, Engine as _};
-                                            json!({ "__rawBase64": STANDARD.encode(bytes) })
-                                        }
-                                    };
-                                    send_json_value(
-                                        socket,
-                                        &json!({
+                            let Ok(permit) = Arc::clone(&rpc_permits).try_acquire_owned() else {
+                                let busy = ApiError::new(
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    "Too many concurrent WebSocket RPC requests",
+                                );
+                                send_json_value(socket, &busy.to_ws_rpc_error_frame(id)).await?;
+                                continue;
+                            };
+                            let state_for_rpc = Arc::clone(state);
+                            let session_for_rpc = session.clone();
+                            let rpc_tx_clone = rpc_tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let frame = match execute_rpc_with_receipts(
+                                    &state_for_rpc,
+                                    &session_for_rpc,
+                                    cmd,
+                                    args,
+                                    command_id,
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok((body, seq, deduplicated)) => {
+                                        let val = match body {
+                                            RpcBody::Json(text) => serde_json::from_str::<Value>(&text)
+                                                .unwrap_or(Value::String(text)),
+                                            RpcBody::Raw(bytes) => {
+                                                use base64::{
+                                                    engine::general_purpose::STANDARD, Engine as _,
+                                                };
+                                                json!({ "__rawBase64": STANDARD.encode(bytes) })
+                                            }
+                                        };
+                                        json!({
                                             "type": "rpc_result",
                                             "id": id,
                                             "ok": true,
                                             "result": val,
                                             "sequence": seq,
                                             "deduplicated": deduplicated,
-                                        }),
-                                    )
-                                    .await?;
-                                }
-                                Err(api_err) => {
-                                    send_json_value(socket, &api_err.to_ws_rpc_error_frame(id))
-                                        .await?;
-                                }
-                            }
+                                        })
+                                    }
+                                    Err(api_err) => api_err.to_ws_rpc_error_frame(id),
+                                };
+                                let _ = rpc_tx_clone.send(frame).await;
+                            });
                         }
                         _ => return Err(()),
                     }
@@ -2338,6 +2534,9 @@ async fn relay(
                     None => workspace_rx = None,
                 }
             }
+            Some(rpc_frame) = rpc_results.recv() => {
+                send_json_value(socket, &rpc_frame).await?;
+            }
             Some((event, payload)) = host_events.recv() => {
                 if listeners.0.contains_key(&event) {
                     send_frame(socket, ServerFrame::HostEvent { event: &event, payload }).await?;
@@ -2349,23 +2548,78 @@ async fn relay(
                     None => std::future::pending().await,
                 }
             } => {
-                let ev = shell_item.map_err(|_| ())?;
-                if let Some(sub) = shell_sub.as_mut() {
-                    if ev.sequence > sub.last_sent_seq {
-                        if sub.can_send_more() {
-                            emit_live_shell_event(socket, state, sub, &ev).await?;
-                        } else {
-                            if sub.pending_queue.len() >= 1024 {
-                                return Err(());
+                match shell_item {
+                    Ok(ev) => {
+                        if let Some(sub) = shell_sub.as_mut() {
+                            if ev.sequence > sub.last_sent_seq {
+                                if sub.can_send_more() {
+                                    emit_live_shell_event(socket, state, sub, &ev).await?;
+                                } else {
+                                    if sub.pending_queue.len() >= 1024 {
+                                        return Err(());
+                                    }
+                                    sub.pending_queue.push_back(ev);
+                                }
                             }
-                            sub.pending_queue.push_back(ev);
                         }
                     }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(sub) = shell_sub.as_mut() {
+                            sub.pending_queue.clear();
+                            let ShellBootstrap {
+                                mut body,
+                                sequence: synced_seq,
+                                known_ids,
+                            } = shell_bootstrap(
+                                state,
+                                Some(sub.last_sent_seq),
+                                sub.omit_idle_subagents,
+                                true,
+                            )
+                            .await
+                            .map_err(|_| ())?;
+                            body["type"] = Value::String(format!(
+                                "shell_{}",
+                                body["mode"].as_str().ok_or(())?
+                            ));
+                            send_possibly_chunked_value(socket, &body, sub.chunk_bytes).await?;
+                            if !known_ids.is_empty() {
+                                sub.known_client_ids = known_ids;
+                            }
+                            sub.last_sent_seq = synced_seq;
+                            sub.last_acked_seq = synced_seq;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Err(()),
                 }
             }
             event = events.recv() => {
-                let event = event.map_err(|_| ())?;
-                send_frame(socket, ServerFrame::ChatProtocol { event: &event }).await?;
+                match event {
+                    Ok(event) => {
+                        send_frame(socket, ServerFrame::ChatProtocol { event: &event }).await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        send_frame(
+                            socket,
+                            ServerFrame::HostEvent {
+                                event: kivio_host_core::chat_protocol::CHAT_PROTOCOL_CHANNEL_RESET_EVENT,
+                                payload: Value::Null,
+                            },
+                        )
+                        .await?;
+                        if listeners.0.contains_key("chat-conversations-changed") {
+                            send_frame(
+                                socket,
+                                ServerFrame::HostEvent {
+                                    event: "chat-conversations-changed",
+                                    payload: Value::Null,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Err(()),
+                }
             }
         }
     }
@@ -2740,6 +2994,35 @@ mod tests {
                 .iter()
                 .any(|root| canonical.starts_with(root))
                 .then_some(canonical)
+        }
+
+        fn resolve_shell_change_rows<'a>(
+            &'a self,
+            changes: &'a [kivio_host_core::shell::ShellAggregateChange],
+        ) -> BoxFuture<'a, ApiResult<Option<Vec<kivio_host_core::shell::ShellResolvedChangeRow>>>>
+        {
+            let resolved = changes
+                .iter()
+                .map(|change| kivio_host_core::shell::ShellResolvedChangeRow {
+                    aggregate_kind: change.aggregate_kind,
+                    aggregate_id: change.aggregate_id.clone(),
+                    sequence: change.sequence,
+                    acknowledges_command: false,
+                    deleted: false,
+                    row: (change.aggregate_id == "conv_fanout").then(|| {
+                        json!({
+                            "id": "conv_fanout",
+                            "title": "Fan-Out Thread",
+                            "createdAt": 1000,
+                            "updatedAt": 2000,
+                            "isSubagent": false,
+                            "isRunning": false,
+                            "unread": false,
+                        })
+                    }),
+                })
+                .collect();
+            Box::pin(async move { Ok(Some(resolved)) })
         }
     }
 
@@ -3668,6 +3951,10 @@ mod tests {
         assert!(event_allowed("external-cli-account-updated"));
         assert!(!event_allowed("external-cli-install"));
         assert!(event_allowed("device-notifications-changed"));
+        assert!(event_allowed("bot-peer-changed"));
+        assert!(event_allowed("bot-direct-message-changed"));
+        assert!(!event_allowed("chat-open-conversation"));
+        assert!(!event_allowed("chat-external-send-ready"));
         assert!(!event_allowed("device-notification-open"));
         assert!(!event_allowed("mcp-server-state-changed"));
     }
@@ -4140,5 +4427,182 @@ mod tests {
         let admin_hello = frame(&mut admin_ws).await;
         assert_eq!(admin_hello["type"], "hello");
         assert_eq!(admin_hello["sessionTier"], "local_admin");
+    }
+
+    #[tokio::test]
+    async fn observe_protocol_with_summary_preserves_multi_arm_running_and_wait_kind_over_shell_ws() {
+        use kivio_host_core::chat_protocol::{
+            ChatConversationRunSummary, ChatRunEvent, ChatRunEventEnvelope,
+        };
+
+        let fixture = Fixture::start(None).await;
+        let admin_token = fixture
+            .gateway
+            .kivio_link()
+            .auth()
+            .local_admin_token()
+            .to_owned();
+        let ticket_resp: Value = fixture
+            .client
+            .post(format!("http://{}/api/v1/auth/ws-ticket", fixture.addr))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket = ticket_resp["ticket"].as_str().unwrap();
+        let (mut ws, _) = connect_async(
+            format!("ws://{}/ws/v1?ticket={ticket}", fixture.addr)
+                .into_client_request()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let hello = frame(&mut ws).await;
+        assert_eq!(hello["type"], "hello");
+
+        ws.send(WsMessage::Text(
+            json!({
+                "type": "subscribe_shell",
+                "omitIdleSubagents": true,
+                "ackWindow": 16,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let snap = frame(&mut ws).await;
+        assert_eq!(snap["type"], "shell_snapshot");
+
+        let make_run_event = |run_id: &str, seq: u64, event: ChatRunEvent| -> ChatProtocolEvent {
+            ChatProtocolEvent::Run(ChatRunEventEnvelope {
+                protocol_version: CHAT_PROTOCOL_VERSION,
+                scope: ChatProtocolScope::Run,
+                conversation_id: "conv_fanout".into(),
+                run_id: run_id.into(),
+                message_id: format!("msg_{run_id}"),
+                seq,
+                base_revision: 1,
+                event,
+            })
+        };
+
+        async fn next_shell_event(ws: &mut ClientSocket) -> Value {
+            let first = frame(ws).await;
+            let second = frame(ws).await;
+            if first["type"] == "shell_event" {
+                assert_eq!(second["type"], "chat_protocol");
+                first
+            } else {
+                assert_eq!(first["type"], "chat_protocol");
+                assert_eq!(second["type"], "shell_event");
+                second
+            }
+        }
+
+        fixture.gateway.observe_protocol_with_summary(
+            &make_run_event("arm_1", 1, ChatRunEvent::RunStarted { recovery: None }),
+            Some(ChatConversationRunSummary {
+                is_running: true,
+                wait_kind: None,
+            }),
+        );
+        let started_shell = next_shell_event(&mut ws).await;
+        assert_eq!(started_shell["event"]["eventType"], "conversation.run_started");
+        assert_eq!(started_shell["event"]["payload"]["title"], "Fan-Out Thread");
+        assert_eq!(started_shell["event"]["payload"]["isRunning"], true);
+        assert_eq!(started_shell["event"]["payload"]["status"], "running");
+
+        // Waiting interaction keeps status="running" (mobile v1.0.11 compatible) and attaches waitKind="consent"
+        fixture.gateway.observe_protocol_with_summary(
+            &make_run_event("arm_1", 2, ChatRunEvent::SessionConsentRequested),
+            Some(ChatConversationRunSummary {
+                is_running: true,
+                wait_kind: Some("consent"),
+            }),
+        );
+        let waiting_shell = next_shell_event(&mut ws).await;
+        assert_eq!(
+            waiting_shell["event"]["eventType"],
+            "conversation.consent_requested"
+        );
+        assert_eq!(waiting_shell["event"]["payload"]["status"], "running");
+        assert_eq!(waiting_shell["event"]["payload"]["waitKind"], "consent");
+
+        // SessionConsentResolved clears waitKind while keeping status="running"
+        fixture.gateway.observe_protocol_with_summary(
+            &make_run_event("arm_1", 3, ChatRunEvent::SessionConsentResolved),
+            Some(ChatConversationRunSummary {
+                is_running: true,
+                wait_kind: None,
+            }),
+        );
+        let resolved_shell = next_shell_event(&mut ws).await;
+        assert_eq!(
+            resolved_shell["event"]["eventType"],
+            "conversation.interaction_resolved"
+        );
+        assert_eq!(resolved_shell["event"]["payload"]["status"], "running");
+        assert!(resolved_shell["event"]["payload"]["waitKind"].is_null());
+
+        // Multi-arm fan-out: Arm 1 finishes while Arm 2 is still running -> stays isRunning=true
+        fixture.gateway.observe_protocol_with_summary(
+            &make_run_event(
+                "arm_1",
+                4,
+                ChatRunEvent::RunCompleted {
+                    full: "arm 1".into(),
+                    conversation_revision: 2,
+                    withdrawn: Some(false),
+                },
+            ),
+            Some(ChatConversationRunSummary {
+                is_running: true,
+                wait_kind: None,
+            }),
+        );
+        let arm1_shell = next_shell_event(&mut ws).await;
+        assert_eq!(arm1_shell["event"]["payload"]["isRunning"], true);
+        assert_eq!(arm1_shell["event"]["payload"]["status"], "running");
+        assert_eq!(
+            fixture
+                .gateway
+                .kivio_link()
+                .shell()
+                .stale_running_conversation_ids()
+                .unwrap(),
+            vec!["conv_fanout".to_owned()]
+        );
+
+        // Final arm finishes -> transitions to idle and clears stale_running_conversation_ids
+        fixture.gateway.observe_protocol_with_summary(
+            &make_run_event(
+                "arm_2",
+                5,
+                ChatRunEvent::RunCompleted {
+                    full: "arm 2".into(),
+                    conversation_revision: 3,
+                    withdrawn: Some(false),
+                },
+            ),
+            Some(ChatConversationRunSummary {
+                is_running: false,
+                wait_kind: None,
+            }),
+        );
+        let arm2_shell = next_shell_event(&mut ws).await;
+        assert_eq!(arm2_shell["event"]["eventType"], "conversation.run_completed");
+        assert_eq!(arm2_shell["event"]["payload"]["isRunning"], false);
+        assert_eq!(arm2_shell["event"]["payload"]["status"], "idle");
+        assert!(fixture
+            .gateway
+            .kivio_link()
+            .shell()
+            .stale_running_conversation_ids()
+            .unwrap()
+            .is_empty());
     }
 }

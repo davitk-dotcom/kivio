@@ -17,6 +17,26 @@ pub(crate) async fn recover_committed(
     recover_committed_with_repo(&repo, app, error).await
 }
 
+fn emit_updated_if_idle(
+    app: &AppHandle,
+    item: &crate::chat::types::ConversationListItem,
+    revision: u64,
+) {
+    let is_running = app
+        .try_state::<crate::state::AppState>()
+        .is_some_and(|state| state.chat_protocol().single_running_id(&item.id).is_some());
+    if !is_running {
+        crate::chat::protocol::emit_conversation_event(
+            app,
+            &item.id,
+            revision,
+            crate::chat::protocol::ChatConversationEvent::ConversationUpdated {
+                archived: item.archived,
+            },
+        );
+    }
+}
+
 impl ConversationHost for AppHandle {
     async fn prepare_selection<'a>(
         &'a self,
@@ -60,16 +80,33 @@ impl ConversationHost for AppHandle {
                 crate::remote_web::record_shell_conversation_deleted(self, id);
                 None
             }
-            RepositoryEvent::BulkUpserted(items) => {
-                crate::remote_web::record_shell_conversations_upserted(self, items);
+            RepositoryEvent::BulkUpserted(entries) => {
+                let items: Vec<_> = entries.iter().map(|(item, _)| item.clone()).collect();
+                crate::remote_web::record_shell_conversations_upserted(self, &items);
+                for (item, revision) in entries {
+                    emit_updated_if_idle(self, item, *revision);
+                }
                 None
+            }
+            RepositoryEvent::ShellUpdated { item, revision } => {
+                crate::remote_web::record_shell_conversation_upserted(self, item, false);
+                emit_updated_if_idle(self, item, revision);
+                return;
+            }
+            RepositoryEvent::BodyUpdated { item, revision } => {
+                emit_updated_if_idle(self, item, revision);
+                return;
             }
             RepositoryEvent::Upserted {
                 item,
                 created,
                 delegation_changed,
+                revision,
             } => {
                 crate::remote_web::record_shell_conversation_upserted(self, item, created);
+                if !created {
+                    emit_updated_if_idle(self, item, revision);
+                }
                 delegation_changed.then_some(&item.id)
             }
         };

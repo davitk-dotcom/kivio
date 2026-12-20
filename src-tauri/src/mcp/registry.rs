@@ -80,7 +80,9 @@ impl<'a> NativeToolContext<'a> {
             plan_state: ctx.plan_state,
             mcp_tool_ids: ctx.mcp_tool_ids,
             mcp_server_ids: ctx.mcp_server_ids,
-            approval_policy: ctx.approval_policy,
+            approval_policy: ctx
+                .bot_tools
+                .map_or(ctx.approval_policy, |bot| bot.effective_approval(ctx.approval_policy)),
             interactive_host: ctx.interactive_host,
             vault_environment: ctx.vault_environment,
             vault_redactions: ctx.vault_redactions,

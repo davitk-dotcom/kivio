@@ -350,69 +350,6 @@ pub(super) fn apply_web_search_mode_tool_filter(
     }
 }
 
-pub(super) fn apply_inline_code_request_tool_filter(
-    tools: &mut Vec<ChatToolDefinition>,
-    last_user_api_content: Option<&str>,
-) {
-    if !should_answer_inline_without_file_write(last_user_api_content) {
-        return;
-    }
-    tools.retain(|tool| !(tool.source == "native" && tool.name == "write"));
-}
-
-pub(super) fn should_answer_inline_without_file_write(last_user_api_content: Option<&str>) -> bool {
-    let Some(content) = last_user_api_content else {
-        return false;
-    };
-    let user_text = crate::chat::conversation_mentions::strip_referenced_conversations_block(
-        content.split("[已添加附件]").next().unwrap_or(content),
-    )
-    .trim();
-    if user_text.is_empty() {
-        return false;
-    }
-    let normalized = user_text.to_ascii_lowercase();
-    if has_explicit_file_write_intent(user_text, &normalized) {
-        return false;
-    }
-    has_inline_code_request_intent(user_text, &normalized)
-}
-
-fn has_explicit_file_write_intent(text: &str, normalized: &str) -> bool {
-    const ZH_MARKERS: &[&str] = &[
-        "保存",
-        "写入",
-        "写到",
-        "写进",
-        "输出到",
-        "导出",
-        "创建文件",
-        "生成文件",
-        "另存为",
-        "存成",
-        "落盘",
-    ];
-    const EN_MARKERS: &[&str] = &[
-        "save",
-        "create file",
-        "output file",
-        "output to",
-        "export",
-        "save as",
-        "write to",
-        "file named",
-    ];
-    ZH_MARKERS.iter().any(|marker| text.contains(marker))
-        || EN_MARKERS.iter().any(|marker| normalized.contains(marker))
-}
-
-fn has_inline_code_request_intent(text: &str, normalized: &str) -> bool {
-    const ZH_MARKERS: &[&str] = &["```", "代码块", "代码框", "围栏代码"];
-    const EN_MARKERS: &[&str] = &["```", "code block", "fenced code"];
-    ZH_MARKERS.iter().any(|marker| text.contains(marker))
-        || EN_MARKERS.iter().any(|marker| normalized.contains(marker))
-}
-
 #[cfg(test)]
 mod discovery_tests {
     use super::*;

@@ -586,7 +586,18 @@ impl Host {
         }
     }
 
+    fn is_published(&self) -> bool {
+        self.app
+            .state::<AppState>()
+            .sub_agents
+            .registry
+            .is_published(&self.record.root, &self.record.id)
+    }
+
     fn emit_progress(&self, force: bool) {
+        if !self.is_published() {
+            return;
+        }
         if let Some(event) = self.progress_event(force) {
             crate::chat::protocol::emit_run_event_or_live(
                 &self.app,
@@ -601,6 +612,9 @@ impl Host {
         &self,
         placement: Option<crate::chat::protocol::SubagentActivityPlacement>,
     ) {
+        if !self.is_published() {
+            return;
+        }
         if let Some(event) = self.progress_event(true) {
             if self.parent_tool_call_id.is_empty() {
                 return;
@@ -1348,7 +1362,10 @@ impl ToolExecutor for Executor {
                         .find(|shared| shared.definition.id == tool.id)
                         .cloned()
                         .ok_or("The eval tool is outside this session's saved grant")?;
-                    return super::eval::invoke(&shared, args).await;
+                    return self
+                        .host
+                        .until_inactive(super::eval::invoke(&shared, args))
+                        .await?;
                 }
                 if tool.id == "native__yield" {
                     if !self.host.options.workpool_items.is_empty() {
@@ -1436,11 +1453,44 @@ impl ToolExecutor for Executor {
                         ..Default::default()
                     });
                 }
+                let state = self.app.state::<AppState>();
                 let native_ctx =
                     crate::mcp::registry::NativeToolContext::from_execution(ctx, progress);
+                if tool.source != "mcp" {
+                    let settings = state.settings_read().clone();
+                    let timeout_ms = crate::chat::tool_runtime::effective_tool_timeout_ms(
+                        &settings,
+                        tool,
+                        &result_arguments,
+                    );
+                    if timeout_ms != crate::chat::tool_runtime::NO_OUTER_TOOL_TIMEOUT {
+                        let call = crate::mcp::registry::call_tool(
+                            &self.app,
+                            &state,
+                            tool,
+                            args,
+                            Some(&self.skills),
+                            Some(native_ctx),
+                        );
+                        return self
+                            .host
+                            .until_inactive(tokio::time::timeout(
+                                Duration::from_millis(timeout_ms),
+                                call,
+                            ))
+                            .await?
+                            .map_err(|_| {
+                                crate::chat::tool_runtime::format_tool_timeout_error(
+                                    tool,
+                                    timeout_ms,
+                                    &result_arguments,
+                                )
+                            })?;
+                    }
+                }
                 crate::mcp::registry::call_tool(
                     &self.app,
-                    &self.app.state::<AppState>(),
+                    &state,
                     tool,
                     args,
                     Some(&self.skills),
@@ -2126,6 +2176,7 @@ fn prepare_worker_prompt(
     tools: &[ChatToolDefinition],
     persona: &str,
     workdir: Option<&str>,
+    additional_directories: &[crate::chat::AdditionalDirectory],
 ) -> crate::chat::agent_preparation::PreparedChatPrompt {
     let names = available_builtin_tool_names(tools);
     let mut prompt = build_chat_prompt(
@@ -2148,7 +2199,7 @@ fn prepare_worker_prompt(
         None,
         workdir,
         None,
-        &[],
+        additional_directories,
     );
     crate::chat::tool_on_demand::update_prompt(&mut prompt.context, tools);
     prompt.system.push_str("\n\n");
@@ -3033,6 +3084,7 @@ async fn prepare(
         &tools,
         &rendered_persona,
         workdir.as_deref(),
+        &conversation.additional_directories,
     );
     if let Some(saved) = &worker.contract {
         prompt.system = saved.system_prompt.clone();
@@ -3240,14 +3292,28 @@ async fn execute(
         host.record.depth,
         settings.chat_tools.task_max_recursion_depth,
     );
-    settings.chat_tools.approval_policy = current_approval_policy(
-        &host.approval_policy,
-        state.settings_read().chat_tools.approval_for_project(
-            root.as_ref()
-                .filter(|thread| thread.bot_id.is_none())
-                .and_then(|thread| thread.project_id.as_deref()),
-        ),
-    );
+    let live_root_approval = {
+        let global = state
+            .settings_read()
+            .chat_tools
+            .approval_for_project(
+                root.as_ref()
+                    .filter(|thread| thread.bot_id.is_none())
+                    .and_then(|thread| thread.project_id.as_deref()),
+            )
+            .to_owned();
+        if let Some(bot) = root.as_ref().and_then(|thread| {
+            crate::chat::tool_runtime::BotToolScope::for_conversation(app, thread)
+                .ok()
+                .flatten()
+        }) {
+            bot.effective_approval(&global).to_owned()
+        } else {
+            global
+        }
+    };
+    settings.chat_tools.approval_policy =
+        current_approval_policy(&host.approval_policy, &live_root_approval);
     if policies.prewalk.target.is_some() {
         crate::chat::todo::append_tool_definitions(&mut tools);
     }
@@ -3767,12 +3833,20 @@ pub(crate) async fn prepare_idle(
         plan_state: saved.plan_state.clone(),
         mcp_tool_ids: saved.mcp_tool_ids.clone(),
         mcp_server_ids: saved.mcp_server_ids.clone(),
-        approval_policy: current_approval_policy(
-            &saved.approval_policy,
-            settings
+        approval_policy: {
+            let global = settings
                 .chat_tools
-                .approval_for_project(root.project_id.as_deref().filter(|_| root.bot_id.is_none())),
-        ),
+                .approval_for_project(root.project_id.as_deref().filter(|_| root.bot_id.is_none()));
+            let live_root_approval =
+                crate::chat::tool_runtime::BotToolScope::for_conversation(app, &root)
+                    .ok()
+                    .flatten()
+                    .map_or_else(
+                        || global.to_owned(),
+                        |bot| bot.effective_approval(global).to_owned(),
+                    );
+            current_approval_policy(&saved.approval_policy, &live_root_approval)
+        },
         interactive_host: false,
         completion_probe_enabled: false,
         runtime_limit_ms: 0,
@@ -4187,13 +4261,15 @@ async fn run_turn(app: AppHandle, req: Request, accept_irc: bool) {
                         .sub_agents
                         .jobs
                         .mark_execution_started(&host.job_id, generation);
-                    crate::chat::protocol::record_subagent_started(
-                        &app,
-                        &host.record,
-                        &host.parent_run_id,
-                        &host.parent_tool_call_id,
-                    )
-                    .await;
+                    if host.is_published() {
+                        crate::chat::protocol::record_subagent_started(
+                            &app,
+                            &host.record,
+                            &host.parent_run_id,
+                            &host.parent_tool_call_id,
+                        )
+                        .await;
+                    }
                     host.emit_progress(true);
                     let progress_host = host.clone();
                     updates = Some(tokio::spawn(async move {
@@ -4865,6 +4941,7 @@ mod tests {
             &[],
             &persona,
             None,
+            &[],
         );
         let default_prompt = crate::settings::default_chat_system_prompt(false);
         assert!(prompt.system.contains(default_prompt.as_str()));

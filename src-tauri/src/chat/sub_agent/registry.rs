@@ -280,6 +280,22 @@ impl AgentRegistry {
         false
     }
 
+    pub(crate) fn discard_unpublished(&self, root: &str, id: &str, generation: u64) -> bool {
+        let mut inner = self.lock();
+        let Some(agents) = inner.agents.get_mut(root) else {
+            return false;
+        };
+        if agents
+            .get(id)
+            .is_some_and(|record| !record.published && record.generation == generation)
+        {
+            agents.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Every live (running/idle) agent except `id` (OMP `listVisibleTo`).
     pub fn list_visible_to(&self, root: &str, id: &str) -> Vec<AgentRecord> {
         self.list(root)

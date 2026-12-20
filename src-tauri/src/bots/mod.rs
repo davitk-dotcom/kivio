@@ -1126,7 +1126,7 @@ pub fn try_service<R: Runtime>(app: &AppHandle<R>) -> Option<crate::host::State<
 
 pub fn emit_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Some(bots) = try_service(app) {
-        if let Ok(snapshot) = bots.store.snapshot() {
+        if let Ok(snapshot) = bots.snapshot() {
             crate::remote_web::record_shell_bots_snapshot(app, &snapshot);
             let _ = app.emit(CHANGED_EVENT, snapshot);
         }
@@ -1461,7 +1461,7 @@ pub async fn create_bot_and_home_chat_with_kickoff(
         });
     }
 
-    let snapshot = service(app).store.snapshot()?;
+    let snapshot = service(app).snapshot()?;
     let summary = snapshot
         .bots
         .iter()
@@ -1640,7 +1640,7 @@ pub async fn update_bot_and_sync(
         crate::im::on_bot_pause_changed(app, bot_id);
     }
 
-    let snapshot = service(app).store.snapshot()?;
+    let snapshot = service(app).snapshot()?;
     let summary = snapshot
         .bots
         .iter()

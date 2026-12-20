@@ -409,7 +409,7 @@ pub(super) async fn search(
                     .as_str()
                     .and_then(|id| load_conversation(app, id).ok())
                 {
-                    if check_voice_target(&thread).is_ok() {
+                    if check_host_target(&thread).is_ok() {
                         matches.extend(search_thread(thread));
                     }
                 }
@@ -563,7 +563,7 @@ pub(super) async fn organize(
                 assert_target_within_limits(app, queue, parent, &candidate, false)?;
             }
         } else {
-            check_voice_target(&candidate)?;
+            check_host_target(&candidate)?;
         }
         candidate
     } else {
@@ -597,10 +597,9 @@ pub(super) async fn organize(
         (false, None) => None,
     };
     if pinned.is_none() && archived.is_none() {
-        let active = app
-            .state::<AppState>()
-            .chat_runtime()
-            .has_active_reply(&thread.id);
+        let state = app.state::<AppState>();
+        let active = state.chat_protocol().has_running_run(&thread.id)
+            || state.chat_runtime().has_active_generation(&thread.id);
         queue.update_triage(&thread.id, |marks| match args.action {
             Organization::Snooze | Organization::Unsnooze => marks.snoozed_until = snooze,
             Organization::Settle => marks.set_settled(&thread, active),
@@ -609,6 +608,11 @@ pub(super) async fn organize(
             Organization::MarkRead => marks.unread = false,
             _ => unreachable!(),
         })?;
+        crate::remote_web::record_shell_conversation_unread_changed(
+            app,
+            &thread.id,
+            queue.is_marked_unread(&thread.id),
+        );
         let _ = app.emit("chat-conversations-changed", ());
         return Ok(json!({"thread_id":thread.id,"triage":queue.triage_status(&thread,active)}));
     }
@@ -1691,7 +1695,8 @@ pub(super) async fn list_threads(
                 "title": item.title,
                 "project": project,
                 "runtime": runtime,
-                "running": state.chat_runtime().has_active_reply(&item.id),
+                "running": state.chat_protocol().has_running_run(&item.id)
+                    || state.chat_runtime().has_active_generation(&item.id),
                 "updated_at": item.updated_at,
             }));
         }

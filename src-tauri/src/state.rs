@@ -437,6 +437,7 @@ impl AppState {
         self.sub_agents.forget_conversation(conversation_id);
         for owner in owners {
             self.chat_runtime.forget_conversation(&owner);
+            self.chat_protocol.forget_conversation(&owner);
             self.chat_resources.forget(&owner);
             self.chat_interactions.forget_conversation(&owner);
         }

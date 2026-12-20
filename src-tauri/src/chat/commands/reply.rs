@@ -40,7 +40,7 @@ use super::resolve_thinking;
 use super::tooling::{
     allowed_mcp_server_ids, append_agent_ask_user_tools, append_agent_todo_tools,
     append_goal_tools, apply_agent_plan_tool_filter, apply_chat_mode_tool_filter,
-    apply_inline_code_request_tool_filter, apply_web_search_mode_tool_filter,
+    apply_web_search_mode_tool_filter,
     await_chat_tool_discovery, list_tools_for_chat, resolve_request_skill,
 };
 
@@ -976,7 +976,6 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             tools.clear();
             tools.push(crate::mcp::types::native_save_assistant_tool());
         }
-        apply_inline_code_request_tool_filter(&mut tools, last_user_api_content);
         let blocked_tool_calls = if chat_mode {
             apply_chat_mode_tool_filter(&mut tools, true, &settings.chat.chat_mode)
         } else {
@@ -1006,9 +1005,18 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             append_agent_todo_tools(&mut tools);
         }
         let project_prompt_context = project_prompt_context_for(app, conversation);
+        let is_delegated_child =
+            crate::chat::sub_agent::is_delegated_child_conversation(app, &conversation.id);
+        if is_delegated_child {
+            effective_chat_tools.task_async_enabled = false;
+        }
+        let mut subagent_settings = (*settings).clone();
+        if is_delegated_child {
+            subagent_settings.chat_tools.task_async_enabled = false;
+        }
         append_main_subagent_tools(
             &mut tools,
-            &settings,
+            &subagent_settings,
             &resources.agents,
             chat_mode,
             builder_mode,
@@ -1071,7 +1079,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             tool.source == "native" && tool.name == crate::chat::sub_agent::TASK_TOOL_NAME
         });
         let agent_ask_user_prompt = crate::chat::ask_user::format_prompt(ask_user_tools_available);
-        let delegation = task_available.then(|| {
+        let delegation = (task_available && !is_delegated_child).then(|| {
             crate::chat::sub_agent::task::delegation_prompt(&resolved_model, &effective_chat_tools)
         });
         let runtime_prompts = agent_prepare::resolve_runtime_prompt_sources(

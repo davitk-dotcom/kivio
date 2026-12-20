@@ -18,7 +18,7 @@ use super::{
 
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_get_snapshot(app: AppHandle) -> Result<BotsSnapshot, String> {
-    service(&app).store.snapshot()
+    service(&app).snapshot()
 }
 
 pub use super::remote::workbench::HostTransferInput;
@@ -360,7 +360,7 @@ pub async fn bots_update(
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub fn bots_reorder(app: AppHandle, ordered_ids: Vec<String>) -> Result<BotsSnapshot, String> {
     service(&app).store.reorder_bots(&ordered_ids)?;
-    let snapshot = service(&app).store.snapshot()?;
+    let snapshot = service(&app).snapshot()?;
     emit_changed(&app);
     Ok(snapshot)
 }

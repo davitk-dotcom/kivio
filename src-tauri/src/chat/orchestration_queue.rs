@@ -13,7 +13,7 @@ use super::commands::send::{
     send_automation_with_inputs, validate_automation_prompt, AutomationTurnOutcome,
 };
 use super::orchestration::inputs::DeliveryInputs;
-use super::orchestration::VOICE_OWNER;
+use super::orchestration::{HOST_OWNER, LEGACY_VOICE_OWNER};
 use super::storage::atomic_write;
 
 const FILE_NAME: &str = "orchestration-queue.json";
@@ -354,7 +354,7 @@ impl ThreadQueue {
 
     fn oldest_finished(&self, snapshot: &Snapshot) -> Option<(usize, Option<i64>)> {
         // The first delegation is the thread's receipt. The thread quota bounds these receipts.
-        let retained = (self.owner != VOICE_OWNER)
+        let retained = (self.owner != HOST_OWNER)
             .then(|| self.delegation())
             .flatten()
             .map(|message| message.id.as_str());
@@ -528,17 +528,39 @@ impl ContextTransfer {
 }
 
 impl Snapshot {
+    fn upgrade_legacy_owners(&mut self) {
+        let upgrade = |owner: &mut String| {
+            if owner == LEGACY_VOICE_OWNER {
+                *owner = HOST_OWNER.to_owned();
+            }
+        };
+        for thread in self.threads.values_mut() {
+            upgrade(&mut thread.owner);
+            for message in &mut thread.messages {
+                upgrade(&mut message.owner);
+            }
+        }
+        for child in self.child_admissions.values_mut() {
+            upgrade(&mut child.owner);
+            if let Some(task) = &mut child.task {
+                upgrade(&mut task.owner);
+            }
+        }
+        for batch in &mut self.batches {
+            upgrade(&mut batch.owner);
+        }
+    }
     fn delegation_owner(&self, id: &str) -> Option<&str> {
         self.child_admissions
             .get(id)
             .filter(|a| {
-                a.owner != VOICE_OWNER && a.task.as_ref().is_some_and(QueuedMessage::is_delegation)
+                a.owner != HOST_OWNER && a.task.as_ref().is_some_and(QueuedMessage::is_delegation)
             })
             .map(|a| a.owner.as_str())
             .or_else(|| {
                 self.threads
                     .get(id)
-                    .filter(|t| t.owner != VOICE_OWNER && t.delegation().is_some())
+                    .filter(|t| t.owner != HOST_OWNER && t.delegation().is_some())
                     .map(|t| t.owner.as_str())
             })
     }
@@ -588,7 +610,7 @@ impl Snapshot {
         let mut ancestors = Vec::new();
         let mut visited = HashSet::new();
         while let Some(queue) = self.threads.get(current) {
-            if queue.owner == VOICE_OWNER {
+            if queue.owner == HOST_OWNER {
                 break;
             }
             if !visited.insert(current) {
@@ -610,7 +632,7 @@ impl Snapshot {
     fn check_thread_capacity(&self, parent: &str) -> Result<(), String> {
         let root = self.root(parent)?;
         if self.threads.len() + self.child_admissions.len() >= MAX_THREADS
-            || (parent != VOICE_OWNER
+            || (parent != HOST_OWNER
                 && self
                     .threads
                     .keys()
@@ -1048,8 +1070,12 @@ impl OrchestrationQueue {
 
     fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
         match fs::read(path) {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .map_err(|error| format!("Decode orchestration queue: {error}")),
+            Ok(raw) => {
+                let mut snapshot: Snapshot = serde_json::from_slice(&raw)
+                    .map_err(|error| format!("Decode orchestration queue: {error}"))?;
+                snapshot.upgrade_legacy_owners();
+                Ok(snapshot)
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Snapshot::default()),
             Err(error) => Err(format!("Read orchestration queue: {error}")),
         }
@@ -1071,6 +1097,7 @@ impl OrchestrationQueue {
                 return Ok(());
             }
         };
+        snapshot.upgrade_legacy_owners();
         let mut changed = false;
         for thread in snapshot.threads.values_mut() {
             let old_len = thread.messages.len();
@@ -1629,7 +1656,7 @@ impl OrchestrationQueue {
             .threads
             .values()
             .filter(|thread| {
-                thread.owner != VOICE_OWNER
+                thread.owner != HOST_OWNER
                     && thread
                         .delegation_turns(&waiting)
                         .is_some_and(|(_, task)| task.projected_status(&waiting).is_pending())
@@ -1647,7 +1674,7 @@ impl OrchestrationQueue {
         let parent = snapshot
             .threads
             .get(conversation)
-            .filter(|thread| thread.owner != VOICE_OWNER)
+            .filter(|thread| thread.owner != HOST_OWNER)
             .map(|thread| DelegationOrigin {
                 thread_id: thread.owner.clone(),
                 agent_id: thread
@@ -1788,7 +1815,7 @@ impl OrchestrationQueue {
             .snapshot
             .child_admissions
             .get(thread)
-            .filter(|child| child.owner != VOICE_OWNER)
+            .filter(|child| child.owner != HOST_OWNER)
             .map(|child| child.owner.clone())
     }
 
@@ -1799,7 +1826,7 @@ impl OrchestrationQueue {
             .snapshot
             .threads
             .get(thread)
-            .filter(|queue| queue.owner != VOICE_OWNER)
+            .filter(|queue| queue.owner != HOST_OWNER)
             .map(|queue| queue.owner.clone())
     }
 
@@ -1938,7 +1965,7 @@ impl OrchestrationQueue {
         let queue = if voice_scope.is_some() {
             let queue = state.snapshot.threads.get(thread);
             if queue.is_none() {
-                state.snapshot.check_thread_capacity(VOICE_OWNER)?;
+                state.snapshot.check_thread_capacity(HOST_OWNER)?;
             }
             queue
         } else {
@@ -1997,7 +2024,7 @@ impl OrchestrationQueue {
                 .threads
                 .entry(thread.into())
                 .or_insert_with(|| ThreadQueue {
-                    owner: VOICE_OWNER.into(),
+                    owner: HOST_OWNER.into(),
                     scope: String::new(),
                     target_scope: None,
                     messages: Vec::new(),
@@ -2034,7 +2061,7 @@ impl OrchestrationQueue {
 
     pub(crate) fn list(&self, owner: &str, thread: &str) -> Result<Vec<QueuedMessage>, String> {
         let state = self.state.lock().unwrap();
-        let queue = if owner == VOICE_OWNER {
+        let queue = if owner == HOST_OWNER {
             state.snapshot.threads.get(thread)
         } else {
             Some(state.snapshot.thread(owner, thread)?)
@@ -2547,7 +2574,7 @@ impl OrchestrationQueue {
                 .snapshot
                 .threads
                 .get(child_thread_id)
-                .filter(|q| q.owner != VOICE_OWNER)
+                .filter(|q| q.owner != HOST_OWNER)
             else {
                 return;
             };
@@ -2642,7 +2669,7 @@ impl OrchestrationQueue {
             return Ok(());
         }
         if !self.contains_thread(parent) {
-            self.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+            self.reclaim_thread_capacity(app, HOST_OWNER).await?;
         }
         let request = format!("question-wake:{parent}:{interaction_id}");
         let scope =
@@ -3335,7 +3362,7 @@ impl OrchestrationQueue {
                         .find(|job| job.status == QueueStatus::Running && job.id == message.id)
                 })
                 .map(|job| {
-                    job.owner != VOICE_OWNER
+                    job.owner != HOST_OWNER
                         && (job.owner != QUESTION_WAKE_OWNER || !ancestors.is_empty())
                 });
             let workspace_only = queued_by_chat == Some(true)
@@ -4380,7 +4407,7 @@ pub(crate) mod tests {
             .unwrap();
         let (voice, _) = queue
             .save_submission(
-                VOICE_OWNER,
+                HOST_OWNER,
                 "child",
                 "different issuer",
                 None,
@@ -4411,7 +4438,7 @@ pub(crate) mod tests {
             QueueStatus::Queued
         );
         assert_eq!(
-            queue.get(VOICE_OWNER, &voice.id).unwrap().status,
+            queue.get(HOST_OWNER, &voice.id).unwrap().status,
             QueueStatus::Queued
         );
         assert!(queue
@@ -5058,7 +5085,7 @@ pub(crate) mod tests {
             .unwrap();
         let voice = queue
             .admit_child(
-                VOICE_OWNER,
+                HOST_OWNER,
                 "",
                 None,
                 Some(ChildTask {

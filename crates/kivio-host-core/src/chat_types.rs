@@ -984,7 +984,7 @@ pub struct ChatSetIndex {
 }
 
 /// 一条对话被拖到集/项目里的固定行号。见 storage::set_conversation_pins。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationPin {
     pub id: String,
     pub row: u32,

@@ -461,15 +461,11 @@ pub(crate) async fn run_session(
 ) -> Result<ApplicationRunResult, ApplicationRunError> {
     use crate::chat::agent::types::AgentRunConfig;
     use crate::chat::tool_runtime::{ApplicationToolExecutor, RunToolSnapshot};
-    let approval_policy = if config.bot_tools.is_some() {
-        config.settings.chat_tools.approval_policy.clone()
-    } else {
-        config.effective_chat_tools.approval_policy.clone()
-    };
+    let approval_policy = config.effective_chat_tools.approval_policy.clone();
     if let Some(bot) = &config.bot_tools {
         config.effective_chat_tools.approval_policy = bot
             .policy
-            .effective_approval(&config.settings.chat_tools.approval_policy)
+            .effective_approval(&approval_policy)
             .to_owned();
     }
     config

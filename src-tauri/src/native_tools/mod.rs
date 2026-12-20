@@ -12,7 +12,8 @@ pub(crate) use kivio_tools::native_tools::lsp;
 pub use kivio_tools::native_tools::{
     apply_plugin_bin_path, bash_foreground_timeout_ms, build_delivery_artifact_for_path,
     build_shell_command, cleanup_stale_sandbox_exports, conversation_workspace_directory,
-    default_working_directory, edit_file, export_sandbox_artifacts, format_export_error,
+    credential_path, default_working_directory, edit_file, export_sandbox_artifacts,
+    format_export_error,
     format_exported_paths, glob_files, html_to_text, kill_process_group, legacy_outputs_dir,
     list_dir, merge_directory_without_overwrite, ordinary_workspace_directory,
     path_under_directory, preflight_directory_merge, read_file, read_file_summary,

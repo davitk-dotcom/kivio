@@ -249,6 +249,7 @@ impl BotStore {
                 needs_you_count,
                 working_count,
                 waiting_count,
+                running_count: 0,
                 unseen_item_activity,
                 bot,
             });

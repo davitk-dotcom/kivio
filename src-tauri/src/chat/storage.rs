@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use crate::host::{AppHandle, Manager};
+use crate::chat::repository::CONVERSATIONS_CHANGED_EVENT;
+use crate::host::{AppHandle, Emitter, Manager};
 pub use kivio_chat_core::storage::*;
 
 impl ChatDataRoot for AppHandle {
@@ -14,30 +15,39 @@ impl ChatDataRoot for AppHandle {
 
     fn notify_shell_project_upserted(&self, project: &crate::chat::ChatProject) {
         crate::remote_web::record_shell_project_upserted(self, project);
+        let _ = self.emit(CONVERSATIONS_CHANGED_EVENT, ());
     }
 
     fn notify_shell_project_deleted(&self, project_id: &str) {
         crate::remote_web::record_shell_project_deleted(self, project_id);
+        let _ = self.emit(CONVERSATIONS_CHANGED_EVENT, ());
     }
 
     fn notify_shell_projects_upserted(&self, projects: &[crate::chat::ChatProject]) {
         crate::remote_web::record_shell_projects_upserted(self, projects);
+        let _ = self.emit(CONVERSATIONS_CHANGED_EVENT, ());
     }
 
     fn notify_shell_set_upserted(&self, set: &crate::chat::ChatSet) {
         crate::remote_web::record_shell_set_upserted(self, set);
+        let _ = self.emit(CONVERSATIONS_CHANGED_EVENT, ());
     }
 
     fn notify_shell_set_deleted(&self, set_id: &str) {
         crate::remote_web::record_shell_set_deleted(self, set_id);
+        let _ = self.emit(CONVERSATIONS_CHANGED_EVENT, ());
     }
 
     fn notify_shell_sets_upserted(&self, sets: &[crate::chat::ChatSet]) {
         crate::remote_web::record_shell_sets_upserted(self, sets);
+        let _ = self.emit(CONVERSATIONS_CHANGED_EVENT, ());
     }
 
     fn notify_shell_conversation_pins_changed(&self, changed: &[(String, bool)]) {
         crate::remote_web::record_shell_conversation_pins_changed(self, changed);
+        if !changed.is_empty() {
+            let _ = self.emit(CONVERSATIONS_CHANGED_EVENT, ());
+        }
     }
 
     fn resolve_bot_home(&self, bot_id: &str) -> Result<Option<PathBuf>, String> {

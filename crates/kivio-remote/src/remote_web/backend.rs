@@ -208,6 +208,10 @@ pub trait RemoteBackend: Send + Sync + 'static {
 
     fn listen(&self, event: &str, handler: EventHandler) -> Unlisten;
 
+    /// Records or clears an authenticated remote WebSocket's active foreground
+    /// conversation view lease for cross-device push suppression.
+    fn report_viewing(&self, _connection_key: &str, _conversation_id: Option<&str>) {}
+
     fn build_shell_snapshot<'a>(
         &'a self,
         snapshot_sequence: u64,

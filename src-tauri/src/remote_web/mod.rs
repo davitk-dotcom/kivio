@@ -62,9 +62,10 @@ pub(crate) fn shutdown(app: &AppHandle) -> Option<ServerOwnershipGuard> {
 pub(crate) fn observe_protocol<R: crate::host::Runtime>(
     app: &AppHandle<R>,
     event: &ChatProtocolEvent,
+    summary: Option<kivio_host_core::chat_protocol::ChatConversationRunSummary>,
 ) {
     if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
-        gateway.observe_protocol(event);
+        gateway.observe_protocol_with_summary(event, summary);
     }
 }
 
@@ -76,9 +77,10 @@ fn build_shell_row_for_item(
     let queue = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>();
     let parent_conversation_id = queue.as_ref().and_then(|q| q.delegation_owner(&item.id));
     let is_subagent = parent_conversation_id.is_some();
-    let is_running = app
+    let run_summary = app
         .try_state::<crate::state::AppState>()
-        .is_some_and(|st| st.chat_runtime().has_active_reply(&item.id));
+        .map(|st| st.chat_protocol().conversation_run_summary(&item.id))
+        .unwrap_or_default();
     let is_pinned = item.pinned || pinned_group_ids.contains(&item.id);
     let extra = serde_json::to_value(item).ok();
     crate::kivio_link::shell::ShellConversationRow {
@@ -89,14 +91,62 @@ fn build_shell_row_for_item(
         bot_id: item.bot_id.clone(),
         parent_conversation_id,
         is_subagent,
-        is_running,
+        is_running: run_summary.is_running,
+        wait_kind: run_summary.wait_kind.map(str::to_owned),
         is_pinned,
+        archived: item.archived,
         unread: queue.is_some_and(|q| q.is_marked_unread(&item.id)),
         updated_at: item.updated_at,
         created_at: item.created_at,
         model: (!item.model.is_empty()).then(|| item.model.clone()),
         provider_id: (!item.provider_id.is_empty()).then(|| item.provider_id.clone()),
         extra,
+    }
+}
+
+/// Reconciles any conversations left `isRunning: true` in `shell_state.sqlite` across
+/// an unclean host exit or restart before new turns begin.
+pub(crate) async fn reconcile_shell_after_startup(
+    app: &AppHandle,
+    gateway: &Arc<RemoteWebGateway>,
+) {
+    let stale_ids = match gateway.kivio_link().shell().stale_running_conversation_ids() {
+        Ok(ids) if !ids.is_empty() => ids,
+        Ok(_) => return,
+        Err(err) => {
+            eprintln!("Failed to scan stale running shell conversations: {err}");
+            return;
+        }
+    };
+    let wanted: std::collections::HashSet<String> = stale_ids.iter().cloned().collect();
+    let existing = crate::chat::repository::repository(app)
+        .list_by_ids(app, wanted)
+        .await
+        .unwrap_or_default();
+    let existing_ids: std::collections::HashSet<String> =
+        existing.iter().map(|item| item.id.clone()).collect();
+    if !existing.is_empty() {
+        record_shell_conversations_upserted(app, &existing);
+    }
+    for missing_id in stale_ids {
+        if existing_ids.contains(&missing_id) {
+            continue;
+        }
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Conversation,
+            &missing_id,
+            "conversation.run_cancelled",
+            json!({
+                "id": missing_id,
+                "conversationId": missing_id,
+                "isRunning": false,
+                "status": "idle",
+                "waitKind": null,
+            }),
+            false,
+            false,
+            false,
+        );
     }
 }
 
@@ -108,18 +158,6 @@ pub(crate) fn record_shell_conversation_upserted(
     let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() else {
         return;
     };
-    if item.archived {
-        let _ = gateway.kivio_link().shell().record_event(
-            ShellAggregateKind::Conversation,
-            &item.id,
-            "conversation.deleted",
-            json!({ "id": item.id, "deleted": true }),
-            false,
-            false,
-            true,
-        );
-        return;
-    }
     let pinned_group_ids: std::collections::HashSet<String> =
         crate::chat::storage::load_conversation_pins(app)
             .unwrap_or_default()
@@ -128,7 +166,7 @@ pub(crate) fn record_shell_conversation_upserted(
             .map(|pin| pin.id)
             .collect();
     let row = build_shell_row_for_item(app, item, &pinned_group_ids);
-    let is_subagent_created = is_created && row.is_subagent;
+    let is_subagent_created = is_created && row.is_subagent && !row.archived;
     if let Ok(payload) = serde_json::to_value(&row) {
         let _ = gateway.kivio_link().shell().record_event(
             ShellAggregateKind::Conversation,
@@ -164,29 +202,17 @@ pub(crate) fn record_shell_conversations_upserted(
             .map(|pin| pin.id)
             .collect();
     for item in items {
-        if item.archived {
+        let row = build_shell_row_for_item(app, item, &pinned_group_ids);
+        if let Ok(payload) = serde_json::to_value(&row) {
             let _ = gateway.kivio_link().shell().record_event(
                 ShellAggregateKind::Conversation,
-                &item.id,
-                "conversation.deleted",
-                json!({ "id": item.id, "deleted": true }),
+                &row.id,
+                "conversation.updated",
+                payload,
                 false,
                 false,
                 true,
             );
-        } else {
-            let row = build_shell_row_for_item(app, item, &pinned_group_ids);
-            if let Ok(payload) = serde_json::to_value(&row) {
-                let _ = gateway.kivio_link().shell().record_event(
-                    ShellAggregateKind::Conversation,
-                    &row.id,
-                    "conversation.updated",
-                    payload,
-                    false,
-                    false,
-                    true,
-                );
-            }
         }
     }
 }
@@ -221,6 +247,24 @@ pub(crate) fn record_shell_conversation_pins_changed(app: &AppHandle, changed: &
                 true,
             );
         }
+    }
+}
+
+pub(crate) fn record_shell_conversation_unread_changed(
+    app: &AppHandle,
+    conversation_id: &str,
+    unread: bool,
+) {
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Conversation,
+            conversation_id,
+            "conversation.patched",
+            json!({ "id": conversation_id, "unread": unread }),
+            false,
+            false,
+            true,
+        );
     }
 }
 

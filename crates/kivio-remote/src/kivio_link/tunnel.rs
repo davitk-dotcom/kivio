@@ -46,8 +46,62 @@ pub const RELAY_CLIENTS_DIR: &str = "relay-clients";
 pub const UPDATE_RESTART_TTL_MS: i64 = 60_000;
 pub const INITIAL_TUNNEL_STREAM_WINDOW: u32 = kivio_link_proto::DEFAULT_INITIAL_STREAM_WINDOW;
 const TUNNEL_HEARTBEAT: Duration = Duration::from_secs(25);
+const TUNNEL_LIVENESS_TICK: Duration = Duration::from_secs(5);
+const TUNNEL_HEARTBEAT_MS: i64 = 25_000;
+const TUNNEL_PONG_TIMEOUT_MS: i64 = 12_000;
 const TUNNEL_IDLE_LIMIT: Duration = TUNNEL_HEARTBEAT.saturating_mul(3);
 const TUNNEL_HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TunnelLivenessAction {
+    Wait,
+    SendPing,
+    TimedOut,
+}
+
+struct TunnelLiveness {
+    last_inbound_wall_ms: std::sync::atomic::AtomicI64,
+    awaiting_pong_since_ms: std::sync::atomic::AtomicI64,
+}
+
+impl TunnelLiveness {
+    fn new(now_ms: i64) -> Self {
+        Self {
+            last_inbound_wall_ms: std::sync::atomic::AtomicI64::new(now_ms),
+            awaiting_pong_since_ms: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    fn note_inbound(&self, now_ms: i64) {
+        self.last_inbound_wall_ms
+            .store(now_ms, std::sync::atomic::Ordering::Release);
+        self.awaiting_pong_since_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn poll_action(&self, now_ms: i64) -> TunnelLivenessAction {
+        let awaiting = self
+            .awaiting_pong_since_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if awaiting > 0 {
+            return if now_ms.saturating_sub(awaiting) >= TUNNEL_PONG_TIMEOUT_MS {
+                TunnelLivenessAction::TimedOut
+            } else {
+                TunnelLivenessAction::Wait
+            };
+        }
+        let last_in = self
+            .last_inbound_wall_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if now_ms.saturating_sub(last_in) >= TUNNEL_HEARTBEAT_MS {
+            self.awaiting_pong_since_ms
+                .store(now_ms, std::sync::atomic::Ordering::Release);
+            TunnelLivenessAction::SendPing
+        } else {
+            TunnelLivenessAction::Wait
+        }
+    }
+}
 
 /// Marker extension injected on HTTP requests dispatched in-process from the authenticated
 /// outbound `Kivio Link` reverse tunnel so `server.rs` trusts `X-Kivio-Original-Url` /
@@ -1686,6 +1740,14 @@ impl KivioLinkHostConnector {
         &self,
         event: &kivio_host_core::chat_protocol::ChatProtocolEvent,
     ) {
+        self.observe_protocol_for_awareness_with_summary(event, None);
+    }
+
+    pub fn observe_protocol_for_awareness_with_summary(
+        &self,
+        event: &kivio_host_core::chat_protocol::ChatProtocolEvent,
+        summary: Option<kivio_host_core::chat_protocol::ChatConversationRunSummary>,
+    ) {
         let cfg = self.config.lock().clone();
         if !cfg.enabled || !cfg.notifications_enabled {
             return;
@@ -1704,26 +1766,48 @@ impl KivioLinkHostConnector {
         let (thread_id, state_val): (String, Option<Value>) = match event {
             kivio_host_core::chat_protocol::ChatProtocolEvent::Run(env) => {
                 use kivio_host_core::chat_protocol::ChatRunEvent;
+                let summary_phase = summary.and_then(|s| {
+                    s.is_running.then(|| match s.wait_kind {
+                        Some("approval" | "consent") => {
+                            ("waiting_for_approval", "Waiting for approval", None)
+                        }
+                        Some("input") => ("waiting_for_input", "Waiting for input", None),
+                        _ => ("running", "Agent running", None),
+                    })
+                });
                 let phase_headline_detail: Option<(&str, &str, Option<&str>)> = match &env.event {
-                    ChatRunEvent::RunStarted { .. } => Some(("running", "Agent running", None)),
-                    ChatRunEvent::ToolApprovalRequested { .. }
-                    | ChatRunEvent::SessionConsentRequested => {
-                        Some(("waiting_for_approval", "Waiting for approval", None))
+                    ChatRunEvent::RunStarted { .. } => {
+                        Some(summary_phase.unwrap_or(("running", "Agent running", None)))
                     }
+                    ChatRunEvent::ToolApprovalRequested { .. }
+                    | ChatRunEvent::SessionConsentRequested => Some(
+                        summary_phase.unwrap_or((
+                            "waiting_for_approval",
+                            "Waiting for approval",
+                            None,
+                        )),
+                    ),
                     ChatRunEvent::UserPromptRequested { .. } => {
-                        Some(("waiting_for_input", "Waiting for input", None))
+                        Some(summary_phase.unwrap_or((
+                            "waiting_for_input",
+                            "Waiting for input",
+                            None,
+                        )))
                     }
                     ChatRunEvent::ToolApprovalWithdrawn { .. }
+                    | ChatRunEvent::SessionConsentResolved
                     | ChatRunEvent::UserPromptResolved { .. } => {
-                        Some(("running", "Agent running", None))
+                        Some(summary_phase.unwrap_or(("running", "Agent running", None)))
                     }
                     ChatRunEvent::RunCompleted { .. } => {
-                        Some(("completed", "Turn completed", None))
+                        Some(summary_phase.unwrap_or(("completed", "Turn completed", None)))
                     }
-                    ChatRunEvent::RunFailed { .. } => {
-                        Some(("failed", "Turn failed", Some("The agent run failed.")))
-                    }
-                    ChatRunEvent::RunCancelled { .. } => None,
+                    ChatRunEvent::RunFailed { .. } => Some(summary_phase.unwrap_or((
+                        "failed",
+                        "Turn failed",
+                        Some("The agent run failed."),
+                    ))),
+                    ChatRunEvent::RunCancelled { .. } => summary_phase,
                     _ => return,
                 };
                 let tid = env.conversation_id.clone();
@@ -2086,21 +2170,25 @@ impl KivioLinkHostConnector {
         }
 
         let (out_tx, out_rx) = mpsc::channel::<TunnelFrame>(256);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<TunnelFrame>(256);
+        let liveness = TunnelLiveness::new(Utc::now().timestamp_millis());
         let responses = Mutex::new(ResponseWindows {
             initial,
             ..Default::default()
         });
-        // Read and write concurrently. A slow upload must not hide peer activity,
-        // credit updates or a reset for a different stream.
+        // Read and write concurrently. Control frames (Pong, StreamWindowUpdate,
+        // StreamReset) use a priority channel so reader backpressure can never
+        // stall heartbeats or credit replenishment behind bulk response data.
         let reader = async {
             let mut http_streams: HashMap<u32, PendingInboundHttp> = HashMap::new();
             let mut ws_streams: HashMap<u32, mpsc::Sender<TunnelFrame>> = HashMap::new();
             loop {
                 let frame = read_tunnel_frame(&mut ws_source).await?;
+                liveness.note_inbound(Utc::now().timestamp_millis());
                 retry.received(connected_at);
                 match frame {
                     TunnelFrame::Ping { seq, sent_at_ms } => {
-                        out_tx
+                        ctrl_tx
                             .send(TunnelFrame::Pong {
                                 seq,
                                 sent_at_ms,
@@ -2148,7 +2236,7 @@ impl KivioLinkHostConnector {
                     } => {
                         let chunk = frame.payload_bytes()?;
                         if !chunk.is_empty() {
-                            out_tx
+                            ctrl_tx
                                 .send(TunnelFrame::StreamWindowUpdate {
                                     stream_id,
                                     delta_bytes: chunk.len() as u32,
@@ -2179,6 +2267,7 @@ impl KivioLinkHostConnector {
                     } => {
                         let (stream_tx, stream_rx) = mpsc::channel(128);
                         ws_streams.insert(stream_id, stream_tx);
+                        let credit = responses.lock().open(stream_id);
                         spawn_local_ws_forward(
                             local_ws_port,
                             internal_ws_secret.clone(),
@@ -2188,6 +2277,7 @@ impl KivioLinkHostConnector {
                             path_and_query,
                             headers,
                             subprotocols,
+                            credit,
                         );
                     }
                     TunnelFrame::WsFrame { stream_id, .. } => {
@@ -2196,7 +2286,8 @@ impl KivioLinkHostConnector {
                             // A stopped local consumer must not stall every other stream.
                             if tx.try_send(frame).is_err() {
                                 ws_streams.remove(&stream_id);
-                                out_tx
+                                responses.lock().active.remove(&stream_id);
+                                ctrl_tx
                                     .send(TunnelFrame::StreamReset {
                                         stream_id,
                                         reason: "local_websocket_unavailable".into(),
@@ -2204,7 +2295,7 @@ impl KivioLinkHostConnector {
                                     .await
                                     .map_err(|_| "tunnel writer stopped")?;
                             } else if len > 0 {
-                                out_tx
+                                ctrl_tx
                                     .send(TunnelFrame::StreamWindowUpdate {
                                         stream_id,
                                         delta_bytes: len as u32,
@@ -2216,6 +2307,7 @@ impl KivioLinkHostConnector {
                     }
                     TunnelFrame::WsClose { stream_id, .. } => {
                         ws_streams.remove(&stream_id);
+                        responses.lock().active.remove(&stream_id);
                     }
                     TunnelFrame::StreamReset { stream_id, .. } => {
                         http_streams.remove(&stream_id);
@@ -2227,7 +2319,7 @@ impl KivioLinkHostConnector {
             }
         };
         tokio::select! {
-            result = write_tunnel_frames(ws_sink, out_rx, &responses) => result,
+            result = write_tunnel_frames(ws_sink, out_rx, ctrl_rx, &responses, &liveness) => result,
             result = reader => result,
         }
     }
@@ -2253,21 +2345,41 @@ where
 async fn write_tunnel_frames<S>(
     mut sink: S,
     mut out_rx: mpsc::Receiver<TunnelFrame>,
+    mut ctrl_rx: mpsc::Receiver<TunnelFrame>,
     responses: &Mutex<ResponseWindows>,
+    liveness: &TunnelLiveness,
 ) -> Result<(), String>
 where
     S: futures::Sink<WsMessage> + Unpin,
     S::Error: std::fmt::Display,
 {
     let mut seq = 0;
-    let mut ping = tokio::time::interval_at(Instant::now() + TUNNEL_HEARTBEAT, TUNNEL_HEARTBEAT);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tick =
+        tokio::time::interval_at(Instant::now() + TUNNEL_LIVENESS_TICK, TUNNEL_LIVENESS_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let frame = tokio::select! {
-            _ = ping.tick() => {
-                seq += 1;
-                TunnelFrame::Ping { seq, sent_at_ms: Utc::now().timestamp_millis() }
+            biased;
+            _ = tick.tick() => {
+                let now_ms = Utc::now().timestamp_millis();
+                match liveness.poll_action(now_ms) {
+                    TunnelLivenessAction::Wait => continue,
+                    TunnelLivenessAction::SendPing => {
+                        seq += 1;
+                        TunnelFrame::Ping { seq, sent_at_ms: now_ms }
+                    }
+                    TunnelLivenessAction::TimedOut => {
+                        return Err("tunnel ping unanswered (half-open connection)".to_owned());
+                    }
+                }
             }
+            ctrl = ctrl_rx.recv() => match ctrl {
+                Some(frame) => frame,
+                None => match out_rx.recv().await {
+                    Some(frame) => frame,
+                    None => return Ok(()),
+                },
+            },
             next = out_rx.recv() => match next {
                 Some(frame) => frame,
                 None => return Ok(()),
@@ -2284,6 +2396,7 @@ where
                 end_stream: true,
                 ..
             }
+            | TunnelFrame::WsClose { stream_id, .. }
             | TunnelFrame::StreamReset { stream_id, .. } => {
                 responses.lock().active.remove(stream_id);
             }
@@ -2492,6 +2605,7 @@ fn spawn_local_ws_forward(
     path_and_query: String,
     headers: Vec<[String; 2]>,
     subprotocols: Vec<String>,
+    mut credit: watch::Receiver<u64>,
 ) {
     tokio::spawn(async move {
         let Some(port) = local_ws_port else {
@@ -2573,9 +2687,12 @@ fn spawn_local_ws_forward(
                     return;
                 }
                 let (mut local_sink, mut local_source) = local_ws.split();
+                let mut sent_ws_bytes = 0u64;
+                let mut lifetime = credit.clone();
                 loop {
                     tokio::select! {
                         _ = out_tx.closed() => break,
+                        _ = async { let _ = lifetime.wait_for(|_| false).await; } => break,
                         next = in_rx.recv() => match next {
                             Some(frame) => {
                                 let TunnelFrame::WsFrame { ref frame_kind, .. } = frame else { continue };
@@ -2598,44 +2715,61 @@ fn spawn_local_ws_forward(
                                 break;
                             }
                         },
-                        local_msg = local_source.next() => match local_msg {
-                            Some(Ok(WsMessage::Text(text))) => {
-                                if out_tx.send(TunnelFrame::ws_frame(stream_id, "text", text.as_bytes().to_vec())).await.is_err() {
+                        local_msg = local_source.next() => {
+                            let (kind, bytes) = match local_msg {
+                                Some(Ok(WsMessage::Text(text))) => ("text", text.as_bytes().to_vec()),
+                                Some(Ok(WsMessage::Binary(bin))) => ("binary", bin.to_vec()),
+                                Some(Ok(WsMessage::Ping(bin))) => ("ping", bin.to_vec()),
+                                Some(Ok(WsMessage::Pong(bin))) => ("pong", bin.to_vec()),
+                                Some(Ok(WsMessage::Close(close_opt))) => {
+                                    let _ = out_tx.send(TunnelFrame::WsClose {
+                                        stream_id,
+                                        code: close_opt.as_ref().map(|c| c.code.into()),
+                                        reason: close_opt.map(|c| c.reason.to_string()),
+                                    }).await;
                                     break;
                                 }
-                            }
-                            Some(Ok(WsMessage::Binary(bin))) => {
-                                if out_tx.send(TunnelFrame::ws_frame(stream_id, "binary", bin.to_vec())).await.is_err() {
+                                Some(Ok(WsMessage::Frame(_))) => continue,
+                                Some(Err(_)) | None => {
+                                    let _ = out_tx.send(TunnelFrame::WsClose {
+                                        stream_id,
+                                        code: Some(1000),
+                                        reason: None,
+                                    }).await;
                                     break;
                                 }
-                            }
-                            Some(Ok(WsMessage::Ping(bin))) => {
-                                if out_tx.send(TunnelFrame::ws_frame(stream_id, "ping", bin.to_vec())).await.is_err() {
-                                    break;
+                            };
+                            if !bytes.is_empty() {
+                                let needed = bytes.len() as u64;
+                                let ready = tokio::time::timeout(
+                                    Duration::from_secs(60),
+                                    credit.wait_for(|total| total.saturating_sub(sent_ws_bytes) >= needed || *total > sent_ws_bytes),
+                                )
+                                .await
+                                .map(|result| result.map(|_| ()));
+                                match ready {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(_)) => break,
+                                    Err(_) => {
+                                        let _ = out_tx
+                                            .send(TunnelFrame::StreamReset {
+                                                stream_id,
+                                                reason: "response_window_timeout".into(),
+                                            })
+                                            .await;
+                                        break;
+                                    }
                                 }
                             }
-                            Some(Ok(WsMessage::Pong(bin))) => {
-                                if out_tx.send(TunnelFrame::ws_frame(stream_id, "pong", bin.to_vec())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(Ok(WsMessage::Close(close_opt))) => {
-                                let _ = out_tx.send(TunnelFrame::WsClose {
-                                    stream_id,
-                                    code: close_opt.as_ref().map(|c| c.code.into()),
-                                    reason: close_opt.map(|c| c.reason.to_string()),
-                                }).await;
+                            let len = bytes.len() as u64;
+                            if out_tx
+                                .send(TunnelFrame::ws_frame(stream_id, kind, bytes))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
-                            Some(Ok(WsMessage::Frame(_))) => {}
-                            Some(Err(_)) | None => {
-                                let _ = out_tx.send(TunnelFrame::WsClose {
-                                    stream_id,
-                                    code: Some(1000),
-                                    reason: None,
-                                }).await;
-                                break;
-                            }
+                            sent_ws_bytes = sent_ws_bytes.saturating_add(len);
                         }
                     }
                 }
@@ -3139,6 +3273,42 @@ mod tests {
         assert!(
             !raw_serialized.contains("secret_key"),
             "failed run awareness must redact raw error strings"
+        );
+    }
+
+    #[test]
+    fn tunnel_liveness_suppresses_idle_pings_on_active_traffic_and_tears_down_half_open_sleep_sockets() {
+        let liveness = TunnelLiveness::new(1_000);
+        // Inbound traffic within 25s suppresses redundant pings.
+        assert_eq!(liveness.poll_action(20_000), TunnelLivenessAction::Wait);
+        liveness.note_inbound(20_000);
+        assert_eq!(liveness.poll_action(40_000), TunnelLivenessAction::Wait);
+
+        // Idle >= 25s (or wall-clock jump after OS sleep) triggers an immediate probe Ping.
+        assert_eq!(
+            liveness.poll_action(3_620_000),
+            TunnelLivenessAction::SendPing
+        );
+        // Still waiting inside the 12s pong deadline.
+        assert_eq!(
+            liveness.poll_action(3_631_999),
+            TunnelLivenessAction::Wait
+        );
+        // Any inbound frame (not just Pong) proves path liveness and clears the probe.
+        liveness.note_inbound(3_631_500);
+        assert_eq!(
+            liveness.poll_action(3_635_000),
+            TunnelLivenessAction::Wait
+        );
+
+        // When silent past 25s and unanswered for 12s, tear down half-open socket immediately.
+        assert_eq!(
+            liveness.poll_action(3_660_000),
+            TunnelLivenessAction::SendPing
+        );
+        assert_eq!(
+            liveness.poll_action(3_672_000),
+            TunnelLivenessAction::TimedOut
         );
     }
 }

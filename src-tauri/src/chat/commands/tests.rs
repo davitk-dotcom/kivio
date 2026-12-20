@@ -36,8 +36,7 @@ use super::sanitization::sanitize_image_payloads_for_model;
 use super::title::{generate_title, sanitize_generated_title};
 use super::tooling::{
     apply_agent_plan_tool_filter, apply_chat_mode_tool_filter,
-    apply_inline_code_request_tool_filter, resolve_request_skill,
-    should_answer_inline_without_file_write, try_apply_skill_slash_trigger,
+    resolve_request_skill, try_apply_skill_slash_trigger,
 };
 use super::*;
 
@@ -542,62 +541,21 @@ fn test_provider(id: &str, name: &str, enabled_models: Vec<&str>) -> ModelProvid
 }
 
 #[test]
-fn inline_code_request_filter_removes_file_creation_tools_for_fenced_code() {
+fn fenced_code_in_user_prompt_preserves_write_and_on_demand_tool_split() {
+    crate::host_wiring::install_all_hosts();
     let mut tools = vec![
         crate::mcp::types::native_read_file_tool(),
         crate::mcp::types::native_write_file_tool(),
         crate::mcp::types::native_edit_file_tool(),
+        crate::mcp::types::native_automation_tool(),
     ];
-
-    apply_inline_code_request_tool_filter(
-        &mut tools,
-        Some("生成一个完整的 HTML demo，用 ```html 代码块包起来。"),
-    );
-
-    assert!(tools.iter().any(|tool| tool.name == "read"));
-    assert!(!tools.iter().any(|tool| tool.name == "write"));
-    assert!(tools.iter().any(|tool| tool.name == "edit"));
-}
-
-#[test]
-fn inline_code_request_filter_does_not_hide_file_tools_for_generic_demo_words() {
-    let mut tools = vec![
-        crate::mcp::types::native_read_file_tool(),
-        crate::mcp::types::native_write_file_tool(),
-    ];
-
-    apply_inline_code_request_tool_filter(&mut tools, Some("生成一个完整的 HTML demo"));
+    crate::chat::tool_on_demand::configure_tools(&mut tools, true);
 
     assert!(tools.iter().any(|tool| tool.name == "write"));
-}
-
-#[test]
-fn inline_code_request_filter_treats_put_into_code_block_as_inline() {
-    let mut tools = vec![
-        crate::mcp::types::native_read_file_tool(),
-        crate::mcp::types::native_write_file_tool(),
-    ];
-
-    apply_inline_code_request_tool_filter(&mut tools, Some("把完整 HTML 放到代码块里给我"));
-
-    assert!(!tools.iter().any(|tool| tool.name == "write"));
-}
-
-#[test]
-fn inline_code_request_filter_keeps_write_tools_for_save_intent() {
-    let mut tools = vec![
-        crate::mcp::types::native_read_file_tool(),
-        crate::mcp::types::native_write_file_tool(),
-        crate::mcp::types::native_edit_file_tool(),
-    ];
-
-    apply_inline_code_request_tool_filter(
-        &mut tools,
-        Some("生成一个完整的 HTML demo，保存为 ~/news-demo.html。"),
-    );
-
-    assert!(tools.iter().any(|tool| tool.name == "write"));
-    assert!(tools.iter().any(|tool| tool.name == "edit"));
+    assert!(tools
+        .iter()
+        .find(|tool| tool.name == "automation")
+        .is_some_and(crate::chat::tool_on_demand::is_on_demand));
 }
 
 #[test]
@@ -819,7 +777,7 @@ fn chat_mode_tool_filter_respects_config_toggles() {
 }
 
 #[test]
-fn inline_code_request_ignores_attachment_safe_copy_paths() {
+fn compose_user_content_for_api_preserves_fenced_prompt_with_attachments() {
     let content = compose_user_content_for_api(
             "用 ```html 包起来给我",
             &[Attachment {
@@ -832,7 +790,8 @@ fn inline_code_request_ignores_attachment_safe_copy_paths() {
             Some(Path::new("/Users/test/Library/Application Support/com.zmair.kivio/conversations/conv_1_attachments")),
         );
 
-    assert!(should_answer_inline_without_file_write(Some(&content)));
+    assert!(content.contains("```html"));
+    assert!(content.contains("report.pdf"));
 }
 
 #[test]

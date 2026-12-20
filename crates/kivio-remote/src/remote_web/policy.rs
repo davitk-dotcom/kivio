@@ -486,6 +486,7 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
     session_basic("chat_query_conversations", true),
     session_basic("chat_get_conversation", true),
     session_basic("chat_get_conversation_window", true),
+    session_basic("chat_mark_conversation_viewed", false),
     session_basic("chat_get_conversation_directory", true),
     session_basic("chat_get_conversation_page", true),
     session_basic("chat_get_tool_result", true),

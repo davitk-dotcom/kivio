@@ -155,7 +155,7 @@ impl RemoteWebGateway {
             config: Mutex::new(config),
             lifecycle: tokio::sync::Mutex::default(),
             runtime: Mutex::default(),
-            events: broadcast::channel(256).0,
+            events: broadcast::channel(2048).0,
             kivio_link,
             ownership: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -572,17 +572,29 @@ impl RemoteWebGateway {
     }
 
     pub fn observe_protocol(&self, event: &ChatProtocolEvent) {
+        self.observe_protocol_with_summary(event, None);
+    }
+
+    pub fn observe_protocol_with_summary(
+        &self,
+        event: &ChatProtocolEvent,
+        summary: Option<kivio_host_core::chat_protocol::ChatConversationRunSummary>,
+    ) {
         if self.events.receiver_count() > 0 {
             let _ = self.events.send(Arc::new(event.clone()));
         }
         self.kivio_link
             .connector()
-            .observe_protocol_for_awareness(event);
+            .observe_protocol_for_awareness_with_summary(event, summary);
 
         // Record sidebar/shell state transitions (skipping per-token stream deltas).
+        // Keep `status: "running"` whenever `isRunning: true` so all mobile & desktop
+        // consumers see active execution, while exposing `waitKind` separately.
         let now_secs = Utc::now().timestamp();
         match event {
             ChatProtocolEvent::Run(env) => {
+                let sibling_still_running = summary.is_some_and(|s| s.is_running);
+                let active_wait_kind = summary.and_then(|s| s.wait_kind);
                 let (event_type, is_subagent_created, patch_payload) = match &env.event {
                     ChatRunEvent::RunStarted { .. } => (
                         "conversation.run_started",
@@ -593,6 +605,7 @@ impl RemoteWebGateway {
                             "runId": env.run_id,
                             "isRunning": true,
                             "status": "running",
+                            "waitKind": active_wait_kind,
                             "updatedAt": now_secs,
                         }),
                     ),
@@ -601,8 +614,9 @@ impl RemoteWebGateway {
                             "id": env.conversation_id,
                             "conversationId": env.conversation_id,
                             "runId": env.run_id,
-                            "isRunning": false,
-                            "status": "idle",
+                            "isRunning": sibling_still_running,
+                            "status": if sibling_still_running { "running" } else { "idle" },
+                            "waitKind": if sibling_still_running { active_wait_kind } else { None },
                         });
                         if *withdrawn != Some(true) {
                             payload["updatedAt"] = json!(now_secs);
@@ -616,8 +630,9 @@ impl RemoteWebGateway {
                             "id": env.conversation_id,
                             "conversationId": env.conversation_id,
                             "runId": env.run_id,
-                            "isRunning": false,
-                            "status": "idle",
+                            "isRunning": sibling_still_running,
+                            "status": if sibling_still_running { "running" } else { "idle" },
+                            "waitKind": if sibling_still_running { active_wait_kind } else { None },
                             "updatedAt": now_secs,
                         }),
                     ),
@@ -628,8 +643,9 @@ impl RemoteWebGateway {
                             "id": env.conversation_id,
                             "conversationId": env.conversation_id,
                             "runId": env.run_id,
-                            "isRunning": false,
-                            "status": "idle",
+                            "isRunning": sibling_still_running,
+                            "status": if sibling_still_running { "running" } else { "idle" },
+                            "waitKind": if sibling_still_running { active_wait_kind } else { None },
                             "updatedAt": now_secs,
                         }),
                     ),
@@ -640,7 +656,8 @@ impl RemoteWebGateway {
                             "id": env.conversation_id,
                             "conversationId": env.conversation_id,
                             "isRunning": true,
-                            "status": "waiting_for_approval",
+                            "status": "running",
+                            "waitKind": active_wait_kind.or(Some("approval")),
                             "updatedAt": now_secs,
                         }),
                     ),
@@ -651,7 +668,8 @@ impl RemoteWebGateway {
                             "id": env.conversation_id,
                             "conversationId": env.conversation_id,
                             "isRunning": true,
-                            "status": "waiting_for_approval",
+                            "status": "running",
+                            "waitKind": active_wait_kind.or(Some("consent")),
                             "updatedAt": now_secs,
                         }),
                     ),
@@ -662,10 +680,28 @@ impl RemoteWebGateway {
                             "id": env.conversation_id,
                             "conversationId": env.conversation_id,
                             "isRunning": true,
-                            "status": "waiting_for_input",
+                            "status": "running",
+                            "waitKind": active_wait_kind.or(Some("input")),
                             "updatedAt": now_secs,
                         }),
                     ),
+                    ChatRunEvent::ToolApprovalWithdrawn { .. }
+                    | ChatRunEvent::SessionConsentResolved
+                    | ChatRunEvent::UserPromptResolved { .. } => {
+                        let is_running = summary.map_or(true, |s| s.is_running);
+                        (
+                            "conversation.interaction_resolved",
+                            false,
+                            json!({
+                                "id": env.conversation_id,
+                                "conversationId": env.conversation_id,
+                                "isRunning": is_running,
+                                "status": if is_running { "running" } else { "idle" },
+                                "waitKind": if is_running { active_wait_kind } else { None },
+                                "updatedAt": now_secs,
+                            }),
+                        )
+                    }
                     ChatRunEvent::SubagentUpdated { status, .. } => (
                         "conversation.subagent_updated",
                         status == "started" || status == "running",
@@ -876,14 +912,44 @@ impl RemoteWebGateway {
         let (_, token) = auth.commit_login(prepared);
         // Login can also evict an older device at the session limit.
         let now_ms = now.timestamp_millis();
-        for (id, device) in &self.runtime.lock().active_ws_sessions {
-            if !auth.session_is_valid(*id, now)
-                && !self.kivio_link.auth().session_is_valid(*id, now_ms)
-            {
-                device.revoked.send_replace(Some("session_expired"));
+        self.reconcile_or_expire_ws_sessions(&auth, now, now_ms, "session_expired");
+        Ok(token)
+    }
+
+    fn reconcile_or_expire_ws_sessions(
+        &self,
+        cookie_auth: &AuthStore,
+        now: DateTime<Utc>,
+        now_ms: i64,
+        expired_reason: &'static str,
+    ) {
+        let mut runtime = self.runtime.lock();
+        let ids: Vec<Uuid> = runtime.active_ws_sessions.keys().copied().collect();
+        for id in ids {
+            if cookie_auth.session_is_valid(id, now) {
+                continue;
+            }
+            match self.kivio_link.auth().find_live_successor_session(id, now_ms) {
+                Some(successor) if successor == id => {}
+                Some(successor) => {
+                    if let Some(old) = runtime.active_ws_sessions.remove(&id) {
+                        let target = runtime
+                            .active_ws_sessions
+                            .entry(successor)
+                            .or_insert_with(|| ActiveDevice {
+                                count: 0,
+                                revoked: old.revoked.clone(),
+                            });
+                        target.count += old.count;
+                    }
+                }
+                None => {
+                    if let Some(device) = runtime.active_ws_sessions.get(&id) {
+                        device.revoked.send_replace(Some(expired_reason));
+                    }
+                }
             }
         }
-        Ok(token)
     }
 
     pub fn revoke_session(&self, session: Uuid) -> Result<(), AuthError> {
@@ -909,12 +975,9 @@ impl RemoteWebGateway {
         auth::persist_auth(&self.root, &candidate)?;
         let mut auth = self.auth.lock();
         auth.commit_reset_master_token(candidate);
-        let now_ms = Utc::now().timestamp_millis();
-        for (id, device) in &self.runtime.lock().active_ws_sessions {
-            if !self.kivio_link.auth().session_is_valid(*id, now_ms) {
-                device.revoked.send_replace(Some("master_token_reset"));
-            }
-        }
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        self.reconcile_or_expire_ws_sessions(&auth, now, now_ms, "master_token_reset");
         Ok(())
     }
 

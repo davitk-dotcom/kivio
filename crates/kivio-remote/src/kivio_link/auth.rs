@@ -279,6 +279,7 @@ struct RuntimeGrants {
     ws_tickets: VecDeque<DpopWsTicket>,
     dpop_replays: HashMap<String, i64>,
     cloud_replays: HashMap<String, i64>,
+    retired_session_identities: VecDeque<(Uuid, String, String, Vec<String>, i64)>,
 }
 
 impl Default for RuntimeGrants {
@@ -291,6 +292,7 @@ impl Default for RuntimeGrants {
             ws_tickets: VecDeque::new(),
             dpop_replays: HashMap::new(),
             cloud_replays: HashMap::new(),
+            retired_session_identities: VecDeque::new(),
         }
     }
 }
@@ -558,6 +560,59 @@ impl EnvironmentAuthStore {
             .sessions
             .iter()
             .any(|s| s.session_id == session_id && session_alive(s, now_ms))
+    }
+
+    /// Resolves a live successor DPoP session minted for the exact same
+    /// `(proof_key_thumbprint, subject)` with covering scopes so an active
+    /// `/ws/v1` connection chains seamlessly across token exchanges without
+    /// dropping live streams.
+    pub fn find_live_successor_session(&self, session_id: Uuid, now_ms: i64) -> Option<Uuid> {
+        if session_id == self.admin_session_id {
+            return Some(session_id);
+        }
+        let stored = self.stored.lock();
+        if stored
+            .sessions
+            .iter()
+            .any(|s| s.session_id == session_id && session_alive(s, now_ms))
+        {
+            return Some(session_id);
+        }
+        let origin = stored
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .and_then(|s| {
+                s.proof_key_thumbprint
+                    .as_ref()
+                    .map(|jkt| (jkt.clone(), s.subject.clone(), s.scopes.clone()))
+            })
+            .or_else(|| {
+                let mut grants = self.grants.lock();
+                grants
+                    .retired_session_identities
+                    .retain(|(_, _, _, _, exp)| *exp > now_ms);
+                grants
+                    .retired_session_identities
+                    .iter()
+                    .find(|(id, _, _, _, _)| *id == session_id)
+                    .map(|(_, jkt, sub, scopes, _)| (jkt.clone(), sub.clone(), scopes.clone()))
+            })?;
+        let (expected_jkt, expected_subject, required_scopes) = origin;
+        stored
+            .sessions
+            .iter()
+            .filter(|candidate| {
+                candidate.session_id != session_id
+                    && session_alive(candidate, now_ms)
+                    && candidate.subject == expected_subject
+                    && candidate.proof_key_thumbprint.as_deref() == Some(expected_jkt.as_str())
+                    && required_scopes
+                        .iter()
+                        .all(|req| candidate.scopes.iter().any(|have| have == req))
+            })
+            .max_by_key(|candidate| candidate.token_expires_at)
+            .map(|candidate| candidate.session_id)
     }
 
     pub(crate) fn full_session_is_valid(&self, id: Uuid, now_ms: i64) -> bool {
@@ -1068,43 +1123,104 @@ impl EnvironmentAuthStore {
         }
 
         let access_token = format!("kvt_{}", URL_SAFE_NO_PAD.encode(random_bytes::<32>()));
-        let token_salt = random_bytes::<16>();
-        let token_hash = hash_token(&token_salt, &access_token);
-        let session_id = Uuid::new_v4();
         let token_expires_at = now_ms + ACCESS_TOKEN_TTL_SECS * 1000;
         let renewable_until = (subject != SUBJECT_CLOUD_CONNECT)
             .then_some(now_ms + RENEWABLE_WINDOW_DAYS * 86_400_000);
 
-        let session = StoredDpopSession {
-            session_id,
-            subject,
-            scopes: scopes.clone(),
-            token_salt,
-            token_hash,
-            prev_token_hash: None,
-            prev_token_grace_until_ms: 0,
-            proof_key_thumbprint: Some(thumbprint.clone()),
-            device_label: label,
-            client_os: req.client_os.clone(),
-            remote_addr,
-            created_at: now_ms,
-            last_seen_at: now_ms,
-            token_expires_at,
-            renewable_until,
-            notification_until: None,
-        };
-
         let _io = self.persist_lock.lock();
-        let next = {
+        let (session_id, next) = {
             let mut stored = self.stored.lock();
+            // Rotate in-place when an unrevoked session already exists for the
+            // exact same DPoP proof key, subject, and scope set (e.g. 55-minute
+            // cloud-connect renewal or wake-from-sleep re-mint). This keeps HTTP,
+            // live `/ws/v1` sockets, and `notification_until` push leases unified
+            // under a single `session_id` with a 30-second token overlap grace.
+            let rotated_id = stored
+                .sessions
+                .iter_mut()
+                .find(|s| {
+                    s.proof_key_thumbprint.as_deref() == Some(thumbprint.as_str())
+                        && s.subject == subject
+                        && s.scopes == scopes
+                })
+                .map(|existing| {
+                    existing.prev_token_hash = Some(existing.token_hash);
+                    existing.prev_token_grace_until_ms = now_ms + PREV_TOKEN_OVERLAP_GRACE_MS;
+                    existing.token_hash = hash_token(&existing.token_salt, &access_token);
+                    existing.device_label = label.clone();
+                    existing.client_os = req.client_os.clone();
+                    if let Some(ip) = remote_addr {
+                        existing.remote_addr = Some(ip);
+                    }
+                    existing.last_seen_at = now_ms;
+                    existing.token_expires_at = token_expires_at;
+                    existing.renewable_until = renewable_until;
+                    existing.session_id
+                });
+
+            let mut retired = Vec::new();
             stored.sessions.retain(|s| {
-                session_alive(s, now_ms) || s.notification_until.is_some_and(|t| t > now_ms)
+                let keep =
+                    session_alive(s, now_ms) || s.notification_until.is_some_and(|t| t > now_ms);
+                if !keep {
+                    if let Some(jkt) = &s.proof_key_thumbprint {
+                        retired.push((
+                            s.session_id,
+                            jkt.clone(),
+                            s.subject.clone(),
+                            s.scopes.clone(),
+                            now_ms + ACCESS_TOKEN_TTL_SECS * 1000,
+                        ));
+                    }
+                }
+                keep
             });
-            if stored.sessions.len() >= MAX_DPOP_SESSIONS {
-                stored.sessions.sort_by_key(|s| s.last_seen_at);
-                let drop_n = stored.sessions.len() + 1 - MAX_DPOP_SESSIONS;
-                stored.sessions.drain(..drop_n);
+            if !retired.is_empty() {
+                let mut grants = self.grants.lock();
+                grants
+                    .retired_session_identities
+                    .retain(|(_, _, _, _, exp)| *exp > now_ms);
+                for item in retired {
+                    if grants.retired_session_identities.len() >= MAX_DPOP_SESSIONS {
+                        grants.retired_session_identities.pop_front();
+                    }
+                    grants.retired_session_identities.push_back(item);
+                }
             }
+
+            let session_id = if let Some(id) = rotated_id {
+                id
+            } else {
+                let token_salt = random_bytes::<16>();
+                let token_hash = hash_token(&token_salt, &access_token);
+                let session_id = Uuid::new_v4();
+                let session = StoredDpopSession {
+                    session_id,
+                    subject,
+                    scopes: scopes.clone(),
+                    token_salt,
+                    token_hash,
+                    prev_token_hash: None,
+                    prev_token_grace_until_ms: 0,
+                    proof_key_thumbprint: Some(thumbprint.clone()),
+                    device_label: label,
+                    client_os: req.client_os.clone(),
+                    remote_addr,
+                    created_at: now_ms,
+                    last_seen_at: now_ms,
+                    token_expires_at,
+                    renewable_until,
+                    notification_until: None,
+                };
+                if stored.sessions.len() >= MAX_DPOP_SESSIONS {
+                    stored.sessions.sort_by_key(|s| s.last_seen_at);
+                    let drop_n = stored.sessions.len() + 1 - MAX_DPOP_SESSIONS;
+                    stored.sessions.drain(..drop_n);
+                }
+                stored.sessions.push(session);
+                session_id
+            };
+
             if let Some(dev) = stored
                 .approved_devices
                 .iter_mut()
@@ -1112,8 +1228,7 @@ impl EnvironmentAuthStore {
             {
                 dev.last_seen_at = now_ms;
             }
-            stored.sessions.push(session);
-            stored.clone()
+            (session_id, stored.clone())
         };
         self.persist_state(&next)
             .map_err(OAuthExchangeError::Internal)?;
@@ -1809,5 +1924,50 @@ mod tests {
             )
             .unwrap();
         assert!(upgraded.is_some());
+
+        // 5. Re-exchanging a fresh `cloud-connect` bootstrap credential with the
+        // same DPoP key rotates in-place: preserves `session_id`, `notification_until`,
+        // and 30s overlap grace so live `/ws/v1` sockets never drop at 55m renewal!
+        let push_lease_until = now_ms + 72_000_000;
+        store
+            .grant_notifications(
+                cloud_tok.session_id,
+                &device_b.thumbprint(),
+                push_lease_until,
+                now_ms + 15_000,
+            )
+            .unwrap();
+        let (cloud_cred_2, _) = store.issue_cloud_connect_credential(
+            &device_b.thumbprint(),
+            now + TimeDelta::minutes(55),
+        );
+        let renew_55m_sec = now_sec + 55 * 60;
+        let renew_55m_proof = device_b
+            .sign_proof("POST", tunnel_token_url, renew_55m_sec, None, None)
+            .unwrap();
+        let rotated_cloud_tok = store
+            .exchange_or_renew_oauth_token(
+                &OAuthTokenRequest {
+                    grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                    subject_token: Some(cloud_cred_2),
+                    subject_token_type: Some(TOKEN_TYPE_BOOTSTRAP.into()),
+                    requested_token_type: None,
+                    client_label: Some("New iPad".into()),
+                    client_device_type: None,
+                    client_os: None,
+                    scope: None,
+                },
+                Some(&renew_55m_proof),
+                None,
+                tunnel_token_url,
+                None,
+                |_, _| false,
+                now + TimeDelta::minutes(55),
+            )
+            .unwrap();
+        assert_eq!(rotated_cloud_tok.session_id, cloud_tok.session_id);
+        assert_ne!(rotated_cloud_tok.access_token, cloud_tok.access_token);
+        assert!(store.notification_active(cloud_tok.session_id, now_ms + 65 * 60_000));
+        assert!(store.session_is_valid(cloud_tok.session_id, now_ms + 65 * 60_000));
     }
 }

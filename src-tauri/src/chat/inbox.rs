@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 const LIMIT: usize = 200;
 const CHANGED: &str = "device-notifications-changed";
+const VIEWED_PROMPT_PUSH_GRACE_MS: i64 = 12_000;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -264,6 +265,14 @@ impl Store {
     // The protocol hub publishes under its own lock. Never wait for SQLite
     // there. All writers (including read receipts) drain in publication order.
     fn flush(&self, targets: &[(String, i64)]) -> Result<bool, String> {
+        self.flush_with_viewing(targets, super::notification_viewing::is_viewing)
+    }
+
+    fn flush_with_viewing(
+        &self,
+        targets: &[(String, i64)],
+        is_viewing: impl Fn(&str) -> bool,
+    ) -> Result<bool, String> {
         let mut db = self.db.lock();
         let changes = std::mem::take(&mut *self.pending.lock());
         if changes.is_empty() {
@@ -278,15 +287,37 @@ impl Store {
                     continue;
                 }
                 changed = true;
+                let viewing =
+                    !change.conversation.is_empty() && is_viewing(&change.conversation);
                 // Only live edges get a push. Recovery and delivery retries never
                 // rescan unread history or subscribe a new browser retroactively.
-                let key = match &change.action {
-                    Action::Ask(key, _) => key.as_str(),
-                    Action::Finish(Some(_)) => "",
+                // When a screen is actively viewing this conversation, terminal
+                // outcomes land pre-read without buzzing phones; interactive
+                // prompts stay pending in Triage and defer mobile push by 12s.
+                match &change.action {
+                    Action::Ask(key, _) => {
+                        let due = if viewing {
+                            change.at.saturating_add(VIEWED_PROMPT_PUSH_GRACE_MS)
+                        } else {
+                            change.at
+                        };
+                        push::enqueue_at(&tx, &change.run, key, change.at, due, targets)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Action::Finish(Some(_)) => {
+                        if viewing {
+                            tx.execute(
+                                "UPDATE notifications SET seen=1 WHERE run=?1 AND interaction='' AND seen=0",
+                                [&change.run],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        } else {
+                            push::enqueue(&tx, &change.run, "", change.at, targets)
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
                     _ => continue,
-                };
-                push::enqueue(&tx, &change.run, key, change.at, targets)
-                    .map_err(|e| e.to_string())?;
+                }
             }
             self.permit.check()?;
             tx.commit().map_err(|e| e.to_string())?;
@@ -346,6 +377,7 @@ pub(super) fn observe<R: Runtime>(app: &AppHandle<R>, event: &ChatProtocolEvent)
     let action = match &e.event {
         ChatRunEvent::RunStarted { .. } => Action::Start(e.message_id.clone()),
         ChatRunEvent::SessionConsentRequested => Action::Ask("consent".into(), "approval"),
+        ChatRunEvent::SessionConsentResolved => Action::Resolve("consent".into()),
         ChatRunEvent::UserPromptRequested { interaction_id, .. } => {
             Action::Ask(format!("prompt:{interaction_id}"), "question")
         }
@@ -525,6 +557,47 @@ fn acknowledge(db: &mut Connection, ids: &[String]) -> rusqlite::Result<bool> {
     Ok(changed)
 }
 
+fn acknowledge_conversation(db: &mut Connection, conversation_id: &str) -> rusqlite::Result<bool> {
+    if conversation_id.is_empty() {
+        return Ok(false);
+    }
+    let tx = db.transaction()?;
+    let changed = tx.execute(
+        "UPDATE notifications SET seen=1 WHERE conversation=?1 AND seen=0 AND interaction='' AND kind<>'running'",
+        [conversation_id],
+    )? > 0;
+    if changed {
+        tx.execute(
+            "DELETE FROM notifications WHERE rowid IN (SELECT rowid FROM notifications WHERE seen=1 AND interaction='' ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?1)",
+            [LIMIT as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
+pub(crate) fn mark_conversation_terminal_read(
+    app: &AppHandle,
+    conversation_id: &str,
+) -> Result<bool, String> {
+    let Some(store) = app.try_state::<Store>() else {
+        return Ok(false);
+    };
+    let flushed = store.flush_for(app)?;
+    let changed = {
+        let mut db = store.db.lock();
+        store.permit.check()?;
+        acknowledge_conversation(&mut db, conversation_id).map_err(|e| e.to_string())?
+    };
+    if changed {
+        push::wake(app);
+    }
+    if changed || flushed {
+        let _ = app.emit(CHANGED, ());
+    }
+    Ok(changed)
+}
+
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) fn device_notifications(app: AppHandle) -> Result<Inbox, String> {
     let store = app
@@ -562,6 +635,9 @@ pub(crate) fn device_notifications_read(app: AppHandle, ids: Vec<String>) -> Res
         store.permit.check()?;
         acknowledge(&mut db, &ids).map_err(|e| e.to_string())?
     };
+    if changed {
+        push::wake(&app);
+    }
     if changed || flushed {
         let _ = app.emit(CHANGED, ());
     }
@@ -874,5 +950,73 @@ mod tests {
         assert!(!send(Action::Ask("late".into(), "approval")).unwrap());
         assert!(!send(Action::Finish(Some("failed"))).unwrap());
         assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn active_viewer_suppresses_terminal_pushes_delays_prompt_pushes_and_conversation_read_keeps_prompts() {
+        use crate::kivio_link::ownership::ServerOwnershipGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let owner = ServerOwnershipGuard::acquire(dir.path()).unwrap();
+        let store = Store {
+            db: Arc::new(Mutex::new(open())),
+            permit: owner.write_permit(),
+            pending: Mutex::default(),
+        };
+        let targets = [("mobile".to_string(), 1)];
+
+        // 1. Terminal completion while actively viewing lands seen=1 with 0 push queued.
+        store.pending.lock().push(Change {
+            conversation: "conv_viewed".into(),
+            run: "chat:r_viewed".into(),
+            at: 1000,
+            action: Action::Finish(Some("completed")),
+        });
+        store
+            .flush_with_viewing(&targets, |cid| cid == "conv_viewed")
+            .unwrap();
+        let rows = page(&store.db.lock(), 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].read, "actively viewed completion must land pre-read");
+        let pushes: i64 = store
+            .db
+            .lock()
+            .query_row("SELECT count(*) FROM push_deliveries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pushes, 0, "actively viewed completion must not buzz mobile");
+
+        // 2. Interactive approval while actively viewing stays unread in Triage and delays push by 12s.
+        store.pending.lock().push(Change {
+            conversation: "conv_viewed".into(),
+            run: "chat:r_ask".into(),
+            at: 2000,
+            action: Action::Ask("tool:t1".into(), "approval"),
+        });
+        store
+            .flush_with_viewing(&targets, |cid| cid == "conv_viewed")
+            .unwrap();
+        let ask_due: i64 = store
+            .db
+            .lock()
+            .query_row("SELECT due FROM push_deliveries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ask_due, 2000 + VIEWED_PROMPT_PUSH_GRACE_MS);
+
+        // 3. Unviewed completion queues immediate push; `acknowledge_conversation` marks terminal
+        // rows read without touching the live interactive approval!
+        store.pending.lock().push(Change {
+            conversation: "conv_viewed".into(),
+            run: "chat:r_away".into(),
+            at: 3000,
+            action: Action::Finish(Some("completed")),
+        });
+        store.flush_with_viewing(&targets, |_| false).unwrap();
+        assert!(acknowledge_conversation(&mut store.db.lock(), "conv_viewed").unwrap());
+        let after = page(&store.db.lock(), 0).unwrap();
+        let approval = after.iter().find(|r| r.kind == "approval").unwrap();
+        assert!(!approval.read, "interactive approval must remain unread until answered");
+        assert!(
+            after.iter().filter(|r| r.kind == "completed").all(|r| r.read),
+            "all terminal completions for conversation must be marked read"
+        );
     }
 }

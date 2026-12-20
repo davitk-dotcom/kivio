@@ -14,8 +14,17 @@ pub enum RepositoryEvent<'a> {
         item: &'a ConversationListItem,
         created: bool,
         delegation_changed: bool,
+        revision: u64,
     },
-    BulkUpserted(&'a [ConversationListItem]),
+    ShellUpdated {
+        item: &'a ConversationListItem,
+        revision: u64,
+    },
+    BodyUpdated {
+        item: &'a ConversationListItem,
+        revision: u64,
+    },
+    BulkUpserted(&'a [(ConversationListItem, u64)]),
     Deleted(&'a str),
     IndexRepaired,
     GoalPaused(&'a Conversation),

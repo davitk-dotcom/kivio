@@ -786,6 +786,7 @@ pub enum ChatRunEvent {
         plan_state: ChatPlanStatePayload,
     },
     SessionConsentRequested,
+    SessionConsentResolved,
     ToolApprovalRequested {
         interaction_id: String,
         tool_call_id: String,
@@ -886,6 +887,12 @@ impl ChatRunEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatConversationRunSummary {
+    pub is_running: bool,
+    pub wait_kind: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(rename_all = "camelCase")]
@@ -931,6 +938,9 @@ pub enum ChatConversationEvent {
     },
     GoalUpdated {
         goal_state: Option<ChatGoalStatePayload>,
+    },
+    ConversationUpdated {
+        archived: bool,
     },
 }
 

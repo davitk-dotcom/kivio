@@ -107,9 +107,9 @@ impl ThreadReadBackend for AppThreadReadBackend {
                     .single_running(&conv_id, |run| serde_json::to_value(run).ok())
                     .flatten()
                     .or_else(|| {
-                        st.chat_runtime()
-                            .has_active_reply(&conv_id)
-                            .then(|| json!({ "active": true }))
+                        (st.chat_protocol().has_running_run(&conv_id)
+                            || st.chat_runtime().has_active_generation(&conv_id))
+                        .then(|| json!({ "active": true }))
                     })
             });
 

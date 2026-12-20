@@ -598,6 +598,7 @@ pub fn set_conversation_pins(
 ) -> Result<(), String> {
     let _catalog = catalog_mutation_lock();
     let mut all = load_conversation_pins(app)?;
+    let before_group = all.get(group_id).cloned().unwrap_or_default();
     let before_ids: std::collections::HashSet<String> =
         all.values().flatten().map(|p| p.id.clone()).collect();
     if pins.is_empty() {
@@ -605,6 +606,7 @@ pub fn set_conversation_pins(
     } else {
         all.insert(group_id.to_string(), pins);
     }
+    let after_group = all.get(group_id).cloned().unwrap_or_default();
     let after_ids: std::collections::HashSet<String> =
         all.values().flatten().map(|p| p.id.clone()).collect();
     let content = serde_json::to_string_pretty(&all)
@@ -614,10 +616,16 @@ pub fn set_conversation_pins(
         &content,
         "conversation pins",
     )?;
-    let changed: Vec<(String, bool)> = before_ids
+    let mut changed: Vec<(String, bool)> = before_ids
         .symmetric_difference(&after_ids)
         .map(|id| (id.clone(), after_ids.contains(id)))
         .collect();
+    if changed.is_empty() && before_group != after_group {
+        changed = after_group
+            .iter()
+            .map(|pin| (pin.id.clone(), true))
+            .collect();
+    }
     app.notify_shell_conversation_pins_changed(&changed);
     Ok(())
 }
@@ -745,5 +753,67 @@ mod persistence_tests {
         let listed = super::get_conversations(&root, 0, 50, None, None, None).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "conv_regular");
+    }
+
+    #[test]
+    fn set_conversation_pins_notifies_when_reordering_within_same_group() {
+        struct PinRecorderHost {
+            root: std::path::PathBuf,
+            events: std::sync::Mutex<Vec<Vec<(String, bool)>>>,
+        }
+        impl crate::storage::ChatDataRoot for PinRecorderHost {
+            fn chat_data_root(&self) -> Result<std::path::PathBuf, String> {
+                Ok(self.root.clone())
+            }
+            fn notify_shell_conversation_pins_changed(&self, changed: &[(String, bool)]) {
+                self.events.lock().unwrap().push(changed.to_vec());
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = PinRecorderHost {
+            root: dir.path().to_path_buf(),
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        super::set_conversation_pins(
+            &host,
+            "proj_1",
+            vec![
+                ConversationPin {
+                    id: "conv_a".into(),
+                    row: 0,
+                },
+                ConversationPin {
+                    id: "conv_b".into(),
+                    row: 1,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(host.events.lock().unwrap().len(), 1);
+        assert_eq!(host.events.lock().unwrap()[0].len(), 2);
+
+        // Reordering existing pins without changing set membership MUST emit a non-empty change list.
+        super::set_conversation_pins(
+            &host,
+            "proj_1",
+            vec![
+                ConversationPin {
+                    id: "conv_b".into(),
+                    row: 0,
+                },
+                ConversationPin {
+                    id: "conv_a".into(),
+                    row: 1,
+                },
+            ],
+        )
+        .unwrap();
+        let events = host.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1],
+            vec![("conv_b".into(), true), ("conv_a".into(), true)]
+        );
     }
 }

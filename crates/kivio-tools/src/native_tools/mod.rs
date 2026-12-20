@@ -263,28 +263,42 @@ fn path_starts_with_platform(path: &Path, base: &Path) -> bool {
     }
 }
 
-pub(super) fn credential_path(path: &Path) -> bool {
+pub fn credential_path(path: &Path) -> bool {
     kivio_host_core::app_data_dir().is_some_and(|root| {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-        [
-            "vault",
-            "im/credentials",
-            "remote_web",
-            "kivio_link",
-            "external-cli-providers",
-            "provider-oauth",
-            "mcp-oauth",
-            "server-runtime.json",
-        ]
-        .iter()
-        .any(|relative| {
-            let private = canonical_root.join(relative);
-            path_starts_with_platform(path, &private)
-                || path_starts_with_platform(path, &root.join(relative))
-                || private
-                    .canonicalize()
-                    .is_ok_and(|resolved| path_starts_with_platform(path, &resolved))
-        })
+        let matches_protected_entry = |base: &Path| {
+            [
+                "vault",
+                "im/credentials",
+                "remote_web",
+                "kivio_link",
+                "external-cli-providers",
+                "provider-oauth",
+                "mcp-oauth",
+                "server-runtime.json",
+                "settings.json",
+                "settings.json.tmp",
+            ]
+            .iter()
+            .any(|relative| {
+                let private = base.join(relative);
+                path_starts_with_platform(path, &private)
+                    || private
+                        .canonicalize()
+                        .is_ok_and(|resolved| path_starts_with_platform(path, &resolved))
+            }) || path.parent().is_some_and(|parent| {
+                (path_starts_with_platform(parent, base) && path_starts_with_platform(base, parent))
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| {
+                            let lower = name.to_ascii_lowercase();
+                            lower.starts_with("settings-recovery-")
+                                || lower.starts_with("settings.json.")
+                        })
+            })
+        };
+        matches_protected_entry(&canonical_root) || matches_protected_entry(&root)
     })
 }
 

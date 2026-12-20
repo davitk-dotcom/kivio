@@ -102,6 +102,17 @@ impl Bots {
         self.check_activity_admission(&activities, bot_id)
     }
 
+    pub fn snapshot(&self) -> Result<types::BotsSnapshot, String> {
+        let mut snap = self.store.snapshot()?;
+        let activities = self.activities.lock();
+        for summary in &mut snap.bots {
+            summary.running_count = activities
+                .get(&summary.bot.id)
+                .map_or(0, |a| a.conversations.values().copied().sum());
+        }
+        Ok(snap)
+    }
+
     fn check_activity_admission(
         &self,
         activities: &HashMap<String, BotActivity>,

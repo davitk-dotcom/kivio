@@ -50,7 +50,8 @@ pub(crate) enum Tool {
     Schedule,
 }
 
-pub(crate) const VOICE_OWNER: &str = "@voice-orchestration";
+pub(crate) const HOST_OWNER: &str = "@host-orchestration";
+pub(crate) const LEGACY_VOICE_OWNER: &str = "@voice-orchestration";
 pub(super) const WORKSPACE_EVENT_OWNER: &str = "@workspace-event";
 pub(crate) const BOT_EVENT_OWNER: &str = "@bot-event";
 pub(super) const BOT_EVENT_REQUEST_PREFIX: &str = "bot-event:";
@@ -288,7 +289,7 @@ pub(crate) async fn enqueue_workspace_event(
     workspace_source(app, conversation_id, Some(grant), true)?;
     let queue = app.state::<OrchestrationQueue>();
     if !queue.contains_thread(conversation_id) {
-        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+        queue.reclaim_thread_capacity(app, HOST_OWNER).await?;
     }
     let request = format!(
         "event:{:x}",
@@ -365,7 +366,7 @@ async fn enqueue_bot_message(
         .try_state::<OrchestrationQueue>()
         .ok_or("协作队列不可用")?;
     if !queue.contains_thread(conversation_id) {
-        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+        queue.reclaim_thread_capacity(app, HOST_OWNER).await?;
     }
     let (queued, _) = queue.save_with_inputs(
         BOT_EVENT_OWNER,
@@ -536,14 +537,14 @@ pub(crate) enum Caller<'a> {
         source: &'a str,
         grant: Option<&'a str>,
     },
-    Voice,
+    Host,
 }
 
 impl Caller<'_> {
     fn owner(&self) -> &str {
         match self {
             Self::Chat { source, .. } => source,
-            Self::Voice => VOICE_OWNER,
+            Self::Host => HOST_OWNER,
         }
     }
 
@@ -559,9 +560,9 @@ impl Caller<'_> {
                 check_ancestor_grants(app, queue, &caller)?;
                 accessible_thread(app, queue, &caller, id)
             }
-            Self::Voice => {
+            Self::Host => {
                 let target = load_conversation(app, id)?;
-                check_voice_target(&target)?;
+                check_host_target(&target)?;
                 Ok(target)
             }
         }
@@ -578,9 +579,9 @@ impl Caller<'_> {
             Self::Chat { source, .. } => {
                 verify_write_target(app, queue, source, id, require_writable_target)
             }
-            Self::Voice => {
+            Self::Host => {
                 let target = load_conversation(app, id)?;
-                check_voice_target(&target)?;
+                check_host_target(&target)?;
                 if require_writable_target && is_read_only(&target) {
                     return Err("The destination thread is read-only".into());
                 }
@@ -650,7 +651,7 @@ impl Caller<'_> {
                 } else {
                     let caller_conv = load_conversation(app, source)?;
                     if !queue.contains_thread(id) {
-                        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+                        queue.reclaim_thread_capacity(app, HOST_OWNER).await?;
                     }
                     let cross_scope = format!(
                         "{}{}:{}",
@@ -667,9 +668,9 @@ impl Caller<'_> {
                     )
                 }
             }
-            Self::Voice => {
+            Self::Host => {
                 if !queue.contains_thread(id) {
-                    queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+                    queue.reclaim_thread_capacity(app, HOST_OWNER).await?;
                 }
                 (
                     Some(target_scope_stamp(app, &target)?),
@@ -1821,7 +1822,8 @@ fn bounded_limit(limit: Option<usize>) -> Result<usize, String> {
 fn thread_info(app: &AppHandle, thread: &Conversation) -> Value {
     let state = app.state::<AppState>();
     let queue = app.state::<OrchestrationQueue>();
-    let running = state.chat_runtime().has_active_reply(&thread.id);
+    let running = state.chat_protocol().has_running_run(&thread.id)
+        || state.chat_runtime().has_active_generation(&thread.id);
     let run_id = state.chat_protocol().single_running_id(&thread.id);
     let pending_question_ids: Vec<String> = run_id
         .as_deref()
@@ -2096,11 +2098,22 @@ async fn cancel_task(
     let (result, reservations) = queue.cancel_task(owner, task_id, &links)?;
     let state = app.state::<AppState>();
     for (thread, reservation) in reservations {
-        state
-            .chat_runtime()
-            .cancel_reserved_turn(&thread, Some(&reservation));
+        state.sub_agents.with_interruption_epoch(&thread, |_| {
+            if state
+                .chat_runtime()
+                .cancel_reserved_turn(&thread, Some(&reservation))
+            {
+                state.sub_agents.stop_reserved_turn(&thread, &reservation);
+            }
+        });
     }
     let cancelled_delegation = result.status == QueueStatus::Cancelled && result.is_delegation();
+    if cancelled_delegation {
+        state.sub_agents.stop_conversation(&entry.thread_id);
+        for (_, child) in &links {
+            state.sub_agents.stop_conversation(child);
+        }
+    }
     let mut result = receipt_with_app(app, result)?;
     if cancelled_delegation {
         let mut threads = vec![entry.thread_id];
@@ -2127,9 +2140,17 @@ pub(crate) async fn prepare_deletion_scope(
     let reservations = queue.cancel_conversations_for_deletion(&all)?;
     let state = app.state::<AppState>();
     for (thread, reservation) in reservations {
-        state
-            .chat_runtime()
-            .cancel_reserved_turn(&thread, Some(&reservation));
+        state.sub_agents.with_interruption_epoch(&thread, |_| {
+            if state
+                .chat_runtime()
+                .cancel_reserved_turn(&thread, Some(&reservation))
+            {
+                state.sub_agents.stop_reserved_turn(&thread, &reservation);
+            }
+        });
+    }
+    for thread in &all {
+        state.sub_agents.stop_conversation(thread);
     }
     Ok(descendants)
 }
@@ -2945,9 +2966,9 @@ fn verify_workspace(
     Ok(())
 }
 
-fn check_voice_target(target: &Conversation) -> Result<(), String> {
+fn check_host_target(target: &Conversation) -> Result<(), String> {
     if target.archived || threads::is_legacy_voice_conversation(target) {
-        return Err("The thread cannot be controlled from voice".into());
+        return Err("Archived or legacy voice threads cannot be controlled by host orchestration".into());
     }
     Ok(())
 }
@@ -3068,7 +3089,7 @@ pub(super) fn authorize_delivery_target(
         return Ok(());
     }
     if let Some(expected) = expected_voice_scope {
-        check_voice_target(target)?;
+        check_host_target(target)?;
         if target_scope_stamp(app, target)? != expected {
             return Err("The destination thread's orchestration scope changed".into());
         }
@@ -3551,14 +3572,14 @@ async fn launch(
                 .await
                 .map(|id| (id, None));
         };
-        if !queue.has_child_admission(VOICE_OWNER, task.request_id.as_deref()) {
-            queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+        if !queue.has_child_admission(HOST_OWNER, task.request_id.as_deref()) {
+            queue.reclaim_thread_capacity(app, HOST_OWNER).await?;
         }
-        let admission = queue.admit_child(VOICE_OWNER, "", None, Some(task))?;
+        let admission = queue.admit_child(HOST_OWNER, "", None, Some(task))?;
         let result = async {
             let id = threads::create_thread(app, title, route, Some(&admission.id)).await?;
             let target = load_conversation(app, &id)?;
-            check_voice_target(&target)?;
+            check_host_target(&target)?;
             let scope = target_scope_stamp(app, &target)?;
             let task = queue.publish_child(&admission, None, Some(scope))?;
             Ok((id, task))

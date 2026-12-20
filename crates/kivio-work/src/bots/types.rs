@@ -249,6 +249,8 @@ pub struct BotSummary {
     pub needs_you_count: usize,
     pub working_count: usize,
     pub waiting_count: usize,
+    #[serde(default)]
+    pub running_count: usize,
     pub unseen_item_activity: bool,
 }
 

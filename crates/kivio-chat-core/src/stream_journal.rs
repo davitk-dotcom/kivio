@@ -121,6 +121,7 @@ impl StreamJournal {
                 | ChatRunEvent::UserPromptResolved { .. }
                 | ChatRunEvent::ToolApprovalRequested { .. }
                 | ChatRunEvent::ToolApprovalWithdrawn { .. }
+                | ChatRunEvent::SessionConsentResolved
                 | ChatRunEvent::TodoUpdated { .. }
                 | ChatRunEvent::PlanUpdated { .. }
                 | ChatRunEvent::CompactionUpdated { .. }

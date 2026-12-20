@@ -23,7 +23,7 @@ use crate::kivio_link::{
 
 use super::RemoteWebGateway;
 
-pub use delivery::{enqueue, init_queue};
+pub use delivery::{enqueue, enqueue_at, init_queue};
 
 const UNAVAILABLE: &str = "Web Push is unavailable on this host";
 const INVALID: &str = "Invalid or unsupported browser subscription";

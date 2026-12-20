@@ -116,6 +116,7 @@ pub(crate) fn install_host_services(
         .map_err(std::io::Error::other)?;
     permit.check()?;
     app.manage(failures);
+    host::async_runtime::block_on(remote_web::reconcile_shell_after_startup(app, &gateway));
     if let Err(error) = chat::inbox::install(app, root, permit.clone()) {
         eprintln!("Device notifications unavailable: {error}");
     }

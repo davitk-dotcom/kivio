@@ -1956,22 +1956,39 @@ async fn handle_environment_link(
 }
 
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(3);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
-async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -> Option<()> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LiveHostProbe {
+    Healthy { generation: i64 },
+    Busy { generation: i64 },
+    Unreachable {
+        generation: i64,
+        offline_reason: &'static str,
+        endpoint_failure: &'static str,
+    },
+    Offline,
+}
+
+async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -> LiveHostProbe {
     let environment_id = row.environment_id.as_str();
-    let session = state.tunnel_hub.get(environment_id)?;
+    let Some(session) = state.tunnel_hub.get(environment_id) else {
+        return LiveHostProbe::Offline;
+    };
     if session.user_id != row.user_id || session.generation != row.generation {
-        return None;
+        return LiveHostProbe::Offline;
     }
+    let generation = session.generation;
     // Concurrent desktop and mobile refreshes share a successful signed
     // check on this tunnel. Each caller still reloads its own authorized list.
     let mut last = session.last_health.lock().await;
     if session.is_closed() {
-        return None;
+        return LiveHostProbe::Offline;
     }
     if last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
-        return Some(());
+        return LiveHostProbe::Healthy { generation };
     }
+    let probe_started_ms = now_epoch_ms();
     let now = now_epoch_secs();
     let nonce = Uuid::new_v4().to_string();
     let expected_host_iss = env_issuer(environment_id);
@@ -1986,27 +2003,76 @@ async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -
         nonce: nonce.clone(),
         scope: vec!["environment:status".to_string()],
     };
-    let proof = state
+    let Ok(proof) = state
         .signer
         .keypair()
         .sign_jwt(HEALTH_REQUEST_TYP, &claims)
-        .ok()?;
-    let payload = serde_json::to_vec(&CloudHealthHttpRequest { proof }).ok()?;
-    let (status, bytes) = state
+    else {
+        return LiveHostProbe::Busy { generation };
+    };
+    let Ok(payload) = serde_json::to_vec(&CloudHealthHttpRequest { proof }) else {
+        return LiveHostProbe::Busy { generation };
+    };
+    let (status, bytes) = match state
         .tunnel_hub
         .post_json_over_tunnel(
             environment_id,
             "/api/v1/cloud/health",
             Vec::new(),
             payload,
-            DISCOVERY_BUDGET,
+            HEALTH_PROBE_TIMEOUT,
         )
         .await
-        .ok()?;
+    {
+        Ok(res) => res,
+        Err(TunnelDispatchError::Busy(_)) | Err(TunnelDispatchError::ResponseBusy) => {
+            return LiveHostProbe::Busy { generation };
+        }
+        Err(TunnelDispatchError::Offline) => {
+            return LiveHostProbe::Offline;
+        }
+        Err(TunnelDispatchError::Timeout) => {
+            // If inbound frames kept arriving during the probe, the socket is
+            // alive under heavy load rather than half-open dead.
+            if !session.is_closed() && session.last_inbound_epoch_ms() > probe_started_ms {
+                return LiveHostProbe::Busy { generation };
+            }
+            drop(last);
+            state.tunnel_hub.evict_dead_session(&session);
+            return LiveHostProbe::Unreachable {
+                generation,
+                offline_reason: "health_timeout",
+                endpoint_failure: "timeout",
+            };
+        }
+        Err(TunnelDispatchError::Protocol(_)) => {
+            drop(last);
+            state.tunnel_hub.evict_dead_session(&session);
+            return LiveHostProbe::Unreachable {
+                generation,
+                offline_reason: "health_failed",
+                endpoint_failure: "tunnel_protocol_error",
+            };
+        }
+    };
     if status != 200 {
-        return None;
+        drop(last);
+        state.tunnel_hub.evict_dead_session(&session);
+        return LiveHostProbe::Unreachable {
+            generation,
+            offline_reason: "health_failed",
+            endpoint_failure: "health_check_rejected",
+        };
     }
-    let decoded: CloudHealthHttpResponse = serde_json::from_slice(&bytes).ok()?;
+    let Ok(decoded) = serde_json::from_slice::<CloudHealthHttpResponse>(&bytes) else {
+        drop(last);
+        state.tunnel_hub.evict_dead_session(&session);
+        return LiveHostProbe::Unreachable {
+            generation,
+            offline_reason: "health_failed",
+            endpoint_failure: "invalid_health_response",
+        };
+    };
     let opts = JwtVerifyOptions::new(
         &row.environment_public_key,
         HEALTH_RESPONSE_TYP,
@@ -2014,21 +2080,34 @@ async fn probe_live_host_health(state: &AppState, row: &StoredEnvironmentLink) -
         &state.config.public_url.relay_issuer,
         now_epoch_secs(),
     );
-    let verified: HealthResponseClaims = verify_ed25519_jwt(&decoded.proof, &opts).ok()?;
-    if verified.environment_id != environment_id
-        || verified.request_nonce != nonce
-        || session.is_closed()
-    {
-        return None;
+    let Ok(verified) = verify_ed25519_jwt::<HealthResponseClaims>(&decoded.proof, &opts) else {
+        drop(last);
+        state.tunnel_hub.evict_dead_session(&session);
+        return LiveHostProbe::Unreachable {
+            generation,
+            offline_reason: "health_invalid_proof",
+            endpoint_failure: "invalid_health_proof",
+        };
+    };
+    if verified.environment_id != environment_id || verified.request_nonce != nonce {
+        drop(last);
+        state.tunnel_hub.evict_dead_session(&session);
+        return LiveHostProbe::Unreachable {
+            generation,
+            offline_reason: "health_invalid_proof",
+            endpoint_failure: "invalid_health_proof",
+        };
+    }
+    if session.is_closed() {
+        return LiveHostProbe::Offline;
     }
     if row.cached_descriptor.as_ref() != Some(&decoded.descriptor) {
-        state
+        let _ = state
             .db
-            .update_cached_descriptor(row, &decoded.descriptor)
-            .ok()?;
+            .update_cached_descriptor(row, &decoded.descriptor);
     }
     *last = Some(tokio::time::Instant::now());
-    Some(())
+    LiveHostProbe::Healthy { generation }
 }
 
 async fn handle_list_environments(
@@ -2052,45 +2131,71 @@ pub(crate) async fn discover_environments(
             .map_err(ApiError::internal)
     };
     let mut rows = list()?;
+    let outcomes: parking_lot::Mutex<std::collections::HashMap<String, LiveHostProbe>> =
+        parking_lot::Mutex::new(std::collections::HashMap::new());
     if rows
         .iter()
         .any(|row| state.tunnel_hub.get(&row.environment_id).is_some())
     {
         // One shared deadline instead of one timeout per computer. Dropping
-        // unfinished probes resets their individual streams, never the tunnel.
+        // unfinished probes resets their individual streams, never the tunnel;
+        // completed failed probes evict silent half-open tunnels immediately.
+        let outcomes_ref = &outcomes;
+        let deadline = tokio::time::sleep(DISCOVERY_BUDGET);
+        tokio::pin!(deadline);
         let probes = futures::stream::iter(rows).for_each_concurrent(4, |row| async move {
-            probe_live_host_health(state, &row).await;
+            let env_id = row.environment_id.clone();
+            let outcome = probe_live_host_health(state, &row).await;
+            outcomes_ref.lock().insert(env_id, outcome);
         });
         tokio::select! {
             biased;
-            _ = tokio::time::sleep(DISCOVERY_BUDGET) => {}
             _ = probes => {}
+            _ = &mut deadline => {}
         }
         // Revocation, handoff or a disconnect might have happened mid-probe.
         rows = list()?;
     }
 
+    let recorded = outcomes.into_inner();
     let mut environments = Vec::with_capacity(rows.len());
     for row in rows {
         let checked_at = now_iso();
-        let live = state
+        let active_session = state
             .tunnel_hub
             .get(&row.environment_id)
-            .is_some_and(|session| {
-                session.user_id == row.user_id && session.generation == row.generation
-            });
-        let (status, offline_reason, endpoint_failure) = if live {
-            ("online".to_string(), None, None)
-        } else {
-            let reason = row
-                .tunnel_released_at
-                .as_ref()
-                .map(|_| "tunnel_released".to_string());
-            (
+            .filter(|session| session.user_id == row.user_id && session.generation == row.generation);
+        let (status, offline_reason, endpoint_failure) = match (
+            active_session,
+            recorded.get(&row.environment_id).cloned(),
+        ) {
+            (Some(_), Some(LiveHostProbe::Healthy { .. } | LiveHostProbe::Busy { .. }))
+            | (Some(_), None) => ("online".to_string(), None, None),
+            (Some(current), Some(LiveHostProbe::Unreachable { generation, .. }))
+                if current.generation > generation =>
+            {
+                ("online".to_string(), None, None)
+            }
+            (_, Some(LiveHostProbe::Unreachable {
+                offline_reason,
+                endpoint_failure,
+                ..
+            })) => (
                 "offline".to_string(),
-                reason,
-                Some("tunnel_down".to_string()),
-            )
+                Some((*offline_reason).to_string()),
+                Some((*endpoint_failure).to_string()),
+            ),
+            _ => {
+                let reason = row
+                    .tunnel_released_at
+                    .as_ref()
+                    .map(|_| "tunnel_released".to_string());
+                (
+                    "offline".to_string(),
+                    reason,
+                    Some("tunnel_down".to_string()),
+                )
+            }
         };
 
         environments.push(EnvironmentListItemDto {

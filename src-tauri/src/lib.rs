@@ -626,6 +626,7 @@ pub fn run() {
             chat::orchestration::chat_get_pending_delegation_parents,
             chat::orchestration::chat_cancel_delegated_task,
             chat::commands::catalog::chat_get_conversation_window,
+            chat::commands::catalog::chat_mark_conversation_viewed,
             chat::commands::catalog::chat_get_conversation_directory,
             chat::commands::catalog::chat_get_conversation_page,
             chat::commands::history_tool_results::chat_get_tool_result,

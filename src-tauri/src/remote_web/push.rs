@@ -15,7 +15,7 @@ use crate::state::AppState;
 
 use super::RemoteWebGateway;
 
-pub(crate) use kivio_remote::remote_web::push::{enqueue, init_queue};
+pub(crate) use kivio_remote::remote_web::push::{enqueue, enqueue_at, init_queue};
 
 const UNAVAILABLE: &str = "Web Push is unavailable on this host";
 
