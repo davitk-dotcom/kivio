@@ -942,4 +942,38 @@ describe('Settings ImChannelsTab & BotImSection', () => {
       vi.useRealTimers()
     }
   })
+
+  it('closes only an open Select menu on Escape inside ImChannelModal and discards stale test results on credential edits', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    let resolveTest!: (res: { ok: boolean; message: string }) => void
+    vi.mocked(api.imTestChannel).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveTest = resolve }),
+    )
+
+    render(<ImChannelModal open lang="en" bots={SAMPLE_BOTS} onClose={onClose} />)
+    const dialog = screen.getByRole('dialog')
+
+    // Open Select inside the modal and press Escape: ONLY the Select closes, NOT ImChannelModal
+    const regionSelect = screen.getByRole('button', { name: 'Region' })
+    await user.click(regionSelect)
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+
+    const option = screen.getByRole('option', { name: 'Feishu China' })
+    fireEvent.keyDown(option, { key: 'Escape' })
+    fireEvent(dialog, new Event('cancel', { cancelable: true }))
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(onClose).not.toHaveBeenCalled()
+
+    // Start test connection, then edit App ID before it finishes — stale result must be discarded
+    await user.type(screen.getByLabelText('App ID'), 'cli_old')
+    await user.type(screen.getByLabelText('App Secret'), 'sec_old')
+    await user.click(screen.getByRole('button', { name: 'Test Connection' }))
+
+    await user.type(screen.getByLabelText('App ID'), '_updated')
+    await act(async () => {
+      resolveTest({ ok: true, message: 'Stale OK' })
+    })
+    expect(screen.queryByText('Stale OK')).toBeNull()
+  })
 })

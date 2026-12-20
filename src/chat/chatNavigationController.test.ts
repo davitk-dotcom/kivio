@@ -41,6 +41,9 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
   const errors: string[] = []
   const changed = vi.fn()
   const occupyPopout = vi.fn()
+  const releasePoppedOut = vi.fn()
+  const syncReturnedPopout = vi.fn(() => Promise.resolve())
+  const inFlightIds = new Set<string>()
   const prepareNewConversation = vi.fn()
   const clearEmptyChat = vi.fn()
   const requestClearChat = vi.fn((): 'busy' | 'cancelled' | 'confirmed' => 'confirmed')
@@ -78,7 +81,7 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
       windowStarted.resolve(id)
       return pending.promise
     } : undefined,
-    isConversationInFlight: () => inFlight,
+    isConversationInFlight: (id) => inFlight || inFlightIds.has(id),
     prepareNewConversation,
     clearEmptyChat,
     requestClearChat,
@@ -88,6 +91,8 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
     reportClearError,
     focusPopout: vi.fn(),
     occupyPopout,
+    releasePoppedOut,
+    syncReturnedPopout,
     prepareSelection,
     showHistoryTarget,
     reportHistoryError,
@@ -101,6 +106,7 @@ function setup(withWindow = false, newDraftTarget?: () => { projectId: string })
   })
   return {
     controller, ownership, reads, readStarted, windowReads, windowStarted, shown, errors, changed, occupyPopout,
+    releasePoppedOut, syncReturnedPopout, inFlightIds,
     prepareNewConversation, clearEmptyChat, requestClearChat, deleteConversation,
     listPopouts, prepareSelection,
     cancelDeletedRun, finalizeDeletedChat, reportClearError,
@@ -728,5 +734,33 @@ describe('chat navigation controller', () => {
     expect(window.location.hash).toBe('#chat')
     expect(warning).toHaveBeenCalledOnce()
     warning.mockRestore()
+  })
+
+  it('releases background and current popout entries and syncs returned current or in-flight conversations', async () => {
+    const state = setup()
+    state.setCurrent(conversation('cur'))
+    state.inFlightIds.add('bg-running')
+
+    // Popping out a background conversation still releases its main-window display/cache/interaction state.
+    await state.controller.reconcilePopouts(new Set(), new Set(['bg-running', 'bg-idle']))
+    expect(state.releasePoppedOut).toHaveBeenCalledWith('bg-running')
+    expect(state.releasePoppedOut).toHaveBeenCalledWith('bg-idle')
+    expect(state.occupyPopout).not.toHaveBeenCalled()
+
+    // Returning popouts syncs both the currently viewed conversation and any in-flight background conversation,
+    // while skipping idle background conversations.
+    state.releasePoppedOut.mockClear()
+    const reconciling = state.controller.reconcilePopouts(
+      new Set(['cur', 'bg-running', 'bg-idle']),
+      new Set(),
+    )
+    state.ownership.resolve(new Set())
+    await state.readStarted.promise
+    state.reads.get('cur')!.resolve(conversation('cur'))
+    await reconciling
+
+    expect(state.syncReturnedPopout).toHaveBeenCalledWith('cur')
+    expect(state.syncReturnedPopout).toHaveBeenCalledWith('bg-running')
+    expect(state.syncReturnedPopout).not.toHaveBeenCalledWith('bg-idle')
   })
 })

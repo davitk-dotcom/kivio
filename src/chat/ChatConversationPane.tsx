@@ -1,5 +1,5 @@
 import { environmentReadScope, subscribeReadScope } from '../api/environmentView'
-import { lazy, memo, Profiler, Suspense, useEffect, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
+import { lazy, memo, Profiler, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
 import { ChatImageViewer } from './ChatImageViewer'
@@ -7,7 +7,7 @@ import { ConversationLoadingState } from './ConversationLoadingState'
 import { DelegationOrigin } from './subagents/DelegationConversationStatus'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { getSharedEnvironmentRegistry, openEnvironmentRoute } from '../environment-runtime/public/index'
-import { conversationHash } from './chatRoutes'
+import { conversationHash, getRouteConversationId } from './chatRoutes'
 import { awaitingConversationBody, useConversationTransition } from './conversationTransitionStore'
 import { useStreamCoarse } from './streamingStore'
 import { useBackgroundTaskWait } from './subagents/useBackgroundTaskWait'
@@ -189,9 +189,12 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   const transition = useConversationTransition()
   useEffect(() => scheduleIdleTask(() => { void loadTimeline() }, 400), [])
   const [heroComposerEntered, setHeroComposerEntered] = useState(false)
-  // 目标会话的数据到达前才遮挡；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
+  // 目标会话的数据到达前只遮挡消息内容区；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
   // On an editor remount the route is already known before the routing effect starts its read.
   const awaitingConversation = awaitingConversationBody(transition, currentConversationId)
+  const loadingTargetId = awaitingConversation
+    ? (transition.targetConversationId ?? getRouteConversationId())
+    : null
   const retry = transition.retryHint && onRetryConversation ? () => onRetryConversation(transition.requestId) : undefined
   useEffect(() => {
     if (!transition.retryHint || !onRetryConversation) return
@@ -211,6 +214,16 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   const { streaming, streamFrozen } = useStreamCoarse()
   const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || awaitingConversation ? null : currentConversationId, lang)
   const isMovedReadOnly = Boolean(currentConversation?.moved_to ?? currentConversation?.movedTo)
+  const noopSend = useCallback(() => false, [])
+  const showLoadingInputBar = awaitingConversation && loadingTargetId !== null && !retry
+  const loadingInputBarProps = useMemo<InputBarProps>(() => ({
+    conversationId: loadingTargetId,
+    usesExternalRuntime: inputBarProps.usesExternalRuntime,
+    autoFocus: false,
+    onSend: noopSend,
+    disabled: true,
+    draftOnly: true,
+  }), [loadingTargetId, inputBarProps.usesExternalRuntime, noopSend])
   const effectiveInputBarProps = isMovedReadOnly
     ? { ...inputBarProps, disabled: true }
     : inputBarProps
@@ -260,8 +273,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
             onReloadConversation?.(id)
           }}
         />
-        <div className="contents" {...(awaitingConversation ? { inert: '' } : {})}>
-        {showEmptyHero && awaitingConversation ? <div className="flex-1" /> : showEmptyHero ? (
+        {showEmptyHero && !awaitingConversation ? (
           <div data-momo-region className="chat-content-inset chat-empty-hero custom-scrollbar flex flex-1 flex-col items-center px-6 pb-10">
             <div className="chat-empty-hero-stack relative z-10 w-full max-w-4xl">
               <EmptyHeroHeading
@@ -285,58 +297,70 @@ export const ChatConversationPane = memo(function ChatConversationPane({
           </div>
         ) : (
           <>
-            {hookWarning && hookWarning.conversationId === currentConversationId && (
-              <div className="chat-content-inset flex items-start gap-2 px-4 pt-2">
-                <div className="flex min-w-0 flex-1 items-start gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
-                  <span className="min-w-0 flex-1">
-                    {i18n[lang].chatHookFailed
-                      .replace('{name}', hookWarning.hookName || hookWarning.event)
-                      .replace('{event}', hookWarning.event)}
-                    {` — ${hookWarning.message}`}
-                  </span>
-                  <IconButton
-                    size="xs"
-                    variant="ghost"
-                    label={i18n[lang].chatHookDismiss}
-                    onClick={onDismissHookWarning}
-                  >
-                    <X size={12} />
-                  </IconButton>
-                </div>
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <div className="contents" {...(awaitingConversation ? { inert: '' } : {})}>
+                {showEmptyHero ? (
+                  <div className="flex-1" />
+                ) : (
+                  <>
+                    {hookWarning && hookWarning.conversationId === currentConversationId && (
+                      <div className="chat-content-inset flex items-start gap-2 px-4 pt-2">
+                        <div className="flex min-w-0 flex-1 items-start gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700 dark:bg-amber-400/10 dark:text-amber-200">
+                          <span className="min-w-0 flex-1">
+                            {i18n[lang].chatHookFailed
+                              .replace('{name}', hookWarning.hookName || hookWarning.event)
+                              .replace('{event}', hookWarning.event)}
+                            {` — ${hookWarning.message}`}
+                          </span>
+                          <IconButton
+                            size="xs"
+                            variant="ghost"
+                            label={i18n[lang].chatHookDismiss}
+                            onClick={onDismissHookWarning}
+                          >
+                            <X size={12} />
+                          </IconButton>
+                        </div>
+                      </div>
+                    )}
+
+                    {importedHistoryStale && (
+                      <div className="chat-content-inset flex justify-center px-4 pt-2">
+                        <span
+                          className="inline-flex max-w-full items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-[11px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-400"
+                          title="这条会话在 CLI 那边继续聊过。Kivio 里的历史是导入时的快照，不会自动同步；续聊时 CLI 用的仍是它自己那份完整上下文。"
+                        >
+                          <span className="truncate">这条会话在 CLI 那边有新内容，此处显示的历史不完整</span>
+                        </span>
+                      </div>
+                    )}
+
+                    <Suspense fallback={<MessageListLoading />}>
+                      <Profiler id="MessageList" onRender={onRender}>
+                        {/* 不按会话 key 重建：切换时复用同一列表，避免整块卸载重挂造成的闪烁。 */}
+                        <MessageList {...messageListProps} pendingInjections={queuedMessages}
+                          canInsertQueuedMessage={canInsertQueuedMessage}
+                          onInsertQueuedMessage={onInsertQueuedMessage}
+                          onRemoveQueuedMessage={onRemoveQueuedMessage}
+                          onRestoreQueuedMessage={onRestoreQueuedMessage}
+                          waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
+                      </Profiler>
+                    </Suspense>
+                  </>
+                )}
               </div>
-            )}
+              {awaitingConversation && <ConversationLoadingState lang={lang} onRetry={retry} />}
+            </div>
 
-            {importedHistoryStale && (
-              <div className="chat-content-inset flex justify-center px-4 pt-2">
-                <span
-                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-[11px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-400"
-                  title="这条会话在 CLI 那边继续聊过。Kivio 里的历史是导入时的快照，不会自动同步；续聊时 CLI 用的仍是它自己那份完整上下文。"
-                >
-                  <span className="truncate">这条会话在 CLI 那边有新内容，此处显示的历史不完整</span>
-                </span>
-              </div>
-            )}
-
-            <Suspense fallback={<MessageListLoading />}>
-              <Profiler id="MessageList" onRender={onRender}>
-                {/* 不按会话 key 重建：切换时复用同一列表，避免整块卸载重挂造成的闪烁。 */}
-                <MessageList {...messageListProps} pendingInjections={queuedMessages}
-                  canInsertQueuedMessage={canInsertQueuedMessage}
-                  onInsertQueuedMessage={onInsertQueuedMessage}
-                  onRemoveQueuedMessage={onRemoveQueuedMessage}
-                  onRestoreQueuedMessage={onRestoreQueuedMessage}
-                  waitingForBackgroundTasks={Boolean(stopBackgroundWait)} />
-              </Profiler>
-            </Suspense>
-
-            {pendingSlot}
-
-            {syncStatus}
-            <InputBar {...effectiveInputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
+            {!awaitingConversation && pendingSlot}
+            {!awaitingConversation && syncStatus}
+            {!awaitingConversation ? (
+              <InputBar {...effectiveInputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
+            ) : showLoadingInputBar ? (
+              <InputBar {...loadingInputBarProps} />
+            ) : null}
           </>
         )}
-        </div>
-        {awaitingConversation && <ConversationLoadingState lang={lang} onRetry={retry} />}
       </BotDirectHistorySurface>
 
       {imageViewerItem && (

@@ -12,6 +12,7 @@ export interface QueuedMessage {
   /** Switched devices before the delivery result arrived. Restore or remove manually. */
   needsReview?: boolean
   id: string
+  conversationId?: string
   content: string
   attachments: PendingAttachment[]
   botDirectReply?: BotDirectReplyQuote
@@ -133,6 +134,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     if (!trimmed && attachments.length === 0) return null
     const message: QueuedMessage = {
       id: nextQueuedId(),
+      conversationId,
       content: trimmed,
       attachments,
       steering: false,
@@ -153,7 +155,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     if (deliveringRef.current.get(conversationId)?.id === id
       || queuedRef.current[conversationId]?.some((item) => item.kind === 'compact')) return
     patch(conversationId, (items) => [...items, {
-      id, kind: 'compact', content: '/compact', attachments: [], steering: false,
+      id, conversationId, kind: 'compact', content: '/compact', attachments: [], steering: false,
     }])
   }, [patch])
 
@@ -168,7 +170,10 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     const message = find(conversationId, messageId)
     if (!message || isQueuedSubmitted(message)) return
     patch(conversationId, (items) => items.filter((item) => item.id !== messageId))
-    callbacksRef.current.onRestoreToComposer(message)
+    callbacksRef.current.onRestoreToComposer({
+      ...message,
+      conversationId: message.conversationId ?? conversationId,
+    })
   }, [view, patch])
 
   /** Pi `clear_queue` 退回的原文：出队（含已提交）并写回输入框。 */
@@ -185,6 +190,7 @@ export function useMessageQueue({ onSendMessage, onRestoreToComposer, onPendingC
     }))
     callbacksRef.current.onRestoreToComposer({
       id: nextQueuedId(),
+      conversationId,
       content: trimmed.join('\n\n'),
       attachments: [],
       steering: false,

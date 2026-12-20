@@ -6,6 +6,8 @@ import { onComposerInsert } from '../composerInsert'
 import { SideAskPanel } from './SideAskPanel'
 import {
   clearSideAskSession,
+  disposeSideAskStreamListener,
+  ensureSideAskStreamListener,
   getOrCreateSideAskSession,
   migrateSideAskSession,
   resetSideAskSessionsForTest,
@@ -426,5 +428,25 @@ describe('SideAskPanel', () => {
 
     clearSideAskSession(convKey)
     expect(getOrCreateSideAskSession(convKey).messages).toHaveLength(0)
+  })
+
+  it('retains and invokes the UnlistenFn returned by onSideAskStream, including when disposed mid-flight', async () => {
+    const unlistenFirst = vi.fn()
+    const unlistenSecond = vi.fn()
+    let resolveLate!: (fn: () => void) => void
+    vi.spyOn(chatApi, 'onSideAskStream')
+      .mockResolvedValueOnce(unlistenFirst)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveLate = resolve }))
+
+    await ensureSideAskStreamListener()
+    disposeSideAskStreamListener()
+    expect(unlistenFirst).toHaveBeenCalledTimes(1)
+
+    // Disposing while subscription is still in flight must immediately unlisten once resolved
+    const pending = ensureSideAskStreamListener()
+    disposeSideAskStreamListener()
+    resolveLate(unlistenSecond)
+    await pending
+    expect(unlistenSecond).toHaveBeenCalledTimes(1)
   })
 })

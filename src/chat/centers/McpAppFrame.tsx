@@ -9,9 +9,54 @@ import { htmlThemeCss, readHtmlThemePalette, themedFrameUrl } from '../markdown/
 
 const KIVIO_PREVIEW_KEY = 'kivioHtmlPreview'
 const MCP_APP_PROTOCOL_VERSION = '2026-01-26'
-const FALLBACK_HOST_VERSION = '4.0.8'
+const FALLBACK_HOST_VERSION = '0.0.0'
 const MAX_MESSAGE_CHARS = 4000
 const clampHeight = (height: number) => Math.min(2000, Math.max(80, Math.ceil(height)))
+
+type FrameBridgeState = {
+  loadCount: number
+  initialized: boolean
+  disconnected: boolean
+}
+
+const createBridgeState = (): FrameBridgeState => ({
+  loadCount: 0,
+  initialized: false,
+  disconnected: false,
+})
+
+let cachedHostVersion: string | null = null
+let hostVersionRequest: Promise<string> | null = null
+
+function resolveHostVersion(): Promise<string> {
+  if (cachedHostVersion) return Promise.resolve(cachedHostVersion)
+  if (hostVersionRequest) return hostVersionRequest
+  if (typeof api.getAppVersion !== 'function') {
+    return Promise.resolve(FALLBACK_HOST_VERSION)
+  }
+  hostVersionRequest = api.getAppVersion()
+    .then((version) => {
+      const trimmed = typeof version === 'string' ? version.trim() : ''
+      if (trimmed) {
+        cachedHostVersion = trimmed
+        return trimmed
+      }
+      hostVersionRequest = null
+      return FALLBACK_HOST_VERSION
+    })
+    .catch(() => {
+      hostVersionRequest = null
+      return FALLBACK_HOST_VERSION
+    })
+  return hostVersionRequest
+}
+
+/** @internal Reset module-level version cache for isolated unit tests. */
+// eslint-disable-next-line react-refresh/only-export-components -- test-only helper
+export function resetMcpAppHostVersionCacheForTest(): void {
+  cachedHostVersion = null
+  hostVersionRequest = null
+}
 
 export interface McpAppReference {
   serverId: string
@@ -129,21 +174,21 @@ export function McpAppFrame({
   const dialogRef = useRef<HTMLDialogElement>(null)
 
   const activeInlineWindowRef = useRef<Window | null>(null)
-  const hostVersionRef = useRef(FALLBACK_HOST_VERSION)
+  const inlineBridgeRef = useRef<FrameBridgeState>(createBridgeState())
+  const dialogBridgeRef = useRef<FrameBridgeState>(createBridgeState())
+  const hostVersionRef = useRef(cachedHostVersion ?? FALLBACK_HOST_VERSION)
   /** Once an MCP App reports its own height via SEP-1865 size-changed, ignore fallback bootstrap height pings to prevent feedback loops. */
   const appManagesSizeRef = useRef(false)
 
   useEffect(() => {
     let active = true
-    if (typeof api.getAppVersion === 'function') {
-      void api.getAppVersion()
-        .then((version) => {
-          if (active && typeof version === 'string' && version.trim()) {
-            hostVersionRef.current = version.trim()
-          }
-        })
-        .catch(() => {})
+    if (cachedHostVersion) {
+      hostVersionRef.current = cachedHostVersion
+      return
     }
+    void resolveHostVersion().then((version) => {
+      if (active) hostVersionRef.current = version
+    })
     return () => { active = false }
   }, [])
 
@@ -165,6 +210,8 @@ export function McpAppFrame({
     setPreviewUrl(null)
     setMeasured(false)
     appManagesSizeRef.current = false
+    inlineBridgeRef.current = createBridgeState()
+    dialogBridgeRef.current = createBridgeState()
     void api.loadMcpAppResource(origin)
       .then((loaded) => {
         previewId = loaded.previewId
@@ -203,8 +250,10 @@ export function McpAppFrame({
 
   useEffect(() => {
     // inline 实例始终是 inline（全屏由 dialog 里的独立实例承担），否则切全屏后 inline 会误报 fullscreen。
-    syncThemeAndContext(frameRef.current?.contentWindow, 'inline')
-    if (fullscreen) {
+    if (!inlineBridgeRef.current.disconnected) {
+      syncThemeAndContext(frameRef.current?.contentWindow, 'inline')
+    }
+    if (fullscreen && !dialogBridgeRef.current.disconnected) {
       syncThemeAndContext(dialogFrameRef.current?.contentWindow, 'fullscreen')
     }
   }, [theme, fullscreen, syncThemeAndContext])
@@ -216,9 +265,17 @@ export function McpAppFrame({
     }
   }, [fullscreen, previewUrl, failed])
 
+  const openFullscreen = useCallback(() => {
+    dialogBridgeRef.current = createBridgeState()
+    setFullscreen(true)
+  }, [])
+
   const closeFullscreen = useCallback(() => {
     const dialogWindow = dialogFrameRef.current?.contentWindow
-    if (dialogWindow) postJsonRpcNotification(dialogWindow, 'ui/resource-teardown', {})
+    if (dialogWindow && !dialogBridgeRef.current.disconnected) {
+      postJsonRpcNotification(dialogWindow, 'ui/resource-teardown', {})
+    }
+    dialogBridgeRef.current = createBridgeState()
     setFullscreen(false)
   }, [])
 
@@ -234,6 +291,8 @@ export function McpAppFrame({
       const fromDialog = fullscreen && !!dialog && event.source === dialog
       if (!fromInline && !fromDialog) return
       const target = fromInline ? inline : dialog
+      const bridge = fromInline ? inlineBridgeRef.current : dialogBridgeRef.current
+      if (bridge.disconnected) return
 
       // Support Kivio's built-in preview messages so simple HTML apps work even without the ext-apps SDK.
       if (typeof data[KIVIO_PREVIEW_KEY] === 'string') {
@@ -278,6 +337,13 @@ export function McpAppFrame({
       }
 
       if (method === 'ui/initialize') {
+        if (bridge.initialized) {
+          bridge.disconnected = true
+          if (fromInline) activeInlineWindowRef.current = null
+          postJsonRpcError(target, requestId, -32600, 'Duplicate ui/initialize handshake rejected')
+          return
+        }
+        bridge.initialized = true
         postJsonRpcResult(target, requestId, {
           protocolVersion: MCP_APP_PROTOCOL_VERSION,
           hostInfo: { name: 'Kivio', version: hostVersionRef.current },
@@ -306,7 +372,7 @@ export function McpAppFrame({
           postJsonRpcError(target, requestId, -32602, 'Invalid params: missing tool name')
           return
         }
-        const canReply = () => active && (
+        const canReply = () => active && !bridge.disconnected && (
           target === frameRef.current?.contentWindow || target === dialogFrameRef.current?.contentWindow
         )
         void api.callMcpAppTool({
@@ -347,10 +413,18 @@ export function McpAppFrame({
 
       if (method === 'ui/request-display-mode') {
         const requested = params?.mode
-        if (requested === 'fullscreen' || requested === 'inline') {
-          if (requested === 'inline') closeFullscreen()
-          else setFullscreen(true)
-          postJsonRpcResult(target, requestId, { mode: requested })
+        if (requested === 'inline') {
+          closeFullscreen()
+          postJsonRpcResult(target, requestId, { mode: 'inline' })
+        } else if (requested === 'fullscreen') {
+          if (fullscreen) {
+            postJsonRpcResult(target, requestId, { mode: 'fullscreen' })
+          } else if (navigator.userActivation?.isActive) {
+            openFullscreen()
+            postJsonRpcResult(target, requestId, { mode: 'fullscreen' })
+          } else {
+            postJsonRpcResult(target, requestId, { mode: 'inline' })
+          }
         } else {
           postJsonRpcResult(target, requestId, { mode: fullscreen ? 'fullscreen' : 'inline' })
         }
@@ -367,7 +441,7 @@ export function McpAppFrame({
       active = false
       window.removeEventListener('message', onMessage)
     }
-  }, [previewUrl, fullscreen, closeFullscreen, onSendPrompt, parsedArguments, origin, reference.toolName, reference.toolResult, t.chatMsgOpenLinkFailed, toolCallId])
+  }, [previewUrl, fullscreen, openFullscreen, closeFullscreen, onSendPrompt, parsedArguments, origin, reference.toolName, reference.toolResult, t.chatMsgOpenLinkFailed, toolCallId])
 
   if (failed) return fallback
 
@@ -381,6 +455,13 @@ export function McpAppFrame({
       className={className}
       style={frameHeight === undefined ? undefined : { height: frameHeight }}
       onLoad={(event) => {
+        const bridge = isDialog ? dialogBridgeRef.current : inlineBridgeRef.current
+        bridge.loadCount += 1
+        if (bridge.loadCount > 1) {
+          bridge.disconnected = true
+          if (!isDialog) activeInlineWindowRef.current = null
+          return
+        }
         if (!isDialog) activeInlineWindowRef.current = event.currentTarget.contentWindow
         syncThemeAndContext(event.currentTarget.contentWindow, isDialog ? 'fullscreen' : 'inline')
       }}
@@ -408,7 +489,7 @@ export function McpAppFrame({
           <IconButton size="sm" onClick={() => setReloadNonce((n) => n + 1)} label={t.chatMcpAppReload} disabled={loading}>
             <RotateCw size={14} strokeWidth={2} />
           </IconButton>
-          <IconButton size="sm" onClick={() => setFullscreen(true)} label={t.chatMsgFullscreen} disabled={!previewUrl}>
+          <IconButton size="sm" onClick={openFullscreen} label={t.chatMsgFullscreen} disabled={!previewUrl}>
             <Maximize2 size={14} strokeWidth={2} />
           </IconButton>
         </div>

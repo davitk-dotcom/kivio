@@ -393,6 +393,14 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
           })
         }
         if (route.profile.authorization === 'kivio-link') {
+          if (sendsTokenInClear([], route)) {
+            throw new ConnectionBlockedError({
+              reason: 'configuration',
+              detail: 'Refusing to send Kivio Link credentials over plain HTTP outside Tailscale.',
+              hop: 'device',
+              via: 'direct',
+            })
+          }
           const authorized = await auth.authorizeKivioLinkDpop({
             expectedEnvironmentId: route.target.environmentId,
             directEndpoint: {
@@ -464,9 +472,24 @@ export function createConnectionDriver(options: CreateConnectionDriverOptions): 
           routeSignal.throwIfAborted()
 
           const renewalAbort = new AbortController()
+          const dpopDirectConnection =
+            prepared.httpAuthorization.kind === 'Dpop'
+              ? prepared.httpAuthorization.directConnection
+              : undefined
+          const refreshHttpAuthorization =
+            prepared.httpAuthorization.kind === 'Dpop'
+              ? (rejectedAccessToken?: string, refreshSignal?: AbortSignal) =>
+                  auth.refreshDpopAuthorization({
+                    environmentId: prepared.environmentId,
+                    directConnection: dpopDirectConnection,
+                    rejectedAccessToken,
+                    signal: refreshSignal,
+                  })
+              : undefined
           const session = openEnvironmentRpcSession({
             prepared,
             auth,
+            refreshHttpAuthorization,
             createWebSocket: options.createWebSocket,
             fetchImpl: fetchFn,
             pingIntervalMs: options.pingIntervalMs,

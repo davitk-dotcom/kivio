@@ -125,6 +125,10 @@ function pickerPosition(trigger: HTMLButtonElement) {
 export interface AgentModelPickerProps {
   agentRuntime: AgentRuntimeConfig
   conversationId?: string | null
+  /** 已加载/已知会话所属项目；用于同设备同工作区跨对话共享外部 CLI 模型目录缓存。 */
+  conversationProjectId?: string | null
+  /** 会话独立 worktree 路径；不同 worktree 隔离模型目录缓存。 */
+  conversationWorktreePath?: string | null
   draftProjectId?: string | null
   deviceLabel?: string
   deviceEnvironmentId?: string
@@ -153,6 +157,8 @@ export interface AgentModelPickerProps {
 function AgentModelPickerBase({
   agentRuntime,
   conversationId,
+  conversationProjectId,
+  conversationWorktreePath,
   draftProjectId,
   deviceLabel,
   deviceEnvironmentId,
@@ -179,6 +185,9 @@ function AgentModelPickerBase({
   useLayoutEffect(() => {
     if (readOnly) close()
   }, [readOnly, close])
+  useLayoutEffect(() => {
+    close()
+  }, [conversationId, close])
   usePopoverMenu(open, close, menuRef)
   useLayoutEffect(() => {
     const trigger = triggerRef.current
@@ -211,6 +220,8 @@ function AgentModelPickerBase({
     agentRuntime,
     conversationId,
     projectId: conversationId ? null : draftProjectId,
+    conversationProjectId,
+    worktreePath: conversationWorktreePath,
     readOnly,
     onModelChange: onExternalModelChange,
   })

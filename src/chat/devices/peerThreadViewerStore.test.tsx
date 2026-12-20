@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { peerThreadRelayApi, type PeerThreadStreamEventPayload } from '../../api/peerHandoffContracts'
+import { peerLinksApi, peerThreadRelayApi, type PeerThreadStreamEventPayload } from '../../api/peerHandoffContracts'
+import { AppNoticeHost } from '../../components/AppNotice'
+import * as appNoticeStore from '../../components/appNoticeStore'
 import {
   createBrowserEnvironmentCacheStorage,
   type EnvironmentAuxiliaryCacheStorage,
@@ -331,5 +333,154 @@ describe('peerThreadViewerStore IndexedDB thread snapshot wiring', () => {
       'Snapshot message 1',
       'Follow-up message 2',
     ])
+  })
+
+  it('resets reconnect state on target switch and prevents stale initial history from overwriting newer subscribe snapshot', async () => {
+    let emitEvent!: (event: PeerThreadStreamEventPayload) => void
+    const historyA = deferred<Awaited<ReturnType<typeof peerThreadRelayApi.history>>>()
+    const historyB = deferred<Awaited<ReturnType<typeof peerThreadRelayApi.history>>>()
+    const historyAReturn = deferred<Awaited<ReturnType<typeof peerThreadRelayApi.history>>>()
+    const historySpy = vi.spyOn(peerThreadRelayApi, 'history')
+      .mockReturnValueOnce(historyA.promise)
+      .mockReturnValueOnce(historyB.promise)
+      .mockReturnValueOnce(historyAReturn.promise)
+    vi.spyOn(peerThreadRelayApi, 'onStreamEvent').mockImplementation(async (listener) => {
+      emitEvent = listener
+      return () => {}
+    })
+    vi.spyOn(peerThreadRelayApi, 'subscribe')
+      .mockResolvedValueOnce({
+        subscriptionId: 'sub-a-1',
+        label: 'Remote A',
+        snapshot: {
+          threadId: 'thread-a',
+          title: 'Thread A',
+          messages: [{ id: 'a-live', role: 'assistant', content: 'Newer A from subscribe' }],
+        },
+      })
+      .mockResolvedValueOnce({
+        subscriptionId: 'sub-a-2',
+        label: 'Remote A',
+        snapshot: { threadId: 'thread-a', title: 'Thread A', messages: [] },
+      })
+      .mockResolvedValueOnce({
+        subscriptionId: 'sub-b-1',
+        label: 'Remote B',
+        snapshot: { threadId: 'thread-b', title: 'Thread B', messages: [] },
+      })
+      .mockResolvedValueOnce({
+        subscriptionId: 'sub-a-3',
+        label: 'Remote A',
+        snapshot: { threadId: 'thread-a', title: 'Thread A', messages: [] },
+      })
+    vi.spyOn(peerThreadRelayApi, 'unsubscribe').mockResolvedValue({ stopped: true })
+
+    openPeerThreadViewer({ environmentId: 'env-1', threadId: 'thread-a' })
+    render(<PeerThreadViewerDrawer lang="en" />)
+
+    // Subscribe resolved first with newer message; late initial historyA must NOT overwrite it
+    expect(await screen.findByText('Newer A from subscribe')).toBeInTheDocument()
+    await act(async () => {
+      historyA.resolve({
+        threadId: 'thread-a',
+        messages: [{ id: 'a-stale', role: 'assistant', content: 'Stale A from history' }],
+        hasMore: false,
+        nextCursor: null,
+      })
+    })
+    expect(screen.getByText('Newer A from subscribe')).toBeInTheDocument()
+    expect(screen.queryByText('Stale A from history')).not.toBeInTheDocument()
+
+    // Trigger a live entry + manual reconnect (reconnectNonce > 0) on thread A
+    await act(async () => {
+      emitEvent({
+        subscriptionId: 'sub-a-1',
+        environmentId: 'env-1',
+        threadId: 'thread-a',
+        item: { kind: 'delta', seq: 1, delta: 'delta-from-a' },
+      })
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Resubscribe' }))
+    await waitFor(() => expect(peerThreadRelayApi.subscribe).toHaveBeenCalledTimes(2))
+
+    // Switch to thread B: reconnectNonce must reset to 0, old messages/deltas cleared, and historyB fetched
+    act(() => {
+      openPeerThreadViewer({ environmentId: 'env-1', threadId: 'thread-b' })
+    })
+    await waitFor(() => expect(historySpy).toHaveBeenCalledTimes(2))
+    expect(screen.queryByText('Newer A from subscribe')).not.toBeInTheDocument()
+    expect(screen.queryByText('delta-from-a')).not.toBeInTheDocument()
+
+    await act(async () => {
+      historyB.resolve({
+        threadId: 'thread-b',
+        messages: [{ id: 'b-1', role: 'assistant', content: 'Fresh B history' }],
+        hasMore: false,
+        nextCursor: null,
+      })
+    })
+    expect(await screen.findByText('Fresh B history')).toBeInTheDocument()
+
+    // Switch back to thread A without reconnecting on B (A -> reconnect -> B -> A):
+    // reconnectState must have been cleared on switch to B so A resets to nonce 0, clears B's messages, and fetches fresh history.
+    act(() => {
+      openPeerThreadViewer({ environmentId: 'env-1', threadId: 'thread-a' })
+    })
+    await waitFor(() => expect(historySpy).toHaveBeenCalledTimes(3))
+    expect(screen.queryByText('Fresh B history')).not.toBeInTheDocument()
+
+    await act(async () => {
+      historyAReturn.resolve({
+        threadId: 'thread-a',
+        messages: [{ id: 'a-return', role: 'assistant', content: 'Fresh A on return' }],
+        hasMore: false,
+        nextCursor: null,
+      })
+    })
+    expect(await screen.findByText('Fresh A on return')).toBeInTheDocument()
+  })
+
+  it('cleans up stream listener on mid-flight unmount or subscribe error, dismisses on Escape, and avoids double error notifications', async () => {
+    const unlistenInFlight = vi.fn()
+    const listenDeferred = deferred<() => void>()
+    const unlistenOnFail = vi.fn()
+    vi.spyOn(peerThreadRelayApi, 'history').mockResolvedValue({
+      threadId: 't-1',
+      messages: [],
+      hasMore: false,
+      nextCursor: null,
+    })
+    vi.spyOn(peerThreadRelayApi, 'onStreamEvent')
+      .mockReturnValueOnce(listenDeferred.promise)
+      .mockResolvedValueOnce(unlistenOnFail)
+    const subscribeSpy = vi.spyOn(peerThreadRelayApi, 'subscribe')
+      .mockRejectedValueOnce(new Error('subscribe boom'))
+    vi.spyOn(peerThreadRelayApi, 'unsubscribe').mockResolvedValue({ stopped: true })
+
+    // 1. Unmount while onStreamEvent is still pending -> late unlisten invoked and subscribe never called
+    openPeerThreadViewer({ environmentId: 'env-1', threadId: 't-1' })
+    const first = render(<PeerThreadViewerDrawer lang="en" />)
+    first.unmount()
+    await act(async () => { listenDeferred.resolve(unlistenInFlight) })
+    expect(unlistenInFlight).toHaveBeenCalledTimes(1)
+    expect(subscribeSpy).not.toHaveBeenCalled()
+
+    // 2. Subscribe failure immediately cleans up unlistenStream
+    openPeerThreadViewer({ environmentId: 'env-1', threadId: 't-2' })
+    const notifySpy = vi.spyOn(appNoticeStore, 'notifyError')
+    vi.spyOn(peerLinksApi, 'mintClientPairing').mockRejectedValueOnce(new Error('pairing denied'))
+    render(<><PeerThreadViewerDrawer lang="en" /><AppNoticeHost lang="en" /></>)
+    await waitFor(() => expect(unlistenOnFail).toHaveBeenCalledTimes(1))
+
+    // 3. Connect-to-interact error calls notifyError once without also overwriting errorMessage ErrorNotice
+    notifySpy.mockClear()
+    fireEvent.click(screen.getByTestId('peer-thread-connect-interact-btn'))
+    await waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1))
+    expect(notifySpy).toHaveBeenCalledWith('pairing denied')
+    expect(screen.queryAllByText('pairing denied')).toHaveLength(1)
+
+    // 4. Escape dismisses the drawer
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByTestId('peer-thread-viewer-drawer')).toBeNull())
   })
 })

@@ -1,4 +1,4 @@
-import { getComposerDraft, setComposerDraft } from './composerDraft'
+import { updateComposerDraft, type BotDirectReplyQuote } from './composerDraft'
 import { restoreImageReferences } from './attachmentPresentation'
 import type { PendingAttachment } from './types'
 
@@ -35,15 +35,18 @@ export function onComposerTextInsert(cb: Listener, draftKey?: string): () => voi
   }
 }
 
-export function insertTextIntoComposer(text: string, attachments: PendingAttachment[] = []): void {
-  if (!text && attachments.length === 0) return
-  const active = textListeners[textListeners.length - 1]
-  const textDraftKey = active?.draftKey
-  // 文本信号和会话切换可能发生在同一次 React 更新里（首条「回到这里」会从底栏
-  // InputBar 切到欢迎页 InputBar）。只 setState 会把文字留在即将卸载的旧组件里；先同步写入
-  // 当前草稿，使新挂载的 InputBar 也能读到。随后 listener 仍负责即时更新未卸载的输入框。
-  if (textDraftKey) {
-    const current = getComposerDraft(textDraftKey) ?? { input: '', quotes: [], attachments: [] }
+export function hasActiveComposerForDraft(targetDraftKey: string): boolean {
+  return textListeners[textListeners.length - 1]?.draftKey === targetDraftKey
+}
+
+export function mergeTextIntoComposerDraft(
+  targetDraftKey: string,
+  text: string,
+  attachments: PendingAttachment[] = [],
+  botDirectReply?: BotDirectReplyQuote,
+): void {
+  if (!text && attachments.length === 0 && !botDirectReply) return
+  updateComposerDraft(targetDraftKey, (current) => {
     const restored = restoreImageReferences(text, attachments)
     const needsSpace = restored.text.length > 0 && current.input.length > 0
       && !current.input.endsWith(' ')
@@ -52,13 +55,26 @@ export function insertTextIntoComposer(text: string, attachments: PendingAttachm
     const existing = restored.attachments.some(attachment => attachment.offset !== undefined)
       ? current.attachments.map(attachment => ({ ...attachment, offset: Math.min(attachment.offset ?? current.input.length, current.input.length) }))
       : current.attachments
-    setComposerDraft(textDraftKey, {
+    return {
       ...current,
       input: prefix + restored.text,
       attachments: [...existing, ...restored.attachments
-        .filter(attachment => !current.attachments.some(existing => existing.path === attachment.path))
+        .filter(attachment => !current.attachments.some(existingItem => existingItem.path === attachment.path))
         .map(attachment => attachment.offset === undefined ? attachment : { ...attachment, offset: prefix.length + attachment.offset })],
-    })
+      ...(botDirectReply ? { botDirectReply } : {}),
+    }
+  })
+}
+
+export function insertTextIntoComposer(text: string, attachments: PendingAttachment[] = []): void {
+  if (!text && attachments.length === 0) return
+  const active = textListeners[textListeners.length - 1]
+  const textDraftKey = active?.draftKey
+  // 文本信号和会话切换可能发生在同一次 React 更新里（首条「回到这里」会从底栏
+  // InputBar 切到欢迎页 InputBar）。只 setState 会把文字留在即将卸载的旧组件里；先同步写入
+  // 当前草稿，使新挂载的 InputBar 也能读到。随后 listener 仍负责即时更新未卸载的输入框。
+  if (textDraftKey) {
+    mergeTextIntoComposerDraft(textDraftKey, text, attachments)
   }
   active?.listener(text)
 }

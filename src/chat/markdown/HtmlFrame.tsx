@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useT } from '../../components/i18n'
 import { Code2, ExternalLink, Maximize2, X } from 'lucide-react'
 import { api } from '../../api/tauri'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import { useThemeKey } from '../chatTheme'
@@ -144,7 +145,7 @@ export function HtmlFrame({
   /** The source identifies a saved html_render attachment across mounts. */
   published?: boolean
   onSource?: () => void
-  onOpenInBrowser: (themeCss: string) => void
+  onOpenInBrowser?: (themeCss: string) => void
   onSendPrompt?: (prompt: string) => void
   fullscreenHtml?: string
   /** When set, streams incremental DOM patches into the mounted iframe without reloading it. */
@@ -327,9 +328,11 @@ export function HtmlFrame({
           {onSource && <IconButton size="sm" onClick={onSource} label={t.chatMsgViewSource}>
             <Code2 size={14} strokeWidth={2} />
           </IconButton>}
-          <IconButton size="sm" onClick={() => onOpenInBrowser(htmlThemeCss())} label={t.chatMsgOpenInBrowser}>
-            <ExternalLink size={14} strokeWidth={2} />
-          </IconButton>
+          {onOpenInBrowser && !isRemoteWebSession() && (
+            <IconButton size="sm" onClick={() => onOpenInBrowser(htmlThemeCss())} label={t.chatMsgOpenInBrowser}>
+              <ExternalLink size={14} strokeWidth={2} />
+            </IconButton>
+          )}
         </div>
       </div>
       {fullscreen && src ? (

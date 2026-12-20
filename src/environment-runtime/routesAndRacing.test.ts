@@ -309,4 +309,110 @@ describe('Multi-Route Priority, Anti-Downgrade, 500ms Head-Start Racing & 60s Ho
     expect(supervisor.getState().activeRouteId).toBe('c-lan')
     supervisor.dispose()
   })
+
+  it('blocks Kivio Link OwnerFullDevice token downgrade to plain HTTP LAN/public learned routes while allowing HTTPS and Tailscale', async () => {
+    const relay = makeRelayRoute('env-1')
+    const persistedHttpLan = makeDirectRoute(
+      'env-1',
+      'learned:env-1:http://192.168.1.51:3773',
+      'http://192.168.1.51:3773',
+      { learned: true, authorization: 'kivio-link' },
+    )
+    const persistedHttpPublic = makeDirectRoute(
+      'env-1',
+      'learned:env-1:http://studio.example.com:3773',
+      'http://studio.example.com:3773',
+      { learned: true, authorization: 'kivio-link' },
+    )
+    const httpsLan = makeDirectRoute(
+      'env-1',
+      'learned:env-1:https://192.168.1.51:3773',
+      'https://192.168.1.51:3773',
+      { learned: true, authorization: 'kivio-link' },
+    )
+    const tailscaleHttp = makeDirectRoute(
+      'env-1',
+      'learned:env-1:http://100.64.0.12:3773',
+      'http://100.64.0.12:3773',
+      { learned: true, authorization: 'kivio-link', network: 'tailscale' },
+    )
+    const tailscaleMagicDns = makeDirectRoute(
+      'env-1',
+      'learned:env-1:http://studio.tail99.ts.net:3773',
+      'http://studio.tail99.ts.net:3773',
+      { learned: true, authorization: 'kivio-link' },
+    )
+
+    const allRoutes = [persistedHttpLan, persistedHttpPublic, httpsLan, tailscaleHttp, tailscaleMagicDns, relay]
+    expect(sendsTokenInClear(allRoutes, persistedHttpLan)).toBe(true)
+    expect(sendsTokenInClear(allRoutes, persistedHttpPublic)).toBe(true)
+    expect(sendsTokenInClear(allRoutes, httpsLan)).toBe(false)
+    expect(sendsTokenInClear(allRoutes, tailscaleHttp)).toBe(false)
+    expect(sendsTokenInClear(allRoutes, tailscaleMagicDns)).toBe(false)
+
+    // usableRoutes strips persisted plain-HTTP Kivio Link learned routes from disk catalogs.
+    const diskEntry = entryWithRoutes(
+      { target: persistedHttpLan.target, profile: persistedHttpLan.profile, enabled: true },
+      [persistedHttpLan, persistedHttpPublic, relay],
+    )
+    expect(usableRoutes(diskEntry).map((r) => connectionRouteId(r.target))).toEqual(['kivio-link'])
+
+    // mergeLearnedRoutes from KivioLink rejects plain HTTP LAN/public even when allowInsecure=true,
+    // prunes any legacy persisted plain-HTTP Kivio Link route, and keeps HTTPS + Tailscale endpoints.
+    const merged = mergeLearnedRoutes({
+      entry: diskEntry,
+      activeRoute: relay,
+      allowInsecure: true,
+      reported: [
+        { httpBaseUrl: 'http://127.0.0.1:3773' },
+        { httpBaseUrl: 'http://192.168.1.51:3773', kind: 'lan' },
+        { httpBaseUrl: 'http://studio.example.com:3773', kind: 'public' },
+        { httpBaseUrl: 'http://100.64.0.12:3773', kind: 'tailnet' },
+        { httpBaseUrl: 'https://192.168.1.52:3773', kind: 'lan' },
+      ],
+    })
+    expect(merged).not.toBeNull()
+    const mergedUrls = merged!
+      .map((r) => (r.profile?.kind === 'DirectProfile' ? r.profile.httpBaseUrl : r.target.kind))
+    expect(mergedUrls).not.toContain('http://127.0.0.1:3773/')
+    expect(mergedUrls).not.toContain('http://192.168.1.51:3773/')
+    expect(mergedUrls).not.toContain('http://studio.example.com:3773/')
+    expect(mergedUrls).toContain('http://100.64.0.12:3773/')
+    expect(mergedUrls).toContain('https://192.168.1.52:3773/')
+
+    // EnvironmentSupervisor background better-route check must NEVER preflight or upgrade to
+    // a persisted plain-HTTP Kivio Link learned route.
+    const preflightSpy = vi.fn(async (): Promise<RoutePreflight> => 'ready')
+    const driver: ConnectionDriver = {
+      connect: vi.fn(async (): Promise<EnvironmentConnectionLease> => {
+        const prepared: PreparedConnection = {
+          environmentId: 'env-1',
+          label: 'Studio',
+          target: relay.target,
+          httpBaseUrl: 'https://link.kivio-desktop.xyz/t/env-1',
+          socketUrl: 'wss://link.kivio-desktop.xyz/t/env-1/ws/v1',
+          httpAuthorization: { kind: 'Bearer', token: 'tok' },
+        }
+        return {
+          prepared,
+          session: makeFakeSession(prepared),
+          cleanup: vi.fn(),
+          refusedRouteIds: [],
+        }
+      }),
+      preflight: preflightSpy,
+      checkHost: vi.fn(async (): Promise<RouteCheck> => 'answered'),
+    }
+    const supervisor = new EnvironmentSupervisor({
+      entry: diskEntry,
+      driver,
+      betterRouteCheckIntervalMs: 60_000,
+    })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(supervisor.getState().activeRouteId).toBe('kivio-link')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(preflightSpy).not.toHaveBeenCalled()
+    expect(supervisor.getState().activeRouteId).toBe('kivio-link')
+    supervisor.dispose()
+  })
 })

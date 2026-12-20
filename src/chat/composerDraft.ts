@@ -101,7 +101,7 @@ function fromPersistedDraft(persisted: PersistedComposerDraft): ComposerDraft {
   }
 }
 
-function isEmptyDraft(draft: ComposerDraft): boolean {
+export function isEmptyDraft(draft: ComposerDraft): boolean {
   return (
     !draft.input &&
     draft.quotes.length === 0 &&

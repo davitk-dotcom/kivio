@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type Dispatch,
@@ -11,7 +12,7 @@ import { api } from '../../api/tauri'
 import { dismissNotice, publishNotice } from '../../components/appNoticeStore'
 import { chatApi } from '../api'
 import { latestClearBoundaryId } from '../contextClearBoundary'
-import { mergeContextMeasurement } from '../contextPanel'
+import { keepNewerContextMeasurement, mergeContextMeasurement, type ContextMeasurementIncoming } from '../contextPanel'
 import type { Conversation, ConversationContextState, ContextCompactionResult } from '../types'
 import { useTauriEvent } from './useTauriEvent'
 
@@ -63,6 +64,9 @@ export function useConversationContext({
   setCurrentConversation,
   refreshSidebar,
 }: UseConversationContextOptions) {
+  const loadedId = currentConversation?.id ?? null
+  const loadedIdRef = useRef(loadedId)
+  const pendingContextRef = useRef<{ id: string; updates: ContextMeasurementIncoming[] } | null>(null)
   const contextState = currentConversation?.context_state ?? currentConversation?.contextState ?? null
   const setContextState = useCallback((update: SetStateAction<ConversationContextState | null>) => {
     setCurrentConversation((conversation) => {
@@ -73,6 +77,31 @@ export function useConversationContext({
       return { ...conversation, context_state: next ?? undefined, contextState: next ?? undefined }
     })
   }, [setCurrentConversation])
+  const applyMeasurement = useCallback((id: string, ...updates: ContextMeasurementIncoming[]) => {
+    if (loadedIdRef.current !== id) {
+      const pending = pendingContextRef.current
+      if (pending?.id === id) pending.updates.push(...updates)
+      else pendingContextRef.current = { id, updates }
+      return
+    }
+    setCurrentConversation((conversation) => {
+      if (!conversation || conversation.id !== id) return conversation
+      const previous = conversation.context_state ?? conversation.contextState ?? null
+      let next = previous
+      for (const update of updates) next = mergeContextMeasurement(next, update)
+      if (next === previous) return conversation
+      return { ...conversation, context_state: next ?? undefined, contextState: next ?? undefined }
+    })
+  }, [setCurrentConversation])
+
+  useLayoutEffect(() => {
+    loadedIdRef.current = loadedId
+    const pending = pendingContextRef.current
+    if (loadedId && pending && pending.id === loadedId) {
+      pendingContextRef.current = null
+      applyMeasurement(loadedId, ...pending.updates)
+    }
+  }, [applyMeasurement, loadedId])
   const [contextLoading, setContextLoading] = useState(false)
   const [contextError, setContextError] = useState('')
   const compactionErrorsRef = useRef<Map<string, string>>(new Map())
@@ -164,6 +193,7 @@ export function useConversationContext({
       compactionErrorsRef.current.delete(conversationId)
       dismissNotice(`context-compaction-error-${conversationId}`)
       if (currentConversationIdRef.current === conversationId) {
+        setCurrentConversation((current) => keepNewerContextMeasurement(result.conversation, current))
         patchContextState(result.contextState)
         refreshSidebar()
       }
@@ -179,7 +209,7 @@ export function useConversationContext({
     }
   }, [
     compactingConversationIds, currentConversationIdRef,
-    markConversationCompacting, patchContextState, refreshSidebar,
+    markConversationCompacting, patchContextState, refreshSidebar, setCurrentConversation,
   ])
 
   const compressCurrent = useCallback(async () => {
@@ -196,7 +226,7 @@ export function useConversationContext({
       compactionErrorsRef.current.delete(conversationId)
       dismissNotice(`context-compaction-error-${conversationId}`)
       if (currentConversationIdRef.current === conversationId) {
-        setCurrentConversation(result.conversation)
+        setCurrentConversation((current) => keepNewerContextMeasurement(result.conversation, current))
         const latestId = latestClearBoundaryId(result.contextState)
         if (latestId) flashClearBoundary(latestId)
         patchContextState(result.contextState)
@@ -217,16 +247,15 @@ export function useConversationContext({
     // Provider prompt reports arrive independently of the persisted snapshot.
     // A history rewrite clears the report until the next API measurement.
     if (payload.live) {
-      const live = payload.live
-      setContextState((prev) => mergeContextMeasurement(prev, { kind: 'live', usage: live }))
+      applyMeasurement(currentConversationId, { kind: 'live', usage: payload.live })
       return
     }
     if (!payload.contextState) return
     compactionErrorsRef.current.delete(currentConversationId)
     dismissNotice(`context-compaction-error-${currentConversationId}`)
-    patchContextState(payload.contextState)
+    applyMeasurement(currentConversationId, { kind: 'snapshot', state: payload.contextState })
     setContextError('')
-  }, [patchContextState, setContextState])
+  })
 
   useTauriEvent(api.onChatCompaction, (payload) => {
     const conversationId = payload.conversationId

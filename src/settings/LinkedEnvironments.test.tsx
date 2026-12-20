@@ -1,22 +1,26 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { LinkedEnvironments } from './LinkedEnvironments'
-import { peerSettingsApi } from '../api/tauri'
+import { peerLinksApi } from '../api/peerHandoffContracts'
 import { AppNoticeHost } from '../components/AppNotice'
 
-vi.mock('../api/tauri', () => ({
-  peerSettingsApi: {
+vi.mock('../api/peerHandoffContracts', () => ({
+  peerLinksApi: {
     list: vi.fn(),
     targets: vi.fn(async () => ({ targets: [] })),
-    connect: vi.fn(async () => ({ linked: 'target', notified: true })),
-    decide: vi.fn(async () => ({})),
-    dismiss: vi.fn(), revoke: vi.fn(), invite: vi.fn(),
+    connectLegacy: vi.fn(async () => ({ linked: 'target', notified: true })),
+    decideTask: vi.fn(async () => undefined),
+    dismissRequest: vi.fn(),
+    revokeIncoming: vi.fn(),
+    invite: vi.fn(),
+    link: vi.fn(),
+    unlink: vi.fn(),
   },
 }))
 
 describe('Linked environments settings', () => {
   it('collects an invitation through a masked field and previews the full incoming task before approval', async () => {
-    vi.mocked(peerSettingsApi.list).mockResolvedValue({
+    vi.mocked(peerLinksApi.list).mockResolvedValue({
       requests: [{ id: 'request', hint: 'Build machine', thread: 'source' }],
       incoming: [{ id: 'link', name: 'Build workspace', paired: true, repeatable_task: null,
         tasks: [{ id: 'task', title: 'Review source', text: 'Read the release metadata.', route: { agent: 'pi', project_id: 'release-project' }, output_schema: { type: 'string' } }] }],
@@ -27,23 +31,23 @@ describe('Linked environments settings', () => {
     expect(screen.getByText('pi')).toBeVisible()
     expect(screen.getByText('release-project')).toBeVisible()
     expect(screen.getByText('Requested JSON result schema')).toBeVisible()
-    expect(peerSettingsApi.decide).not.toHaveBeenCalled()
+    expect(peerLinksApi.decideTask).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Approve and run' }))
-    await waitFor(() => expect(peerSettingsApi.decide).toHaveBeenCalledWith('link', 'task', true))
+    await waitFor(() => expect(peerLinksApi.decideTask).toHaveBeenCalledWith('link', 'task', true))
     fireEvent.click(await screen.findByRole('button', { name: 'Enter invitation' }))
     const code = await screen.findByLabelText('Target invitation')
     expect(code).toHaveAttribute('type', 'password')
     fireEvent.change(code, { target: { value: 'test-only-private-invitation' } })
     fireEvent.change(screen.getByLabelText('Local forwarded port'), { target: { value: '30001' } })
     fireEvent.click(screen.getByRole('button', { name: 'Approve connection' }))
-    await waitFor(() => expect(peerSettingsApi.connect).toHaveBeenCalledWith('request', 'test-only-private-invitation', 30001))
+    await waitFor(() => expect(peerLinksApi.connectLegacy).toHaveBeenCalledWith('request', 'test-only-private-invitation', 30001))
     expect(await screen.findByText('Connected and notified the requesting conversation')).toBeVisible()
     expect(screen.queryByLabelText('Target invitation')).toBeNull()
   })
 
   it('retries consecutive list failures without toasts and stops polling when closed', async () => {
     vi.useFakeTimers()
-    const list = vi.mocked(peerSettingsApi.list).mockClear()
+    const list = vi.mocked(peerLinksApi.list).mockClear()
       .mockRejectedValueOnce(new Error('First network error'))
       .mockRejectedValueOnce(new Error('Second network error'))
       .mockResolvedValue({ incoming: [], requests: [{ id: 'new', hint: 'Recovered request', thread: 'sender' }] })
@@ -66,8 +70,8 @@ describe('Linked environments settings', () => {
   })
 
   it('ignores a list response from the previous open session', async () => {
-    let finish: (value: Awaited<ReturnType<typeof peerSettingsApi.list>>) => void = () => {}
-    vi.mocked(peerSettingsApi.list)
+    let finish: (value: Awaited<ReturnType<typeof peerLinksApi.list>>) => void = () => {}
+    vi.mocked(peerLinksApi.list)
       .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
       .mockResolvedValue({ incoming: [], requests: [{ id: 'current', hint: 'Current request', thread: 'sender' }] })
     render(<LinkedEnvironments zh={false} />)

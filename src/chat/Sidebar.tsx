@@ -62,6 +62,39 @@ import { SidebarBotsSection } from './bots/SidebarBotsSection'
 import { useBotsSnapshot } from './bots/botsStore'
 import { ConversationSearchDialog } from './ConversationSearchDialog'
 
+interface SidebarSessionSnapshot {
+  conversations: ConversationListItem[]
+  delegatedParents: SidebarConversations['delegatedParents']
+  projects: ChatProject[]
+  sets: ChatSet[]
+  assistants: ChatAssistant[]
+  conversationPins: Record<string, ConversationPin[]>
+  rowsReady: boolean
+  groupsReady: boolean
+}
+
+const MAX_SESSION_SIDEBAR_SNAPSHOTS = 8
+const sessionSidebarSnapshots = new Map<number, SidebarSessionSnapshot>()
+
+function updateSessionSidebarSnapshot(session: number, patch: Partial<SidebarSessionSnapshot>) {
+  if (session <= 0) return
+  const previous = sessionSidebarSnapshots.get(session) ?? {
+    conversations: [],
+    delegatedParents: {},
+    projects: [],
+    sets: [],
+    assistants: [],
+    conversationPins: {},
+    rowsReady: false,
+    groupsReady: false,
+  }
+  sessionSidebarSnapshots.delete(session)
+  sessionSidebarSnapshots.set(session, { ...previous, ...patch })
+  if (sessionSidebarSnapshots.size > MAX_SESSION_SIDEBAR_SNAPSHOTS) {
+    sessionSidebarSnapshots.delete(sessionSidebarSnapshots.keys().next().value!)
+  }
+}
+
 function resolveChatUserProfile(
   chat?: { userDisplayName?: string; userAvatar?: string } | null,
 ): ChatUserProfile {
@@ -216,8 +249,8 @@ export interface SidebarProps {
   onOpenInPopout?: (conversationId: string) => void | Promise<void>
   onConversationDeleted?: (id: string) => void
   onForceDropConversation?: (id: string) => void
-  /** 真实会话列表 refetch 落地后回调（父组件据此剪枝乐观条目，见 visibleConversations 注释）。 */
-  onConversationsLoaded?: () => void
+  /** 真实会话列表 refetch 落地后回调（父组件据此对账运行态并剪枝乐观条目，见 visibleConversations 注释）。 */
+  onConversationsLoaded?: (catalog?: SidebarConversations) => void
   onOpenSettings: (tab?: 'about' | 'sessions') => void
   onOpenExtensionsItem: (item: ExtensionsNavItem) => void
   onSelectLang: (lang: Lang) => void
@@ -597,20 +630,46 @@ export const Sidebar = memo(function Sidebar({
   const [conversations, setConversations] = useState<ConversationListItem[]>([])
   const [delegatedParents, setDelegatedParents] = useState<SidebarConversations['delegatedParents']>({})
   const [pendingParents, setPendingParents] = useState<string[]>([])
+  const [hasAuthoritativeCatalogRuns, setHasAuthoritativeCatalogRuns] = useState(false)
   const view = useSyncExternalStore(subscribeEnvironmentView, environmentView)
+  const { unread: unreadNotices } = useDeviceNotices()
+  const directory = useSidebarDevices(!!onNavigateDevice)
+  const activeDevice = directory.catalog.find(host => host.environmentId === directory.owner)
   useTauriEvent(watchPendingDelegationParents, parents => {
     setPendingParents(previous => previous.length === parents.length && previous.every((id, i) => id === parents[i])
       ? previous : parents)
   }, [view])
+  const effectiveGeneratingConversationIds = useMemo(() => {
+    if (hasAuthoritativeCatalogRuns || view.primaryLocal || !activeDevice?.ready || !activeDevice.snapshot) {
+      return generatingConversationIds
+    }
+    let merged: Set<string> | null = null
+    for (const thread of activeDevice.snapshot.threads) {
+      if (thread.status === 'running' && !generatingConversationIds.has(thread.id)) {
+        merged ??= new Set(generatingConversationIds)
+        merged.add(thread.id)
+      }
+    }
+    return merged ?? generatingConversationIds
+  }, [activeDevice, generatingConversationIds, hasAuthoritativeCatalogRuns, view.primaryLocal])
   const waitingConversations = useMemo(() => {
-    if (!pendingParents.length) return interactionWaits
+    const shellThreads = !hasAuthoritativeCatalogRuns && !view.primaryLocal && activeDevice?.ready
+      ? activeDevice.snapshot?.threads
+      : undefined
+    const hasShellWaits = Boolean(shellThreads?.some(thread => thread.waitKind))
+    if (!pendingParents.length && !hasShellWaits) return interactionWaits
     const waits = new Map<string, SidebarWaitKind>(interactionWaits)
+    if (shellThreads) {
+      for (const thread of shellThreads) {
+        if (thread.waitKind && !waits.has(thread.id)) waits.set(thread.id, thread.waitKind)
+      }
+    }
     for (const id of pendingParents) {
       const rowId = delegatedParents[id]?.id ?? id
-      if (!waits.has(rowId) && !generatingConversationIds.has(rowId)) waits.set(rowId, 'delegation')
+      if (!waits.has(rowId) && !effectiveGeneratingConversationIds.has(rowId)) waits.set(rowId, 'delegation')
     }
     return waits
-  }, [pendingParents, delegatedParents, generatingConversationIds, interactionWaits])
+  }, [activeDevice, delegatedParents, effectiveGeneratingConversationIds, hasAuthoritativeCatalogRuns, interactionWaits, pendingParents, view.primaryLocal])
   const { tasks: scheduledTasks } = useScheduledTasks()
   const chatApi = useMemo(() => view.environmentId ? chatApiFor(view) : standaloneApi, [view])
   const { bots } = useBotsSnapshot()
@@ -696,14 +755,17 @@ export const Sidebar = memo(function Sidebar({
   // The window's tab, collapsed groups, scroll container and bot rows stay mounted.
   const [source, setSource] = useState(view)
   if (source !== view) {
+    const nextSession = environmentReadScope()
+    const warm = nextSession > 0 ? sessionSidebarSnapshots.get(nextSession) : undefined
     setSource(view)
-    setConversations([])
-    setDelegatedParents({})
+    setConversations(warm?.conversations ?? [])
+    setDelegatedParents(warm?.delegatedParents ?? {})
     setPendingParents([])
-    setProjects([])
-    setSets([])
-    setAssistants([])
-    setConversationPins({})
+    setHasAuthoritativeCatalogRuns(false)
+    setProjects(warm?.projects ?? [])
+    setSets(warm?.sets ?? [])
+    setAssistants(warm?.assistants ?? [])
+    setConversationPins(warm?.conversationPins ?? {})
     setPinOverrides({})
     setSuppressedConversationIds(new Set())
     setTitleGeneratingIds(new Set())
@@ -718,9 +780,9 @@ export const Sidebar = memo(function Sidebar({
     setSetDialogSaving(false)
     setSectionMenuAnchor(null)
     setFlatScope(initialFlatScope(flatView))
-    setRowsReady(false)
-    setGroupsReady(false)
-    setLoading(true)
+    setRowsReady(warm?.rowsReady ?? false)
+    setGroupsReady(warm?.groupsReady ?? false)
+    setLoading(!(warm?.rowsReady || warm?.groupsReady))
   }
   const sectionMenuButtonRef = useRef<HTMLButtonElement>(null)
   const [userProfile, setUserProfile] = useState(() => resolveChatUserProfile())
@@ -797,13 +859,24 @@ export const Sidebar = memo(function Sidebar({
               setConversations(catalog.conversations)
               setComposerConversationsLocal(catalog.conversations)
               setDelegatedParents(catalog.delegatedParents)
+              updateSessionSidebarSnapshot(session, {
+                conversations: catalog.conversations,
+                delegatedParents: catalog.delegatedParents,
+                rowsReady: true,
+              })
+              if (Array.isArray(catalog.runningConversationIds)) {
+                setHasAuthoritativeCatalogRuns(true)
+              }
               // Show progress even when events arrive faster than the round trip.
               // Only the final read can retire items created during an earlier one.
-              if (!request.queued) sidebarInputsRef.current.onConversationsLoaded?.()
+              if (!request.queued) sidebarInputsRef.current.onConversationsLoaded?.(catalog)
               setLoading(false)
             }),
             rowsOnly ? undefined : chatApi.getAssistants().then(value => {
-              if (isCurrent() && (!request.queued || request.queued.rowsOnly)) setAssistants(value)
+              if (isCurrent() && (!request.queued || request.queued.rowsOnly)) {
+                setAssistants(value)
+                updateSessionSidebarSnapshot(session, { assistants: value })
+              }
             }),
             rowsOnly ? undefined : Promise.allSettled([
               chatApi.getProjects(), chatApi.getSets(), chatApi.getConversationPins(),
@@ -820,6 +893,12 @@ export const Sidebar = memo(function Sidebar({
               setSets(setResult.value)
               pinScope.current = session
               setConversationPins(pinResult.value)
+              updateSessionSidebarSnapshot(session, {
+                projects: projectResult.value,
+                sets: setResult.value,
+                conversationPins: pinResult.value,
+                groupsReady: true,
+              })
               // A late response must never clear the group the user has since
               // selected using a closure from a previous navigation.
               const inputs = sidebarInputsRef.current
@@ -933,6 +1012,7 @@ export const Sidebar = memo(function Sidebar({
       await loadSidebarData({ silent: true })
     } catch (err) {
       console.error('Failed to pin conversation:', err)
+      void notifyError(err instanceof Error ? err.message : String(err))
       await loadSidebarData({ silent: true })
     } finally {
       setPinOverrides((previous) => {
@@ -1056,6 +1136,7 @@ export const Sidebar = memo(function Sidebar({
       await loadSidebarData({ silent: true })
     } catch (err) {
       console.error('Failed to move conversation:', err)
+      void notifyError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -1070,6 +1151,7 @@ export const Sidebar = memo(function Sidebar({
       await loadSidebarData({ silent: true })
     } catch (err) {
       console.error('Failed to move conversation to set:', err)
+      void notifyError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -1118,6 +1200,7 @@ export const Sidebar = memo(function Sidebar({
       await loadSidebarData({ silent: true })
     } catch (err) {
       console.error('Failed to delete set:', err)
+      void notifyError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -1212,20 +1295,35 @@ export const Sidebar = memo(function Sidebar({
       : t.chatDeleteAllConfirm
     if (!(await confirmDialog({ message: confirmText.replace('{count}', String(targetConversations.length)), confirmLabel: t.dialogDelete, danger: true }))) return
     try {
-      await Promise.all(targetConversations.map((conv) => chatApi.deleteConversation(conv.id)))
+      const results = await Promise.allSettled(
+        targetConversations.map((conv) => chatApi.deleteConversation(conv.id)),
+      )
       const affectedIds = new Set<string>()
-      for (const conv of targetConversations) {
-        for (const targetId of delegatedScopeIds(conv.id)) {
-          affectedIds.add(targetId)
-          onForceDropConversation?.(targetId)
+      const failedMessages: string[] = []
+      results.forEach((result, index) => {
+        const conv = targetConversations[index]
+        if (result.status === 'fulfilled') {
+          for (const targetId of delegatedScopeIds(conv.id)) {
+            affectedIds.add(targetId)
+            onForceDropConversation?.(targetId)
+          }
+        } else {
+          failedMessages.push(result.reason instanceof Error ? result.reason.message : String(result.reason))
         }
-      }
+      })
       if (currentConversationId && affectedIds.has(currentConversationId)) {
         onConversationDeleted?.(currentConversationId)
       }
-      await loadSidebarData({ silent: true })
+      if (failedMessages.length > 0) {
+        console.error('Failed to clear conversations:', failedMessages)
+        void notifyError(t.chatDeleteConversationFailed + failedMessages[0])
+      }
     } catch (err) {
       console.error('Failed to clear conversations:', err)
+      const message = err instanceof Error ? err.message : String(err)
+      void notifyError(t.chatDeleteConversationFailed + message)
+    } finally {
+      await loadSidebarData({ silent: true })
     }
   }
 
@@ -1258,7 +1356,7 @@ export const Sidebar = memo(function Sidebar({
       // 删除/归档路径走 onForceDropConversation 即时摘除，其余由 refetch 落地时父组件的
       // onConversationsLoaded 剪枝（只留仍在 generating 的乐观项）兜底。
       if (!real) return true
-      if (generatingConversationIds.has(item.id)) return true
+      if (effectiveGeneratingConversationIds.has(item.id)) return true
       // 真实条目仍是占位标题「新对话」说明它落后于乐观条目（乐观条目持有刚持久化的最新数据）：
       // 首轮完成后、refetch 落地前，真实列表里这条还是旧快照 —— 直接切过去会让标题动效
       // 先倒退成「新对话」再跳成生成标题，且行实例销毁重建导致 SwapTitle 过渡不触发。
@@ -1270,7 +1368,7 @@ export const Sidebar = memo(function Sidebar({
       ...visibleOptimisticConversations,
       ...withOpen.filter((item) => !optimisticIds.has(item.id)),
     ], pinOverrides)
-  }, [conversations, delegatedParents, generatingConversationIds, sidebarOpenConversation, optimisticConversations, pinOverrides, suppressedConversationIds])
+  }, [conversations, delegatedParents, effectiveGeneratingConversationIds, sidebarOpenConversation, optimisticConversations, pinOverrides, suppressedConversationIds])
 
   const projectConversationMap = useMemo(() => {
     const map = new Map<string, ForkConversationGroup[]>()
@@ -1287,8 +1385,6 @@ export const Sidebar = memo(function Sidebar({
     return map
   }, [conversationPins, isBotConversation, projects, visibleConversations])
 
-  const { unread: unreadNotices } = useDeviceNotices()
-  const directory = useSidebarDevices(!!onNavigateDevice)
   const otherThreads = useMemo(() => otherDeviceThreads(directory.devices), [directory.devices])
   // Keep each host's position stable as its summaries become editable rows.
   const deviceOrder = directory.hosts.map(entry => entry.target.environmentId)
@@ -1296,7 +1392,6 @@ export const Sidebar = memo(function Sidebar({
   const groupKey = (kind: 'project' | 'set', id: string) =>
     scopedEntityKey(directory.owner, kind + ':' + id)
   // Keep all project headers in place until the newly opened host is editable.
-  const activeDevice = directory.catalog.find(host => host.environmentId === directory.owner)
   const rememberPins = activeDevice?.rememberPins
   useLayoutEffect(() => {
     if (groupsReady && pinScope.current === environmentReadScope() && view.environmentId === directory.owner) {
@@ -1331,6 +1426,29 @@ export const Sidebar = memo(function Sidebar({
   // 插入线式拖拽：只有被拖那行浮起，其余行不动，目标位置画线 —— 所以不要求行高相等，
   // 可展开的分组行直接能拖，不需要「拖拽时先全折叠」。
   const groupScrollRef = useRef<HTMLDivElement>(null)
+  const scrollOwnerRef = useRef<object>({})
+  const scrollIdleTimerRef = useRef<number | null>(null)
+  useEffect(() => {
+    const owner = scrollOwnerRef.current
+    return () => {
+      if (scrollIdleTimerRef.current !== null) {
+        window.clearTimeout(scrollIdleTimerRef.current)
+        scrollIdleTimerRef.current = null
+      }
+      setListScrolling(false, owner)
+    }
+  }, [])
+  const handleGroupListScroll = useCallback(() => {
+    const owner = scrollOwnerRef.current
+    setListScrolling(true, owner)
+    if (scrollIdleTimerRef.current !== null) {
+      window.clearTimeout(scrollIdleTimerRef.current)
+    }
+    scrollIdleTimerRef.current = window.setTimeout(() => {
+      scrollIdleTimerRef.current = null
+      setListScrolling(false, owner)
+    }, 160)
+  }, [])
   // 侧栏会话列表滚动条：滚动时才出现（.kv-scrollbar-autohide + .is-scrolling）
   useScrollingFlag(groupScrollRef)
   const projectIds = useMemo(() => visibleProjects.map((project) => project.id), [visibleProjects])
@@ -1659,7 +1777,7 @@ export const Sidebar = memo(function Sidebar({
           })
         }}
         currentConversationId={sidebarConversationId}
-        generatingConversationIds={generatingConversationIds}
+        generatingConversationIds={effectiveGeneratingConversationIds}
         waitingConversations={waitingConversations}
         titleGeneratingConversationIds={titleGeneratingIds}
         conversationRunMarks={conversationRunMarks}
@@ -1828,10 +1946,7 @@ export const Sidebar = memo(function Sidebar({
 
             <div
               ref={groupScrollRef}
-              onScroll={() => {
-                setListScrolling(true)
-                window.setTimeout(() => setListScrolling(false), 160)
-              }}
+              onScroll={handleGroupListScroll}
               className="kv-sidebar-groups custom-scrollbar kv-scrollbar-autohide relative min-h-0 flex-1 overflow-y-auto"
               data-tauri-drag-region="false"
             >
@@ -1946,7 +2061,7 @@ export const Sidebar = memo(function Sidebar({
                           conversations={previewConversations}
                           reorder={conversationReorderFor(project.id)}
                           currentConversationId={sidebarConversationId}
-                          generatingConversationIds={generatingConversationIds}
+                          generatingConversationIds={effectiveGeneratingConversationIds}
                           waitingConversations={waitingConversations}
                           titleGeneratingConversationIds={titleGeneratingIds}
                           conversationRunMarks={conversationRunMarks}
@@ -2098,7 +2213,7 @@ export const Sidebar = memo(function Sidebar({
                               conversations={previewConversations}
                               reorder={conversationReorderFor(set.id)}
                               currentConversationId={sidebarConversationId}
-                              generatingConversationIds={generatingConversationIds}
+                              generatingConversationIds={effectiveGeneratingConversationIds}
                               waitingConversations={waitingConversations}
                               titleGeneratingConversationIds={titleGeneratingIds}
                               conversationRunMarks={conversationRunMarks}
@@ -2171,7 +2286,7 @@ export const Sidebar = memo(function Sidebar({
                       onNavigateDevice={onNavigateDevice}
                       cardLayout={flatView}
                       currentConversationId={sidebarConversationId}
-                      generatingConversationIds={generatingConversationIds}
+                      generatingConversationIds={effectiveGeneratingConversationIds}
                       waitingConversations={waitingConversations}
                       titleGeneratingConversationIds={titleGeneratingIds}
                       conversationRunMarks={conversationRunMarks}
@@ -2299,7 +2414,7 @@ export const Sidebar = memo(function Sidebar({
         onNavigateDevice={onNavigateDevice}
         conversations={visibleConversations}
         currentConversationId={currentConversationId}
-        generatingConversationIds={generatingConversationIds}
+        generatingConversationIds={effectiveGeneratingConversationIds}
         waitingConversations={waitingConversations}
         conversationRunMarks={conversationRunMarks}
         scheduledTaskNamesByConversation={scheduledTaskNamesByConversation}

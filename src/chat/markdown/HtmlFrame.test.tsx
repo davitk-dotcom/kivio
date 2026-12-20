@@ -251,4 +251,14 @@ describe('HtmlFrame', () => {
       vi.useRealTimers()
     }
   })
+
+  it('hides Open in browser button during Remote Web sessions', () => {
+    document.documentElement.dataset.remoteWeb = '1'
+    try {
+      render(<HtmlFrame src={src} title="Remote" onOpenInBrowser={openBrowser} />)
+      expect(screen.queryByRole('button', { name: '在浏览器打开' })).toBeNull()
+    } finally {
+      delete document.documentElement.dataset.remoteWeb
+    }
+  })
 })

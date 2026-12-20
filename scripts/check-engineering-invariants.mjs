@@ -2,6 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import ts from 'typescript'
 import {
   LEGACY_SHADCN_RAW_COLOR_FILES,
   LEGACY_SHADCN_RESTYLE_FILES,
@@ -199,20 +200,20 @@ export function checkAppStateEncapsulation(root) {
 
 export function checkLegacyLintCeilings(root) {
   const violations = []
-  if (LEGACY_SHADCN_RESTYLE_FILES.length > 55) {
+  if (LEGACY_SHADCN_RESTYLE_FILES.length > 53) {
     violations.push({
       kind: 'legacy_restyle_ceiling_exceeded',
       file: 'eslint.config.mjs',
       line: 1,
-      detail: `LEGACY_SHADCN_RESTYLE_FILES grew to ${LEGACY_SHADCN_RESTYLE_FILES.length} (max 55). Fix new files instead of allowlisting.`,
+      detail: `LEGACY_SHADCN_RESTYLE_FILES grew to ${LEGACY_SHADCN_RESTYLE_FILES.length} (max 53). Fix new files instead of allowlisting.`,
     })
   }
-  if (LEGACY_SHADCN_RAW_COLOR_FILES.length > 46) {
+  if (LEGACY_SHADCN_RAW_COLOR_FILES.length > 42) {
     violations.push({
       kind: 'legacy_raw_color_ceiling_exceeded',
       file: 'eslint.config.mjs',
       line: 1,
-      detail: `LEGACY_SHADCN_RAW_COLOR_FILES grew to ${LEGACY_SHADCN_RAW_COLOR_FILES.length} (max 46). Use semantic theme tokens instead of allowlisting.`,
+      detail: `LEGACY_SHADCN_RAW_COLOR_FILES grew to ${LEGACY_SHADCN_RAW_COLOR_FILES.length} (max 42). Use semantic theme tokens instead of allowlisting.`,
     })
   }
   for (const rel of [...new Set([...LEGACY_SHADCN_RESTYLE_FILES, ...LEGACY_SHADCN_RAW_COLOR_FILES])]) {
@@ -692,6 +693,121 @@ export function checkChatExecutionOwnership(root) {
   return violations
 }
 
+const IPC_SCOPE_EXCLUDED_FILES = new Set([
+  'src/api/environmentIpc.ts',
+  'src/api/remoteBridge.ts',
+  'src/api/activeEnvironmentBridge.ts',
+])
+
+// Commands registered as SessionBasic in policy.rs so Remote Web sessions can query them,
+// but intentionally pinned to invokeLocalHost on Desktop because they inspect or update
+// the local desktop host itself (local Remote Web server, OS fonts, Desktop updater).
+const IPC_LOCAL_HOST_SESSION_BASIC_ALLOWLIST = new Set([
+  'remote_web_snapshot',
+  'list_system_fonts',
+  'check_github_latest_release',
+])
+
+export function extractScopedPolicyCommands(policySource) {
+  const stripped = stripJsComments(policySource)
+  const scoped = new Set()
+  const helperRe = /\b(?:session_basic|session_basic_full_scope|session_basic_receipt_required|owner_full_device)\s*\(\s*"([^"]+)"/g
+  for (const match of stripped.matchAll(helperRe)) {
+    scoped.add(match[1])
+  }
+  const rawPolicyRe = /\bpolicy\s*\(\s*"([^"]+)"\s*,\s*CommandTier::(?:SessionBasic|OwnerFullDevice)\b/g
+  for (const match of stripped.matchAll(rawPolicyRe)) {
+    scoped.add(match[1])
+  }
+  return scoped
+}
+
+/**
+ * Any command registered as SessionBasic or OwnerFullDevice in policy.rs is environment-scoped
+ * and must be called via `invokeEntity` / `entityInvokeFor`, never bare `invoke` or `invokeLocalHost`.
+ */
+export function checkIpcEnvironmentScoping(root) {
+  const policyPath = path.join(root, 'crates/kivio-remote/src/remote_web/policy.rs')
+  if (!fs.existsSync(policyPath)) return []
+  const scopedCommands = extractScopedPolicyCommands(fs.readFileSync(policyPath, 'utf8'))
+  if (scopedCommands.size === 0) return []
+
+  const candidates = [
+    ...walkFiles(
+      path.join(root, 'src/api'),
+      (name) => /\.[cm]?tsx?$/.test(name) && !/\.(?:test|spec)\.[cm]?tsx?$/.test(name),
+    ),
+    ...(fs.existsSync(path.join(root, 'src/chat/api.ts')) ? [path.join(root, 'src/chat/api.ts')] : []),
+  ]
+
+  const violations = []
+  for (const file of candidates) {
+    const rel = relPath(root, file)
+    if (IPC_SCOPE_EXCLUDED_FILES.has(rel)) continue
+    const content = fs.readFileSync(file, 'utf8')
+    const sourceFile = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true)
+    const bareInvokeLocals = new Set()
+    const ipcNamespaces = new Set()
+
+    const collectImports = (node) => {
+      if (ts.isImportDeclaration(node) && node.importClause?.namedBindings) {
+        const specifier = ts.isStringLiteral(node.moduleSpecifier) ? node.moduleSpecifier.text : ''
+        const isIpcModule = specifier === '@tauri-apps/api/core' || /(?:^|\/)environmentIpc$/.test(specifier)
+        if (ts.isNamedImports(node.importClause.namedBindings)) {
+          for (const element of node.importClause.namedBindings.elements) {
+            const exportedName = (element.propertyName ?? element.name).text
+            if (exportedName === 'invoke' || exportedName === 'invokeLocalHost') {
+              bareInvokeLocals.add(element.name.text)
+            }
+          }
+        } else if (isIpcModule && ts.isNamespaceImport(node.importClause.namedBindings)) {
+          ipcNamespaces.add(node.importClause.namedBindings.name.text)
+        }
+      }
+      ts.forEachChild(node, collectImports)
+    }
+    collectImports(sourceFile)
+
+    if (bareInvokeLocals.size === 0 && ipcNamespaces.size === 0) continue
+
+    const inspectCalls = (node) => {
+      if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+        let callee = null
+        if (ts.isIdentifier(node.expression) && bareInvokeLocals.has(node.expression.text)) {
+          callee = node.expression.text
+        } else if (
+          ts.isPropertyAccessExpression(node.expression)
+          && ts.isIdentifier(node.expression.expression)
+          && ipcNamespaces.has(node.expression.expression.text)
+          && (node.expression.name.text === 'invoke' || node.expression.name.text === 'invokeLocalHost')
+        ) {
+          callee = `${node.expression.expression.text}.${node.expression.name.text}`
+        }
+
+        if (callee) {
+          const arg0 = node.arguments[0]
+          if (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) {
+            const command = arg0.text
+            if (scopedCommands.has(command) && !IPC_LOCAL_HOST_SESSION_BASIC_ALLOWLIST.has(command)) {
+              const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1
+              violations.push({
+                kind: 'ipc_unscoped_entity_command',
+                file: rel,
+                line,
+                detail: `Command "${command}" is SessionBasic/OwnerFullDevice in policy.rs and must use invokeEntity/entityInvokeFor instead of ${callee}().`,
+              })
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, inspectCalls)
+    }
+    inspectCalls(sourceFile)
+  }
+
+  return violations
+}
+
 export function collectEngineeringViolations(root) {
   return [
     ...checkCssInvariants(root),
@@ -700,6 +816,7 @@ export function collectEngineeringViolations(root) {
     ...checkChatExecutionOwnership(root),
     ...checkNoNewKeyringUsage(root),
     ...checkSqliteOpenCentralized(root),
+    ...checkIpcEnvironmentScoping(root),
     ...checkLegacyLintCeilings(root),
     ...checkMarkdownLinks(root),
   ]
@@ -728,5 +845,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     }
     process.exit(1)
   }
-  console.log('Engineering invariants passed (CSS controls, scrollbars, motion tokens, AppState encapsulation, Chat turn ownership, no OS keyring, centralized SQLite opens, doc links).')
+  console.log('Engineering invariants passed (CSS controls, scrollbars, motion tokens, AppState encapsulation, Chat turn ownership, no OS keyring, centralized SQLite opens, IPC environment scoping, doc links).')
 }

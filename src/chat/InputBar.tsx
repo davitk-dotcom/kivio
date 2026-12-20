@@ -1,8 +1,8 @@
-import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../api/environmentView'
+import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView, subscribeReadScope } from '../api/environmentView'
 import { ErrorNotice } from '../components/AppNotice'
 import { PendingSendNotice } from './PendingSendNotice'
 import { hasTrackedSend } from './pendingSends'
-import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { open } from '../api/environmentDialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -17,7 +17,7 @@ import { ComposerAddMenu } from './composer/ComposerAddMenu'
 import { useComposerContextMenu, type ComposerPasteTarget } from './composer/useComposerContextMenu'
 import { SourcesButton } from './SourcesButton'
 import { onComposerInsert, onComposerTextInsert } from './composerInsert'
-import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
+import { beginComposerAttachmentOperation, beginComposerDraftOperation, invalidateComposerAttachmentPath, draftKey, getComposerDraft, isEmptyDraft, registerComposerDraftScope, setComposerDraft, subscribeComposerDraft, updateComposerDraft, type BotDirectReplyQuote, type ComposerAttachment } from './composerDraft'
 import { ComposerEditor, type AttachmentInsertion, type ComposerEditorHandle } from './composer/ComposerEditor'
 import { canOptimizeComposerText } from './composer/promptOptimize'
 import { AssistantPicker } from './centers/AssistantPicker'
@@ -71,6 +71,22 @@ const OPTIMIZE_OUT_MS = 320
 const OPTIMIZE_IN_MS = 470
 // 粘贴文本超过该字符数时不再写入输入框，转为内存虚拟 txt 附件（默认 3000，可配置阈值）。
 const PASTE_TEXT_ATTACHMENT_THRESHOLD = 3000
+const EXTERNAL_SLASH_TTL_MS = 120_000
+const MAX_EXTERNAL_SLASH_CACHE = 32
+const sessionExternalSlashCache = new Map<string, { commands: SlashCommandDefinition[]; hint: string | null; fetchedAt: number }>()
+
+function rememberExternalSlashCatalog(
+  store: Map<string, { commands: SlashCommandDefinition[]; hint: string | null; fetchedAt: number }>,
+  scope: string,
+  commands: SlashCommandDefinition[],
+  hint: string | null,
+) {
+  store.delete(scope)
+  store.set(scope, { commands, hint, fetchedAt: Date.now() })
+  if (store.size > MAX_EXTERNAL_SLASH_CACHE) {
+    store.delete(store.keys().next().value!)
+  }
+}
 
 function isAttachableClipboardFile(file: File): boolean {
   return Boolean(file.name?.trim()) || file.size > 0
@@ -312,7 +328,7 @@ export interface InputBarProps {
   onAgentPlanModeChange?: (mode: AgentPlanMode) => void | Promise<void>
   enabledSkills?: SlashSkill[]
   onOpenSkillSettings?: () => void
-  projectId?: string
+  projectId?: string | null
   workspacePicker?: ComposerWorkspaceSelection
   /** 导航态选中的集；与项目互斥。空对话时显示 Start in / 状态条。 */
   selectedSet?: ChatSet | null
@@ -482,8 +498,16 @@ export const InputBar = memo(function InputBar({
   const [activeToken, setActiveToken] = useState<ComposerToken | null>(null)
   const [commandError, setCommandError] = useState('')
   const [commandStatus, setCommandStatus] = useState('')
+  const readScope = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const localSlashCacheRef = useRef<Map<string, { commands: SlashCommandDefinition[]; hint: string | null; fetchedAt: number }>>(new Map())
+  const slashCacheStore = readScope > 0 ? sessionExternalSlashCache : localSlashCacheRef.current
   const slashScope = usesExternalRuntime && externalAgentName
-    ? JSON.stringify([externalAgentName, conversationId ?? null, projectId ?? null]) : null
+    ? JSON.stringify([
+      readScope,
+      externalAgentName,
+      projectId !== undefined ? ['project', projectId] : ['conversation', conversationId ?? null],
+    ])
+    : null
   const [externalSlashCatalog, setExternalSlashCatalog] = useState<{
     scope: string; commands: SlashCommandDefinition[]; hint: string | null
   } | null>(null)
@@ -677,7 +701,14 @@ export const InputBar = memo(function InputBar({
     }
   }, [usesChatRuntime])
 
-  const scopedCatalog = slashScope && externalSlashCatalog?.scope === slashScope ? externalSlashCatalog : null
+  const cachedSlash = slashScope ? slashCacheStore.get(slashScope) : undefined
+  const scopedCatalog = useMemo(() => (
+    slashScope && externalSlashCatalog?.scope === slashScope
+      ? externalSlashCatalog
+      : cachedSlash && Date.now() - cachedSlash.fetchedAt < EXTERNAL_SLASH_TTL_MS
+        ? { scope: slashScope!, commands: cachedSlash.commands, hint: cachedSlash.hint }
+        : null
+  ), [cachedSlash, externalSlashCatalog, slashScope])
   const externalCliSlashLoading = !!slashScope && !scopedCatalog
   const allSlashCommands = useMemo(
     () => {
@@ -700,25 +731,37 @@ export const InputBar = memo(function InputBar({
   const cliPickerOpen = suggestionsOpen && (trigger === '/' || trigger === '$')
   useEffect(() => {
     if (!cliPickerOpen || !slashScope || !externalAgentName) return
+    const cached = slashCacheStore.get(slashScope)
+    if (cached && Date.now() - cached.fetchedAt < EXTERNAL_SLASH_TTL_MS) {
+      setExternalSlashCatalog((prev) => (
+        prev?.scope === slashScope && prev.commands === cached.commands && prev.hint === cached.hint
+          ? prev
+          : { scope: slashScope, commands: cached.commands, hint: cached.hint }
+      ))
+      return
+    }
     let cancelled = false
     void chatApi.listExternalCliSlashCommands(externalAgentName, conversationId, projectId)
       .then((result) => {
-        if (cancelled) return
+        if (cancelled || environmentReadScope() !== readScope) return
+        const commands = mapExternalCliSlashCommands(externalAgentName, result.commands)
+        const hint = result.message ?? null
+        rememberExternalSlashCatalog(slashCacheStore, slashScope, commands, hint)
         setExternalSlashCatalog({
           scope: slashScope,
-          commands: mapExternalCliSlashCommands(externalAgentName, result.commands),
-          hint: result.message ?? null,
+          commands,
+          hint,
         })
       })
       .catch((err) => {
-        if (cancelled) return
+        if (cancelled || environmentReadScope() !== readScope) return
         setExternalSlashCatalog({
           scope: slashScope, commands: [],
           hint: typeof err === 'string' ? err : err instanceof Error ? err.message : t.chatCliCommandsLoadFailed,
         })
       })
     return () => { cancelled = true }
-  }, [cliPickerOpen, conversationId, externalAgentName, projectId, slashScope, t.chatCliCommandsLoadFailed])
+  }, [cliPickerOpen, conversationId, externalAgentName, projectId, readScope, slashCacheStore, slashScope, t.chatCliCommandsLoadFailed])
   const { bots: allBots } = useBotsSnapshot()
   const zh = useLang() === 'zh'
   const currentBot = useMemo(() => findBotById(allBots, botId), [allBots, botId])
@@ -742,7 +785,7 @@ export const InputBar = memo(function InputBar({
     eager: suggestionsOpen && trigger === '@',
   })
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
-  const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
+  const fileResult = useComposerFiles(fileQuery, conversationId, projectId ?? undefined)
   const conversationResult = useComposerConversations(fileQuery, conversationId)
   const leadingSlash = trigger === '/' && !input.slice(0, activeToken?.start).trim()
   const suggestions = useMemo(() => {
@@ -1068,6 +1111,10 @@ export const InputBar = memo(function InputBar({
         await onNewChat?.()
         return
       case 'reload':
+        if (slashScope) {
+          slashCacheStore.delete(slashScope)
+          setExternalSlashCatalog(null)
+        }
         await onReloadSkills?.()
         return
       case 'compact':
@@ -1253,18 +1300,19 @@ export const InputBar = memo(function InputBar({
         clearedDraftKey = sendingScope.key
         clearSentDraft(clearedDraftKey)
         // 后端生成仍在继续，但输入框已经可以接收下一条补充消息。
-        setSendPending(false)
+        if (mountedRef.current) setSendPending(false)
       }
       const restoreRejectedDraft = () => {
         if (sendingScope.view !== environmentView() || !acceptedNotified || !clearedDraftKey) return
-        const editor = editorRef.current
-        const typedAfterAccept = Boolean(editor?.value.trim() || editor?.attachments?.length)
-        if (draftScopeRef.current.key !== clearedDraftKey || typedAfterAccept || getComposerDraft(clearedDraftKey)?.botDirectReply) return
+        const existing = getComposerDraft(clearedDraftKey)
+        if (existing && !isEmptyDraft(existing)) return
         setComposerDraft(clearedDraftKey, sentSnapshot)
-        setInput(sentSnapshot.input)
-        setQuotes(sentSnapshot.quotes)
-        setBotDirectReply(sentSnapshot.botDirectReply)
-        setAttachments(sentSnapshot.attachments)
+        if (mountedRef.current && draftScopeRef.current.key === clearedDraftKey) {
+          setInput(sentSnapshot.input)
+          setQuotes(sentSnapshot.quotes)
+          setBotDirectReply(sentSnapshot.botDirectReply)
+          setAttachments(sentSnapshot.attachments)
+        }
       }
       try {
         const accepted = await onSend(content, files, {
@@ -1283,7 +1331,7 @@ export const InputBar = memo(function InputBar({
       } finally {
         unsubscribe()
         sendingScope.release()
-        setSendPending(false)
+        if (mountedRef.current) setSendPending(false)
       }
     }
   }
@@ -1817,7 +1865,7 @@ export const InputBar = memo(function InputBar({
     }
   }, [addAttachments, composerLocked, pendingFromPaths])
 
-  const canSend = (Boolean(input.trim()) || attachments.length > 0)
+  const canSend = (Boolean(input.trim()) || attachments.length > 0 || quotes.length > 0)
     && !suggestionsOpen
     && (!disabled || runningInputMode)
     && !sendDisabledReason

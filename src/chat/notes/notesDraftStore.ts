@@ -1,5 +1,13 @@
+import { withPinnedEnvironmentOwner } from '../../api/environmentIpc'
+import {
+  environmentScopeKey,
+  environmentView,
+  subscribeEnvironmentView,
+  type EnvironmentView,
+} from '../../api/environmentView'
 import { api, type Note, type NoteEdit } from '../../api/tauri'
 import { createWindowStore } from '../../utils/windowStore'
+import { createDraftViewPresence } from '../public/draftLifecycle'
 
 /** Debounce for typing. Leaving the page flushes immediately and does not wait this out. */
 export const NOTE_SAVE_DEBOUNCE_MS = 800
@@ -29,20 +37,80 @@ const EMPTY: NoteDraftState = {
   session: 0,
 }
 
-export const noteDraftStore = createWindowStore<NoteDraftState>(EMPTY)
-
-let saveTimer: ReturnType<typeof setTimeout> | null = null
-const retiredNoteIds = new Set<string>()
-
-function clearSaveTimer() {
-  if (saveTimer == null) return
-  clearTimeout(saveTimer)
-  saveTimer = null
+interface NoteDraftPartition {
+  owner: EnvironmentView
+  state: NoteDraftState
+  saveTimer: ReturnType<typeof setTimeout> | null
+  retiredNoteIds: Set<string>
 }
 
+export const noteDraftStore = createWindowStore<NoteDraftState>(EMPTY)
+const viewPresence = createDraftViewPresence()
+
+export const noteDraftPresence = viewPresence
+export const attachNoteDraftView = viewPresence.attachView
+
+const partitions = new Map<string, NoteDraftPartition>()
+let currentScopeKey = environmentScopeKey()
+
+function clearPartitionTimer(partition: NoteDraftPartition | undefined) {
+  if (!partition || partition.saveTimer == null) return
+  clearTimeout(partition.saveTimer)
+  partition.saveTimer = null
+}
+
+function ensurePartition(scopeKey = environmentScopeKey(), owner = environmentView()): NoteDraftPartition {
+  let partition = partitions.get(scopeKey)
+  if (!partition) {
+    partition = {
+      owner,
+      state: { ...EMPTY },
+      saveTimer: null,
+      retiredNoteIds: new Set<string>(),
+    }
+    partitions.set(scopeKey, partition)
+  } else if (environmentScopeKey(owner) === scopeKey) {
+    partition.owner = owner
+  }
+  return partition
+}
+
+function updatePartitionState(
+  scopeKey: string,
+  recipe: (prev: NoteDraftState) => NoteDraftState,
+): NoteDraftState {
+  const partition = ensurePartition(scopeKey)
+  const next = recipe(partition.state)
+  partition.state = next
+  if (scopeKey === environmentScopeKey()) {
+    noteDraftStore.setState(() => next)
+  }
+  return next
+}
+
+subscribeEnvironmentView(() => {
+  const nextKey = environmentScopeKey()
+  if (nextKey !== currentScopeKey) {
+    const departingKey = currentScopeKey
+    const departing = partitions.get(departingKey)
+    currentScopeKey = nextKey
+    if (departing?.saveTimer != null) {
+      clearPartitionTimer(departing)
+      void flushNoteDraftForScope(departingKey)
+    }
+  }
+  const active = ensurePartition(nextKey, environmentView())
+  noteDraftStore.setState(() => active.state)
+})
+
 export function resetNoteDraftStore() {
-  clearSaveTimer()
-  retiredNoteIds.clear()
+  for (const partition of partitions.values()) {
+    clearPartitionTimer(partition)
+    partition.retiredNoteIds.clear()
+  }
+  partitions.clear()
+  currentScopeKey = environmentScopeKey()
+  viewPresence.reset()
   noteDraftStore.setState((prev) => ({ ...EMPTY, session: prev.session + 1 }))
 }
 
@@ -52,14 +120,24 @@ function isDirty(state: NoteDraftState) {
   return state.title !== note.title || state.content !== note.content || state.folder !== note.folder
 }
 
-function live(noteId: string, session: number) {
-  const state = noteDraftStore.getSnapshot()
-  return state.session === session && state.note?.id === noteId && !retiredNoteIds.has(noteId)
+function liveInScope(scopeKey: string, noteId: string, session: number) {
+  const partition = partitions.get(scopeKey)
+  if (!partition) return false
+  return (
+    partition.state.session === session &&
+    partition.state.note?.id === noteId &&
+    !partition.retiredNoteIds.has(noteId)
+  )
 }
 
 export function showNote(note: Note) {
-  clearSaveTimer()
-  noteDraftStore.setState((prev) => ({
+  const owner = environmentView()
+  const scopeKey = environmentScopeKey(owner)
+  const partition = ensurePartition(scopeKey, owner)
+  clearPartitionTimer(partition)
+  partition.retiredNoteIds.delete(note.id)
+  viewPresence.clearBackgroundNotice()
+  updatePartitionState(scopeKey, (prev) => ({
     note,
     title: note.title,
     content: note.content,
@@ -72,19 +150,25 @@ export function showNote(note: Note) {
 
 /** Explicit back. A later save completion must not reopen this draft. */
 export function discardNoteDraft() {
-  clearSaveTimer()
-  noteDraftStore.setState((prev) => ({ ...EMPTY, session: prev.session + 1 }))
+  const scopeKey = environmentScopeKey()
+  const partition = ensurePartition(scopeKey)
+  clearPartitionTimer(partition)
+  viewPresence.clearBackgroundNotice()
+  updatePartitionState(scopeKey, (prev) => ({ ...EMPTY, session: prev.session + 1 }))
 }
 
 export function editNoteDraft(patch: { title?: string; content?: string; folder?: string }) {
-  const current = noteDraftStore.getSnapshot()
-  if (!current.note || retiredNoteIds.has(current.note.id)) return
+  const owner = environmentView()
+  const scopeKey = environmentScopeKey(owner)
+  const partition = ensurePartition(scopeKey, owner)
+  const current = partition.state
+  if (!current.note || partition.retiredNoteIds.has(current.note.id)) return
   const title = patch.title ?? current.title
   const content = patch.content ?? current.content
   const folder = patch.folder ?? current.folder
   if (title === current.title && content === current.content && folder === current.folder) return
   const session = current.session
-  noteDraftStore.setState((prev) => {
+  updatePartitionState(scopeKey, (prev) => {
     if (prev.session !== session || !prev.note) return prev
     return {
       ...prev,
@@ -94,16 +178,16 @@ export function editNoteDraft(patch: { title?: string; content?: string; folder?
       status: prev.status === 'saving' ? 'saving' : 'pending',
     }
   })
-  clearSaveTimer()
-  saveTimer = setTimeout(() => {
-    saveTimer = null
-    void flushNoteDraft()
+  clearPartitionTimer(partition)
+  partition.saveTimer = setTimeout(() => {
+    partition.saveTimer = null
+    void flushNoteDraftForScope(scopeKey)
   }, NOTE_SAVE_DEBOUNCE_MS)
 }
 
-function acknowledge(noteId: string, session: number, edit: NoteEdit, updated: Note) {
-  noteDraftStore.setState((prev) => {
-    if (!live(noteId, session) || !prev.note) return prev
+function acknowledge(scopeKey: string, noteId: string, session: number, edit: NoteEdit, updated: Note) {
+  updatePartitionState(scopeKey, (prev) => {
+    if (!liveInScope(scopeKey, noteId, session) || !prev.note) return prev
     return {
       ...prev,
       // Untouched fields retain the values the editor currently displays.
@@ -121,28 +205,30 @@ function acknowledge(noteId: string, session: number, edit: NoteEdit, updated: N
   })
 }
 
-function markSavedIfClean(noteId: string, session: number) {
-  noteDraftStore.setState((prev) => {
-    if (!live(noteId, session) || isDirty(prev)) return prev
+function markSavedIfClean(scopeKey: string, noteId: string, session: number) {
+  if (scopeKey === environmentScopeKey()) viewPresence.clearBackgroundNotice()
+  updatePartitionState(scopeKey, (prev) => {
+    if (!liveInScope(scopeKey, noteId, session) || isDirty(prev)) return prev
     if (prev.status === 'saved' && prev.error === '') return prev
     return { ...prev, status: 'saved', error: '' }
   })
 }
 
-async function writeNoteSession(noteId: string, session: number) {
-  if (!live(noteId, session)) return
-  if (!isDirty(noteDraftStore.getSnapshot())) {
-    markSavedIfClean(noteId, session)
+async function writeNoteSession(scopeKey: string, noteId: string, session: number) {
+  const partition = partitions.get(scopeKey)
+  if (!partition || !liveInScope(scopeKey, noteId, session)) return
+  if (!isDirty(partition.state)) {
+    markSavedIfClean(scopeKey, noteId, session)
     return
   }
-  noteDraftStore.setState((prev) => (
-    live(noteId, session) ? { ...prev, status: 'saving', error: '' } : prev
-  ))
-  while (live(noteId, session)) {
-    const snap = noteDraftStore.getSnapshot()
+  updatePartitionState(scopeKey, (prev) =>
+    liveInScope(scopeKey, noteId, session) ? { ...prev, status: 'saving', error: '' } : prev,
+  )
+  while (liveInScope(scopeKey, noteId, session)) {
+    const snap = partition.state
     if (!isDirty(snap)) {
-      markSavedIfClean(noteId, session)
-      if (!live(noteId, session) || isDirty(noteDraftStore.getSnapshot())) continue
+      markSavedIfClean(scopeKey, noteId, session)
+      if (!liveInScope(scopeKey, noteId, session) || isDirty(partition.state)) continue
       return
     }
     const { note, title, content, folder } = snap
@@ -151,44 +237,94 @@ async function writeNoteSession(noteId: string, session: number) {
     if (title !== note.title) edit.title = { before: note.title, after: title }
     if (content !== note.content) edit.content = { before: note.content, after: content }
     if (folder !== note.folder) edit.folder = { before: note.folder, after: folder }
-    if (!live(noteId, session)) return
+    if (!liveInScope(scopeKey, noteId, session)) return
     try {
-      const updated = await api.notesUpdate(noteId, edit)
-      if (!live(noteId, session)) return
-      acknowledge(noteId, session, edit, updated)
+      const updated = await withPinnedEnvironmentOwner(partition.owner, () =>
+        api.notesUpdate(noteId, edit),
+      )
+      if (!liveInScope(scopeKey, noteId, session)) return
+      acknowledge(scopeKey, noteId, session, edit, updated)
     } catch (err) {
-      if (!live(noteId, session)) return
+      if (!liveInScope(scopeKey, noteId, session)) return
       const conflict = typeof err === 'object' && err !== null && 'kind' in err && err.kind === 'conflict'
-      noteDraftStore.setState((prev) => (
-        live(noteId, session) ? { ...prev, status: conflict ? 'conflict' : 'error', error: noteOperationError(err) } : prev
-      ))
+      const message = noteOperationError(err)
+      updatePartitionState(scopeKey, (prev) =>
+        liveInScope(scopeKey, noteId, session)
+          ? { ...prev, status: conflict ? 'conflict' : 'error', error: message }
+          : prev,
+      )
+      if (scopeKey !== environmentScopeKey()) {
+        viewPresence.notifyIfUnmounted(message)
+      } else {
+        viewPresence.notifyIfUnmounted(message)
+      }
       return
     }
   }
 }
 
-async function drainNote(noteId: string, session: number): Promise<boolean> {
+async function drainNote(scopeKey: string, noteId: string, session: number): Promise<boolean> {
   for (;;) {
-    await noteDraftStore.run(`note:${noteId}`, () => writeNoteSession(noteId, session))
-    const after = noteDraftStore.getSnapshot()
-    if (after.session !== session || after.note?.id !== noteId) return false
-    if (retiredNoteIds.has(noteId) || after.status === 'error' || after.status === 'conflict') return false
+    await noteDraftStore.run(`note:${scopeKey}:${noteId}`, () =>
+      writeNoteSession(scopeKey, noteId, session),
+    )
+    const partition = partitions.get(scopeKey)
+    const after = partition?.state
+    if (!partition || !after || after.session !== session || after.note?.id !== noteId) return false
+    if (partition.retiredNoteIds.has(noteId) || after.status === 'error' || after.status === 'conflict') {
+      return false
+    }
     if (!isDirty(after)) return true
   }
 }
 
-/** Persist the open note until the latest draft is acknowledged, or the save fails. */
-export function flushNoteDraft(): Promise<boolean> {
-  clearSaveTimer()
-  const start = noteDraftStore.getSnapshot()
+function flushNoteDraftForScope(scopeKey: string): Promise<boolean> {
+  const partition = partitions.get(scopeKey)
+  if (!partition) return Promise.resolve(true)
+  clearPartitionTimer(partition)
+  const start = partition.state
   const noteId = start.note?.id
   if (!noteId) return Promise.resolve(true)
   const session = start.session
   if (!isDirty(start) && start.status !== 'saving') {
-    if (start.status !== 'saved') markSavedIfClean(noteId, session)
+    if (start.status !== 'saved') markSavedIfClean(scopeKey, noteId, session)
     return Promise.resolve(true)
   }
-  return drainNote(noteId, session)
+  return drainNote(scopeKey, noteId, session)
+}
+
+/** Persist the open note until the latest draft is acknowledged, or the save fails. */
+export function flushNoteDraft(): Promise<boolean> {
+  return flushNoteDraftForScope(environmentScopeKey())
+}
+
+/** Rebase the CAS baseline onto the latest disk copy and write the local draft over it. */
+export async function overwriteConflictedNoteDraft(): Promise<boolean> {
+  const scopeKey = environmentScopeKey()
+  const partition = ensurePartition(scopeKey)
+  clearPartitionTimer(partition)
+  const start = partition.state
+  const noteId = start.note?.id
+  if (!noteId || start.status !== 'conflict') return false
+  const session = start.session
+  try {
+    const fresh = await withPinnedEnvironmentOwner(partition.owner, () => api.notesRead(noteId))
+    if (!liveInScope(scopeKey, noteId, session)) return false
+    updatePartitionState(scopeKey, (prev) =>
+      liveInScope(scopeKey, noteId, session)
+        ? { ...prev, note: fresh, status: 'pending', error: '' }
+        : prev,
+    )
+    return await flushNoteDraftForScope(scopeKey)
+  } catch (err) {
+    if (!liveInScope(scopeKey, noteId, session)) return false
+    const message = noteOperationError(err)
+    updatePartitionState(scopeKey, (prev) =>
+      liveInScope(scopeKey, noteId, session) ? { ...prev, status: 'error', error: message } : prev,
+    )
+    viewPresence.notifyIfUnmounted(message)
+    return false
+  }
 }
 
 export function noteOperationError(error: unknown): string {
@@ -205,21 +341,28 @@ export function noteOperationError(error: unknown): string {
  * cannot reopen the draft or start another write. A failed delete keeps the draft.
  */
 export async function settleNoteDelete(noteId: string, remove: () => Promise<void>) {
-  retiredNoteIds.add(noteId)
+  const owner = environmentView()
+  const scopeKey = environmentScopeKey(owner)
+  const partition = ensurePartition(scopeKey, owner)
+  partition.retiredNoteIds.add(noteId)
   try {
-    await noteDraftStore.run(`note:${noteId}`, async () => {})
-    await remove()
-    retiredNoteIds.delete(noteId)
-    if (noteDraftStore.getSnapshot().note?.id === noteId) discardNoteDraft()
+    await noteDraftStore.run(`note:${scopeKey}:${noteId}`, async () => {})
+    await withPinnedEnvironmentOwner(partition.owner, remove)
+    partition.retiredNoteIds.delete(noteId)
+    if (partition.state.note?.id === noteId) {
+      clearPartitionTimer(partition)
+      if (scopeKey === environmentScopeKey()) viewPresence.clearBackgroundNotice()
+      updatePartitionState(scopeKey, (prev) => ({ ...EMPTY, session: prev.session + 1 }))
+    }
   } catch (error) {
-    retiredNoteIds.delete(noteId)
-    const snap = noteDraftStore.getSnapshot()
+    partition.retiredNoteIds.delete(noteId)
+    const snap = partition.state
     if (snap.note?.id === noteId && snap.status === 'saving') {
-      noteDraftStore.setState((prev) => (
+      updatePartitionState(scopeKey, (prev) =>
         prev.note?.id === noteId
           ? { ...prev, status: isDirty(prev) ? 'pending' : 'saved' }
-          : prev
-      ))
+          : prev,
+      )
     }
     throw error
   }

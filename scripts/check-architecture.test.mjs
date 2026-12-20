@@ -376,3 +376,48 @@ test('enforces static type acyclicity by default on foundation modules', () => {
     files: ['src/utils/a.ts', 'src/utils/b.ts'],
   }])
 })
+
+test('supports nested module public prefixes, wildcard excludes, and exact public_reverse_dependency checks', () => {
+  const root = fixture({
+    'src/chat/consumer.ts': [
+      "import { fmt } from './media/public/format'",
+      "import { secret } from './media/internal'",
+      "import { nested } from './media/public/deep/nested'",
+      'export const out = [fmt, secret, nested]',
+    ].join('\n'),
+    'src/chat/media/public/format.ts': "export { fmt } from '../internal'",
+    'src/chat/media/public/deep/nested.ts': 'export const nested = 1',
+    'src/chat/media/internal.ts': 'export const fmt = 1; export const secret = 2',
+    'src/chat/public/shared.ts': 'export const shared = 1',
+    'src/chat/notes/public/bad.ts': "export { shared } from '../../public/shared'",
+    'src/chat/notes/view.ts': "import { shared } from '../public/shared'; export const v = shared",
+  })
+  const violations = newViolations(root, {
+    modules: [
+      {
+        name: 'chat',
+        role: 'feature',
+        paths: ['src/chat/**'],
+        exclude: ['src/chat/media/**', 'src/chat/notes/**'],
+      },
+      {
+        name: 'chat-media',
+        role: 'feature',
+        public: 'src/chat/media/public/',
+        paths: ['src/chat/media/**'],
+      },
+      {
+        name: 'chat-notes',
+        role: 'feature',
+        public: 'src/chat/notes/public/',
+        paths: ['src/chat/notes/**'],
+      },
+    ],
+    existingViolations: [],
+  })
+  assert.deepEqual(violations, [
+    { kind: 'deep_feature_import', source: 'src/chat/consumer.ts', target: 'src/chat/media/internal.ts' },
+    { kind: 'deep_feature_import', source: 'src/chat/consumer.ts', target: 'src/chat/media/public/deep/nested.ts' },
+    { kind: 'public_reverse_dependency', source: 'src/chat/notes/public/bad.ts', target: 'src/chat/public/shared.ts' },
+  ])
+})

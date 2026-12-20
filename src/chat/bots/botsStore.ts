@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
+import { environmentReadScope, environmentView, requireCurrentView, subscribeEnvironmentView } from '../../api/environmentView'
 import { api } from '../../api/tauri'
 import { confirmDialog } from '../../components/dialogQueue'
 import type { BotRuntimeSelection, BotsSnapshot, BotSummary } from '../../api/botContracts'
@@ -154,6 +154,18 @@ export function botErrorMessage(err: unknown): string {
 // An accepted empty list and a host that has not answered yet are distinct.
 const pendingSnapshot: BotsSnapshot = { bots: [] }
 let currentSnapshot = pendingSnapshot
+const MAX_SESSION_BOTS_CACHE = 8
+const sessionBotsSnapshots = new Map<number, BotsSnapshot>()
+
+function rememberSessionBotsSnapshot(session: number, snapshot: BotsSnapshot) {
+  if (session <= 0) return
+  sessionBotsSnapshots.delete(session)
+  sessionBotsSnapshots.set(session, snapshot)
+  if (sessionBotsSnapshots.size > MAX_SESSION_BOTS_CACHE) {
+    sessionBotsSnapshots.delete(sessionBotsSnapshots.keys().next().value!)
+  }
+}
+
 // 事件订阅只注册一次
 let initialized = false
 let snapshotEpoch = 0
@@ -170,6 +182,7 @@ function emit() {
 export function setBotsSnapshotLocal(next: BotsSnapshot) {
   snapshotEpoch += 1
   currentSnapshot = { bots: distinctBotLooks(Array.isArray(next?.bots) ? next.bots : []) }
+  rememberSessionBotsSnapshot(environmentReadScope(), currentSnapshot)
   emit()
 }
 
@@ -280,8 +293,13 @@ subscribeEnvironmentView(() => {
   loadingPromise = null
   refreshQueued = false
   snapshotEpoch += 1
-  currentSnapshot = pendingSnapshot
+  const nextSession = environmentReadScope()
+  const remembered = nextSession > 0 ? sessionBotsSnapshots.get(nextSession) : undefined
+  currentSnapshot = remembered ?? pendingSnapshot
   emit()
+  if (remembered && listeners.size > 0) {
+    void refreshBotsSnapshot().catch(() => {})
+  }
 })
 
 export function usePendingBotRuntime(botId: string): BotRuntimeSelection | undefined {

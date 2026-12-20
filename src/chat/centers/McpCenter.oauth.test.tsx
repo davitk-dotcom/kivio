@@ -1,14 +1,17 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
 import type { McpServerStatePayload, McpServerStatus, OAuthDevicePrompt, Settings } from '../../api/tauri'
+import { dismissNotice, getNotices } from '../../components/appNoticeStore'
 import { LangContext } from '../../components/i18n'
+import { render } from '../../test/renderWithNotices'
 
 const mocks = vi.hoisted(() => ({
   oauth: vi.fn(),
   test: vi.fn(),
   status: vi.fn(),
   listen: vi.fn(),
+  updateSettingsCached: vi.fn(),
   settings: {} as Settings,
 }))
 
@@ -23,10 +26,7 @@ vi.mock('../../api/settingsCache', () => ({
   peekSettings: () => mocks.settings,
   refreshSettings: async () => mocks.settings,
   subscribeSettings: () => () => {},
-  updateSettingsCached: async (update: (settings: Settings) => Settings) => {
-    mocks.settings = update(mocks.settings)
-    return mocks.settings
-  },
+  updateSettingsCached: (update: (settings: Settings) => Settings) => mocks.updateSettingsCached(update),
 }))
 vi.mock('./McpRegistryBrowser', () => ({ McpRegistryBrowser: () => null }))
 
@@ -34,8 +34,13 @@ import { McpCenter } from './McpCenter'
 
 beforeEach(() => {
   vi.resetAllMocks()
+  getNotices().forEach((notice) => dismissNotice(notice.id))
   mocks.listen.mockResolvedValue(() => {})
   mocks.status.mockResolvedValue({ serverId: 'github', state: { kind: 'disconnected' } })
+  mocks.updateSettingsCached.mockImplementation(async (update: (settings: Settings) => Settings) => {
+    mocks.settings = update(mocks.settings)
+    return mocks.settings
+  })
   mocks.settings = { chatTools: { servers: [{
     id: 'github', name: 'github', enabled: true, transport: 'streamable_http',
     url: 'https://api.githubcopilot.com/mcp', command: '', args: [], env: {},
@@ -366,4 +371,63 @@ it('displays test feedback for synthetic websearch MCP entries and hides OAuth f
   expect(screen.queryByRole('button', { name: 'OAuth 授权' })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
   expect(await screen.findByText('连接成功，发现 1 个工具。')).toBeInTheDocument()
+})
+
+it('does not re-subscribe onMcpServerState or re-fetch status while editing server form fields', async () => {
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: /github/ }))
+  await waitFor(() => expect(mocks.listen).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(mocks.status).toHaveBeenCalledTimes(1))
+
+  const nameInput = screen.getByLabelText('名称')
+  fireEvent.change(nameInput, { target: { value: 'github-edited' } })
+  await waitFor(() => expect(mocks.settings.chatTools.servers[0].name).toBe('github-edited'))
+
+  expect(mocks.listen).toHaveBeenCalledTimes(1)
+  expect(mocks.status).toHaveBeenCalledTimes(1)
+})
+
+it('tracks concurrent MCP server connection tests independently', async () => {
+  mocks.settings.chatTools.servers.push({
+    id: 'linear', name: 'linear', enabled: true, transport: 'streamable_http',
+    url: 'https://mcp.linear.app/mcp', command: '', args: [], env: {},
+    headers: {}, enabledTools: [],
+  })
+  let resolveA!: (value: { success: boolean; tools: Array<{ name: string }> }) => void
+  let resolveB!: (value: { success: boolean; tools: Array<{ name: string }> }) => void
+  mocks.test
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveA = resolve }))
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveB = resolve }))
+
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  fireEvent.click(await screen.findByRole('button', { name: /github/ }))
+  fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+  expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled()
+
+  // Expand second server and start a second concurrent test
+  fireEvent.click(screen.getByRole('button', { name: /linear/ }))
+  const linearTestBtn = screen.getByRole('button', { name: '测试连接' })
+  expect(linearTestBtn).toBeEnabled()
+  fireEvent.click(linearTestBtn)
+  expect(mocks.test).toHaveBeenCalledTimes(2)
+  expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled()
+
+  // Finishing github must NOT clear linear's busy state
+  await act(async () => { resolveA({ success: true, tools: [] }) })
+  expect(screen.getByRole('button', { name: '测试连接' })).toBeDisabled()
+
+  await act(async () => { resolveB({ success: true, tools: [{ name: 'list_issues' }] }) })
+  expect(await screen.findByText('连接成功，发现 1 个工具。')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '测试连接' })).toBeEnabled()
+})
+
+it('rolls back optimistic settings and notifies error when persistChatTools fails', async () => {
+  mocks.updateSettingsCached.mockRejectedValueOnce(new Error('mcp settings failed'))
+  render(<LangContext.Provider value="zh"><McpCenter /></LangContext.Provider>)
+  const toggle = await screen.findByRole('switch')
+  expect(toggle).toHaveAttribute('aria-checked', 'true')
+
+  fireEvent.click(toggle)
+  await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('mcp settings failed'))
+  await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'))
 })

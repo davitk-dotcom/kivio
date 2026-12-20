@@ -588,4 +588,44 @@ describe('Multi-device production parity seams', () => {
       threadId: 'conv_keep_title',
     })
   })
+
+  it('invokes optional teardown returned from RemoteWebGate onAuthenticated on unmount and late resolution', async () => {
+    document.head.insertAdjacentHTML('beforeend', '<meta name="kivio-remote-web" content="1">')
+    fetchMock.mockImplementation(async (input) => {
+      const path = new URL(String(input), window.location.origin).pathname
+      if (path === '/api/v1/health') return jsonResponse({ version: '4.0.9' })
+      if (path === '/api/v1/auth/me') return new Response(null, { status: 204 })
+      if (path === '/api/v1/auth/ws-ticket') return jsonResponse({ ticket: 't-1' })
+      return jsonResponse({})
+    })
+
+    // Case 1: Normal ready -> unmount invokes teardown synchronously before microtask bridge stop.
+    const teardown1 = vi.fn()
+    const view1 = render(
+      <RemoteWebGate onAuthenticated={async () => teardown1}>
+        <div data-testid="gate-ready-1">Ready</div>
+      </RemoteWebGate>,
+    )
+    await waitFor(() => expect(screen.getByTestId('gate-ready-1')).toBeTruthy())
+    expect(teardown1).not.toHaveBeenCalled()
+    view1.unmount()
+    expect(teardown1).toHaveBeenCalledTimes(1)
+    await Promise.resolve()
+
+    // Case 2: Unmounted while onAuthenticated() is still pending -> late teardown is still invoked!
+    const teardown2 = vi.fn()
+    let finishAuth!: (fn: () => void) => void
+    const view2 = render(
+      <RemoteWebGate
+        onAuthenticated={() => new Promise<() => void>((resolve) => { finishAuth = resolve })}
+      >
+        <div data-testid="gate-ready-2">Ready</div>
+      </RemoteWebGate>,
+    )
+    await waitFor(() => expect(finishAuth).toBeTypeOf('function'))
+    view2.unmount()
+    expect(teardown2).not.toHaveBeenCalled()
+    finishAuth(teardown2)
+    await waitFor(() => expect(teardown2).toHaveBeenCalledTimes(1))
+  })
 })

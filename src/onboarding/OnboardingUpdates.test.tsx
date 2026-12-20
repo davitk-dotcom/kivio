@@ -210,4 +210,45 @@ describe('onboarding matches current capabilities', () => {
     expect(within(chatRow).getByText(i18n.zh.enabled)).toBeInTheDocument()
     expect(summary.queryByText(`${i18n.zh.webSearchLensSection} · ${i18n.zh.onboardingDoneWebSearch}`)).toBeNull()
   })
+
+  it('matches test feedback by provider id across cloned provider objects and ignores stale test responses after switching providers', async () => {
+    let resolveTest!: (res: { success: boolean; error?: string }) => void
+    vi.mocked(api.testProviderConnection).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveTest = resolve }),
+    )
+
+    const p1 = makeProvider({ id: 'p1', name: 'Provider One', apiKeys: ['sk-one'] })
+    const p2 = makeProvider({ id: 'p2', name: 'Provider Two', apiKeys: ['sk-two'] })
+    function Setup() {
+      const [settings, setSettings] = useState(makeSettings({ providers: [p1, p2] }))
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => setSettings((prev) => ({
+              ...prev,
+              providers: prev.providers.map((item) => ({ ...item })),
+            }))}
+          >
+            Clone providers
+          </button>
+          <ProviderSetupPanel t={i18n.zh} lang="zh" settings={settings} onChange={setSettings} />
+        </>
+      )
+    }
+
+    render(<Setup />)
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }))
+    // Switch to p2 while p1's test is still in flight
+    fireEvent.click(screen.getByRole('button', { name: 'Provider Two' }))
+    await act(async () => { resolveTest({ success: true }) })
+    expect(screen.queryByText(i18n.zh.connectionOk)).toBeNull()
+
+    // Now test p2, then clone providers (changing object references) — feedback must remain visible
+    vi.mocked(api.testProviderConnection).mockResolvedValueOnce({ success: true })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '测试连接' })) })
+    expect(screen.getByText(i18n.zh.connectionOk)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Clone providers' }))
+    expect(screen.getByText(i18n.zh.connectionOk)).toBeInTheDocument()
+  })
 })

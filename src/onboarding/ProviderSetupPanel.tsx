@@ -5,6 +5,7 @@ import { api, isOpenCodeFree, providerAuthenticationReady, type ModelProvider, t
 import { ErrorNotice } from '../components/AppNotice'
 import { ModelPairSelect, ProviderModelsPicker, useProviderCatalogController } from '../settings/public/modelSelection'
 import { Button, IconButton } from '../components/Button'
+import { Modal } from '../components/Modal'
 import { Input, Label, Select } from '../settings/public/controls'
 import type { I18n, Lang } from '../components/i18n'
 import { PROVIDER_PRESETS, type ProviderPreset } from '../settings/public/modelSelection'
@@ -169,8 +170,13 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
     apply: (id, patch) => onChange((prev) => updateProviderInSettings(prev, id, patch)),
   })
   const [testing, setTesting] = useState(false)
-  const [testFeedback, setTestFeedback] = useState<{ provider: ModelProvider; ok: boolean; message: string } | null>(null)
+  const [testFeedback, setTestFeedback] = useState<{ providerId: string; ok: boolean; message: string } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const testGenRef = useRef(0)
+
+  useEffect(() => () => {
+    testGenRef.current += 1
+  }, [])
 
   const provider = useMemo(
     () => settings.providers.find((item) => item.id === activeProviderId),
@@ -193,6 +199,8 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
   }, [activeProviderId, settings])
 
   const selectProvider = useCallback((providerId: string) => {
+    testGenRef.current += 1
+    setTesting(false)
     setActiveProviderId(providerId)
     setTestFeedback(null)
     setConfirmDelete(false)
@@ -212,11 +220,24 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
 
   const updateProvider = useCallback((patch: Partial<ModelProvider>) => {
     if (!provider) return
+    if (
+      patch.baseUrl !== undefined
+      || patch.apiKeys !== undefined
+      || patch.disabledKeyIndices !== undefined
+      || patch.apiFormat !== undefined
+      || patch.request !== undefined
+    ) {
+      testGenRef.current += 1
+      setTesting(false)
+      setTestFeedback(null)
+    }
     onChange(updateProviderInSettings(settings, provider.id, patch))
   }, [onChange, provider, settings])
 
   const handleDeleteProvider = useCallback(() => {
     if (!provider) return
+    testGenRef.current += 1
+    setTesting(false)
     const next = deleteProviderFromSettings(settings, provider.id)
     onChange(next)
     setConfirmDelete(false)
@@ -227,11 +248,13 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
 
   const handleTestConnection = async () => {
     if (!provider || primaryKeyDisabled) return
+    const targetProviderId = provider.id
+    const generation = ++testGenRef.current
     setTesting(true)
     setTestFeedback(null)
     try {
-      const result = await api.testProviderConnection(provider.id, {
-        id: provider.id,
+      const result = await api.testProviderConnection(targetProviderId, {
+        id: targetProviderId,
         baseUrl: provider.baseUrl,
         apiKeys: primaryKey ? [primaryKey] : [],
         disabledKeyIndices: [],
@@ -239,20 +262,22 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
         request: provider.request,
         model: provider.enabledModels[0] ?? provider.availableModels[0],
       })
+      if (testGenRef.current !== generation) return
       if (result.success) {
-        setTestFeedback({ provider, ok: true, message: t.connectionOk })
+        setTestFeedback({ providerId: targetProviderId, ok: true, message: t.connectionOk })
       } else {
         setTestFeedback({
-          provider,
+          providerId: targetProviderId,
           ok: false,
           message: `${t.connectionFailed}${result.error || 'Unknown error'}`,
         })
       }
     } catch (err) {
+      if (testGenRef.current !== generation) return
       const message = err instanceof Error ? err.message : String(err)
-      setTestFeedback({ provider, ok: false, message: `${t.connectionFailed}${message}` })
+      setTestFeedback({ providerId: targetProviderId, ok: false, message: `${t.connectionFailed}${message}` })
     } finally {
-      setTesting(false)
+      if (testGenRef.current === generation) setTesting(false)
     }
   }
 
@@ -434,7 +459,7 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
               {t.onboardingProviderManageModels}
               {provider.enabledModels.length > 0 ? ` · ${provider.enabledModels.length}` : ''}
             </Button>
-            {testFeedback?.provider === provider ? (
+            {testFeedback?.providerId === provider.id ? (
               <span className={`kv-tag ${testFeedback.ok ? 'ok' : 'danger'}`}>{testFeedback.message}</span>
             ) : null}
             <IconButton
@@ -489,35 +514,31 @@ export function ProviderSetupPanel({ t, lang, settings, onChange }: ProviderSetu
         </OnboardingBlock>
       ) : null}
 
-      {confirmDelete && provider ? (
-        <div
-          className="kv-modal-backdrop kv-modal-backdrop--portal"
-          data-tauri-drag-region="false"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setConfirmDelete(false)
-          }}
-        >
-          <div className="kv-modal space-y-3" data-tauri-drag-region="false">
-            <h3 className="text-[14px] font-semibold">{t.confirmDeleteProvider}</h3>
-            <p className="kv-panel-body">{t.onboardingProviderDeleteDesc}</p>
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                onClick={() => setConfirmDelete(false)}
-                data-tauri-drag-region="false"
-              >
-                {t.cancel}
-              </Button>
-              <Button
-                variant="danger"
-                onClick={handleDeleteProvider}
-                data-tauri-drag-region="false"
-              >
-                {t.deleteProvider}
-              </Button>
-            </div>
-          </div>
+      <Modal
+        open={confirmDelete && Boolean(provider)}
+        onClose={() => setConfirmDelete(false)}
+        role="alertdialog"
+        className="space-y-3"
+        ariaLabel={t.confirmDeleteProvider}
+      >
+        <h3 className="text-[14px] font-semibold">{t.confirmDeleteProvider}</h3>
+        <p className="kv-panel-body">{t.onboardingProviderDeleteDesc}</p>
+        <div className="flex justify-end gap-2 pt-1">
+          <Button
+            onClick={() => setConfirmDelete(false)}
+            data-tauri-drag-region="false"
+          >
+            {t.cancel}
+          </Button>
+          <Button
+            variant="danger"
+            onClick={handleDeleteProvider}
+            data-tauri-drag-region="false"
+          >
+            {t.deleteProvider}
+          </Button>
         </div>
-      ) : null}
+      </Modal>
 
       {modelPickerOpen && provider ? (
         <ProviderModelsPicker

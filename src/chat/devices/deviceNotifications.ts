@@ -153,7 +153,46 @@ export function createDeviceInbox() {
       void refresh()
     }
 
+    let reportedViewedCid: string | null = null
+    let viewLeaseTimer: number | undefined
+
+    function syncRemoteViewLease(forceSend = false) {
+      if (!session || typeof session.sendFrame !== 'function') return
+      const activeCid =
+        !retired &&
+        viewer?.environmentId === environmentId &&
+        viewer.conversationId &&
+        isChatWindowViewing()
+          ? viewer.conversationId
+          : null
+      if (!forceSend && activeCid === reportedViewedCid) return
+      reportedViewedCid = activeCid
+      session.sendFrame({
+        type: 'report_view',
+        conversationId: activeCid,
+        viewing: Boolean(activeCid),
+      })
+      if (viewLeaseTimer !== undefined) {
+        window.clearInterval(viewLeaseTimer)
+        viewLeaseTimer = undefined
+      }
+      if (activeCid) {
+        viewLeaseTimer = window.setInterval(() => {
+          if (retired || reportedViewedCid !== activeCid || !isChatWindowViewing()) {
+            syncRemoteViewLease()
+            return
+          }
+          session.sendFrame({
+            type: 'report_view',
+            conversationId: activeCid,
+            viewing: true,
+          })
+        }, 45_000)
+      }
+    }
+
     function markViewed() {
+      syncRemoteViewLease()
       if (marking || viewer?.environmentId !== environmentId || !viewer.conversationId || !isChatWindowViewing()) return
       const ids = feed?.items.filter(n => !n.read && n.conversationId === viewer?.conversationId).map(n => n.id)
       if (!ids?.length) return
@@ -220,19 +259,37 @@ export function createDeviceInbox() {
       }).catch(() => {})
     }
     void refresh()
+    syncRemoteViewLease()
     return {
-      feed: () => feed, session, refresh, mark, markViewed,
+      feed: () => feed, session, refresh, mark, markViewed, syncRemoteViewLease,
       dispose() {
         retired = true
+        if (viewLeaseTimer !== undefined) window.clearInterval(viewLeaseTimer)
+        if (reportedViewedCid && session && typeof session.sendFrame === 'function') {
+          reportedViewedCid = null
+          session.sendFrame({ type: 'report_view', conversationId: null, viewing: false })
+        }
         push.dispose()
         stop?.()
-        session?.sendFrame({ type: 'unlisten', event: changed })
+        session?.sendFrame?.({ type: 'unlisten', event: changed })
         for (const close of alerts.values()) close()
       },
     }
   }
 
+  function syncAllViewLeases() {
+    for (const observer of observers.values()) {
+      observer.syncRemoteViewLease()
+      observer.markViewed()
+    }
+  }
+
+  function clearAllViewLeases() {
+    for (const observer of observers.values()) observer.syncRemoteViewLease()
+  }
+
   function refresh() {
+    syncAllViewLeases()
     for (const observer of observers.values()) void observer.refresh()
   }
 
@@ -296,6 +353,7 @@ export function createDeviceInbox() {
     // Recover missed events after sleep and when attached to an older host.
     const timer = window.setInterval(refresh, 60_000)
     window.addEventListener('focus', refresh)
+    window.addEventListener('blur', clearAllViewLeases)
     document.addEventListener('visibilitychange', refresh)
     return () => {
       disposed = true
@@ -304,6 +362,7 @@ export function createDeviceInbox() {
       unsubscribe()
       window.clearInterval(timer)
       window.removeEventListener('focus', refresh)
+      window.removeEventListener('blur', clearAllViewLeases)
       document.removeEventListener('visibilitychange', refresh)
       for (const observer of observers.values()) observer.dispose()
       observers.clear()
@@ -318,10 +377,19 @@ export function createDeviceInbox() {
       return observers.get(environmentId)?.mark(ids) ?? Promise.reject(new Error('Device unavailable'))
     },
     view(next: Viewer) {
+      const prevEnvId = viewer?.environmentId
       viewer = next
       openRequested()
+      if (prevEnvId && prevEnvId !== next.environmentId) {
+        observers.get(prevEnvId)?.syncRemoteViewLease()
+      }
       observers.get(next.environmentId)?.markViewed()
-      return () => { if (viewer === next) viewer = undefined }
+      return () => {
+        if (viewer === next) {
+          viewer = undefined
+          observers.get(next.environmentId)?.syncRemoteViewLease()
+        }
+      }
     },
     subscribe(listener: () => void) {
       listeners.add(listener)

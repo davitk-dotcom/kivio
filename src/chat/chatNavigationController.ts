@@ -49,6 +49,10 @@ interface NavigationPorts {
   reportClearError: (conversationId: string, message: string) => void
   focusPopout: (conversationId: string) => void
   occupyPopout: (conversationId: string) => void
+  /** Drops main-window display/cache/interaction state when any conversation enters popout ownership. */
+  releasePoppedOut?: (conversationId: string) => void
+  /** Restores live stream/pending-interaction protocol snapshot when a popout returns ownership. */
+  syncReturnedPopout?: (conversationId: string) => Promise<void> | void
   prepareSelection: (focusMessageId: string | null, fresh: boolean, focusReasoning?: boolean) => void
   showHistoryTarget: (conversation: Conversation, messageId: string) => void
   reportHistoryError: (conversationId: string, message: string | null) => void
@@ -366,18 +370,38 @@ export function createChatNavigationController(ports: NavigationPorts) {
   }
 
   const reconcilePopouts = async (previous: ReadonlySet<string>, next: ReadonlySet<string>) => {
+    const entered: string[] = []
+    for (const id of next) {
+      if (!previous.has(id)) entered.push(id)
+    }
+    const exited: string[] = []
+    for (const id of previous) {
+      if (!next.has(id)) exited.push(id)
+    }
+
+    for (const id of entered) {
+      ports.releasePoppedOut?.(id)
+    }
+
     const pending = getConversationTransitionSnapshot()
     const target = pending.targetConversationId
+    const currentId = ports.currentConversationId()
+    let occupiedPendingTarget = false
     if (pending.loading && target && next.has(target) && !previous.has(target)) {
       ports.occupyPopout(target)
-      return
-    }
-    const currentId = ports.currentConversationId()
-    if (!currentId) return
-    if (next.has(currentId) && !previous.has(currentId)) {
+      occupiedPendingTarget = true
+    } else if (currentId && next.has(currentId) && !previous.has(currentId)) {
       ports.occupyPopout(currentId)
-    } else if (previous.has(currentId) && !next.has(currentId)) {
+    }
+
+    if (!occupiedPendingTarget && currentId && previous.has(currentId) && !next.has(currentId)) {
       await reloadConversation(currentId, { force: true, loadPoppedOut: true })
+    }
+
+    for (const id of exited) {
+      if (id === currentId || ports.isConversationInFlight(id)) {
+        await ports.syncReturnedPopout?.(id)
+      }
     }
   }
 

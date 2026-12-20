@@ -1,4 +1,6 @@
 /// <reference types="vitest" />
+import fs from 'node:fs'
+import path from 'node:path'
 import eventSchema from './src/generated/chatProtocol.schema.json'
 import syncSchema from './src/generated/chatSync.schema.json'
 import Ajv2020 from 'ajv/dist/2020'
@@ -79,10 +81,47 @@ function noImmutableDevDepsCache(): Plugin {
   }
 }
 
+/**
+ * Streamdown ships a 60-byte circular dynamic re-export stub (`mermaid-*.js`) that
+ * re-exports `Mermaid` back from its own already-loaded `chunk-*.js`. Left intact,
+ * Rollup labels the entire shared markdown/chat chunk `mermaid-GHXKKRXX-*.js`,
+ * creating a misleading second `mermaid*` chunk. Inline the self-reference so
+ * `mermaid.core-*.js` is the sole Mermaid core chunk without altering runtime behavior.
+ */
+function inlineStreamdownMermaidStub(): Plugin {
+  const dynamicImportRe = /import\((['"])(\.\/mermaid-[A-Za-z0-9_-]+\.js)\1\)/g
+  return {
+    name: 'inline-streamdown-mermaid-stub',
+    apply: 'build',
+    transform(code, id) {
+      const normalized = id.replace(/\\/g, '/')
+      if (!normalized.includes('/node_modules/streamdown/dist/') || !code.includes('./mermaid-')) {
+        return null
+      }
+      const dir = path.dirname(id)
+      const selfFile = path.basename(id)
+      let changed = false
+      const next = code.replace(dynamicImportRe, (match, _quote: string, relPath: string) => {
+        const stubPath = path.resolve(dir, relPath)
+        if (!fs.existsSync(stubPath)) return match
+        const stubSource = fs.readFileSync(stubPath, 'utf8')
+        const reExport = stubSource.match(/export\s*\{\s*([A-Za-z0-9_$]+)\s+as\s+Mermaid\s*\}\s*from\s*['"]\.\/([^'"]+)['"]/)
+        if (!reExport || reExport[2] !== selfFile) return match
+        changed = true
+        return `Promise.resolve({Mermaid:${reExport[1]}})`
+      })
+      return changed ? { code: next, map: null } : null
+    },
+  }
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
   base: './',
-  plugins: [chatProtocolValidators(), noImmutableDevDepsCache(), react(), chunkCycleGuard()],
+  resolve: {
+    dedupe: ['katex', 'mermaid', 'react', 'react-dom'],
+  },
+  plugins: [chatProtocolValidators(), noImmutableDevDepsCache(), inlineStreamdownMermaidStub(), react(), chunkCycleGuard()],
   build: {
     target: 'esnext',
   },

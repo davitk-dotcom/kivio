@@ -733,7 +733,7 @@ function AutomationRunBlock({ toolCall, defaultOpen }: ToolCallBlockProps) {
   useEffect(() => {
     if (!automationId) return
     const pinnedRunId = view?.runId ?? ''
-    const followLive = status === 'running' || Boolean(pinnedRunId)
+    const followLive = status === 'running' || status === 'pending'
     if (!followLive) return
     let cancelled = false
     let lockedId = pinnedRunId

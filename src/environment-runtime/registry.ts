@@ -39,6 +39,7 @@ import {
   entryWithRoutes,
   findRouteToSameAddress,
   hasKivioLinkRoute,
+  isAllowedKivioLinkLearnedEndpoint,
   isRelayLearnedRoute,
   mergeLearnedRoutes,
   routesAfterRemoving,
@@ -851,6 +852,18 @@ export class EnvironmentRegistry {
     )
     if (!route || route.profile?.kind !== 'DirectProfile' || !isRelayLearnedRoute(route)) {
       throw new Error('Route is not a Kivio Link learned direct route.')
+    }
+    if (
+      !isAllowedKivioLinkLearnedEndpoint(
+        route.profile.httpBaseUrl,
+        route.profile.network === 'tailscale',
+      )
+    ) {
+      throw new ConnectionBlockedError({
+        reason: 'configuration',
+        detail:
+          'Refusing to pair a Kivio Link learned direct route over plain HTTP outside Tailscale. Use HTTPS or Tailscale instead.',
+      })
     }
     const session = this.supervisors.get(environmentId)?.getSession()
     if (!session) {

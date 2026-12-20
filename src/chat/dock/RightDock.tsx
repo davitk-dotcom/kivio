@@ -366,8 +366,8 @@ function WorkspaceDock({
   const filesActive = open && shown === 'files'
   const gitActive = open && shown === 'git'
   const pullsActive = open && shown === 'pulls'
-  const terminalActive = open && shown === 'terminal'
-  const sideAskActive = open && shown === 'side_ask'
+  const terminalActive = open && shown === 'terminal' && openTabs.includes('terminal')
+  const sideAskActive = open && shown === 'side_ask' && openTabs.includes('side_ask')
   const selectedSubagent = open && shown === 'tasks' && subagent?.conversationId === conversationId ? subagent : null
   // 将当前真实可见面板回传给 useRightDock，避免关页签/启动页与持久化 tab 撕裂。
   useLayoutEffect(() => {
@@ -404,6 +404,8 @@ function WorkspaceDock({
     [onToggleTab],
   )
   const closeTab = (tab: DockTab) => {
+    if (tab === 'terminal') setTerminalMounted(false)
+    if (tab === 'side_ask') setSideAskMounted(false)
     const next = openTabs.filter((x) => x !== tab)
     setOpenTabs(next)
     const nextVisible = next.filter((x) => (Boolean(botId) || !x.startsWith('bot_')) && (!chatOnly || x === 'side_ask' || x === 'files' || x === 'tasks'))
@@ -603,6 +605,7 @@ function WorkspaceDock({
           </div>
           <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_settings'}>
             <BotSettingsPanel
+              key={botId}
               botId={botId}
               active={open && shown === 'bot_settings'}
               lang={lang}

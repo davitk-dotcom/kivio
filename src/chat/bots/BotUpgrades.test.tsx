@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
+import * as appNoticeStore from '../../components/appNoticeStore'
 import type { BotSummary, BotUsageReport, VaultSecretMeta } from '../../api/botContracts'
 import { BotPagesPanel } from './BotPagesPanel'
 import { BotSettingsPanel } from './BotSettingsPanel'
@@ -296,5 +297,17 @@ describe('Bot Upgrades UI', () => {
       'data-src',
       'http://127.0.0.1:43210/preview/prev_second',
     )
+  })
+
+  it('surfaces initial botsVaultList() errors via notifyError instead of showing No local secrets', async () => {
+    const notifySpy = vi.spyOn(appNoticeStore, 'notifyError')
+    vi.mocked(api.botsVaultList).mockRejectedValueOnce(new Error('vault file unreadable'))
+
+    render(<BotVaultSection botId="bot_alpha" active lang="zh" />)
+
+    await waitFor(() => expect(notifySpy).toHaveBeenCalledWith('vault file unreadable'))
+    expect(screen.getByText(/读取凭据列表失败/)).toBeVisible()
+    expect(screen.queryByText(/暂无本地凭据/)).toBeNull()
+    notifySpy.mockRestore()
   })
 })

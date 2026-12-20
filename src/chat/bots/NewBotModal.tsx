@@ -23,7 +23,7 @@ import type {
 import { Button, IconButton } from '../../components/Button'
 import { KeyBadge, Select, TextArea, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
-import { kbListLibraries, type KnowledgeLibrary } from '../knowledge/knowledgeBase'
+import { kbListLibraries, type KnowledgeLibrary } from '../knowledge/public/api'
 import { BotAvatarEditor } from './BotAvatar'
 import { readAvatarImageFile } from './botAvatarUtils'
 import { BotRuntimeFields } from './BotRuntimeFields'

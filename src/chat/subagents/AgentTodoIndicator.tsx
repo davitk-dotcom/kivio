@@ -1,7 +1,9 @@
 import { CheckCircle2, ListTodo, X } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
+import { IconButton } from '../../components/Button'
 import { useT, type I18n } from '../../components/i18n'
 import type { AgentTodoItem, AgentTodoState } from '../types'
+import { usePopoverMenu } from '../usePopoverMenu'
 
 interface AgentTodoIndicatorProps {
   todoState?: AgentTodoState | null
@@ -62,6 +64,8 @@ function formatUpdatedAt(todoState?: AgentTodoState | null): string {
 export function AgentTodoIndicator({ todoState, placement = 'titlebar' }: AgentTodoIndicatorProps) {
   const t = useT()
   const [open, setOpen] = useState(false)
+  const containerRef = useRef<HTMLDivElement>(null)
+  usePopoverMenu(open, () => setOpen(false), containerRef)
   const inStatusBar = placement === 'status'
   const items = todoState?.items ?? EMPTY_TODO_ITEMS
   const completedCount = items.filter((item) => item.status === 'completed').length
@@ -82,7 +86,7 @@ export function AgentTodoIndicator({ todoState, placement = 'titlebar' }: AgentT
   if (items.length === 0) return null
 
   return (
-    <div className="relative min-w-0 shrink-0" data-tauri-drag-region="false">
+    <div ref={containerRef} className="relative min-w-0 shrink-0" data-tauri-drag-region="false">
       <button
         type="button"
         className={
@@ -139,14 +143,16 @@ export function AgentTodoIndicator({ todoState, placement = 'titlebar' }: AgentT
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              className="-mr-1 -mt-1 rounded-md p-1 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
-              aria-label={t.agentTodoClose}
-              onClick={() => setOpen(false)}
-            >
-              <X size={14} />
-            </button>
+            <span className="-mr-1 -mt-1 shrink-0">
+              <IconButton
+                variant="ghost"
+                size="sm"
+                label={t.agentTodoClose}
+                onClick={() => setOpen(false)}
+              >
+                <X size={14} />
+              </IconButton>
+            </span>
           </div>
 
           <div className="chat-popover-scroll max-h-72 space-y-2 overflow-auto pr-1">

@@ -473,4 +473,88 @@ describe('Environment registry lifetime', () => {
     expect(registry.getSupervisor('mac')).toBeDefined()
     expect(registry.getSnapshot().entries.map(e => e.target.environmentId)).toEqual(['mac'])
   })
+
+  it('rejects pairLearnedRouteDirectly for plain HTTP non-Tailscale and loopback Kivio Link routes before minting a pairing code', async () => {
+    const httpLanRouteId = 'learned:mac:http://192.168.1.50:3773'
+    const loopbackRouteId = 'learned:mac:http://127.0.0.1:3773'
+    const tailscaleRouteId = 'learned:mac:http://100.64.0.12:3773'
+    store.set('catalog', JSON.stringify({
+      entries: [{
+        target: { kind: 'KivioLink', environmentId: 'mac', label: 'Mac' },
+        profile: null,
+        enabled: true,
+        alternateRoutes: [
+          {
+            target: { kind: 'Direct', environmentId: 'mac', label: 'Mac', connectionId: httpLanRouteId },
+            profile: {
+              kind: 'DirectProfile',
+              connectionId: httpLanRouteId,
+              environmentId: 'mac',
+              label: 'Mac',
+              httpBaseUrl: 'http://192.168.1.50:3773/',
+              wsBaseUrl: 'ws://192.168.1.50:3773/',
+              learned: true,
+              authorization: 'kivio-link',
+            },
+          },
+          {
+            target: { kind: 'Direct', environmentId: 'mac', label: 'Mac', connectionId: loopbackRouteId },
+            profile: {
+              kind: 'DirectProfile',
+              connectionId: loopbackRouteId,
+              environmentId: 'mac',
+              label: 'Mac',
+              httpBaseUrl: 'http://127.0.0.1:3773/',
+              wsBaseUrl: 'ws://127.0.0.1:3773/',
+              learned: true,
+              authorization: 'kivio-link',
+            },
+          },
+          {
+            target: { kind: 'Direct', environmentId: 'mac', label: 'Mac', connectionId: tailscaleRouteId },
+            profile: {
+              kind: 'DirectProfile',
+              connectionId: tailscaleRouteId,
+              environmentId: 'mac',
+              label: 'Mac',
+              httpBaseUrl: 'http://100.64.0.12:3773/',
+              wsBaseUrl: 'ws://100.64.0.12:3773/',
+              learned: true,
+              authorization: 'kivio-link',
+              network: 'tailscale',
+            },
+          },
+        ],
+      }],
+    }))
+    await registry.start()
+    const invokeRpc = vi.fn(async () => ({ code: 'MINTED-CODE' }))
+    vi.spyOn(registry.getSupervisor('mac')!, 'getSession').mockReturnValue({
+      prepared: { environmentId: 'mac' },
+      invokeRpc,
+    } as unknown as EnvironmentRpcSession)
+
+    await expect(registry.pairLearnedRouteDirectly('mac', httpLanRouteId))
+      .rejects.toMatchObject({ _tag: 'ConnectionBlockedError', reason: 'configuration' })
+    await expect(registry.pairLearnedRouteDirectly('mac', loopbackRouteId))
+      .rejects.toMatchObject({ _tag: 'ConnectionBlockedError', reason: 'configuration' })
+    expect(invokeRpc).not.toHaveBeenCalled()
+
+    // Tailscale learned route IS permitted to proceed to pairing code minting & exchange.
+    vi.spyOn(registry.auth, 'exchangeDirectPairingCode').mockResolvedValue({
+      descriptor: {
+        environmentId: 'mac',
+        label: 'Mac',
+        serverVersion: '4.0.9',
+        platform: { os: 'darwin', arch: 'arm64' },
+        capabilities: {},
+      },
+      credential: { kind: 'DpopCredential', accessToken: 'ts-tok', expiresAtEpochMs: Date.now() + 60_000 },
+    })
+    await registry.pairLearnedRouteDirectly('mac', tailscaleRouteId)
+    expect(invokeRpc).toHaveBeenCalledWith('remote_web_create_pairing', {
+      preferredBaseUrl: 'http://100.64.0.12:3773/',
+      bindToSessionKey: true,
+    })
+  })
 })

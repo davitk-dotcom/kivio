@@ -1,21 +1,32 @@
 import { FolderIcon as Folder, FolderIcon as FolderOpen } from '../../components/FileIcon'
 import { ErrorNotice } from '../../components/AppNotice'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useWindowStore } from '../../utils/windowStore'
 import { ArrowLeft, Check, ChevronLeft, FolderInput, FolderPlus, NotebookPen, Pencil, Plus, Trash2 } from 'lucide-react'
 import { api, isTauriRuntime, type NoteMeta } from '../../api/tauri'
 import { isRemoteWebSession } from '../../api/remoteBridge'
 import { Button, IconButton } from '../../components/Button'
+import { Modal } from '../../components/Modal'
 import { SearchInput } from '../../settings/public/controls'
-import { workspaceActivity } from '../dock/workspaceActivity'
-import { useT } from '../../components/i18n'
+import { workspaceActivity } from '../public/workspaceActivity'
+import { useLang, useT } from '../../components/i18n'
 import { confirmDialog } from '../../components/dialogQueue'
 import {
+  confirmDiscardDraftExit,
+  deriveDraftLifecyclePhase,
+  draftLifecycleLabels,
+  isDraftBlocked,
+  useDraftErrorNotice,
+} from '../public/draftLifecycle'
+import {
+  attachNoteDraftView,
   discardNoteDraft,
   editNoteDraft,
   flushNoteDraft,
+  noteDraftPresence,
   noteDraftStore,
   noteOperationError,
+  overwriteConflictedNoteDraft,
   settleNoteDelete,
   showNote,
 } from './notesDraftStore'
@@ -40,8 +51,61 @@ function displayTitle(title: string | undefined, untitled: string): string {
   return title?.trim() || untitled
 }
 
+function NoteFolderDialog({
+  title,
+  initialValue,
+  placeholder,
+  cancelLabel,
+  confirmLabel,
+  onClose,
+  onSubmit,
+}: {
+  title: string
+  initialValue: string
+  placeholder: string
+  cancelLabel: string
+  confirmLabel: string
+  onClose: () => void
+  onSubmit: (name: string) => void
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  const titleId = useId()
+
+  return (
+    <Modal open onClose={onClose} ariaLabelledBy={titleId} initialFocusRef={inputRef}>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault()
+          onSubmit(inputRef.current?.value ?? '')
+        }}
+      >
+        <h3 id={titleId} className="m-0 text-[14px] font-semibold text-[var(--text)]">
+          {title}
+        </h3>
+        <input
+          ref={inputRef}
+          autoFocus
+          defaultValue={initialValue}
+          placeholder={placeholder}
+          className="kv-input mt-3"
+        />
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="ghost" size="sm" onClick={onClose}>
+            {cancelLabel}
+          </Button>
+          <Button type="submit" variant="primary" size="sm">
+            {confirmLabel}
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  )
+}
+
 export function NotesCenter() {
   const t = useT()
+  const lang = useLang()
+  const lifecycleLabels = draftLifecycleLabels(lang)
   const [notes, setNotes] = useState<NoteMeta[]>([])
   const [folders, setFolders] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
@@ -60,7 +124,6 @@ export function NotesCenter() {
     | { mode: 'rename'; original: string }
     | null
   >(null)
-  const folderInputRef = useRef<HTMLInputElement>(null)
   // 「移动到文件夹」菜单：当前展开的笔记 id。
   const [moveMenuFor, setMoveMenuFor] = useState<string | null>(null)
 
@@ -153,6 +216,8 @@ export function NotesCenter() {
     return counts
   }, [notes])
 
+  useEffect(() => (isEditing ? attachNoteDraftView() : undefined), [isEditing])
+
   // 离开笔记页不是取消：把未落盘的草稿交给窗口里的保存队列，回来仍打开同一篇。
   useEffect(() => () => {
     claimNoteNavigation()
@@ -205,16 +270,58 @@ export function NotesCenter() {
     }
   }, [])
 
+  const discardAndBack = useCallback(async () => {
+    const request = claimNoteNavigation()
+    const snap = noteDraftStore.getSnapshot()
+    if (!snap.note) return
+    const phase = deriveDraftLifecyclePhase(snap.status)
+    const reason = phase === 'version_conflict'
+      ? 'version_conflict'
+      : phase === 'save_error'
+        ? 'save_error'
+        : 'unsaved'
+    const confirmed = await confirmDiscardDraftExit({ lang, reason })
+    if (!confirmed || !noteNavigationCurrent(request)) return
+    if (noteDraftStore.getSnapshot().session !== snap.session) return
+    discardNoteDraft()
+    setError('')
+    void loadNotes()
+  }, [lang, loadNotes])
+
+  const overwriteConflict = useCallback(async () => {
+    flushMarkdownRef.current?.()
+    await overwriteConflictedNoteDraft()
+  }, [])
+
   const backToList = useCallback(async () => {
     const request = claimNoteNavigation()
-    const session = noteDraftStore.getSnapshot().session
+    const snap = noteDraftStore.getSnapshot()
+    const session = snap.session
+    const wasBlocked = isDraftBlocked(deriveDraftLifecyclePhase(snap.status))
     flushMarkdownRef.current?.()
-    if (!await flushNoteDraft()) return
+    if (!await flushNoteDraft()) {
+      if (!noteNavigationCurrent(request)) return
+      const latest = noteDraftStore.getSnapshot()
+      if (latest.session !== session) return
+      if (wasBlocked) {
+        const latestPhase = deriveDraftLifecyclePhase(latest.status)
+        const confirmed = await confirmDiscardDraftExit({
+          lang,
+          reason: latestPhase === 'version_conflict' ? 'version_conflict' : 'save_error',
+        })
+        if (!confirmed || !noteNavigationCurrent(request)) return
+        if (noteDraftStore.getSnapshot().session !== session) return
+        discardNoteDraft()
+        setError('')
+        void loadNotes()
+      }
+      return
+    }
     if (!noteNavigationCurrent(request)) return
     if (noteDraftStore.getSnapshot().session !== session) return
     discardNoteDraft()
     void loadNotes()
-  }, [loadNotes])
+  }, [lang, loadNotes])
 
   const createNote = useCallback(async () => {
     const request = claimNoteNavigation()
@@ -308,9 +415,9 @@ export function NotesCenter() {
     setFolderDialog({ mode: 'rename', original: name })
   }, [])
 
-  const submitFolderDialog = useCallback(async () => {
+  const submitFolderDialog = useCallback(async (rawName: string) => {
     if (!folderDialog) return
-    const name = (folderInputRef.current?.value ?? '').trim()
+    const name = rawName.trim()
     if (!name) return
     if (folderDialog.mode === 'rename' && name === folderDialog.original) {
       setFolderDialog(null)
@@ -356,6 +463,17 @@ export function NotesCenter() {
     [currentFolder, loadNotes, t],
   )
 
+  const editorNoticeMessage = editing
+    ? (error || (draft.status === 'conflict' ? t.chatNotesConflict : draft.status === 'error' ? draft.error : ''))
+    : ''
+  useDraftErrorNotice(noteDraftPresence, {
+    message: editorNoticeMessage,
+    actionLabel: editing
+      ? (draft.status === 'conflict' ? t.chatNotesReload : draft.status === 'error' ? t.chatNotesRetrySave : undefined)
+      : undefined,
+    onAction: draft.status === 'conflict' ? () => void reloadConflict() : () => void saveDraft(),
+  })
+
   /* ===== 编辑器态 ===== */
   if (editing) {
     const saveStatus = {
@@ -374,6 +492,16 @@ export function NotesCenter() {
               <span role="status" className="text-[12px] text-[var(--text-muted)]">
                 {saveStatus}
               </span>
+              {draft.status === 'conflict' && (
+                <Button size="sm" onClick={() => void overwriteConflict()}>
+                  {lifecycleLabels.overwriteWithDraft}
+                </Button>
+              )}
+              {(draft.status === 'error' || draft.status === 'conflict') && (
+                <Button size="sm" variant="ghost" onClick={() => void discardAndBack()}>
+                  {lifecycleLabels.discardAndReturn}
+                </Button>
+              )}
               <IconButton
                 size="sm"
                 variant="ghost"
@@ -405,12 +533,6 @@ export function NotesCenter() {
               />
             </Suspense>
           </div>
-
-          <ErrorNotice
-            message={error || (draft.status === 'conflict' ? t.chatNotesConflict : draft.status === 'error' ? draft.error : '')}
-            actionLabel={draft.status === 'conflict' ? t.chatNotesReload : draft.status === 'error' ? t.chatNotesRetrySave : undefined}
-            onAction={draft.status === 'conflict' ? () => void reloadConflict() : () => void saveDraft()}
-          />
         </div>
       </section>
     )
@@ -730,51 +852,16 @@ export function NotesCenter() {
       </main>
 
       {folderDialog && (
-        <div
-          className="kv-modal-backdrop kv-modal-backdrop--portal"
-          data-own-escape
-          onMouseDown={() => setFolderDialog(null)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.stopPropagation()
-              setFolderDialog(null)
-            }
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={folderDialog.mode === 'create' ? t.dockNewFolder : t.chatRename}
-            className="kv kv-modal"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <h3 className="m-0 text-[14px] font-semibold text-[var(--text)]">
-              {folderDialog.mode === 'create' ? t.dockNewFolder : t.chatRename}
-            </h3>
-            <input
-              ref={folderInputRef}
-              autoFocus
-              defaultValue={folderDialog.mode === 'rename' ? folderDialog.original : ''}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  void submitFolderDialog()
-                }
-                if (e.key === 'Escape') setFolderDialog(null)
-              }}
-              placeholder={t.chatNotesFolderNamePlaceholder}
-              className="kv-input mt-3"
-            />
-            <div className="mt-4 flex justify-end gap-2">
-              <Button variant="ghost" size="sm" onClick={() => setFolderDialog(null)}>
-                {t.cancel}
-              </Button>
-              <Button variant="primary" size="sm" onClick={() => void submitFolderDialog()}>
-                {t.chatNotesConfirm}
-              </Button>
-            </div>
-          </div>
-        </div>
+        <NoteFolderDialog
+          key={`${folderDialog.mode}:${folderDialog.mode === 'rename' ? folderDialog.original : ''}`}
+          title={folderDialog.mode === 'create' ? t.dockNewFolder : t.chatRename}
+          initialValue={folderDialog.mode === 'rename' ? folderDialog.original : ''}
+          placeholder={t.chatNotesFolderNamePlaceholder}
+          cancelLabel={t.cancel}
+          confirmLabel={t.chatNotesConfirm}
+          onClose={() => setFolderDialog(null)}
+          onSubmit={(name) => void submitFolderDialog(name)}
+        />
       )}
     </section>
   )

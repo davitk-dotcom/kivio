@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CLIENT_CACHE_DB_NAME,
   CLIENT_CACHE_DB_VERSION,
+  CLIENT_CACHE_OPEN_TIMEOUT_MS,
   CLIENT_CACHE_STORES,
   clearAllClientCaches,
   clearClientCacheStore,
@@ -59,13 +60,20 @@ interface MockStoreData {
 
 interface MockIndexedDbOptions {
   failOpen?: boolean
+  blockOpen?: boolean
+  hangOpen?: boolean
   throwInvalidStateOnce?: boolean
+  quotaExceededPutCount?: number
+  failDelete?: boolean
 }
 
 function createMockIndexedDb(options: MockIndexedDbOptions = {}) {
   const stores = new Map<string, MockStoreData>()
   let openedCount = 0
+  let closedCount = 0
   let invalidStateRemaining = options.throwInvalidStateOnce ? 1 : 0
+  let quotaRemaining = options.quotaExceededPutCount ?? 0
+  let releasePendingOpen: (() => void) | null = null
 
   function makeCursorRequest(
     storeData: MockStoreData,
@@ -115,6 +123,7 @@ function createMockIndexedDb(options: MockIndexedDbOptions = {}) {
       removeEventListener: dbTarget.removeEventListener.bind(dbTarget),
       close: () => {
         closed = true
+        closedCount += 1
         dbTarget.emit('close')
       },
       get objectStoreNames() {
@@ -170,6 +179,13 @@ function createMockIndexedDb(options: MockIndexedDbOptions = {}) {
           }
         })
 
+        const abortTx = (err: unknown) => {
+          if (completionScheduled) return
+          completionScheduled = true
+          txTarget.error = err
+          queueMicrotask(() => txTarget.emit('abort'))
+        }
+
         const objectStoreApi = {
           get indexNames() {
             return { contains: (idxName: string) => storeData.indexes.has(idxName) }
@@ -185,9 +201,25 @@ function createMockIndexedDb(options: MockIndexedDbOptions = {}) {
             return req
           },
           put: (value: unknown, key: string) => {
+            if (quotaRemaining > 0) {
+              quotaRemaining -= 1
+              const quotaErr = new Error('Quota exceeded')
+              quotaErr.name = 'QuotaExceededError'
+              abortTx(quotaErr)
+              const req = new MiniEventTarget() as MiniEventTarget & { error: unknown }
+              req.error = quotaErr
+              queueMicrotask(() => req.emit('error'))
+              return req
+            }
             storeData.records.set(key, structuredClone(value))
+            return new MiniEventTarget()
           },
           delete: (key: string) => {
+            if (options.failDelete) {
+              const err = new Error('Delete failed')
+              abortTx(err)
+              return
+            }
             storeData.records.delete(key)
           },
           clear: () => {
@@ -247,18 +279,29 @@ function createMockIndexedDb(options: MockIndexedDbOptions = {}) {
         result: IDBDatabase | null
         error: unknown
       }
-      queueMicrotask(() => {
-        if (options.failOpen) {
-          req.error = new Error('IndexedDB blocked')
-          req.emit('error')
-          return
-        }
+      const completeOpen = () => {
         const db = makeDb()
         req.result = db
         if (stores.size === 0) {
           req.emit('upgradeneeded')
         }
         req.emit('success')
+      }
+      if (options.hangOpen) {
+        releasePendingOpen = completeOpen
+        return req
+      }
+      queueMicrotask(() => {
+        if (options.failOpen) {
+          req.error = new Error('IndexedDB blocked')
+          req.emit('error')
+          return
+        }
+        if (options.blockOpen) {
+          req.emit('blocked')
+          return
+        }
+        completeOpen()
       })
       return req
     },
@@ -273,6 +316,13 @@ function createMockIndexedDb(options: MockIndexedDbOptions = {}) {
     keyRange,
     stores,
     getOpenedCount: () => openedCount,
+    getClosedCount: () => closedCount,
+    setQuotaExceededPutCount: (count: number) => {
+      quotaRemaining = count
+    },
+    releasePendingOpen: () => {
+      releasePendingOpen?.()
+    },
   }
 }
 
@@ -557,5 +607,149 @@ describe('clientCacheDb', () => {
     const cleared = await inspectClientCaches()
     expect(cleared.totalBytes).toBe(0)
     expect(cleared.stores.every((s) => s.count === 0 && s.bytes === 0)).toBe(true)
+  })
+
+  it('evicts oldest/expired entries in a separate transaction and retries put once on QuotaExceededError', async () => {
+    const mock = createMockIndexedDb()
+    vi.stubGlobal('indexedDB', mock.factory)
+    vi.stubGlobal('IDBKeyRange', mock.keyRange)
+
+    const policy = { maxRows: 10, maxBytes: 1024, maxPayloadBytes: 512, maxAgeMs: 1_000 }
+    await writeClientCache('thread', 'expired-old', 'old-expired', {
+      schemaVersion: 1,
+      updatedAt: 100,
+      now: 500,
+      policy,
+    })
+    await writeClientCache('thread', 'oldest-live', 'a'.repeat(120), {
+      schemaVersion: 1,
+      updatedAt: 1_500,
+      now: 2_000,
+      policy,
+    })
+    await writeClientCache('thread', 'newest-live', 'b'.repeat(120), {
+      schemaVersion: 1,
+      updatedAt: 1_900,
+      now: 2_000,
+      policy,
+    })
+
+    // First put hits QuotaExceededError -> separate eviction transaction deletes expired + oldest, retry succeeds!
+    mock.setQuotaExceededPutCount(1)
+    const wrote = await writeClientCache('thread', 'fresh', 'c'.repeat(100), {
+      schemaVersion: 1,
+      updatedAt: 2_000,
+      now: 2_000,
+      policy,
+    })
+    expect(wrote).toBe(true)
+    expect(mock.stores.get('thread')!.records.has('expired-old')).toBe(false)
+    expect(mock.stores.get('thread')!.records.has('fresh')).toBe(true)
+    expect((await readClientCache<string>('thread', 'fresh', { schemaVersion: 1, now: 2_000 }))?.payload)
+      .toBe('c'.repeat(100))
+  })
+
+  it('prevents read/write split-brain when IDB writes or deletes fall back to memoryFallback', async () => {
+    const mock = createMockIndexedDb()
+    vi.stubGlobal('indexedDB', mock.factory)
+    vi.stubGlobal('IDBKeyRange', mock.keyRange)
+
+    await writeClientCache('thread', 'k0-oldest', { version: 0, pad: '0123456789abcdef' }, {
+      schemaVersion: 1,
+      environmentId: 'env-1',
+      updatedAt: 500,
+      now: 500,
+    })
+    await writeClientCache('thread', 'k2', { version: 1 }, {
+      schemaVersion: 1,
+      environmentId: 'env-1',
+      updatedAt: 1_000,
+      now: 1_000,
+    })
+    await writeClientCache('thread', 'k1', { version: 1 }, {
+      schemaVersion: 1,
+      environmentId: 'env-1',
+      updatedAt: 1_500,
+      now: 1_500,
+    })
+
+    // Persistent QuotaExceededError (both initial put and post-eviction retry fail) -> falls back to memoryFallback.
+    // Eviction frees k0-oldest, leaving stale k1={version:1} and k2={version:1} sitting in IDB.
+    mock.setQuotaExceededPutCount(10)
+    const wrote = await writeClientCache('thread', 'k1', { version: 2 }, {
+      schemaVersion: 1,
+      environmentId: 'env-1',
+      updatedAt: 2_000,
+      now: 2_000,
+    })
+    expect(wrote).toBe(true)
+    expect((mock.stores.get('thread')!.records.get('k1') as { payload?: unknown })?.payload).toEqual({
+      version: 1,
+    })
+
+    // Subsequent readClientCache, listClientCache, and inspectClientCaches MUST return v2, NEVER stale IDB v1!
+    const readHit = await readClientCache<{ version: number }>('thread', 'k1', { schemaVersion: 1, now: 2_000 })
+    expect(readHit?.payload).toEqual({ version: 2 })
+
+    const listed = await listClientCache<{ version: number }>('thread', {
+      schemaVersion: 1,
+      environmentId: 'env-1',
+      now: 2_000,
+    })
+    const byKey = new Map(listed.map((row) => [row.key, row.entry.payload]))
+    expect(byKey.get('k1')).toEqual({ version: 2 })
+    expect(byKey.get('k2')).toEqual({ version: 1 })
+    expect(listed).toHaveLength(2)
+
+    const summary = await inspectClientCaches()
+    expect(summary.stores.find((s) => s.store === 'thread')?.count).toBe(2)
+
+    // Once IDB recovers and a new write succeeds, shadow state reconciles cleanly back to IDB.
+    mock.setQuotaExceededPutCount(0)
+    await writeClientCache('thread', 'k1', { version: 3 }, {
+      schemaVersion: 1,
+      environmentId: 'env-1',
+      updatedAt: 3_000,
+      now: 3_000,
+    })
+    expect((await readClientCache<{ version: number }>('thread', 'k1', { schemaVersion: 1, now: 3_000 }))?.payload)
+      .toEqual({ version: 3 })
+  })
+
+  it('marks idbBlockedForFactory on blocked open event and falls back after 3000ms open timeout', async () => {
+    // 1. 'blocked' event immediately sets idbBlockedForFactory and avoids repeated open attempts.
+    const blockedMock = createMockIndexedDb({ blockOpen: true })
+    vi.stubGlobal('indexedDB', blockedMock.factory)
+    vi.stubGlobal('IDBKeyRange', blockedMock.keyRange)
+
+    expect(await writeClientCache('shell', 'k-blocked', { ok: true }, { schemaVersion: 1 })).toBe(true)
+    expect(isClientCacheIndexedDbAvailable()).toBe(false)
+    expect(blockedMock.getOpenedCount()).toBe(1)
+    expect((await readClientCache<{ ok: boolean }>('shell', 'k-blocked', { schemaVersion: 1 }))?.payload)
+      .toEqual({ ok: true })
+    expect(blockedMock.getOpenedCount()).toBe(1)
+
+    // 2. Hung open request times out after CLIENT_CACHE_OPEN_TIMEOUT_MS (3000ms) and closes any late handle.
+    resetClientCacheDbForTests()
+    vi.useFakeTimers()
+    try {
+      expect(CLIENT_CACHE_OPEN_TIMEOUT_MS).toBe(3_000)
+      const hungMock = createMockIndexedDb({ hangOpen: true })
+      vi.stubGlobal('indexedDB', hungMock.factory)
+      vi.stubGlobal('IDBKeyRange', hungMock.keyRange)
+
+      const writePromise = writeClientCache('shell', 'k-timeout', { ok: 'timeout' }, { schemaVersion: 1 })
+      await vi.advanceTimersByTimeAsync(CLIENT_CACHE_OPEN_TIMEOUT_MS)
+      expect(await writePromise).toBe(true)
+      expect(isClientCacheIndexedDbAvailable()).toBe(false)
+      expect((await readClientCache<{ ok: string }>('shell', 'k-timeout', { schemaVersion: 1 }))?.payload)
+        .toEqual({ ok: 'timeout' })
+
+      // Late success after timeout must close the orphaned DB handle immediately.
+      hungMock.releasePendingOpen()
+      expect(hungMock.getClosedCount()).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

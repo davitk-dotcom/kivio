@@ -10,6 +10,7 @@ import {
 import { ErrorNotice } from '../../components/AppNotice'
 import { notifyError } from '../../components/appNoticeStore'
 import { Button, IconButton } from '../../components/Button'
+import { Modal } from '../../components/Modal'
 import type { Lang } from '../../components/i18n'
 import {
   getSharedEnvironmentRegistry,
@@ -56,13 +57,25 @@ export function ConversationHandoffBanner({
         const minted = await peerLinksApi.mintClientPairing({
           environmentId: targetEnvId,
         })
-        if (minted.type === 'credential' && minted.urls[0]) {
-          await registry.pairDirectEnvironment({
-            httpBaseUrl: minted.urls[0],
-            pairingCode: minted.credential,
-            expectedEnvironmentId: targetEnvId,
-          })
+        if (minted.type === 'unsupported') {
+          notifyError(
+            minted.message ||
+              (zh ? '对端连接暂不支持签发客户端直连凭据' : `Direct pairing unsupported (${minted.reason})`),
+          )
+          return
         }
+        const primaryUrl = minted.urls[0]
+        if (!primaryUrl) {
+          notifyError(
+            zh ? '对端节点未返回可用连接地址' : 'Peer environment did not report a reachable URL',
+          )
+          return
+        }
+        await registry.pairDirectEnvironment({
+          httpBaseUrl: primaryUrl,
+          pairingCode: minted.credential,
+          expectedEnvironmentId: targetEnvId,
+        })
       }
       onJumpToRemoteThread?.(targetEnvId, movedTo.movedToThreadId)
     } catch (error) {
@@ -225,6 +238,7 @@ export function ThreadHandoffModal({
         if (cancelled) fn()
         else unlisten = fn
       })
+      .catch(() => {})
 
     return () => {
       cancelled = true
@@ -290,17 +304,15 @@ export function ThreadHandoffModal({
     (progress !== null && progress.state !== 'departed' && progress.state !== 'failed')
 
   return (
-    <div
-      className="kv-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label={zh ? '在另一台设备上继续' : 'Continue on another machine'}
-      data-testid="thread-handoff-modal"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !inFlight) onClose()
-      }}
+    <Modal
+      open={open && Boolean(conversationId)}
+      onClose={onClose}
+      className="kv-handoff"
+      ariaLabel={zh ? '在另一台设备上继续' : 'Continue on another machine'}
+      closeOnBackdropClick={!inFlight}
+      closeOnEscape={!inFlight}
     >
-      <div className="kv-modal kv-handoff">
+      <div data-testid="thread-handoff-modal" className="flex min-h-0 flex-1 flex-col">
         <div className="flex items-center gap-3">
           <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]"><DeviceGlyph /></span>
           <div className="min-w-0 flex-1">
@@ -504,6 +516,6 @@ export function ThreadHandoffModal({
           )}
         </div>
       </div>
-    </div>
+    </Modal>
   )
 }

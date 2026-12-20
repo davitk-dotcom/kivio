@@ -1,4 +1,5 @@
 import { readThemeToken } from '../chatTheme'
+import { stripAsciiControlChars } from './markdownUtils'
 
 export interface HtmlThemePalette {
   dark: boolean
@@ -6,9 +7,33 @@ export interface HtmlThemePalette {
   accentSoft: string
 }
 
+/**
+ * Sanitize a CSS custom property / token value before injecting into `:root{...}`
+ * or `<style>` blocks so malformed theme/font tokens can never escape the
+ * declaration or `<style>` tag.
+ */
+export function sanitizeCssTokenValue(value: string): string {
+  let cleaned = stripAsciiControlChars(value)
+    .replace(/<\/style/gi, '')
+    .replace(/\/\*|\*\//g, '')
+    .replace(/[{};<>\\]/g, '')
+    .trim()
+  if ((cleaned.match(/"/g)?.length ?? 0) % 2 !== 0) {
+    cleaned = cleaned.replace(/"/g, '')
+  }
+  if ((cleaned.match(/'/g)?.length ?? 0) % 2 !== 0) {
+    cleaned = cleaned.replace(/'/g, '')
+  }
+  return cleaned.trim()
+}
+
 export function readHtmlThemePalette(): HtmlThemePalette {
   const dark = document.documentElement.classList.contains('dark')
-  const token = (name: string, light: string, darkValue: string) => readThemeToken(name, dark ? darkValue : light)
+  const safeToken = (name: string, fallback: string) => {
+    const sanitized = sanitizeCssTokenValue(readThemeToken(name, fallback))
+    return sanitized || sanitizeCssTokenValue(fallback)
+  }
+  const token = (name: string, light: string, darkValue: string) => safeToken(name, dark ? darkValue : light)
   const surface = token('--theme-surface', '#fdfcfa', '#212121')
   const soft = token('--theme-surface-soft', '#f9f8f6', '#262629')
   const muted = token('--theme-surface-muted', '#f4f3f1', '#2a2a2d')
@@ -26,8 +51,8 @@ export function readHtmlThemePalette(): HtmlThemePalette {
   const charts = dark
     ? ['#2dd4bf', '#fbbf24', '#c084fc', '#fb7185', '#a3e635']
     : ['#0d9488', '#d97706', '#9333ea', '#e11d48', '#65a30d']
-  const sans = readThemeToken('--font-sans', 'system-ui,-apple-system,"Segoe UI",sans-serif')
-  const mono = readThemeToken('--font-mono', 'ui-monospace,Menlo,Consolas,monospace')
+  const sans = safeToken('--font-sans', 'system-ui,-apple-system,"Segoe UI",sans-serif')
+  const mono = safeToken('--font-mono', 'ui-monospace,Menlo,Consolas,monospace')
   const variables: Record<string, string> = {
     '--background': surface,
     '--foreground': text,
@@ -71,9 +96,12 @@ export function readHtmlThemePalette(): HtmlThemePalette {
 
 export function htmlThemeCss(): string {
   const { dark, variables, accentSoft } = readHtmlThemePalette()
-  const vars = Object.entries(variables).map(([key, value]) => `${key}:${value};`).join('')
+  const vars = Object.entries(variables)
+    .map(([key, value]) => `${key}:${sanitizeCssTokenValue(value)};`)
+    .join('')
+  const safeAccentSoft = sanitizeCssTokenValue(accentSoft)
   return `:root{color-scheme:${dark ? 'dark' : 'light'};${vars}}`
-    + `html{box-sizing:border-box;margin:0;padding:8px;background:transparent}body{margin:0;background:transparent;color:var(--foreground);font:14px/1.6 var(--font-sans);overflow-wrap:anywhere}a{color:var(--accent)}::selection{background:${accentSoft}}`
+    + `html{box-sizing:border-box;margin:0;padding:8px;background:transparent}body{margin:0;background:transparent;color:var(--foreground);font:14px/1.6 var(--font-sans);overflow-wrap:anywhere}a{color:var(--accent)}::selection{background:${safeAccentSoft}}`
 }
 
 export function themedFrameUrl(src: string): string {

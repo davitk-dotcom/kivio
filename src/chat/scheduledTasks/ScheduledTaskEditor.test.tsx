@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
+import { render } from '../../test/renderWithNotices'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RemoteHttpError } from '../../api/environmentContracts'
 import { api } from '../../api/tauri'
@@ -6,12 +7,14 @@ import { confirmDialog } from '../../components/dialogQueue'
 import type { ScheduledTask } from '../../api/scheduledTaskContracts'
 import type { DetectedExternalAgent, ExternalAgentModels } from '../../api/externalCliSettings'
 import { chatApi } from '../api'
+import { ScheduledRuntimeFields } from './ScheduledRuntimeFields'
 import { ScheduledTaskEditor } from './ScheduledTaskEditor'
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('../../api/tauri', () => ({ api: {
   scheduledTaskPreview: vi.fn(), scheduledTaskSave: vi.fn(), scheduledTaskRunNow: vi.fn(),
   scheduledTaskRuns: vi.fn(), onScheduledTasksChanged: vi.fn(),
+  thinkingCapabilitiesForModel: vi.fn(),
 } }))
 vi.mock('../api', async importOriginal => ({
   ...await importOriginal<typeof import('../api')>(),
@@ -41,6 +44,7 @@ beforeEach(() => {
   vi.mocked(api.scheduledTaskPreview).mockResolvedValue([2000000000])
   vi.mocked(api.scheduledTaskRuns).mockResolvedValue([])
   vi.mocked(api.onScheduledTasksChanged).mockResolvedValue(() => undefined)
+  vi.mocked(api.thinkingCapabilitiesForModel).mockRejectedValue(new Error('not mocked'))
   vi.mocked(chatApi.getConversationSummaries).mockResolvedValue([{
     id: task.conversationId, title: 'Research conversation', revision: 0, provider_id: 'provider', model: 'model',
     preview: '', message_count: 0, created_at: 1, updated_at: 1,
@@ -400,8 +404,91 @@ describe('ScheduledTaskEditor', () => {
     fireEvent.click(saveBtn)
 
     const alert = await screen.findByRole('alert')
-    expect(alert.textContent).toBe(policyErr.message)
+    expect(alert.getAttribute('title')).toBe(policyErr.message)
     expect(alert.textContent).not.toContain('RemoteHttpError:')
+    expect(screen.getByText(policyErr.message)).toBeInTheDocument()
     expect(saveBtn).not.toBeDisabled()
+  })
+
+  it('loads dynamic thinking capabilities per model and hides thinking when not_applicable', async () => {
+    vi.mocked(api.thinkingCapabilitiesForModel).mockResolvedValueOnce({
+      levels: ['low', 'high', 'xhigh', 'max'],
+      offMode: 'unsupported',
+    })
+    render(<ScheduledTaskEditor task={task} onClose={() => undefined} onSaved={() => undefined} />)
+    const thinkingBtn = await screen.findByRole('button', { name: '思考等级覆盖' })
+    fireEvent.click(thinkingBtn)
+    expect(await screen.findByRole('option', { name: 'XHigh' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Max' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: '关闭' })).toBeNull()
+    fireEvent.click(screen.getByRole('option', { name: 'XHigh' }))
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      thinkingLevelOverride: 'xhigh',
+    })))
+
+    // When offMode is not_applicable, the thinking override field is hidden completely
+    vi.mocked(api.thinkingCapabilitiesForModel).mockResolvedValueOnce({
+      levels: [],
+      offMode: 'not_applicable',
+    })
+    render(<ScheduledTaskEditor task={{ ...task, id: 'task-no-think' }} onClose={() => undefined} onSaved={() => undefined} />)
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: '思考等级覆盖' })).toHaveLength(1)
+    })
+  })
+
+  it('hides and clears builtin-only overrides when targeting an external CLI (new or existing conversation)', async () => {
+    vi.mocked(chatApi.getConversationSummaries).mockResolvedValueOnce([{
+      id: task.conversationId,
+      title: 'External CLI Thread',
+      revision: 0,
+      provider_id: '',
+      model: '',
+      agent_runtime: { kind: 'external', externalAgentId: 'codex', externalModel: 'gpt-5.4' },
+      message_count: 2,
+      preview: '',
+      created_at: 1,
+      updated_at: 1,
+    }])
+    const taskWithOverrides: ScheduledTask = {
+      ...task,
+      providerIdOverride: 'provider',
+      modelOverride: 'gpt-4o-mini',
+      thinkingLevelOverride: 'low',
+    }
+    render(<ScheduledTaskEditor task={taskWithOverrides} onClose={() => undefined} onSaved={() => undefined} />)
+    await screen.findByText('External CLI Thread')
+    expect(screen.queryByRole('button', { name: '思考等级覆盖' })).toBeNull()
+    expect(screen.queryByText('单次运行模型覆盖')).toBeNull()
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      providerIdOverride: null,
+      modelOverride: null,
+      thinkingLevelOverride: null,
+    })))
+  })
+
+  it('preserves an unavailable bound external CLI with unavailable label instead of dropping it', async () => {
+    vi.mocked(chatApi.detectExternalAgents).mockResolvedValueOnce([codex])
+    vi.mocked(chatApi.detectExternalAgentModels).mockResolvedValueOnce({
+      source: 'fallback',
+      models: [],
+      reasoningOptions: [],
+      reasoningByModel: {},
+    })
+    render(
+      <ScheduledRuntimeFields
+        target={{
+          kind: 'newConversation',
+          agentRuntime: { kind: 'external', externalAgentId: 'claude-code' },
+        }}
+        onChange={() => undefined}
+      />,
+    )
+    const runtimeBtn = await screen.findByRole('button', { name: '代理' })
+    expect(runtimeBtn).toHaveTextContent(/当前不可用/)
   })
 })

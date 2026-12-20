@@ -9,8 +9,13 @@ export function useSubagentRoster(conversationId: string | null) {
     if (!conversationId) return
     const id = conversationId
     let active = true
+    let inFlight = false
     let timer: ReturnType<typeof setTimeout> | undefined
     async function poll() {
+      clearTimeout(timer)
+      timer = undefined
+      if (!active || inFlight || document.hidden) return
+      inFlight = true
       let delay = 2500
       try {
         const roster = await subagentsApi.snapshot(id)
@@ -20,11 +25,26 @@ export function useSubagentRoster(conversationId: string | null) {
         if (roster.runningCount) delay = 500
       } catch (error) {
         if (active) setFailure({ id, error: error instanceof Error ? error.message : String(error) })
+      } finally {
+        inFlight = false
       }
-      if (active) timer = setTimeout(() => void poll(), delay)
+      if (active && !document.hidden) timer = setTimeout(() => void poll(), delay)
     }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimeout(timer)
+        timer = undefined
+      } else if (active) {
+        void poll()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
     void poll()
-    return () => { active = false; clearTimeout(timer) }
+    return () => {
+      active = false
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [conversationId, revision])
   return {
     roster: snapshot?.id === conversationId ? snapshot.roster : null,

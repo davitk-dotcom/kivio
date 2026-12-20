@@ -7,6 +7,7 @@ import {
   checkAppStateEncapsulation,
   checkChatExecutionOwnership,
   checkCssInvariants,
+  checkIpcEnvironmentScoping,
   checkMarkdownLinks,
   checkNoNewKeyringUsage,
   checkSqliteOpenCentralized,
@@ -248,6 +249,60 @@ test('ignores #[cfg(test)] items while catching production code before and after
       { file: 'src-tauri/src/mixed.rs', line: 45 },
       { file: 'src-tauri/src/mixed.rs', line: 48 },
       { file: 'src-tauri/src/mixed.rs', line: 53 },
+    ],
+  )
+})
+
+test('rejects bare invoke/invokeLocalHost for SessionBasic and OwnerFullDevice commands while allowing invokeEntity and local-only tiers', () => {
+  const root = makeTempWorkspace({
+    'crates/kivio-remote/src/remote_web/policy.rs': [
+      'pub const COMMAND_POLICIES: &[CommandPolicy] = &[',
+      '    local_physical("open_external", false),',
+      '    local_admin_ipc("webdav_load", true),',
+      '    session_basic("notes_list", true),',
+      '    session_basic_full_scope("chat_stop_run", false, ReceiptRequirement::Required),',
+      '    session_basic_receipt_required("market_install"),',
+      '    policy("kivio_command_status", CommandTier::SessionBasic, true, ReceiptRequirement::Forbidden, false, true),',
+      '    owner_full_device("dock_fs_write", false, ReceiptRequirement::Required),',
+      '    session_basic("list_system_fonts", true),',
+      '];',
+    ].join('\n'),
+    'src/api/good.ts': [
+      "import { invokeEntity, invokeLocalHost, invokeEntity as invoke } from './environmentIpc'",
+      "export const a = () => invokeEntity('notes_list')",
+      "export const b = () => invoke('market_install')",
+      "export const c = () => invokeLocalHost('open_external')",
+      "export const d = () => invokeLocalHost('webdav_load')",
+      "export const e = () => invokeLocalHost('list_system_fonts')",
+    ].join('\n'),
+    'src/api/environmentIpc.ts': [
+      "import { invoke } from '@tauri-apps/api/core'",
+      "export const lowLevel = () => invoke('notes_list')",
+    ].join('\n'),
+    'src/api/bad.ts': [
+      "import { invoke, invokeLocalHost as localInvoke } from './environmentIpc'",
+      "import * as core from '@tauri-apps/api/core'",
+      "export const a = () => invoke('notes_list')",
+      "export const b = () => localInvoke('dock_fs_write')",
+      "export const c = () => core.invoke('kivio_command_status')",
+    ].join('\n'),
+    'src/chat/api.ts': [
+      "import { invokeLocalHost } from '../api/environmentIpc'",
+      "export const stop = () => invokeLocalHost('chat_stop_run')",
+    ].join('\n'),
+    'src/api/bad.test.ts': [
+      "import { invoke } from './environmentIpc'",
+      "export const t = () => invoke('notes_list')",
+    ].join('\n'),
+  })
+  const issues = checkIpcEnvironmentScoping(root)
+  assert.deepEqual(
+    issues.map(({ kind, file, line }) => ({ kind, file, line })).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line),
+    [
+      { kind: 'ipc_unscoped_entity_command', file: 'src/api/bad.ts', line: 3 },
+      { kind: 'ipc_unscoped_entity_command', file: 'src/api/bad.ts', line: 4 },
+      { kind: 'ipc_unscoped_entity_command', file: 'src/api/bad.ts', line: 5 },
+      { kind: 'ipc_unscoped_entity_command', file: 'src/chat/api.ts', line: 2 },
     ],
   )
 })

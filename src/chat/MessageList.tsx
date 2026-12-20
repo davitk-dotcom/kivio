@@ -1,6 +1,7 @@
 import { ErrorNotice } from '../components/AppNotice'
 import { Button } from '../components/Button'
 import { chatApi, type ForkConversationOptions } from './api'
+import { readWorkDisclosureChoice, writeWorkDisclosureChoice } from './workDisclosure'
 import { useDockCapabilities } from './dock/useDockCapabilities'
 import { useGitBadge } from './dock/useGitBadge'
 import { ForkWorktreeContext, type ForkWorktreeConfig } from './forkWorktreeContext'
@@ -1289,13 +1290,14 @@ function MessageListBase({
   const beforeGap = useMemo(() => historyGap
     ? new Set(storedMessages.slice(0, historyGap.start - historyStart).map(message => message.id))
     : null, [historyGap, historyStart, storedMessages])
-  const [turnWorkOverrides, setTurnWorkOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map())
+  const [turnWorkRevision, setTurnWorkRevision] = useState(0)
   const [temporaryTurnWork, setTemporaryTurnWork] = useState<{ conversationId: typeof conversationId; key: string } | null>(null)
   const [liveTransitionReading, setLiveTransitionReading] = useState<{
     conversationId: typeof conversationId; position: ChatReadingPosition | null
   } | null>(null)
   const liveHasSubagentWork = liveRowActive && !liveGroupId && liveEdges.hasSubagentWork
   const { workByMessageId, liveTurnWork } = useMemo(() => {
+    void turnWorkRevision
     if (!baseProjection.hasSubagentWorkInHistory && !liveHasSubagentWork) {
       return { workByMessageId: EMPTY_WORK_DISCLOSURE_MAP, liveTurnWork: undefined }
     }
@@ -1314,12 +1316,15 @@ function MessageListBase({
         || (!hasSubagentWork && !(includeLive && liveHasSubagentWork))) return
       const key = JSON.stringify([conversationId, userId])
       const active = current && ((streaming && !streamFrozen) || waitingForBackgroundTasks)
-      const choiceKey = includeLive || active ? `${key}:live` : key
-      const open = temporaryTurnWork?.key === key || (turnWorkOverrides.get(choiceKey) ?? (active || rows.some(message =>
-        (message.stream_outcome ?? message.streamOutcome) === 'cancelled')))
+      const choiceId = includeLive || active ? `${userId}:live` : userId
+      const defaultOpen = active || rows.some(message =>
+        (message.stream_outcome ?? message.streamOutcome) === 'cancelled')
+      const open = temporaryTurnWork?.key === key
+        || (readWorkDisclosureChoice(conversationId ?? null, 'turnWork', choiceId) ?? defaultOpen)
       const onOpenChange = (value: boolean) => {
         setTemporaryTurnWork(current => current?.key === key ? null : current)
-        setTurnWorkOverrides(previous => new Map(previous).set(choiceKey, value))
+        writeWorkDisclosureChoice(conversationId ?? null, 'turnWork', choiceId, value, defaultOpen)
+        setTurnWorkRevision(rev => rev + 1)
       }
       const reveal = () => setTemporaryTurnWork({ conversationId, key })
       rows.forEach((message, index) => {
@@ -1368,7 +1373,7 @@ function MessageListBase({
     addTurn(true)
     return { workByMessageId, liveTurnWork }
   }, [baseProjection.hasSubagentWorkInHistory, beforeGap, conversationId, historyMessages, liveGroupId, liveHasSubagentWork, liveRowActive,
-    storedMessages, streamFrozen, streaming, temporaryTurnWork, turnWorkOverrides, waitingForBackgroundTasks])
+    storedMessages, streamFrozen, streaming, temporaryTurnWork, turnWorkRevision, waitingForBackgroundTasks])
 
   // A committed answer adopts its live key for both measurements and React
   // identity. Live and historical rows share a parent in renderTail below.

@@ -8,6 +8,7 @@ import {
   type DetectedExternalAgent,
   type ExternalCliAccount,
 } from './externalCliSettings'
+import { onRemoteBridgeTeardown } from './remoteBridge'
 import { peekSettings, subscribeSettings } from './settingsCache'
 import type { Settings } from './tauri'
 
@@ -23,6 +24,14 @@ let connection: Promise<unknown> | undefined
 
 let listenersBound = false
 
+function resetAccountEventConnection() {
+  // The remote bridge clears its own listener table on stop/replacement; do not invoke
+  // the retired bridge's async unlisten() which could race with a replacement bridge's IDs.
+  connection = undefined
+}
+
+onRemoteBridgeTeardown(resetAccountEventConnection)
+
 function connect() {
   if (!listenersBound) {
     listenersBound = true
@@ -34,12 +43,13 @@ function connect() {
     })
   }
   if (!connection) {
-    connection = onExternalCliAccountUpdated(id => {
+    const pending = onExternalCliAccountUpdated(id => {
       for (const entry of entries.values()) if (entry.agentId === id) entry.accountUpdated()
     }).catch(() => {
       // 首次监听失败时清空引用，后续可重试连接。
-      connection = undefined
+      if (connection === pending) connection = undefined
     })
+    connection = pending
   }
   return connection
 }

@@ -448,6 +448,7 @@ const PRIMARY_HOST_COMMANDS = new Set([
 ])
 
 const DESKTOP_LOCAL_ONLY_EXACT = new Set([
+  'get_permission_status',
   'open_permission_settings',
   'remote_web_copy_master_token',
   'kivio_client_store_read',
@@ -461,6 +462,7 @@ const DESKTOP_LOCAL_ONLY_EXACT = new Set([
   'kivio_preview_tunnel_open',
   'kivio_preview_tunnel_close',
   'open_external',
+  'open_html_preview',
   'start_dragging',
   'chat_write_clipboard_text',
   'chat_remember_last_route',
@@ -624,6 +626,10 @@ export function installDesktopMultiEnvironmentBridge(
       }
     }
 
+    if (envChanged && !isLocal) {
+      void nativeInvoke('chat_report_notification_view', { route: '', viewing: false }).catch(() => {})
+    }
+
     if (envChanged || sessionReady) {
       remoteChannels.clear()
       dispatchSyntheticEvent('chat-protocol-channel-reset', null)
@@ -672,10 +678,50 @@ export function installDesktopMultiEnvironmentBridge(
     return unlisten
   }
 
-  const invoke: DesktopIpc['invoke'] = async (cmd, rawArgs, options, owner) => {
+  const invoke: DesktopIpc['invoke'] = async (cmd, rawArgs, options, owner, pinnedOwner) => {
     const args = isRecord(rawArgs) ? rawArgs : {}
 
+    if (cmd === 'chat_report_notification_view') {
+      if (!registry.isEmbeddedPrimaryLocal(editorOwner(registry))) {
+        return nativeInvoke(cmd, { route: '', viewing: false }, options)
+      }
+      return nativeInvoke(cmd, rawArgs, options)
+    }
     if (isDesktopLocalOnlyCommand(cmd)) return nativeInvoke(cmd, rawArgs, options)
+
+    if (pinnedOwner && owner && !PRIMARY_HOST_COMMANDS.has(cmd)) {
+      if (owner.primaryLocal || !owner.environmentId || registry.isEmbeddedPrimaryLocal(owner.environmentId)) {
+        const primary = owner.environmentId || registry.getSnapshot().primaryLocalEnvironmentId
+        if (!primary || registry.isEmbeddedPrimaryLocal(primary)) {
+          return nativeInvoke(cmd, rawArgs, options)
+        }
+        const local = registry.getSupervisor(primary)?.getSession()
+        if (!local || !matchesTarget(primary, local)) {
+          throw new Error('本机后台服务尚未连接，请稍后重试。')
+        }
+        return local.invokeRpc(cmd, args, {
+          ...(isMutatingRpcCommand(cmd, args) ? { commandId: generateRpcCommandId() } : {}),
+          signal: lifetime.signal,
+        })
+      }
+      const entry = registry.getSnapshot().entries.find((item) => item.target.environmentId === owner.environmentId)
+      if (!entry?.enabled || registry.getSnapshot().states[owner.environmentId]?.phase === 'blocked') {
+        throw new Error('目标设备不可用，请重新连接。')
+      }
+      const remoteSession = registry.getSupervisor(owner.environmentId)?.getSession()
+      const bound = remoteSession ? wrapRpcSession(registry, owner.environmentId, remoteSession) : null
+      if (!bound) {
+        throw new Error('目标设备已离线或连接已更换。')
+      }
+      const commandId = isMutatingRpcCommand(cmd, args) ? generateRpcCommandId() : undefined
+      const result = await bound.invokeRpc(cmd, args, {
+        ...(commandId ? { commandId } : {}),
+        signal: lifetime.signal,
+      })
+      await assetCache(bound).prewarmForRpc(cmd, args, result, bound)
+      return result
+    }
+
     // Window operations have no entity owner. Never inherit the open chat's device.
     if (!owner || PRIMARY_HOST_COMMANDS.has(cmd)) {
       const primary = registry.getSnapshot().primaryLocalEnvironmentId

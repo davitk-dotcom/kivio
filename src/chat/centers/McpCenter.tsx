@@ -1,6 +1,7 @@
 import { FolderIcon as FolderOpen } from '../../components/FileIcon'
 import { DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 import { ErrorNotice } from '../../components/AppNotice'
+import { notifyError } from '../../components/appNoticeStore'
 // MCP 整页（Chat 窗口「插件 → MCP」）。已安装按来源分组（个人 / 连接器 / 网络搜索 / 插件），
 // 与 Skill 页同一套「凡是已加载的都列出来」；插件与网络搜索 MCP 只读（开关在各自设置页）。
 
@@ -22,7 +23,7 @@ import {
   type Settings,
 } from '../../api/tauri'
 import { peekSettings, refreshSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
-import { Toggle, Select, Input, TextArea } from '../../settings/public/controls'
+import { Checkbox, Toggle, Select, Input, TextArea } from '../../settings/public/controls'
 import { Button, IconButton } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { McpRegistryBrowser } from './McpRegistryBrowser'
@@ -109,7 +110,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [expandedId, setExpandedId] = useState<string | null>(null)
-  const [testingId, setTestingId] = useState<string | null>(null)
+  const [testingIds, setTestingIds] = useState<ReadonlySet<string>>(() => new Set())
   const [oauthId, setOauthId] = useState<string | null>(null)
   const [oauthClients, setOauthClients] = useState<Record<string, OAuthClientDraft>>({})
   const [oauthAppOpen, setOauthAppOpen] = useState<Record<string, boolean>>({})
@@ -122,10 +123,19 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   const [cliImportDone, setCliImportDone] = useState('')
   const [query, setQuery] = useState('')
   const [modelAllowDraft, setModelAllowDraft] = useState<string | null>(null)
+  const mountedRef = useRef(true)
   const settingsRef = useRef<Settings | null>(null)
+  const committedSettingsRef = useRef<Settings | null>(null)
+  const chatToolsSeqRef = useRef(0)
+  const statusRevisionsRef = useRef(new Map<string, number>())
   const serverDraftsRef = useRef<Record<string, ServerFormDraft>>({})
   const draftTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
   const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const chatTools = settings?.chatTools
   const servers = useMemo(() => chatTools?.servers ?? [], [chatTools?.servers])
@@ -188,18 +198,21 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   const loadSettings = useCallback(async () => {
     try {
       const cached = peekSettings()
-      if (cached) {
+      if (cached && mountedRef.current) {
+        committedSettingsRef.current = cached
         settingsRef.current = cached
         setSettings(cached)
         setLoading(false)
       }
       const loaded = await refreshSettings()
+      if (!mountedRef.current) return
+      committedSettingsRef.current = loaded
       settingsRef.current = loaded
       setSettings(loaded)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (mountedRef.current) setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }, [])
 
@@ -209,8 +222,12 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
 
   useEffect(() => {
     return subscribeSettings((fresh) => {
+      committedSettingsRef.current = fresh
       setSettings((prev) => {
-        if (!prev) return fresh
+        if (!prev) {
+          settingsRef.current = fresh
+          return fresh
+        }
         const prevServers = prev.chatTools.servers
         const nextServers = adoptFreshPluginManagedServers(prevServers, fresh.chatTools.servers)
         const { taskDisabledAgents, taskAgentModelOverrides, taskAgentPrewalk, taskAgentAdvisor } = fresh.chatTools
@@ -228,60 +245,88 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     })
   }, [])
 
-  // 连接状态：订阅推送 + 已启用服务器初次快照
+  const enabledServerIdsKey = useMemo(
+    () => installedEntries
+      .filter(({ server }) => server.enabled)
+      .map(({ server }) => server.id)
+      .sort()
+      .join('\0'),
+    [installedEntries],
+  )
+
+  const refreshServerStatus = useCallback(async (serverId: string) => {
+    const revisions = statusRevisionsRef.current
+    const revision = (revisions.get(serverId) ?? 0) + 1
+    revisions.set(serverId, revision)
+    try {
+      const status = await api.chatMcpServerStatus(serverId)
+      if (mountedRef.current && revisions.get(serverId) === revision) {
+        setStates(prev => ({ ...prev, [serverId]: { ...status, serverId } }))
+      }
+    } catch { /* Keep the last connection event when the snapshot is unavailable. */ }
+  }, [])
+
+  // 连接状态：单次订阅推送，避免编辑表单时每 120ms 重建监听。
   useEffect(() => {
     let unlisten: (() => void) | undefined
     let active = true
-    const revisions = new Map<string, number>()
-    const refresh = async (serverId: string) => {
-      const revision = (revisions.get(serverId) ?? 0) + 1
-      revisions.set(serverId, revision)
-      try {
-        const status = await api.chatMcpServerStatus(serverId)
-        if (active && revisions.get(serverId) === revision) {
-          setStates(prev => ({ ...prev, [serverId]: { ...status, serverId } }))
-        }
-      } catch { /* Keep the last connection event when the snapshot is unavailable. */ }
-    }
     void api.onMcpServerState((payload) => {
       if (!active) return
+      const revisions = statusRevisionsRef.current
       revisions.set(payload.serverId, (revisions.get(payload.serverId) ?? 0) + 1)
       setStates((prev) => ({ ...prev, [payload.serverId]: payload }))
       setTestFeedback(prev => {
         const feedback = prev[payload.serverId]
         return feedback?.icons ? { ...prev, [payload.serverId]: { ...feedback, icons: undefined } } : prev
       })
-      if (payload.state.kind === 'connected') void refresh(payload.serverId)
+      if (payload.state.kind === 'connected') void refreshServerStatus(payload.serverId)
     }).then((fn) => {
       if (active) unlisten = fn
       else fn()
-    })
-    installedEntries.forEach(({ server }) => {
-      if (!server.enabled) return
-      void refresh(server.id)
-    })
+    }).catch(() => {})
     return () => { active = false; unlisten?.() }
-  }, [installedEntries])
+  }, [refreshServerStatus])
 
-  // 非服务器 chatTools 字段（内置工具 / 运行参数）：本地立即生效 + 持久化，保住后端刷新的 servers。
+  // 已启用服务器集合变化时拉取状态快照（仅按启用 ID 集合签名触发）。
+  useEffect(() => {
+    if (!enabledServerIdsKey) return
+    for (const id of enabledServerIdsKey.split('\0')) {
+      if (id) void refreshServerStatus(id)
+    }
+  }, [enabledServerIdsKey, refreshServerStatus])
+
+  // 非服务器 chatTools 字段（内置工具 / 运行参数）：本地立即生效 + 串行持久化，失败回滚。
   const persistChatTools = useCallback((updates: Partial<ChatToolsConfig>) => {
+    const seq = ++chatToolsSeqRef.current
     setSettings((prev) => {
       if (!prev) return prev
       const next: Settings = { ...prev, chatTools: { ...prev.chatTools, ...updates } }
       settingsRef.current = next
       return next
     })
-    void (async () => {
+    const task = saveChainRef.current.then(async () => {
       try {
         const saved = await updateSettingsCached((fresh) => ({
           ...fresh,
           chatTools: { ...fresh.chatTools, ...updates },
         }))
-        settingsRef.current = saved
+        committedSettingsRef.current = saved
+        if (mountedRef.current && seq === chatToolsSeqRef.current) {
+          settingsRef.current = saved
+          setSettings(saved)
+        }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err))
+        notifyError(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && seq === chatToolsSeqRef.current) {
+          const rollback = committedSettingsRef.current ?? peekSettings()
+          if (rollback) {
+            settingsRef.current = rollback
+            setSettings(rollback)
+          }
+        }
       }
-    })()
+    })
+    saveChainRef.current = task.catch(() => {})
   }, [])
 
   const updateNativeTools = useCallback((updates: Partial<ChatNativeToolsConfig>) => {
@@ -291,6 +336,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
   }, [persistChatTools])
 
   function acceptRoleSettings(saved: Settings) {
+    committedSettingsRef.current = saved
     setSettings(current => {
       if (!current) { settingsRef.current = saved; return saved }
       const { taskDisabledAgents, taskAgentModelOverrides, taskAgentPrewalk, taskAgentAdvisor } = saved.chatTools
@@ -314,11 +360,15 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
           const nextServers = preserveManaged ? preservePluginManagedServers(prevServers, editedServers) : editedServers
           return { ...fresh, chatTools: { ...fresh.chatTools, servers: nextServers } }
         })
-        settingsRef.current = saved
-        setSettings(saved)
+        committedSettingsRef.current = saved
+        if (mountedRef.current) {
+          settingsRef.current = saved
+          setSettings(saved)
+        }
         return true
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current) setError(err instanceof Error ? err.message : String(err))
+        else notifyError(err instanceof Error ? err.message : String(err))
         return false
       }
     })
@@ -491,7 +541,12 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     if (!chatTools) return
     const targetServer = applyServerDraft(server, serverDraftsRef.current[server.id])
     void flushServerDraft(server.id)
-    setTestingId(targetServer.id)
+    setTestingIds((prev) => {
+      if (prev.has(targetServer.id)) return prev
+      const next = new Set(prev)
+      next.add(targetServer.id)
+      return next
+    })
     setTestFeedback((prev) => {
       const next = { ...prev }
       delete next[targetServer.id]
@@ -499,6 +554,7 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     })
     try {
       const result = await api.chatMcpTestServer(targetServer, chatTools.toolTimeoutMs)
+      if (!mountedRef.current) return
       const latestEntry = buildInstalledMcpList(
         settingsRef.current?.chatTools.servers ?? [],
         settingsRef.current?.lens?.webSearch,
@@ -515,9 +571,17 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
           : { ok: false, message: result.error || t.chatMcpTestFailed },
       }))
     } catch (err) {
+      if (!mountedRef.current) return
       setTestFeedback((prev) => ({ ...prev, [targetServer.id]: { ok: false, message: err instanceof Error ? err.message : String(err) } }))
     } finally {
-      setTestingId(null)
+      if (mountedRef.current) {
+        setTestingIds((prev) => {
+          if (!prev.has(targetServer.id)) return prev
+          const next = new Set(prev)
+          next.delete(targetServer.id)
+          return next
+        })
+      }
     }
   }, [chatTools, flushServerDraft, t])
 
@@ -684,10 +748,11 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
     const address = isHttp ? displayUrl : [displayCommand, ...displayArgs].filter(Boolean).join(' ')
     const oauthKey = `${server.id}:${displayUrl}`
     const headerDraft = packageHeaders[server.id]
+    const isTesting = testingIds.has(server.id)
     const actions = (
       <div className="kv-mcp-actions">
-        <Button size="sm" onClick={() => void handleTest(server)} disabled={testingId === server.id}>
-          {testingId === server.id && <Loader2 size={12} className="animate-spin" />}
+        <Button size="sm" onClick={() => void handleTest(server)} disabled={isTesting}>
+          {isTesting && <Loader2 size={12} className="animate-spin" />}
           {t.chatMcpTestConnection}
         </Button>
         {supportsOauth && (
@@ -1046,14 +1111,19 @@ export function McpCenter({ heading, conversationId }: { heading?: ReactNode; co
                       {group.servers.map((server) => {
                         const isHttp = server.transport === 'streamable_http'
                         return (
-                          <label key={server.id} data-tauri-drag-region="false">
-                            <input type="checkbox" className="kv-checkbox" checked={cliSelected.has(server.id)} onChange={() => toggleCliSelected(server.id)} />
-                            <span>
-                              <strong>{server.name}</strong>
-                              <small>{isHttp ? server.url : [server.command, ...server.args].filter(Boolean).join(' ')}</small>
+                          <Checkbox
+                            key={server.id}
+                            checked={cliSelected.has(server.id)}
+                            onChange={() => toggleCliSelected(server.id)}
+                          >
+                            <span className="flex min-w-0 items-center justify-between gap-2">
+                              <span className="min-w-0 flex-1">
+                                <strong>{server.name}</strong>
+                                <small>{isHttp ? server.url : [server.command, ...server.args].filter(Boolean).join(' ')}</small>
+                              </span>
+                              <span className="kv-skill-chip flex-none">{isHttp ? 'HTTP' : 'stdio'}</span>
                             </span>
-                            <span className="kv-skill-chip flex-none">{isHttp ? 'HTTP' : 'stdio'}</span>
-                          </label>
+                          </Checkbox>
                         )
                       })}
                     </div>

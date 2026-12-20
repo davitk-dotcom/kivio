@@ -1,4 +1,11 @@
 import { save } from '../../api/environmentDialog'
+import { withPinnedEnvironmentOwner } from '../../api/environmentIpc'
+import {
+  environmentScopeKey,
+  environmentView,
+  subscribeEnvironmentView,
+  type EnvironmentView,
+} from '../../api/environmentView'
 import { chatApi } from '../api'
 import { conversationMarkdownFilename } from '../conversationExport'
 import { createWindowStore } from '../../utils/windowStore'
@@ -6,8 +13,8 @@ import { createWindowStore } from '../../utils/windowStore'
 /**
  * Library mutations keep running after SessionCenter unmounts.
  * Archive, delete, pin, move, and export have no backend cancel.
- * One flight owns the window: a second start joins it and does not mutate again.
- * A settled flight writes only if it is still the current mutation.
+ * One flight owns each environment scope: a second start joins it and does not mutate again.
+ * A settled flight writes only if it is still the current mutation in its own environment scope.
  */
 export type SessionExportTarget = { id: string; title: string }
 
@@ -44,13 +51,53 @@ const EMPTY_SESSION_BATCH: SessionBatchState = {
   mutation: 0,
 }
 
+interface SessionBatchPartition {
+  owner: EnvironmentView
+  state: SessionBatchState
+  activeFlight: Promise<void> | null
+}
+
 export const sessionBatchStore = createWindowStore(EMPTY_SESSION_BATCH)
 
+const partitions = new Map<string, SessionBatchPartition>()
 let flightEpoch = 0
-let activeFlight: Promise<void> | null = null
 
-function flightKey() {
-  return `sessions:batch:${flightEpoch}`
+function ensurePartition(scopeKey = environmentScopeKey(), owner = environmentView()): SessionBatchPartition {
+  let partition = partitions.get(scopeKey)
+  if (!partition) {
+    partition = {
+      owner,
+      state: { ...EMPTY_SESSION_BATCH },
+      activeFlight: null,
+    }
+    partitions.set(scopeKey, partition)
+  } else if (environmentScopeKey(owner) === scopeKey) {
+    partition.owner = owner
+  }
+  return partition
+}
+
+function updatePartitionState(
+  scopeKey: string,
+  recipe: (state: SessionBatchState) => SessionBatchState,
+): SessionBatchState {
+  const partition = ensurePartition(scopeKey)
+  const next = recipe(partition.state)
+  partition.state = next
+  if (scopeKey === environmentScopeKey()) {
+    sessionBatchStore.setState(() => next)
+  }
+  return next
+}
+
+subscribeEnvironmentView(() => {
+  const nextKey = environmentScopeKey()
+  const active = ensurePartition(nextKey, environmentView())
+  sessionBatchStore.setState(() => active.state)
+})
+
+function flightKey(scopeKey: string) {
+  return `sessions:batch:${flightEpoch}:${scopeKey}`
 }
 
 function dedupedIds(ids: string[]): string[] {
@@ -94,17 +141,19 @@ function normalize(action: SessionBatchAction): SessionBatchAction | null {
   }
 }
 
-function canWrite(epoch: number, token: number): boolean {
-  return flightEpoch === epoch && sessionBatchStore.getSnapshot().mutation === token
+function canWrite(scopeKey: string, epoch: number, token: number): boolean {
+  const partition = partitions.get(scopeKey)
+  return flightEpoch === epoch && partition?.state.mutation === token
 }
 
 function writeSettled(
+  scopeKey: string,
   epoch: number,
   token: number,
   patch: { phase: 'success' | 'error'; action: SessionBatchAction; error: string; warnings: string[] },
 ) {
-  if (!canWrite(epoch, token)) return
-  sessionBatchStore.setState((state) => {
+  if (!canWrite(scopeKey, epoch, token)) return
+  updatePartitionState(scopeKey, (state) => {
     if (state.mutation !== token) return state
     return {
       ...state,
@@ -118,15 +167,17 @@ function writeSettled(
 }
 
 /** All dialogs cancelled: stop the spinner without pretending a library change happened. */
-function writeIdle(epoch: number, token: number) {
-  if (!canWrite(epoch, token)) return
-  sessionBatchStore.setState((state) => {
+function writeIdle(scopeKey: string, epoch: number, token: number) {
+  if (!canWrite(scopeKey, epoch, token)) return
+  updatePartitionState(scopeKey, (state) => {
     if (state.mutation !== token) return state
     return { ...state, phase: 'idle', action: null, error: '', warnings: [] }
   })
 }
 
 async function performExport(
+  scopeKey: string,
+  owner: EnvironmentView,
   action: Extract<SessionBatchAction, { kind: 'export' }>,
   epoch: number,
   token: number,
@@ -135,19 +186,21 @@ async function performExport(
   let started = false
   try {
     for (const target of action.targets) {
-      if (!canWrite(epoch, token)) return
+      if (!canWrite(scopeKey, epoch, token)) return
       const path = await save({
         defaultPath: conversationMarkdownFilename(target.title),
         filters: [{ name: 'Markdown', extensions: ['md'] }],
       })
       if (!path) continue
       started = true
-      if (!canWrite(epoch, token)) return
-      await chatApi.exportConversationMarkdown(target.id, path, action.lang)
+      if (!canWrite(scopeKey, epoch, token)) return
+      await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.exportConversationMarkdown(target.id, path, action.lang),
+      )
       exported.push(path)
     }
   } catch (err) {
-    writeSettled(epoch, token, {
+    writeSettled(scopeKey, epoch, token, {
       phase: 'error',
       action,
       error: errorMessage(err),
@@ -155,36 +208,54 @@ async function performExport(
     })
     return
   }
-  if (!canWrite(epoch, token)) return
+  if (!canWrite(scopeKey, epoch, token)) return
   if (!started) {
-    writeIdle(epoch, token)
+    writeIdle(scopeKey, epoch, token)
     return
   }
-  writeSettled(epoch, token, { phase: 'success', action, error: '', warnings: [] })
+  writeSettled(scopeKey, epoch, token, { phase: 'success', action, error: '', warnings: [] })
 }
 
-async function perform(action: SessionBatchAction, epoch: number, token: number): Promise<void> {
+async function perform(
+  scopeKey: string,
+  owner: EnvironmentView,
+  action: SessionBatchAction,
+  epoch: number,
+  token: number,
+): Promise<void> {
   try {
     if (action.kind === 'export') {
-      await performExport(action, epoch, token)
+      await performExport(scopeKey, owner, action, epoch, token)
       return
     }
     if (action.kind === 'archive') {
-      await chatApi.bulkUpdateConversations(action.ids, { archived: action.archived })
+      await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.bulkUpdateConversations(action.ids, { archived: action.archived }),
+      )
     } else if (action.kind === 'archive-one') {
       const id = action.ids[0]
       if (!id) return
-      await chatApi.updateConversation(id, { archived: action.archived })
+      await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.updateConversation(id, { archived: action.archived }),
+      )
     } else if (action.kind === 'pin') {
-      await chatApi.bulkUpdateConversations(action.ids, { pinned: action.pinned })
+      await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.bulkUpdateConversations(action.ids, { pinned: action.pinned }),
+      )
     } else if (action.kind === 'move-project') {
-      await chatApi.bulkUpdateConversations(action.ids, { projectId: action.projectId })
+      await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.bulkUpdateConversations(action.ids, { projectId: action.projectId }),
+      )
     } else if (action.kind === 'move-set') {
-      await chatApi.bulkUpdateConversations(action.ids, { setId: action.setId })
+      await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.bulkUpdateConversations(action.ids, { setId: action.setId }),
+      )
     } else if (action.kind === 'delete') {
-      const result = await chatApi.bulkDeleteConversations(action.ids)
-      if (!canWrite(epoch, token)) return
-      writeSettled(epoch, token, {
+      const result = await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.bulkDeleteConversations(action.ids),
+      )
+      if (!canWrite(scopeKey, epoch, token)) return
+      writeSettled(scopeKey, epoch, token, {
         phase: 'success',
         action,
         error: '',
@@ -194,9 +265,11 @@ async function perform(action: SessionBatchAction, epoch: number, token: number)
     } else if (action.kind === 'delete-one') {
       const id = action.ids[0]
       if (!id) return
-      const warnings = await chatApi.deleteConversation(id)
-      if (!canWrite(epoch, token)) return
-      writeSettled(epoch, token, {
+      const warnings = await withPinnedEnvironmentOwner(owner, () =>
+        chatApi.deleteConversation(id),
+      )
+      if (!canWrite(scopeKey, epoch, token)) return
+      writeSettled(scopeKey, epoch, token, {
         phase: 'success',
         action,
         error: '',
@@ -206,10 +279,10 @@ async function perform(action: SessionBatchAction, epoch: number, token: number)
     } else {
       return
     }
-    if (!canWrite(epoch, token)) return
-    writeSettled(epoch, token, { phase: 'success', action, error: '', warnings: [] })
+    if (!canWrite(scopeKey, epoch, token)) return
+    writeSettled(scopeKey, epoch, token, { phase: 'success', action, error: '', warnings: [] })
   } catch (err) {
-    writeSettled(epoch, token, {
+    writeSettled(scopeKey, epoch, token, {
       phase: 'error',
       action,
       error: errorMessage(err),
@@ -219,12 +292,15 @@ async function perform(action: SessionBatchAction, epoch: number, token: number)
 }
 
 export function startSessionBatch(action: SessionBatchAction): Promise<void> {
-  if (activeFlight) return activeFlight
+  const owner = environmentView()
+  const scopeKey = environmentScopeKey(owner)
+  const partition = ensurePartition(scopeKey, owner)
+  if (partition.activeFlight) return partition.activeFlight
   const next = normalize(action)
   if (!next) return Promise.resolve()
   const epoch = flightEpoch
-  const token = sessionBatchStore.getSnapshot().mutation + 1
-  sessionBatchStore.setState((state) => ({
+  const token = partition.state.mutation + 1
+  updatePartitionState(scopeKey, (state) => ({
     ...state,
     phase: 'running',
     action: next,
@@ -232,20 +308,21 @@ export function startSessionBatch(action: SessionBatchAction): Promise<void> {
     warnings: [],
     mutation: token,
   }))
-  const flight = sessionBatchStore.run(flightKey(), async () => {
+  const flight = sessionBatchStore.run(flightKey(scopeKey), async () => {
     try {
-      if (flightEpoch !== epoch || sessionBatchStore.getSnapshot().mutation !== token) return
-      await perform(next, epoch, token)
+      if (flightEpoch !== epoch || partitions.get(scopeKey)?.state.mutation !== token) return
+      await perform(scopeKey, partition.owner, next, epoch, token)
     } finally {
-      if (activeFlight === flight) activeFlight = null
+      if (partition.activeFlight === flight) partition.activeFlight = null
     }
   })
-  activeFlight = flight
+  partition.activeFlight = flight
   return flight
 }
 
 export function markSessionBatchNotified(generation: number) {
-  sessionBatchStore.setState((state) => {
+  const scopeKey = environmentScopeKey()
+  updatePartitionState(scopeKey, (state) => {
     if (state.phase === 'running' || state.settledGeneration !== generation) return state
     if (state.notifiedGeneration === generation) return state
     return { ...state, notifiedGeneration: generation }
@@ -253,7 +330,8 @@ export function markSessionBatchNotified(generation: number) {
 }
 
 export function markSessionBatchRefreshed(generation: number) {
-  sessionBatchStore.setState((state) => {
+  const scopeKey = environmentScopeKey()
+  updatePartitionState(scopeKey, (state) => {
     if (state.phase === 'running' || state.settledGeneration !== generation) return state
     if (state.phase === 'success') {
       return {
@@ -274,6 +352,6 @@ export function markSessionBatchRefreshed(generation: number) {
 /** Drops a leaked flight so a later test can start a new batch. The backend call is not cancelled. */
 export function resetSessionBatchStoreForTests() {
   flightEpoch += 1
-  activeFlight = null
+  partitions.clear()
   sessionBatchStore.setState(EMPTY_SESSION_BATCH)
 }

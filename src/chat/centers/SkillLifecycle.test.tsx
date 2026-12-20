@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { open } from '@tauri-apps/plugin-dialog'
 import { homeDir } from '@tauri-apps/api/path'
 import { api, type Settings, type SkillDetail, type SkillMeta } from '../../api/tauri'
+import * as remoteBridge from '../../api/remoteBridge'
+import { dismissNotice, getNotices } from '../../components/appNoticeStore'
 import { getSettingsCached, updateSettingsCached } from '../../api/settingsCache'
 import { listClawHubSkills, resolveClawHubSkillOwner, type ClawHubSkillCard } from '../../settings/public/skills'
 import { makeChatToolsFixture, makeSettings } from '../../settings/tabs/testFixtures'
@@ -394,7 +396,8 @@ describe('skill import, enable, and delete lifetime', () => {
     await act(async () => {
       retryGate.resolve(true)
     })
-    expect(screen.queryByText('save failed')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    await waitFor(() => expect(screen.queryByText('save failed')).toBeNull())
     expect(screen.getByRole('switch', { name: '启用 Alpha Skill' })).toHaveAttribute('aria-checked', 'false')
     expect(currentSettings.chatTools.disabledSkillIds).toEqual(['alpha'])
   })
@@ -652,5 +655,82 @@ describe('skill preview ownership', () => {
     })
     expect(screen.getByRole('dialog', { name: 'Beta Pack' })).toBeTruthy()
     expect(screen.queryByRole('dialog', { name: 'Alpha Pack' })).toBeNull()
+  })
+
+  it('surfaces advancedView save failures via global notice and rolls back optimistic settings', async () => {
+    vi.mocked(updateSettingsCached).mockRejectedValueOnce(new Error('advanced persist failed'))
+    render(<SkillCenter />)
+    fireEvent.click(await screen.findByRole('button', { name: '高级设置' }))
+    const autoMatch = await screen.findByRole('switch', { name: '自动匹配 Skill' })
+    expect(autoMatch).toHaveAttribute('aria-checked', 'true')
+
+    fireEvent.click(autoMatch)
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('advanced persist failed'))
+    await waitFor(() => expect(autoMatch).toHaveAttribute('aria-checked', 'true'))
+    getNotices().forEach((notice) => dismissNotice(notice.id))
+  })
+
+  it('flushes pending debounced skillScanPaths on unmount and on projectCwd change instead of dropping edits', async () => {
+    currentSettings = makeSettings({
+      chatTools: makeChatToolsFixture({ skillScanPaths: ['/initial/skills'] }),
+    })
+    const view = render(<SkillCenter projectCwd="/repo-a" />)
+    fireEvent.click(await screen.findByRole('button', { name: '高级设置' }))
+    const pathsInput = await screen.findByDisplayValue('/initial/skills')
+    fireEvent.change(pathsInput, { target: { value: '/custom/skills-a' } })
+    expect(updateSettingsCached).not.toHaveBeenCalled()
+
+    // Changing projectCwd before 500ms debounce must flush the pending paths
+    view.rerender(<SkillCenter projectCwd="/repo-b" />)
+    await waitFor(() => expect(currentSettings.chatTools.skillScanPaths).toEqual(['/custom/skills-a']))
+
+    // Unmounting before 500ms debounce must also flush pending paths
+    fireEvent.change(await screen.findByDisplayValue('/custom/skills-a'), {
+      target: { value: '/custom/skills-b' },
+    })
+    view.unmount()
+    await waitFor(() => expect(currentSettings.chatTools.skillScanPaths).toEqual(['/custom/skills-b']))
+  })
+
+  it('hides local Open skills folder buttons when in a remote web session', async () => {
+    const remoteSpy = vi.spyOn(remoteBridge, 'isRemoteWebSession').mockReturnValue(true)
+    try {
+      render(<SkillCenter />)
+      await screen.findByRole('button', { name: '本地导入' })
+      expect(screen.queryByRole('button', { name: '打开技能目录' })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: '本地导入' }))
+      expect(screen.queryByRole('button', { name: '打开技能目录' })).toBeNull()
+    } finally {
+      remoteSpy.mockRestore()
+    }
+  })
+
+  it('renders shared Checkbox control in CLI skill import picklist', async () => {
+    vi.mocked(api.chatSkillsList).mockImplementation(async (scanPaths?: string[]) => {
+      if (scanPaths?.length) {
+        return {
+          success: true,
+          skills: [skill('cli-one', { name: 'CLI Skill One', path: '/Users/tester/.claude/skills/cli-one', source: 'external' })],
+        }
+      }
+      return { success: true, skills: [] }
+    })
+    const { container } = render(<SkillCenter />)
+    fireEvent.click(await screen.findByRole('button', { name: '本地导入' }))
+    fireEvent.click(await screen.findByRole('button', { name: '扫描' }))
+    const checkbox = await screen.findByRole('checkbox')
+    expect(checkbox).toHaveClass('kv-checkbox')
+    expect(container.querySelector('label.kv-check > input.kv-checkbox')).not.toBeNull()
+  })
+
+  it('does not reload settings or skills when parent passes a fresh onSkillsChanged callback', async () => {
+    const view = render(<SkillCenter onSkillsChanged={() => {}} />)
+    await waitFor(() => expect(getSettingsCached).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(api.chatSkillsList).toHaveBeenCalledTimes(1))
+
+    view.rerender(<SkillCenter onSkillsChanged={() => {}} />)
+    await act(async () => { await Promise.resolve() })
+    expect(getSettingsCached).toHaveBeenCalledTimes(1)
+    expect(api.chatSkillsList).toHaveBeenCalledTimes(1)
   })
 })

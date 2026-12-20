@@ -80,6 +80,7 @@ export function SubagentTaskList({ conversationId, roster, delegated = [], onOpe
 }) {
   const zh = useLang() === 'zh'
   const [showActivity, setShowActivity] = useState(false)
+  const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set())
   const agents = roster?.agents ?? []
   if (!agents.length && !delegated.length) return null
   const active = agents.filter(agent => agent.status === 'running')
@@ -87,14 +88,39 @@ export function SubagentTaskList({ conversationId, roster, delegated = [], onOpe
   const activeDelegations = delegated.filter(child => isDelegationPending(child.status))
   const finishedDelegations = delegated.filter(child => !isDelegationPending(child.status))
   const finishedCount = finished.length + finishedDelegations.length
+  const stopAgent = async (agent: SubagentView) => {
+    setStoppingIds(previous => new Set(previous).add(agent.id))
+    try {
+      await subagentsApi.kill({ conversationId, agentId: agent.id, expectedGeneration: agent.generation })
+    } catch (error) {
+      notifyError(errorText(error))
+    } finally {
+      setStoppingIds(previous => {
+        const next = new Set(previous)
+        next.delete(agent.id)
+        return next
+      })
+    }
+  }
   const delegatedRow = (child: DelegationChild) => <DelegationTaskListRow key={child.taskId} child={child}
     conversationId={conversationId} onOpenConversation={onOpenConversation} />
-  const agentRow = (agent: SubagentView) => <button key={agent.id} type="button" className="kv-agent-list-row" onClick={() => requestDockSubagent({ conversationId, agentId: agent.id })}>
-    <AgentAvatar agentId={agent.id} />
-    <span className="min-w-0 flex-1 truncate font-medium">{agent.displayName || agent.id}</span>
-    <AgentStatus state={displayStatus(agent)} />
-    <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
-  </button>
+  const agentRow = (agent: SubagentView) => {
+    const title = agent.displayName || agent.id
+    return <div key={agent.id} className="group/agent flex items-center">
+      <button type="button" className="kv-agent-list-row" onClick={() => requestDockSubagent({ conversationId, agentId: agent.id })}>
+        <AgentAvatar agentId={agent.id} />
+        <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
+        <AgentStatus state={displayStatus(agent)} />
+        <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+      </button>
+      {agent.status === 'running' && <IconButton variant="ghost" size="sm" disabled={stoppingIds.has(agent.id)}
+        label={zh ? `停止 ${title}` : `Stop ${title}`}
+        className="shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/agent:opacity-100"
+        onClick={() => void stopAgent(agent)}>
+        <Square size={12} strokeWidth={2} aria-hidden="true" />
+      </IconButton>}
+    </div>
+  }
   return <section className="kv-agent-task-list" aria-label={zh ? '子代理任务' : 'Subagent tasks'}>
     <header className="flex items-center gap-2 px-2 py-1.5">
       <Users size={15} aria-hidden="true" />
@@ -172,12 +198,30 @@ export function SubagentSidebar({ target, onBack, conversationTitle }: { target:
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true })
     }
   }, [])
+  const [stopping, setStopping] = useState(false)
+  const stopSelected = async () => {
+    if (!selected) return
+    setStopping(true)
+    try {
+      await subagentsApi.kill({ conversationId, agentId: selected.id, expectedGeneration: selected.generation })
+      refresh()
+    } catch (err) {
+      notifyError(errorText(err))
+    } finally {
+      setStopping(false)
+    }
+  }
   return <section className="kv-agent-panel" aria-labelledby={titleId}>
     <header className="kv-agent-panel-bar">
       {onBack && <IconButton variant="ghost" label={zh ? '返回' : 'Back'} onClick={onBack}><ArrowLeft size={16} /></IconButton>}
       <h2 id={titleId} ref={title} tabIndex={-1} className="min-w-0 flex-1 truncate text-sm font-semibold">{selected?.displayName || agentId}</h2>
       {selected?.model && <span className="max-w-[45%] truncate text-xs text-[var(--text-muted)]" title={selected.model}>{selected.model}</span>}
       {selected && <AgentStatus state={displayStatus(selected)} />}
+      {selected?.status === 'running' && <IconButton variant="ghost" size="sm" disabled={stopping}
+        label={zh ? `停止 ${selected.displayName || selected.id}` : `Stop ${selected.displayName || selected.id}`}
+        onClick={() => void stopSelected()}>
+        <Square size={13} strokeWidth={2} aria-hidden="true" />
+      </IconButton>}
     </header>
     {selected
       ? <AgentTranscript key={selected.generation} conversationId={conversationId} agent={selected} entryId={entryId}
@@ -287,11 +331,18 @@ function AgentTranscript({ conversationId, agent, entryId, origin }: {
   }
   const anchorAvailable = selected !== undefined && conversation.includes(selected)
   const { id, generation } = agent
+  const agentStatusRef = useRef(agent.status)
+  agentStatusRef.current = agent.status
   useEffect(() => {
     let cancelled = false
+    let inFlight = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let cursor: Parameters<typeof subagentsApi.transcript>[1] = null
     async function tail() {
+      clearTimeout(timer)
+      timer = undefined
+      if (cancelled || inFlight || document.hidden) return
+      inFlight = true
       try {
         const page = await subagentsApi.transcript({ conversationId, agentId: id, expectedGeneration: generation }, cursor)
         if (cancelled || page.id !== id || page.generation !== generation) return
@@ -305,13 +356,30 @@ function AgentTranscript({ conversationId, agent, entryId, origin }: {
         }
         setLoaded(!page.hasMore)
         setError('')
-        timer = setTimeout(() => void tail(), page.hasMore ? 0 : 500)
+        if (!document.hidden && (page.hasMore || agentStatusRef.current !== 'aborted')) {
+          timer = setTimeout(() => void tail(), page.hasMore ? 0 : 500)
+        }
       } catch (error) {
         if (!cancelled) setError(errorText(error))
+      } finally {
+        inFlight = false
       }
     }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimeout(timer)
+        timer = undefined
+      } else if (!cancelled && agentStatusRef.current !== 'aborted') {
+        void tail()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
     void tail()
-    return () => { cancelled = true; clearTimeout(timer) }
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [conversationId, id, generation, retry])
   useEffect(() => {
     if (!anchorAvailable || !anchor.current) return

@@ -259,7 +259,6 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
   const [destinations, setDestinations] = useState<Record<string, TaskDestinationSummary | null>>({})
   const [destinationError, setDestinationError] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
-  const [error, setError] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [filter, setFilter] = useState<TaskListFilter>(EMPTY_FILTER)
   const [sortMode, setSortMode] = useState<SortMode>('created')
@@ -326,12 +325,9 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
 
   const mutate = useCallback(async (id: string, action: () => Promise<unknown>) => {
     setBusy(id)
-    setError('')
     try { await action() }
     catch (err) {
-      const msg = String(err)
-      setError(msg)
-      notifyError(msg)
+      notifyError(err instanceof Error ? err.message : String(err))
     }
     finally { setBusy(null) }
   }, [])
@@ -486,6 +482,7 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
     return renderList(
       <>
         <ScheduledTaskDetail
+          key={detailTask.id}
           task={detailTask}
           liveRun={liveRuns.get(detailTask.id)}
           destination={destinations[detailTask.conversationId]}
@@ -522,7 +519,7 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
     <>
       <div className="kv-tasks-scroll custom-scrollbar">
         <div className="kv-tasks-body-inner">
-          {(error || loadError || destinationError) && <ErrorNotice message={error || loadError || destinationError} />}
+          {(loadError || destinationError) && <ErrorNotice message={loadError || destinationError} />}
           {!tasks ? (
             <p className="text-[13px] text-[var(--text-muted)]">{t.chatSchedulesLoading}</p>
           ) : tasks.length === 0 ? (

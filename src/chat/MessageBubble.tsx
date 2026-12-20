@@ -40,7 +40,7 @@ import { BotAvatar } from './bots/BotAvatar'
 import { isVeryLightHex } from './bots/botAvatarUtils'
 import { BotDirectHistoryContext } from './bots/botDirectHistoryContext'
 import { findBotMentions, resolveBotByRef, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
-import { findPluginMentions, useComposerPlugins, type ComposerPluginItem } from './composer/composerPluginsStore'
+import { composerPluginScopeKey, findPluginMentions, useComposerPlugins, type ComposerPluginItem } from './composer/composerPluginsStore'
 import {
   findConversationMentions,
   prettifyConversationMentions,
@@ -1972,27 +1972,35 @@ function renderUserTextEntities(
   return out
 }
 
-function UserMessageText({ text, conversationId }: { text: string; conversationId?: string | null }) {
+const EMPTY_MENTION_BOTS: ReturnType<typeof useBotsSnapshot>['bots'] = []
+const EMPTY_MENTION_PLUGINS: readonly ComposerPluginItem[] = []
+const EMPTY_MENTION_CONVERSATIONS: readonly ComposerConversationItem[] = []
+
+function UserMessageTextBubble({
+  displayText,
+  visibleText,
+  renderPart,
+}: {
+  displayText: string
+  visibleText: string
+  renderPart: (part: string) => ReactNode
+}) {
   const t = useT()
-  const { bots } = useBotsSnapshot()
-  const plugins = useComposerPlugins()
-  const conversations = useComposerConversationsSnapshot()
-  const currentBotId = useContext(BotDirectHistoryContext)?.botId
-  const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const [expanded, setExpanded] = useState(false)
   const bodyId = useId()
-  const displayText = asyncReplyDisplayText(text) ?? text
-  const visibleText = prettifyConversationMentions(displayText).replace(/\[([^\]\n]+)\]\(#[^\s)]+\)/g, '$1')
   const collapsible = visibleText.length > 600 || visibleText.split('\n').length > 8
+  const hasAnchorLinks = displayText.includes('](#')
   return (
     <div className="chat-user-bubble min-w-0 max-w-full rounded-[20px] px-4 py-2.5 text-neutral-900">
       <div id={bodyId} className={`chat-user-message-text whitespace-pre-wrap [overflow-wrap:anywhere] text-[15px] leading-relaxed${collapsible && !expanded ? ' is-collapsed' : ''}`}>
-        {displayText.split(/(\[[^\]\n]+\]\(#[^\s)]+\))/g).map((part, index) => {
-          const link = /^\[([^\]]+)\]\((#[^\s)]+)\)$/.exec(part)
-          return link
-            ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a>
-            : <Fragment key={index}>{renderUserTextEntities(part, bots, plugins, conversations, currentBotId, openDelegatedConversation, conversationId, t.chatMsgOpenLinkFailed)}</Fragment>
-        })}
+        {hasAnchorLinks
+          ? displayText.split(/(\[[^\]\n]+\]\(#[^\s)]+\))/g).map((part, index) => {
+            const link = /^\[([^\]]+)\]\((#[^\s)]+)\)$/.exec(part)
+            return link
+              ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a>
+              : <Fragment key={index}>{renderPart(part)}</Fragment>
+          })
+          : renderPart(displayText)}
       </div>
       {collapsible && (
         <div className="mt-1.5 flex justify-end">
@@ -2002,6 +2010,91 @@ function UserMessageText({ text, conversationId }: { text: string; conversationI
         </div>
       )}
     </div>
+  )
+}
+
+function UserMessageTextWithMentions({
+  displayText,
+  conversationId,
+  externalAgentId,
+}: {
+  displayText: string
+  conversationId?: string | null
+  externalAgentId?: string | null
+}) {
+  const t = useT()
+  const { bots } = useBotsSnapshot()
+  const scopeKey = composerPluginScopeKey(Boolean(externalAgentId), externalAgentId, conversationId)
+  const plugins = useComposerPlugins({
+    usesExternalRuntime: Boolean(externalAgentId),
+    externalAgentName: externalAgentId,
+    conversationId,
+    scopeKey,
+    readOnly: true,
+  })
+  const conversations = useComposerConversationsSnapshot()
+  const currentBotId = useContext(BotDirectHistoryContext)?.botId
+  const openDelegatedConversation = useContext(OpenDelegatedConversation)
+  const visibleText = prettifyConversationMentions(displayText).replace(/\[([^\]\n]+)\]\(#[^\s)]+\)/g, '$1')
+  return (
+    <UserMessageTextBubble
+      displayText={displayText}
+      visibleText={visibleText}
+      renderPart={(part) => renderUserTextEntities(
+        part,
+        bots,
+        plugins,
+        conversations,
+        currentBotId,
+        openDelegatedConversation,
+        conversationId,
+        t.chatMsgOpenLinkFailed,
+      )}
+    />
+  )
+}
+
+function UserMessageText({
+  text,
+  conversationId,
+  externalAgentId,
+}: {
+  text: string
+  conversationId?: string | null
+  externalAgentId?: string | null
+}) {
+  const t = useT()
+  const displayText = asyncReplyDisplayText(text) ?? text
+  if (displayText.includes('@')) {
+    return (
+      <UserMessageTextWithMentions
+        displayText={displayText}
+        conversationId={conversationId}
+        externalAgentId={externalAgentId}
+      />
+    )
+  }
+  const hasInlineToken = displayText.includes('/') || displayText.includes('$')
+  const visibleText = displayText.includes('](#')
+    ? displayText.replace(/\[([^\]\n]+)\]\(#[^\s)]+\)/g, '$1')
+    : displayText
+  return (
+    <UserMessageTextBubble
+      displayText={displayText}
+      visibleText={visibleText}
+      renderPart={(part) => (hasInlineToken
+        ? renderUserTextEntities(
+          part,
+          EMPTY_MENTION_BOTS,
+          EMPTY_MENTION_PLUGINS,
+          EMPTY_MENTION_CONVERSATIONS,
+          null,
+          undefined,
+          conversationId,
+          t.chatMsgOpenLinkFailed,
+        )
+        : part)}
+    />
   )
 }
 
@@ -2708,7 +2801,7 @@ function MessageBubbleComponent({
             {zh ? '引用了私聊消息' : 'Quoted a private message'}
           </span>}
           {hasText && (
-            <UserMessageText key={message.id} text={message.content} conversationId={conversationId} />
+            <UserMessageText key={message.id} text={message.content} conversationId={conversationId} externalAgentId={externalAgentId} />
           )}
           {hasText && (
             <div

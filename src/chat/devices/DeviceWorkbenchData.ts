@@ -1,3 +1,4 @@
+import { listen as nativeListen } from '@tauri-apps/api/event'
 import { api } from '../../api/tauri'
 import type { ConversationPin } from '../conversationPins'
 import { deviceLabels, distinguish } from '../../components/deviceLabels'
@@ -65,19 +66,24 @@ async function embeddedSnapshot(id: string, includeSets: boolean) {
   const [projects, bots, chats, sets] = await Promise.all([
     invokeOnEnvironment<{ projects: unknown[] }>(id, 'chat_get_projects', {}),
     invokeOnEnvironment<{ bots: unknown[] }>(id, 'bots_get_snapshot', {}),
-    invokeOnEnvironment<{ conversations: {
-      id: string; title: string; updated_at: number; created_at: number; archived: boolean
-      agent_runtime?: { kind?: string; externalAgentId?: string; external_agent_id?: string }
-      bot_id?: string; project_id?: string; set_id?: string; pinned?: boolean; is_subagent?: boolean; triage?: { unread?: boolean }
-    }[] }>(id, 'chat_get_conversations', { offset: 0, limit: 150 }),
+    invokeOnEnvironment<{
+      conversations: {
+        id: string; title: string; updated_at: number; created_at: number; archived: boolean; isRunning?: boolean
+        agent_runtime?: { kind?: string; externalAgentId?: string; external_agent_id?: string }
+        bot_id?: string; project_id?: string; set_id?: string; pinned?: boolean; is_subagent?: boolean; triage?: { unread?: boolean }
+      }[]
+      runningConversationIds?: string[]
+    }>(id, 'chat_get_conversations', { offset: 0, limit: 150 }),
     includeSets ? invokeOnEnvironment<{ sets: unknown[] }>(id, 'chat_get_sets', {}) : undefined,
   ])
+  const runningSet = new Set(chats.runningConversationIds ?? [])
   return normalizeShellSnapshot({
     sets: sets?.sets,
     projects: projects.projects,
     bots: bots.bots,
     threads: chats.conversations.map(row => ({
       id: row.id, title: row.title, updatedAt: row.updated_at, createdAt: row.created_at, unread: row.triage?.unread,
+      isRunning: Boolean(row.isRunning || runningSet.has(row.id)),
       externalAgentId: row.agent_runtime?.kind === 'external'
         ? row.agent_runtime.externalAgentId ?? row.agent_runtime.external_agent_id : undefined,
       botId: row.bot_id, projectId: row.project_id, setId: row.set_id, pinned: row.pinned, archived: row.archived, isSubagent: row.is_subagent,
@@ -163,10 +169,29 @@ export function observeDeviceWorkbench(
     }
 
     // Shell deltas don't contain manual row positions. Read them once per
-    // background connection, then prefer the editor's own reads and drag edits.
+    // background connection, then prefer the editor's own reads, drag edits,
+    // and remote pin-change notifications.
+    let pinGeneration = 0
+    let requestedPins = false
+    let pinRefreshTimer: ReturnType<typeof setTimeout> | undefined
+    function requestPins(force = false) {
+      if (retired || !data.rememberPins) return
+      if (!force && (data.conversationPins || requestedPins)) return
+      requestedPins = true
+      const gen = ++pinGeneration
+      void invokeOnEnvironment<{ success: boolean; pins: Record<string, ConversationPin[]> }>(
+        environmentId, 'chat_get_conversation_pins', {},
+      ).then(result => {
+        if (retired || gen !== pinGeneration) return
+        if (result.success && result.pins && (force || !data.conversationPins)) {
+          data.rememberPins?.(result.pins)
+        }
+      }).catch(() => {}) // Older hosts still have usable chronological summaries.
+    }
     if (sidebar && online) {
       data.rememberPins = (pins, rows) => {
         if (retired || (!rows && data.conversationPins === pins)) return
+        pinGeneration += 1
         // Older shell snapshots can predate the list response. Mirror only
         // its order fields until the next shell publication, never full rows.
         let snapshot = data.snapshot
@@ -181,7 +206,6 @@ export function observeDeviceWorkbench(
         emit()
       }
     }
-    let requestedPins = false
     function acceptSnapshot(snapshot: ShellSnapshot | null, ready: boolean, snapshotAt?: number) {
       if (snapshot && snapshot.bots !== sourceBots) {
         sourceBots = snapshot.bots
@@ -191,12 +215,7 @@ export function observeDeviceWorkbench(
       data = { ...data, snapshot: snapshot && { ...snapshot, bots: displayBots }, ready, snapshotAt }
       if (ready && data.rememberPins && !data.conversationPins && !requestedPins &&
           snapshot?.threads.some(row => row.projectId || row.setId) && editorOwner(registry) !== environmentId) {
-        requestedPins = true
-        void invokeOnEnvironment<{ success: boolean; pins: Record<string, ConversationPin[]> }>(
-          environmentId, 'chat_get_conversation_pins', {},
-        ).then(result => {
-          if (result.success && result.pins && !data.conversationPins) data.rememberPins?.(result.pins)
-        }).catch(() => {}) // Older hosts still have usable chronological summaries.
+        requestPins(false)
       }
     }
 
@@ -249,6 +268,52 @@ export function observeDeviceWorkbench(
       emit()
     }
     void refresh()
+    let localRefreshTimer: ReturnType<typeof setTimeout> | undefined
+    const localUnlisteners: Array<() => void> = []
+    if (local && online) {
+      const scheduleLocalRefresh = () => {
+        if (retired || localRefreshTimer !== undefined) return
+        localRefreshTimer = setTimeout(() => {
+          localRefreshTimer = undefined
+          void refresh()
+        }, 120)
+      }
+      const hasNativeTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+      if (hasNativeTauri) {
+        const events = sidebar
+          ? ['chat-conversations-changed', 'bots-changed']
+          : ['chat-conversations-changed', 'bots-changed', 'scheduled-tasks-changed']
+        for (const eventName of events) {
+          void nativeListen(eventName, () => scheduleLocalRefresh()).then((unlisten) => {
+            if (retired) unlisten()
+            else localUnlisteners.push(unlisten)
+          }).catch(() => {})
+        }
+      } else {
+        for (const subscribe of [api.onChatConversationsChanged, api.onBotsChanged]) {
+          void subscribe(() => scheduleLocalRefresh()).then((unlisten) => {
+            if (retired) unlisten()
+            else localUnlisteners.push(unlisten)
+          }).catch(() => {})
+        }
+      }
+    }
+    const unsubRemotePins =
+      !local && sidebar && online && typeof session?.subscribeFrames === 'function'
+        ? session.subscribeFrames((frame) => {
+            if (retired || frame.type !== 'shell_event') return
+            const ev = typeof frame.event === 'object' && frame.event !== null ? frame.event as Record<string, unknown> : null
+            if (!ev || ev.eventType !== 'conversation.patched') return
+            const payload = typeof ev.payload === 'object' && ev.payload !== null ? ev.payload as Record<string, unknown> : null
+            if (!payload || (!('isPinned' in payload) && !('pinned' in payload))) return
+            if (editorOwner(registry) === environmentId) return
+            if (pinRefreshTimer !== undefined) clearTimeout(pinRefreshTimer)
+            pinRefreshTimer = setTimeout(() => {
+              pinRefreshTimer = undefined
+              requestPins(true)
+            }, 80)
+          })
+        : undefined
     return {
       current: () => data,
       matches: (nextEnabled: boolean) => enabled === nextEnabled &&
@@ -260,7 +325,15 @@ export function observeDeviceWorkbench(
         if (data.syncFailed) controller?.retrySynchronization()
         measure()
       },
-      dispose: () => { retired = true; probe?.abort(); unsubscribe?.() },
+      dispose: () => {
+        retired = true
+        if (localRefreshTimer !== undefined) clearTimeout(localRefreshTimer)
+        if (pinRefreshTimer !== undefined) clearTimeout(pinRefreshTimer)
+        unsubRemotePins?.()
+        for (const unlisten of localUnlisteners) unlisten()
+        probe?.abort()
+        unsubscribe?.()
+      },
     }
   }
 

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
+import { environmentReadScope, environmentView, subscribeReadScope } from '../../api/environmentView'
 import type { ChatMcpServer } from '../../api/tauri'
 import { createFileIconElement } from '../../components/fileIconVisual'
 import { isPluginManagedServer } from '../../settings/public/connectors'
@@ -24,36 +25,58 @@ export interface ComposerPluginItem {
 }
 
 const EMPTY_ITEMS: readonly ComposerPluginItem[] = []
+const MAX_PLUGIN_SCOPES = 48
 const storeByScope = new Map<string, readonly ComposerPluginItem[]>()
 const fetchedAtByScope = new Map<string, number>()
 const inflightByScope = new Map<string, Promise<void>>()
 let activeScopeKey = 'builtin'
 const listeners = new Set<() => void>()
-const FRESH_TTL_MS = 60_000
-const EMPTY_TTL_MS = 10_000
+const FRESH_TTL_MS = 120_000
+const EMPTY_TTL_MS = 15_000
 
 function emitChange() {
   for (const listener of listeners) listener()
 }
 
+function deviceScopePrefix(): string {
+  const session = environmentReadScope()
+  const view = environmentView()
+  if (session > 0) return `s:${session}|`
+  if (!view.primaryLocal || view.environmentId) return `e:${view.environmentId || 'remote'}|r:${view.revision}|`
+  return ''
+}
+
+function setScopedPlugins(scopeKey: string, items: readonly ComposerPluginItem[]) {
+  storeByScope.delete(scopeKey)
+  storeByScope.set(scopeKey, items)
+  fetchedAtByScope.set(scopeKey, Date.now())
+  if (storeByScope.size > MAX_PLUGIN_SCOPES) {
+    const oldest = storeByScope.keys().next().value
+    if (oldest !== undefined) {
+      storeByScope.delete(oldest)
+      fetchedAtByScope.delete(oldest)
+    }
+  }
+}
+
 export function composerPluginScopeKey(
   usesExternalRuntime: boolean,
   externalAgentName?: string | null,
-  conversationId?: string | null,
+  _conversationId?: string | null,
   projectId?: string | null,
 ): string {
-  if (!usesExternalRuntime || !externalAgentName) return 'builtin'
-  // Blank drafts without a project share the same CLI detection scope so switching
-  // to a new "从一个想法开始" conversation reuses preloaded CLI plugins immediately.
-  return `cli:${externalAgentName}:${projectId ?? (conversationId ?? '')}`
+  const prefix = deviceScopePrefix()
+  if (!usesExternalRuntime || !externalAgentName) return `${prefix}builtin`
+  // Same-host conversations without a project share the same CLI plugin directory,
+  // and same-project conversations share one project-scoped cache entry.
+  return `${prefix}cli:${externalAgentName}:${projectId ?? ''}`
 }
 
 export function setComposerPluginsLocal(
   items: readonly ComposerPluginItem[],
   scopeKey = 'builtin',
 ) {
-  storeByScope.set(scopeKey, items)
-  fetchedAtByScope.set(scopeKey, Date.now())
+  setScopedPlugins(scopeKey, items)
   activeScopeKey = scopeKey
   emitChange()
 }
@@ -72,6 +95,8 @@ export function refreshComposerPlugins(
   conversationId?: string | null,
   projectId?: string | null,
 ): Promise<void> {
+  const session = environmentReadScope()
+  const view = environmentView()
   const scopeKey = composerPluginScopeKey(usesExternalRuntime, externalAgentName, conversationId, projectId)
   activeScopeKey = scopeKey
   const existing = inflightByScope.get(scopeKey)
@@ -83,15 +108,15 @@ export function refreshComposerPlugins(
   const task = chatApi
     .listComposerPlugins(agentId, conversationId, projectId)
     .then((items) => {
-      storeByScope.set(scopeKey, items)
-      fetchedAtByScope.set(scopeKey, Date.now())
+      if (environmentReadScope() !== session || environmentView() !== view) return
+      setScopedPlugins(scopeKey, items)
       emitChange()
     })
     .catch(() => {
       // Do not cache transient IPC failures so opening `@` again retries cleanly.
     })
     .finally(() => {
-      inflightByScope.delete(scopeKey)
+      if (inflightByScope.get(scopeKey) === task) inflightByScope.delete(scopeKey)
     })
   inflightByScope.set(scopeKey, task)
   return task
@@ -122,44 +147,61 @@ function fallbackItemsFromMcpServers(mcpServers?: readonly ChatMcpServer[]): Com
     })
 }
 
+function subscribeComposerPlugins(listener: () => void) {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
 export function useComposerPlugins(options?: {
   enabled?: boolean
   usesExternalRuntime?: boolean
   externalAgentName?: string | null
   conversationId?: string | null
   projectId?: string | null
+  scopeKey?: string | null
   mcpServers?: readonly ChatMcpServer[]
   eager?: boolean
+  /** Read cached scope only without triggering IPC refresh or mutating global activeScopeKey. */
+  readOnly?: boolean
 }): readonly ComposerPluginItem[] {
   const enabled = options?.enabled ?? true
+  const readOnly = Boolean(options?.readOnly)
   const usesExternal = Boolean(options?.usesExternalRuntime && options?.externalAgentName)
-  const scopeKey = options
-    ? composerPluginScopeKey(usesExternal, options.externalAgentName, options.conversationId, options.projectId)
-    : null
+  const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
+  const prefix = deviceScopePrefix()
+  const scopeKey = options?.scopeKey
+    ?? (options
+      ? composerPluginScopeKey(usesExternal, options.externalAgentName, options.conversationId, options.projectId)
+      : null)
 
   const snapshot = useSyncExternalStore(
-    (cb) => {
-      listeners.add(cb)
-      return () => listeners.delete(cb)
-    },
+    subscribeComposerPlugins,
     () => {
       if (!enabled) return EMPTY_ITEMS
       const exact = storeByScope.get(scopeKey ?? activeScopeKey)
       if (exact) return exact
       if (usesExternal && options?.externalAgentName) {
-        return storeByScope.get(`cli:${options.externalAgentName}:`) ?? EMPTY_ITEMS
+        const genericCliKey = `${prefix}cli:${options.externalAgentName}:`
+        const genericCli = storeByScope.get(genericCliKey)
+        if (genericCli) return genericCli
+        if (activeScopeKey.startsWith(genericCliKey)) {
+          return storeByScope.get(activeScopeKey) ?? EMPTY_ITEMS
+        }
       }
       return EMPTY_ITEMS
     },
   )
 
   useEffect(() => {
-    if (!scopeKey || !enabled) return
+    void session
+    if (readOnly || !scopeKey || !enabled) return
     activeScopeKey = scopeKey
     const cached = storeByScope.get(scopeKey)
     const age = Date.now() - (fetchedAtByScope.get(scopeKey) ?? 0)
     const ttl = cached && cached.length > 0 ? FRESH_TTL_MS : EMPTY_TTL_MS
-    if (!cached || age > ttl || (options?.eager && age > 5_000)) {
+    if (!cached || age > ttl || (options?.eager && age > 15_000)) {
       void refreshComposerPlugins(
         usesExternal,
         options?.externalAgentName,
@@ -173,7 +215,9 @@ export function useComposerPlugins(options?: {
     options?.eager,
     options?.externalAgentName,
     options?.projectId,
+    readOnly,
     scopeKey,
+    session,
     usesExternal,
   ])
 

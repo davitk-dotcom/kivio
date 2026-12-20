@@ -8,7 +8,7 @@ import { SubagentDialog } from './AgentHub'
 import { AgentOutput, AgentProgress, AgentStatus } from './AgentProgress'
 import { openPeerThreadViewer, parsePeerDelegatedThreadId } from '../devices/peerThreadViewerStore'
 import { formatWorkDuration } from '../segments'
-import { timeLabel } from '../media/mediaFormat'
+import { timeLabel } from '../media/public/format'
 import { useWorkDisclosure } from '../workDisclosure'
 import './AgentHub.css'
 

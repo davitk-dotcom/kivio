@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setEnvironmentCapabilities } from '../api/environmentView'
 import type { SettingsSnapshot } from '../api/tauri'
 import * as dialogQueue from '../components/dialogQueue'
-import { i18n } from '../components/i18n'
+import { __resetLazyLocalesForTest, ensureLocale, i18n, isLocaleLoaded } from '../components/i18n'
 import { makeSettings } from './tabs/testFixtures'
 import { SettingsShell, type SettingsShellHandle } from './SettingsShell'
 
@@ -14,13 +14,17 @@ const canonical: SettingsSnapshot = {
   version: { epoch: 'test', revision: 1 },
 }
 const pendingSave = new Promise<SettingsSnapshot>(() => {})
+let snapshotListener: ((snap: SettingsSnapshot) => void) | null = null
 
 vi.mock('../api/settingsCache', () => ({
   peekSettingsSnapshot: () => canonical,
   getSettingsSnapshotCached: async () => canonical,
   refreshSettingsSnapshot: async () => canonical,
   saveSettingsSnapshotCached: () => pendingSave,
-  subscribeSettingsSnapshot: () => () => {},
+  subscribeSettingsSnapshot: (listener: (snap: SettingsSnapshot) => void) => {
+    snapshotListener = listener
+    return () => { if (snapshotListener === listener) snapshotListener = null }
+  },
   importSettingsSnapshotCached: async () => canonical,
   updateSettingsCached: vi.fn(),
 }))
@@ -101,7 +105,7 @@ describe('SettingsShell session center language slot', () => {
       />,
     )
 
-    await user.click(await screen.findByRole('button', { name: '中文' }))
+    await user.click(await screen.findByRole('button', { name: i18n.zh.language }))
     await user.click(screen.getByRole('option', { name: 'English' }))
     await user.click(screen.getByRole('button', { name: i18n.en.tabSessions }))
 
@@ -133,7 +137,7 @@ describe('SettingsShell session center language slot', () => {
       <SettingsShell variant="embedded" onClose={onClose} onSettingsChange={vi.fn()} renderReleaseNotes={() => null} />,
     )
 
-    const langButton = await screen.findByRole('button', { name: '中文' })
+    const langButton = await screen.findByRole('button', { name: i18n.zh.language })
     await user.click(langButton)
     expect(screen.getByRole('listbox')).toBeInTheDocument()
 
@@ -209,5 +213,66 @@ describe('SettingsShell session center language slot', () => {
     expect(onClose).toHaveBeenCalledOnce()
     // Ensure fireEvent import is used or clean: check Escape when active after theme cleared
     fireEvent.keyDown(window, { key: 'Escape' })
+  })
+
+  it('renders conflict resolution buttons when a 3-way merge conflict occurs and unblocks close after adopting remote', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    render(
+      <SettingsShell
+        variant="embedded"
+        onClose={onClose}
+        onSettingsChange={vi.fn()}
+        renderReleaseNotes={() => null}
+      />,
+    )
+
+    // Edit uiFontScale locally on GeneralTab (default -> 16px)
+    const fontInput = await screen.findByRole('spinbutton')
+    fireEvent.change(fontInput, { target: { value: '16' } })
+    fireEvent.blur(fontInput)
+
+    // Simulate a conflicting remote snapshot on uiFontScale before local save completes
+    act(() => {
+      snapshotListener?.({
+        settings: makeSettings({ settingsLanguage: 'zh', uiFontScale: 1.1, chat: { defaultLanguage: 'zh' } as never }),
+        version: { epoch: 'test', revision: 2 },
+      })
+    })
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/uiFontScale/)
+    const useLatest = screen.getByRole('button', { name: /Use latest settings|采用最新设置/ })
+    expect(screen.getByRole('button', { name: /Overwrite with local|以当前修改覆盖/ })).toBeInTheDocument()
+
+    await user.click(useLatest)
+    expect(screen.queryByRole('button', { name: /Overwrite with local|以当前修改覆盖/ })).toBeNull()
+
+    // Now Escape closes Settings cleanly without deadlock
+    await user.keyboard('{Escape}')
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('reactively switches SettingsShell to English when the lazy en locale is not yet loaded', async () => {
+    const user = userEvent.setup()
+    __resetLazyLocalesForTest()
+    expect(isLocaleLoaded('en')).toBe(false)
+    try {
+      render(
+        <SettingsShell
+          variant="embedded"
+          onClose={vi.fn()}
+          onSettingsChange={vi.fn()}
+          renderReleaseNotes={() => null}
+        />,
+      )
+      await user.click(await screen.findByRole('button', { name: i18n.zh.language }))
+      await user.click(screen.getByRole('option', { name: 'English' }))
+
+      expect(await screen.findByRole('button', { name: 'General' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Providers' })).toBeInTheDocument()
+      expect(isLocaleLoaded('en')).toBe(true)
+    } finally {
+      await ensureLocale('en')
+    }
   })
 })

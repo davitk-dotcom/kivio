@@ -103,14 +103,29 @@ export function readSvgPreview(source: string): SvgPreviewResult {
   const root = document.documentElement
   if (document.querySelector('parsererror') || root.namespaceURI !== SVG_NAMESPACE) return { kind: 'svg', snapshot: null }
 
-  // The result is loaded as an image, never injected into the chat DOM. Strip active content too.
+  // The result is loaded as an image or sanitized preview, never injected into the chat DOM. Strip active content too.
+  const blockedTags = new Set(['script', 'iframe', 'object', 'embed'])
   for (const element of [root, ...root.querySelectorAll('*')]) {
-    if (element.localName.toLowerCase() === 'script') {
+    if (blockedTags.has(element.localName.toLowerCase())) {
       element.remove()
       continue
     }
     for (const attribute of [...element.attributes]) {
-      if (/^on/i.test(attribute.localName)) element.removeAttributeNode(attribute)
+      const attrName = attribute.localName.toLowerCase()
+      if (/^on/i.test(attrName)) {
+        element.removeAttributeNode(attribute)
+        continue
+      }
+      if (attrName === 'href' || attrName === 'src' || attrName === 'formaction') {
+        let cleaned = ''
+        for (let i = 0; i < attribute.value.length; i++) {
+          const code = attribute.value.charCodeAt(i)
+          if (code > 0x1f && code !== 0x7f) cleaned += attribute.value[i]
+        }
+        if (/^(?:javascript|vbscript|data:\s*text\/html):/i.test(cleaned.trim()) || /^data:\s*text\/html/i.test(cleaned.trim())) {
+          element.removeAttributeNode(attribute)
+        }
+      }
     }
   }
   const viewBox = root.getAttribute('viewBox')?.trim().split(/[\s,]+/).map(Number)

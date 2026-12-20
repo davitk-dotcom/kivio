@@ -50,10 +50,11 @@ export function MilkdownNoteEditor({
       created = true
       publishedMarkdown = crepe.getMarkdown()
     })
+    void ready.catch(() => {})
     return () => {
       active = false
       if (flushMarkdownRef.current === flush) flushMarkdownRef.current = null
-      void ready.then(() => crepe.destroy())
+      void ready.then(() => crepe.destroy()).catch(() => {})
     }
     // 挂载一次；切笔记由外层 key 触发重挂
     // eslint-disable-next-line react-hooks/exhaustive-deps

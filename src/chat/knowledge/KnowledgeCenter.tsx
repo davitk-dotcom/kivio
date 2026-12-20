@@ -1,4 +1,5 @@
 import { ErrorNotice } from '../../components/AppNotice'
+import { notifyError } from '../../components/appNoticeStore'
 import { FileIcon } from '../../components/FileIcon'
 import { useModelDatabase } from '../../data/useModelDatabase'
 // 知识库中心页（扩展 → 知识库）：与任务/插件中心同级同语汇的独立页面。
@@ -292,23 +293,57 @@ export function KnowledgeCenter() {
     : undefined
   const parser = activeParser ?? fallbackParser
 
+  const mountedRef = useRef(true)
+  const settingsRef = useRef<Settings | null>(null)
+  const committedSettingsRef = useRef<Settings | null>(null)
+  const settingsPatchSeqRef = useRef(0)
+  const librariesSeqRef = useRef(0)
+  const docsSeqRef = useRef(0)
+  const selectedRef = useRef<string | null>(null)
+  selectedRef.current = selectedId
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
   const loadSettings = useCallback(async () => {
     try {
-      setSettings(await getSettingsCached())
+      const loaded = await getSettingsCached()
+      if (!mountedRef.current) return
+      committedSettingsRef.current = loaded
+      settingsRef.current = loaded
+      setSettings(loaded)
     } catch (e) {
-      setError(String(e))
+      if (mountedRef.current) setError(String(e))
     }
   }, [])
 
   // RAG 配置持久化：读 fresh 再合并保存（同 McpCenter，避免覆盖后端 OAuth 刷新等旁路写）。
   const persistSettingsPatch = useCallback((patch: Partial<Settings>) => {
-    setSettings((prev) => (prev ? { ...prev, ...patch } : prev))
+    const seq = ++settingsPatchSeqRef.current
+    setSettings((prev) => {
+      if (!prev) return prev
+      const next = { ...prev, ...patch }
+      settingsRef.current = next
+      return next
+    })
     void (async () => {
       try {
         const saved = await updateSettingsCached((fresh) => ({ ...fresh, ...patch }))
-        setSettings(saved)
+        committedSettingsRef.current = saved
+        if (mountedRef.current && seq === settingsPatchSeqRef.current) {
+          settingsRef.current = saved
+          setSettings(saved)
+        }
       } catch (e) {
-        setError(String(e))
+        notifyError(e instanceof Error ? e.message : String(e))
+        if (!mountedRef.current || seq !== settingsPatchSeqRef.current) return
+        const rollback = await getSettingsCached().catch(() => committedSettingsRef.current)
+        if (!mountedRef.current || seq !== settingsPatchSeqRef.current || !rollback) return
+        committedSettingsRef.current = rollback
+        settingsRef.current = rollback
+        setSettings(rollback)
       }
     })()
   }, [])
@@ -324,28 +359,40 @@ export function KnowledgeCenter() {
             nativeTools: { ...fresh.chatTools.nativeTools, knowledgeSearch: v },
           },
         }))
-        setSettings(saved)
+        committedSettingsRef.current = saved
+        if (mountedRef.current) {
+          settingsRef.current = saved
+          setSettings(saved)
+        }
       } catch (e) {
-        setError(String(e))
+        notifyError(e instanceof Error ? e.message : String(e))
       }
     })()
   }, [])
 
   const refreshLibraries = useCallback(async () => {
+    const seq = ++librariesSeqRef.current
     try {
-      setLibraries(await kbListLibraries())
+      const list = await kbListLibraries()
+      if (!mountedRef.current || seq !== librariesSeqRef.current) return
+      setLibraries(list)
     } catch (e) {
-      setError(String(e))
+      if (mountedRef.current && seq === librariesSeqRef.current) setError(String(e))
     } finally {
-      setLoading(false)
+      if (mountedRef.current && seq === librariesSeqRef.current) setLoading(false)
     }
   }, [])
 
   const refreshDocs = useCallback(async (kbId: string) => {
+    const seq = ++docsSeqRef.current
     try {
-      setDocs(await kbListDocuments(kbId))
+      const items = await kbListDocuments(kbId)
+      if (!mountedRef.current || seq !== docsSeqRef.current || kbId !== selectedRef.current) return
+      setDocs(items)
     } catch (e) {
-      setError(String(e))
+      if (mountedRef.current && seq === docsSeqRef.current && kbId === selectedRef.current) {
+        setError(String(e))
+      }
     }
   }, [])
 
@@ -355,8 +402,9 @@ export function KnowledgeCenter() {
   }, [loadSettings, refreshLibraries])
 
   useEffect(() => {
+    docsSeqRef.current += 1
+    setDocs([])
     if (selectedId) void refreshDocs(selectedId)
-    else setDocs([])
   }, [selectedId, refreshDocs])
 
   // 选中库变化时，把 embedding 草稿重置为该库当前配置。
@@ -380,12 +428,11 @@ export function KnowledgeCenter() {
   )
 
   // 实时索引进度：更新进度条；终态时刷新文档+库计数。
-  const selectedRef = useRef<string | null>(null)
-  selectedRef.current = selectedId
   useEffect(() => {
     let cancelled = false
     let unlisten: (() => void) | undefined
     void onKbIndex((ev) => {
+      if (cancelled) return
       setProgress((previous) => {
         if (ev.status === 'indexing') {
           return { ...previous, [ev.docId]: { kbId: ev.kbId, indexed: ev.indexed, total: ev.total } }
@@ -404,7 +451,7 @@ export function KnowledgeCenter() {
     }).then((fn) => {
       if (cancelled) fn()
       else unlisten = fn
-    })
+    }).catch(() => {})
     return () => {
       cancelled = true
       unlisten?.()

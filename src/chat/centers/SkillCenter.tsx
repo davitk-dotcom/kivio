@@ -11,7 +11,10 @@ import {
   type SkillMeta,
 } from '../../api/tauri'
 import { getSettingsCached, updateSettingsCached } from '../../api/settingsCache'
-import { Input, Select, Toggle } from '../../settings/public/controls'
+import { isRemoteWebSession } from '../../api/remoteBridge'
+import { ErrorNotice } from '../../components/AppNotice'
+import { notifyError } from '../../components/appNoticeStore'
+import { Checkbox, Input, Select, Toggle } from '../../settings/public/controls'
 import { useT, type I18n } from '../../components/i18n'
 import { Button, IconButton } from '../../components/Button'
 import { SkillStoreBrowser } from './SkillStoreBrowser'
@@ -358,7 +361,11 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
   const [selectedSkillPreview, setSelectedSkillPreview] = useState<SkillDetail | null>(null)
 
   const settingsRef = useRef<Settings | null>(null)
+  const committedSettingsRef = useRef<Settings | null>(null)
+  const pendingSaveRef = useRef<Settings | null>(null)
   const saveTimer = useRef<number | null>(null)
+  const saveSeqRef = useRef(0)
+  const saveFlightRef = useRef<Promise<void>>(Promise.resolve())
   const previewMountedRef = useRef(true)
   const previewRequestRef = useRef(0)
   const projectCwdRef = useRef(projectCwd)
@@ -392,16 +399,69 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
   }, [])
 
   useEffect(() => subscribeSkillSettingsSaved((saved) => {
+    committedSettingsRef.current = saved
     settingsRef.current = saved
     setSettings(saved)
   }), [])
+
+  const onSkillsChangedRef = useRef(onSkillsChanged)
+  onSkillsChangedRef.current = onSkillsChanged
+
+  const flushSave = useCallback((next: Settings): Promise<void> => {
+    const seq = ++saveSeqRef.current
+    const run = saveFlightRef.current.then(async () => {
+      try {
+        // 只把技能页改过的字段盖到 fresh 上，避免把 MCP / 收藏 / 插件开关盖回旧值。
+        // 启用状态由 setSkillEnabled 单独提交，这里不回写，免得并行保存把未完成的开关盖掉。
+        const nextTools = next.chatTools
+        const saved = await updateSettingsCached((fresh) => ({
+          ...fresh,
+          chatTools: {
+            ...fresh.chatTools,
+            skillScanPaths: nextTools.skillScanPaths,
+            skillAutoMatch: nextTools.skillAutoMatch,
+            skillFallbackMode: nextTools.skillFallbackMode,
+          },
+        }))
+        committedSettingsRef.current = saved
+        if (previewMountedRef.current && seq === saveSeqRef.current) {
+          settingsRef.current = saved
+          setSettings(saved)
+        }
+        onSkillsChangedRef.current?.()
+      } catch (err) {
+        notifyError(err instanceof Error ? err.message : String(err))
+        if (!previewMountedRef.current || seq !== saveSeqRef.current) return
+        const rollback = await getSettingsCached().catch(() => committedSettingsRef.current)
+        if (!previewMountedRef.current || seq !== saveSeqRef.current || !rollback) return
+        committedSettingsRef.current = rollback
+        settingsRef.current = rollback
+        setSettings(rollback)
+      }
+    })
+    saveFlightRef.current = run.catch(() => {})
+    return run
+  }, [])
+
+  const flushPendingSave = useCallback(() => {
+    if (saveTimer.current !== null) {
+      window.clearTimeout(saveTimer.current)
+      saveTimer.current = null
+    }
+    const pending = pendingSaveRef.current
+    pendingSaveRef.current = null
+    if (pending) void flushSave(pending)
+  }, [flushSave])
 
   useEffect(() => {
     let mounted = true
     void (async () => {
       try {
+        await saveFlightRef.current
+        if (!mounted) return
         const loaded = await getSettingsCached()
         if (mounted) {
+          committedSettingsRef.current = loaded
           settingsRef.current = loaded
           setSettings(loaded)
         }
@@ -416,9 +476,9 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
     })()
     return () => {
       mounted = false
-      if (saveTimer.current) window.clearTimeout(saveTimer.current)
+      flushPendingSave()
     }
-  }, [projectCwd, t])
+  }, [flushPendingSave, projectCwd, t])
 
   const refreshingGeneration = useRef(0)
   useEffect(() => {
@@ -428,7 +488,7 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
     if (snap.notifiedGeneration !== generation) {
       markSkillInventoryNotified(generation)
       const claimed = skillLifecycleStore.getSnapshot()
-      if (claimed.notifiedGeneration === generation) onSkillsChanged?.()
+      if (claimed.notifiedGeneration === generation) onSkillsChangedRef.current?.()
     }
     const pending = skillLifecycleStore.getSnapshot()
     if (pending.refreshedGeneration === generation || refreshingGeneration.current === generation) return
@@ -444,53 +504,34 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
       markSkillInventoryRefreshed(generation)
     })
     return () => { active = false }
-  }, [onSkillsChanged, ops.notifiedGeneration, ops.refreshedGeneration, ops.settledGeneration, projectCwd, t])
-
-  const flushSave = useCallback(async (next: Settings) => {
-    try {
-      // 只把技能页改过的字段盖到 fresh 上，避免把 MCP / 收藏 / 插件开关盖回旧值。
-      // 启用状态由 setSkillEnabled 单独提交，这里不回写，免得并行保存把未完成的开关盖掉。
-      const nextTools = next.chatTools
-      const saved = await updateSettingsCached((fresh) => ({
-        ...fresh,
-        chatTools: {
-          ...fresh.chatTools,
-          skillScanPaths: nextTools.skillScanPaths,
-          skillAutoMatch: nextTools.skillAutoMatch,
-          skillFallbackMode: nextTools.skillFallbackMode,
-        },
-      }))
-      settingsRef.current = saved
-      setSettings(saved)
-      onSkillsChanged?.()
-    } catch (err) {
-      setSkillActionError(err instanceof Error ? err.message : String(err))
-    }
-  }, [onSkillsChanged])
+  }, [ops.notifiedGeneration, ops.refreshedGeneration, ops.settledGeneration, projectCwd, t])
 
   // 更新 chatTools：本地立即生效，再持久化（文本类编辑防抖，开关/下拉立即保存）
   const persistChatTools = useCallback((updates: Partial<ChatToolsConfig>, debounce = false) => {
-    setSettings((prev) => {
-      if (!prev) return prev
-      const next: Settings = {
-        ...prev,
-        chatTools: { ...prev.chatTools, ...updates },
-      }
-      settingsRef.current = next
-      if (saveTimer.current) {
-        window.clearTimeout(saveTimer.current)
+    const prev = settingsRef.current
+    if (!prev) return
+    const next: Settings = {
+      ...prev,
+      chatTools: { ...prev.chatTools, ...updates },
+    }
+    settingsRef.current = next
+    setSettings(next)
+    if (saveTimer.current !== null) {
+      window.clearTimeout(saveTimer.current)
+      saveTimer.current = null
+    }
+    if (debounce) {
+      pendingSaveRef.current = next
+      saveTimer.current = window.setTimeout(() => {
         saveTimer.current = null
-      }
-      if (debounce) {
-        saveTimer.current = window.setTimeout(() => {
-          saveTimer.current = null
-          void flushSave(next)
-        }, 500)
-      } else {
-        void flushSave(next)
-      }
-      return next
-    })
+        const queued = pendingSaveRef.current
+        pendingSaveRef.current = null
+        if (queued) void flushSave(queued)
+      }, 500)
+    } else {
+      pendingSaveRef.current = null
+      void flushSave(next)
+    }
   }, [flushSave])
 
   const handleToggleSkillEnabled = useCallback((skillId: string, enabled: boolean) => {
@@ -675,15 +716,6 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
   const previewMeta = selectedSkillPreview ? skills.find((skill) => skill.id === selectedSkillPreview.id) : undefined
   const closePreview = useCallback(() => setSelectedSkillPreview(null), [])
 
-  const errorBanner = skillError ? (
-    <div className="kv-center-banner" role="alert">
-      <span className="text-[var(--danger)]">{skillError}</span>
-      {ops.enableFailedIds.length > 0 && (
-        <Button size="sm" onClick={() => void retryFailedSkillEnables()}>{t.chatRetry}</Button>
-      )}
-    </div>
-  ) : null
-
   const installedView = (
     <div key="installed" className="chat-motion-tab-in">
       <div className="kv-center-toolbar">
@@ -708,8 +740,6 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
           ))}
         </div>
       </div>
-
-      {errorBanner}
 
       {skillsLoading && skills.length === 0 ? (
         <div className="space-y-2" aria-busy="true">
@@ -797,10 +827,12 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
             <Download size={14} />
             {t.chatSkillImportZip}
           </Button>
-          <Button variant="ghost" className="is-end" onClick={() => void handleOpenSkillFolder()}>
-            <ExternalLink size={14} />
-            {t.chatSkillOpenSkillFolder}
-          </Button>
+          {!isRemoteWebSession() && (
+            <Button variant="ghost" className="is-end" onClick={() => void handleOpenSkillFolder()}>
+              <ExternalLink size={14} />
+              {t.chatSkillOpenSkillFolder}
+            </Button>
+          )}
         </div>
       </section>
 
@@ -832,18 +864,14 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
                     <div className="kv-center-picklist-title">{source.label}<small>{group.length}</small></div>
                     <div className="kv-center-picklist">
                       {group.map((skill) => (
-                        <label key={skill.id} data-tauri-drag-region="false">
-                          <input
-                            type="checkbox"
-                            className="kv-checkbox"
-                            checked={ops.cliSelectedIds.includes(skill.id)}
-                            onChange={() => toggleCliSkillSelected(skill.id)}
-                          />
-                          <span>
-                            <strong>{skill.name}</strong>
-                            <small>{skill.description || t.chatSkillNoDescription}</small>
-                          </span>
-                        </label>
+                        <Checkbox
+                          key={skill.id}
+                          checked={ops.cliSelectedIds.includes(skill.id)}
+                          onChange={() => toggleCliSkillSelected(skill.id)}
+                        >
+                          <strong>{skill.name}</strong>
+                          <small>{skill.description || t.chatSkillNoDescription}</small>
+                        </Checkbox>
                       ))}
                     </div>
                   </div>
@@ -864,7 +892,6 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
 
         {cliImportDone && <div className="kv-center-done">{cliImportDone}</div>}
       </section>
-      {errorBanner}
     </div>
   )
 
@@ -967,9 +994,11 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
               </h1>
             )}
             actions={<>
-              <IconButton size="md" label={t.chatSkillOpenSkillFolder} onClick={() => void handleOpenSkillFolder()}>
-                <ExternalLink size={16} />
-              </IconButton>
+              {!isRemoteWebSession() && (
+                <IconButton size="md" label={t.chatSkillOpenSkillFolder} onClick={() => void handleOpenSkillFolder()}>
+                  <ExternalLink size={16} />
+                </IconButton>
+              )}
               <IconButton size="md" label={t.chatSkillRefreshList} onClick={() => void refreshChatSkills()} disabled={skillsLoading}>
                 <RefreshCw size={16} className={skillsLoading ? 'animate-spin' : ''} />
               </IconButton>
@@ -995,6 +1024,12 @@ export function SkillCenter({ onSkillsChanged, projectCwd, heading }: SkillCente
               { id: 'import', label: t.chatSkillTabImport },
               { id: 'advanced', label: t.chatSkillTabAdvanced },
             ]}
+          />
+
+          <ErrorNotice
+            message={skillError}
+            actionLabel={ops.enableFailedIds.length > 0 ? t.chatRetry : undefined}
+            onAction={ops.enableFailedIds.length > 0 ? () => void retryFailedSkillEnables() : undefined}
           />
 
           {view === 'store' ? (

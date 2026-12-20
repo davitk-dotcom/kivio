@@ -15,14 +15,18 @@ import { mcpActionReceipt } from '../centers/mcpActionReceipts'
 import { McpActionReceipt } from '../centers/McpActionReceipt'
 import { BotSystemTurnCard } from '../MessageBubble'
 import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversationFields'
-import type { Conversation } from '../types'
+import type { Conversation, ConversationListItem } from '../types'
 import { BotChatsPanel } from './BotChatsPanel'
 import { BotItemsPanel } from './BotItemsPanel'
 import { BotSettingsPanel } from './BotSettingsPanel'
-import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
+import { BotSoulMemoryPanel, resetBotSoulMemoryDraftsForTest } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
 import * as targetedCommands from '../../environment-runtime/targetedCommand'
 import { getSharedEnvironmentRegistry, normalizeShellSnapshot } from '../../environment-runtime/public/index'
+import { selectEnvironmentView } from '../../api/environmentView'
+import * as appNoticeStore from '../../components/appNoticeStore'
+import * as dialogQueue from '../../components/dialogQueue'
+import { chatApi } from '../api'
 import { SidebarDeviceProvider } from '../devices/SidebarDevices'
 import { SidebarBotsSection } from './SidebarBotsSection'
 import { setBotsSnapshotLocal } from './botsStore'
@@ -170,6 +174,8 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
     this.removeAttribute('open')
   })
+  selectEnvironmentView('', true)
+  resetBotSoulMemoryDraftsForTest()
   setBotsSnapshotLocal({ bots: [sampleBot] })
   vi.clearAllMocks()
 })
@@ -177,6 +183,9 @@ beforeEach(() => {
 afterEach(() => {
   window.localStorage.removeItem('kivio-chat-sidebar-bots-collapsed')
   window.localStorage.removeItem('kivio-chat-dev-conversations')
+  delete document.documentElement.dataset.remoteWeb
+  selectEnvironmentView('', true)
+  resetBotSoulMemoryDraftsForTest()
   setBotsSnapshotLocal({ bots: [] })
 })
 
@@ -1282,5 +1291,163 @@ describe('BotsWorkbench', () => {
       }),
     )
     expect(onCreated).toHaveBeenCalledTimes(1)
+  })
+
+  it('persists SOUL.md drafts across unmount, confirms reload on dirty state, and supports explicit overwrite on disk_conflict', async () => {
+    const confirmSpy = vi.spyOn(dialogQueue, 'confirmDialog')
+    try {
+      vi.mocked(api.botsReadHomeDoc)
+        .mockResolvedValueOnce({ content: '# V1\n', signature: 'sig_v1', lineCount: 1 })
+        .mockResolvedValueOnce({ content: '# V1\n', signature: 'sig_v1', lineCount: 1 })
+        .mockResolvedValueOnce({ content: '# V2 from disk\n', signature: 'sig_v2', lineCount: 1 })
+        .mockResolvedValueOnce({ content: '# V2 from disk\n', signature: 'sig_v2', lineCount: 1 })
+      vi.mocked(api.botsWriteHomeDoc)
+        .mockRejectedValueOnce(new Error('disk_conflict: file changed on disk'))
+        .mockResolvedValueOnce({ content: '# My edited draft\n', signature: 'sig_v3', lineCount: 1 })
+
+      const first = render(<BotSoulMemoryPanel botId="bot_1" active lang="zh" />)
+      const editor = await screen.findByDisplayValue(/# V1/)
+      fireEvent.change(editor, { target: { value: '# My edited draft\n' } })
+      first.unmount()
+
+      // Re-mounting after leaving Bot view preserves the unsaved draft keyed by environmentId + botId
+      render(<BotSoulMemoryPanel botId="bot_1" active lang="zh" />)
+      expect(await screen.findByDisplayValue(/# My edited draft/)).toBeInTheDocument()
+
+      // Save triggers disk_conflict -> primary button switches to explicit "覆盖磁盘版本"
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '保存' }))
+      })
+      expect(await screen.findByRole('button', { name: '覆盖磁盘版本' })).toBeInTheDocument()
+
+      // Clicking "加载最新" while dirty asks confirmDialog; cancelling keeps draft
+      confirmSpy.mockResolvedValueOnce(false)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '加载最新' }))
+      })
+      expect(confirmSpy).toHaveBeenCalledWith(expect.objectContaining({ danger: true }))
+      expect(screen.getByDisplayValue(/# My edited draft/)).toBeInTheDocument()
+
+      // Clicking "覆盖磁盘版本" confirms, refreshes latest disk signature (sig_v2), and writes with sig_v2
+      confirmSpy.mockResolvedValueOnce(true)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '覆盖磁盘版本' }))
+      })
+      await waitFor(() => {
+        expect(api.botsWriteHomeDoc).toHaveBeenLastCalledWith(
+          'bot_1',
+          'SOUL.md',
+          '# My edited draft\n',
+          'sig_v2',
+        )
+      })
+      expect(screen.queryByRole('button', { name: '覆盖磁盘版本' })).toBeNull()
+    } finally {
+      confirmSpy.mockRestore()
+    }
+  })
+
+  it('resets nameDraftDirty after saving Bot name and preserves knowledgeBaseIds when kbListLibraries fails', async () => {
+    const notifySpy = vi.spyOn(appNoticeStore, 'notifyError')
+    try {
+      const botWithKb: BotSummary = {
+        ...sampleBot,
+        name: '旧名字',
+        knowledgeBaseIds: ['kb_existing_1', 'kb_existing_2'],
+      }
+      setBotsSnapshotLocal({ bots: [botWithKb] })
+      vi.mocked(api.botsGetSnapshot).mockResolvedValue({ bots: [botWithKb] })
+      vi.mocked(api.botsUpdate).mockResolvedValue({ ...botWithKb, name: '新名字' })
+      vi.mocked(kbListLibraries).mockRejectedValueOnce(new Error('kb service offline'))
+
+      render(<BotSettingsPanel botId="bot_1" active lang="zh" />)
+
+      await waitFor(() => expect(notifySpy).toHaveBeenCalledWith('kb service offline'))
+      // Mounted count must reflect existing bot.knowledgeBaseIds (2), NOT 0, and must NOT show "暂无知识库"
+      expect(screen.getByText('已挂载 2')).toBeInTheDocument()
+      expect(screen.queryByText(/暂无知识库/)).toBeNull()
+      expect(screen.getByText(/读取知识库列表失败/)).toBeInTheDocument()
+
+      // Save renamed bot -> nameDraftDirty resets so subsequent external rename updates the input
+      const nameInput = screen.getByPlaceholderText('Bot 名称')
+      fireEvent.change(nameInput, { target: { value: '新名字' } })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '保存' }))
+      })
+      expect(api.botsUpdate).toHaveBeenCalledWith('bot_1', { name: '新名字' })
+
+      act(() => {
+        setBotsSnapshotLocal({ bots: [{ ...botWithKb, name: '另一端改的名字' }] })
+      })
+      expect(nameInput).toHaveValue('另一端改的名字')
+    } finally {
+      notifySpy.mockRestore()
+    }
+  })
+
+  it('guards BotItemsPanel loadBotAuxData/loadDetail against stale responses and hides local open actions on Remote Web', async () => {
+    const itemA: BotItem = {
+      uid: 'uid_a',
+      number: 1,
+      ownerBotId: 'bot_1',
+      conversationId: 'conv_home_1',
+      title: '交付文档',
+      description: '',
+      doneMeans: '',
+      status: 'working',
+      version: 1,
+      lastEventId: 1,
+      lastActivityAt: 1700000000,
+      createdAt: 1700000000,
+      updatedAt: 1700000000,
+      links: [{ kind: 'file', ref: 'reports/out.md', label: '结果文档', addedEventId: 1 }],
+    }
+    let resolveStaleDetail!: (value: { item: BotItem; events: [] }) => void
+    vi.mocked(api.botsListItems).mockResolvedValue([itemA])
+    vi.mocked(api.botsGetItemDetail)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStaleDetail = resolve }))
+      .mockResolvedValueOnce({
+        item: itemA,
+        events: [{
+          id: 99,
+          itemUid: 'uid_a',
+          actionGroupId: 99,
+          kind: 'commented',
+          actor: { kind: 'bot', name: '小管家' },
+          data: { body: '最新详情事件' },
+          createdAt: 1700000100,
+        }],
+      })
+    let resolveStaleAux!: (value: ConversationListItem[]) => void
+    const getBotConvsSpy = vi.spyOn(chatApi, 'getBotConversations')
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStaleAux = resolve }))
+      .mockResolvedValueOnce([])
+
+    try {
+      document.documentElement.dataset.remoteWeb = '1'
+      const { rerender } = render(<BotItemsPanel botId="bot_1" active lang="zh" />)
+      expect(await screen.findByText('交付文档')).toBeInTheDocument()
+
+      // Remote Web hides "打开家目录" in More menu and renders file links without clickable openLocalFile button
+      fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+      expect(screen.queryByRole('menuitem', { name: '打开家目录' })).toBeNull()
+      expect(screen.getByRole('menuitem', { name: '复制家目录路径' })).toBeInTheDocument()
+
+      fireEvent.click(screen.getByText('交付文档'))
+      expect(screen.queryByRole('button', { name: '结果文档' })).toBeNull()
+      expect(screen.getByText('结果文档')).toBeInTheDocument()
+
+      // Switch bots -> stale aux & detail promises resolving late must NOT leak into bot_2
+      const bot2: BotSummary = { ...sampleBot, id: 'bot_2', name: '二号员工', homeConversationId: 'conv_home_2' }
+      act(() => setBotsSnapshotLocal({ bots: [sampleBot, bot2] }))
+      rerender(<BotItemsPanel botId="bot_2" active lang="zh" />)
+      await act(async () => {
+        resolveStaleDetail({ item: itemA, events: [] })
+        resolveStaleAux([{ id: 'stale_topic', bot_id: 'bot_1', title: '旧子话题', preview: '', message_count: 0, revision: 1, provider_id: '', model: '', created_at: 1, updated_at: 1 }])
+      })
+      expect(getBotConvsSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      getBotConvsSpy.mockRestore()
+    }
   })
 })

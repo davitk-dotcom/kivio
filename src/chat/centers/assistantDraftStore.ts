@@ -1,3 +1,10 @@
+import { withPinnedEnvironmentOwner } from '../../api/environmentIpc'
+import {
+  environmentScopeKey,
+  environmentView,
+  subscribeEnvironmentView,
+  type EnvironmentView,
+} from '../../api/environmentView'
 import { createWindowStore } from '../../utils/windowStore'
 import { chatApi } from '../api'
 import { assistantToolPolicy, type ChatAssistant } from '../types'
@@ -30,23 +37,73 @@ const EMPTY: AssistantDraftState = {
   session: 0,
 }
 
-export const assistantDraftStore = createWindowStore<AssistantDraftState>(EMPTY)
-
-const blockedIds = new Set<string>()
-const landedIds = new Set<string>()
-
-export function assistantSaveLanded(id: string) {
-  return landedIds.has(id)
+interface AssistantDraftPartition {
+  owner: EnvironmentView
+  state: AssistantDraftState
+  blockedIds: Set<string>
+  landedIds: Set<string>
 }
 
-function live(id: string, session: number) {
-  const state = assistantDraftStore.getSnapshot()
-  return state.editing && state.session === session && state.draft?.id === id && !blockedIds.has(id)
+export const assistantDraftStore = createWindowStore<AssistantDraftState>(EMPTY)
+
+const partitions = new Map<string, AssistantDraftPartition>()
+
+function ensurePartition(scopeKey = environmentScopeKey(), owner = environmentView()): AssistantDraftPartition {
+  let partition = partitions.get(scopeKey)
+  if (!partition) {
+    partition = {
+      owner,
+      state: { ...EMPTY },
+      blockedIds: new Set<string>(),
+      landedIds: new Set<string>(),
+    }
+    partitions.set(scopeKey, partition)
+  } else if (environmentScopeKey(owner) === scopeKey) {
+    partition.owner = owner
+  }
+  return partition
+}
+
+function updatePartitionState(
+  scopeKey: string,
+  recipe: (prev: AssistantDraftState) => AssistantDraftState,
+): AssistantDraftState {
+  const partition = ensurePartition(scopeKey)
+  const next = recipe(partition.state)
+  partition.state = next
+  if (scopeKey === environmentScopeKey()) {
+    assistantDraftStore.setState(() => next)
+  }
+  return next
+}
+
+subscribeEnvironmentView(() => {
+  const nextKey = environmentScopeKey()
+  const active = ensurePartition(nextKey, environmentView())
+  assistantDraftStore.setState(() => active.state)
+})
+
+export function assistantSaveLanded(id: string) {
+  return ensurePartition().landedIds.has(id)
+}
+
+function liveInScope(scopeKey: string, id: string, session: number) {
+  const partition = partitions.get(scopeKey)
+  if (!partition) return false
+  return (
+    partition.state.editing &&
+    partition.state.session === session &&
+    partition.state.draft?.id === id &&
+    !partition.blockedIds.has(id)
+  )
 }
 
 export function resetAssistantDraftStore() {
-  blockedIds.clear()
-  landedIds.clear()
+  for (const partition of partitions.values()) {
+    partition.blockedIds.clear()
+    partition.landedIds.clear()
+  }
+  partitions.clear()
   assistantDraftStore.setState((prev) => ({ ...EMPTY, session: prev.session + 1 }))
 }
 
@@ -108,10 +165,13 @@ function draftPayload(draft: ChatAssistant): ChatAssistant {
 }
 
 export function beginAssistantEdit(assistant: ChatAssistant, persisted: boolean) {
-  const current = assistantDraftStore.getSnapshot()
+  const owner = environmentView()
+  const scopeKey = environmentScopeKey(owner)
+  const partition = ensurePartition(scopeKey, owner)
+  const current = partition.state
   if (current.editing && current.draft?.id === assistant.id) return
   const draft = normalizeAssistantForDraft(assistant)
-  assistantDraftStore.setState((prev) => ({
+  updatePartitionState(scopeKey, (prev) => ({
     draft,
     revision: 1,
     acknowledgedRevision: 1,
@@ -125,12 +185,15 @@ export function beginAssistantEdit(assistant: ChatAssistant, persisted: boolean)
 
 /** Back / successful leave. Does not write. */
 export function abandonAssistantEdit() {
-  assistantDraftStore.setState((prev) => ({ ...EMPTY, session: prev.session + 1 }))
+  const scopeKey = environmentScopeKey()
+  updatePartitionState(scopeKey, (prev) => ({ ...EMPTY, session: prev.session + 1 }))
 }
 
 export function updateAssistantDraft(recipe: (draft: ChatAssistant) => ChatAssistant) {
-  assistantDraftStore.setState((prev) => {
-    if (!prev.editing || !prev.draft || blockedIds.has(prev.draft.id)) return prev
+  const scopeKey = environmentScopeKey()
+  const partition = ensurePartition(scopeKey)
+  updatePartitionState(scopeKey, (prev) => {
+    if (!prev.editing || !prev.draft || partition.blockedIds.has(prev.draft.id)) return prev
     return {
       ...prev,
       draft: recipe(prev.draft),
@@ -141,38 +204,48 @@ export function updateAssistantDraft(recipe: (draft: ChatAssistant) => ChatAssis
 
 /** Stop a flight from landing on this id. Release if the delete does not succeed. */
 export function blockAssistantSave(id: string) {
-  blockedIds.add(id)
+  const scopeKey = environmentScopeKey()
+  const partition = ensurePartition(scopeKey)
+  partition.blockedIds.add(id)
   return () => {
-    blockedIds.delete(id)
-    assistantDraftStore.setState((prev) => (
-      prev.draft?.id === id && prev.status === 'saving' ? { ...prev, status: 'idle' } : prev
-    ))
+    partition.blockedIds.delete(id)
+    updatePartitionState(scopeKey, (prev) =>
+      prev.draft?.id === id && prev.status === 'saving' ? { ...prev, status: 'idle' } : prev,
+    )
   }
 }
 
 export function forgetAssistantLanding(id: string) {
-  landedIds.delete(id)
+  ensurePartition().landedIds.delete(id)
 }
 
 export function joinAssistantSave(id: string) {
-  return assistantDraftStore.run(`assistant:${id}`, async () => {})
+  const scopeKey = environmentScopeKey()
+  return assistantDraftStore.run(`assistant:${scopeKey}:${id}`, async () => {})
 }
 
-async function writeAssistantSession(id: string, session: number, nameRequired: string, force: boolean) {
-  if (!live(id, session)) return
-  let persisted = assistantDraftStore.getSnapshot().persisted
+async function writeAssistantSession(
+  scopeKey: string,
+  id: string,
+  session: number,
+  nameRequired: string,
+  force: boolean,
+) {
+  const partition = partitions.get(scopeKey)
+  if (!partition || !liveInScope(scopeKey, id, session)) return
+  let persisted = partition.state.persisted
   let mustWrite = force
-  while (live(id, session)) {
-    const snap = assistantDraftStore.getSnapshot()
+  while (liveInScope(scopeKey, id, session)) {
+    const snap = partition.state
     if (!snap.draft) return
     if (!mustWrite && persisted && snap.revision === snap.acknowledgedRevision) {
-      assistantDraftStore.setState((prev) => {
-        if (!live(id, session) || prev.revision !== prev.acknowledgedRevision) return prev
+      updatePartitionState(scopeKey, (prev) => {
+        if (!liveInScope(scopeKey, id, session) || prev.revision !== prev.acknowledgedRevision) return prev
         if (prev.status === 'saved' && prev.error === '') return prev
         return { ...prev, status: 'saved', error: '', persisted: true }
       })
-      if (!live(id, session)) return
-      const after = assistantDraftStore.getSnapshot()
+      if (!liveInScope(scopeKey, id, session)) return
+      const after = partition.state
       if (after.revision !== after.acknowledgedRevision) continue
       return
     }
@@ -180,25 +253,25 @@ async function writeAssistantSession(id: string, session: number, nameRequired: 
     const revision = snap.revision
     const body = draftPayload(snap.draft)
     if (!body.name) {
-      assistantDraftStore.setState((prev) => (
-        live(id, session) ? { ...prev, status: 'error', error: nameRequired } : prev
-      ))
+      updatePartitionState(scopeKey, (prev) =>
+        liveInScope(scopeKey, id, session) ? { ...prev, status: 'error', error: nameRequired } : prev,
+      )
       return
     }
-    assistantDraftStore.setState((prev) => (
-      live(id, session) ? { ...prev, status: 'saving', error: '' } : prev
-    ))
-    if (!live(id, session)) return
+    updatePartitionState(scopeKey, (prev) =>
+      liveInScope(scopeKey, id, session) ? { ...prev, status: 'saving', error: '' } : prev,
+    )
+    if (!liveInScope(scopeKey, id, session)) return
     try {
-      const saved = persisted
-        ? await chatApi.updateAssistant(body)
-        : await chatApi.createAssistant(body)
+      const saved = await withPinnedEnvironmentOwner(partition.owner, () =>
+        persisted ? chatApi.updateAssistant(body) : chatApi.createAssistant(body),
+      )
       persisted = true
-      landedIds.add(saved.id || id)
-      if (!live(id, session)) return
+      partition.landedIds.add(saved.id || id)
+      if (!liveInScope(scopeKey, id, session)) return
       const normalized = normalizeAssistantForDraft(saved)
-      assistantDraftStore.setState((prev) => {
-        if (!live(id, session) || !prev.draft) return prev
+      updatePartitionState(scopeKey, (prev) => {
+        if (!liveInScope(scopeKey, id, session) || !prev.draft) return prev
         if (prev.revision !== revision) {
           return {
             ...prev,
@@ -218,29 +291,40 @@ async function writeAssistantSession(id: string, session: number, nameRequired: 
         }
       })
     } catch (err) {
-      if (!live(id, session)) return
+      if (!liveInScope(scopeKey, id, session)) return
       const message = err instanceof Error ? err.message : String(err)
-      assistantDraftStore.setState((prev) => (
-        live(id, session) ? { ...prev, status: 'error', error: message } : prev
-      ))
+      updatePartitionState(scopeKey, (prev) =>
+        liveInScope(scopeKey, id, session) ? { ...prev, status: 'error', error: message } : prev,
+      )
       return
     }
   }
 }
 
-async function drainAssistant(id: string, session: number, nameRequired: string): Promise<ChatAssistant | null> {
+async function drainAssistant(
+  scopeKey: string,
+  id: string,
+  session: number,
+  nameRequired: string,
+): Promise<ChatAssistant | null> {
   for (;;) {
-    await assistantDraftStore.run(`assistant:${id}`, () => writeAssistantSession(id, session, nameRequired, true))
-    const after = assistantDraftStore.getSnapshot()
-    if (!live(id, session)) return null
+    await assistantDraftStore.run(`assistant:${scopeKey}:${id}`, () =>
+      writeAssistantSession(scopeKey, id, session, nameRequired, true),
+    )
+    const partition = partitions.get(scopeKey)
+    const after = partition?.state
+    if (!after || !liveInScope(scopeKey, id, session)) return null
     if (after.status === 'error') return null
     if (after.persisted && after.revision === after.acknowledgedRevision && after.draft) return after.draft
   }
 }
 
 export function saveAssistantDraft(nameRequired: string): Promise<ChatAssistant | null> {
-  const start = assistantDraftStore.getSnapshot()
+  const owner = environmentView()
+  const scopeKey = environmentScopeKey(owner)
+  const partition = ensurePartition(scopeKey, owner)
+  const start = partition.state
   if (!start.editing || !start.draft) return Promise.resolve(null)
-  if (blockedIds.has(start.draft.id)) return Promise.resolve(null)
-  return drainAssistant(start.draft.id, start.session, nameRequired)
+  if (partition.blockedIds.has(start.draft.id)) return Promise.resolve(null)
+  return drainAssistant(scopeKey, start.draft.id, start.session, nameRequired)
 }

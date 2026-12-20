@@ -28,17 +28,18 @@ import type {
   WebhookFilter,
   WebhookFilterOp,
 } from '../../api/scheduledTaskContracts'
+import { ErrorNotice } from '../../components/AppNotice'
 import { notifyError } from '../../components/appNoticeStore'
 import { Button, IconButton } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useLang, useT } from '../../components/i18n'
 import { Input, SearchInput, Select, TextArea, Toggle } from '../../settings/public/controls'
-import { chatApi } from '../api'
+import { chatApi, normalizeAgentRuntime } from '../api'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { usePopoverMenu } from '../usePopoverMenu'
-import { ModelSelector } from '../ModelSelector'
+import { BuiltinModelSelectField, BuiltinThinkingSelectField } from '../RuntimeConfigFields'
 import { ScheduledRuntimeFields } from './ScheduledRuntimeFields'
-import type { ChatProject, ConversationListItem, ConversationSearchHit } from '../types'
+import type { ChatProject, ConversationListItem, ConversationSearchHit, ThinkingLevel } from '../types'
 import { ScheduleDialog } from './ScheduleDialog'
 import {
   buildScheduledTaskTemplates,
@@ -117,7 +118,10 @@ function parseIntervalMinutes(value: string, unit: string): number | null {
   return Math.max(1, Math.min(525600, minutes))
 }
 
-type ConversationChoice = Pick<ConversationListItem, 'id' | 'title' | 'project_id' | 'projectId' | 'folder' | 'updated_at' | 'agent_runtime' | 'agentRuntime'>
+type ConversationChoice = Pick<
+  ConversationListItem,
+  'id' | 'title' | 'project_id' | 'projectId' | 'folder' | 'updated_at' | 'agent_runtime' | 'agentRuntime' | 'provider_id' | 'model'
+>
 
 export type RegisterTaskLeaveGuard = (guard: (() => Promise<boolean>) | null) => void
 
@@ -179,6 +183,7 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
   useEffect(() => {
     let disposed = false
     let generation = 0
+    let unlisten: (() => void) | undefined
     const reload = async () => {
       const current = ++generation
       try {
@@ -187,8 +192,13 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
       } catch (err) { if (!disposed && current === generation) setError(formatTaskError(err)) }
     }
     void reload()
-    const listener = api.onScheduledTasksChanged(event => { if (event.taskId === taskId) void reload() })
-    return () => { disposed = true; void listener.then(unlisten => unlisten()) }
+    void api.onScheduledTasksChanged(event => { if (!disposed && event.taskId === taskId) void reload() })
+      .then(fn => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => {})
+    return () => { disposed = true; unlisten?.() }
   }, [taskId])
   const pages = Math.max(1, Math.ceil((runs?.length ?? 0) / 8))
   const currentPage = Math.min(page, pages - 1)
@@ -210,7 +220,7 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
     finally { setBusyRunId(null) }
   }
   return <div className="kv-task-dialog-body custom-scrollbar">
-    {error && <p role="alert" className="mb-3 text-xs text-[var(--danger)]">{error}</p>}
+    <ErrorNotice message={error} />
     {!runs ? <p className="text-sm text-[var(--text-muted)]">{t.chatSchedulesLoading}</p>
       : runs.length === 0 ? (
         <div className="kv-task-history-empty">
@@ -341,8 +351,8 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   const [enabled, setEnabled] = useState(task?.enabled ?? true)
   const [providerIdOverride, setProviderIdOverride] = useState<string | null>(task?.providerIdOverride ?? null)
   const [modelOverride, setModelOverride] = useState<string | null>(task?.modelOverride ?? null)
-  const [thinkingLevelOverride, setThinkingLevelOverride] = useState<'off' | 'low' | 'medium' | 'high' | null>(
-    task?.thinkingLevelOverride ?? null,
+  const [thinkingLevelOverride, setThinkingLevelOverride] = useState<ThinkingLevel | null>(
+    (task?.thinkingLevelOverride as ThinkingLevel | null) ?? null,
   )
   const [silentOnNoChange, setSilentOnNoChange] = useState<boolean>(task?.silentOnNoChange ?? false)
   const [projects, setProjects] = useState<ChatProject[]>([])
@@ -469,6 +479,22 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [query, showConversationSearch])
 
+  const selected = selectedConversation?.id === conversationId ? selectedConversation : null
+  const targetIsExternalCli = targetKind === 'newConversation'
+    ? newTarget.agentRuntime?.kind === 'external'
+    : Boolean(selected && normalizeAgentRuntime(selected).kind === 'external')
+  const effectiveProviderIdOverride = targetIsExternalCli ? null : providerIdOverride
+  const effectiveModelOverride = targetIsExternalCli ? null : modelOverride
+  const effectiveThinkingLevelOverride = targetIsExternalCli ? null : thinkingLevelOverride
+  const effectiveOverrideModelProviderId = effectiveProviderIdOverride
+    ?? (targetKind === 'newConversation'
+      ? (newTarget.providerId ?? '')
+      : (selected?.provider_id ?? ''))
+  const effectiveOverrideModel = effectiveModelOverride
+    ?? (targetKind === 'newConversation'
+      ? (newTarget.model ?? '')
+      : (selected?.model ?? ''))
+
   const previewReady = preview?.schedule === schedule
   const canSave = !saving && previewReady && !preview?.error
   const nameError = submitted && !name.trim() ? t.chatSchedulesNameRequired : ''
@@ -491,9 +517,9 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
         enabled,
         missedRunGraceMinutes,
         precheck: normalizedPrecheck,
-        providerIdOverride,
-        modelOverride,
-        thinkingLevelOverride,
+        providerIdOverride: effectiveProviderIdOverride,
+        modelOverride: effectiveModelOverride,
+        thinkingLevelOverride: effectiveThinkingLevelOverride as ScheduledTask['thinkingLevelOverride'],
         silentOnNoChange,
       })
       if (view !== environmentView()) return
@@ -583,7 +609,6 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     const location = projects.find(project => project.id === projectId)?.name ?? conversation.folder ?? t.chatSchedulesNoProject
     return [location, scheduledConversationCli(conversation)].filter(Boolean).join(' · ')
   }
-  const selected = selectedConversation?.id === conversationId ? selectedConversation : null
   const conversationDeleted = Boolean(task && selected && selected.updated_at === 0)
   const canPickTargetKind = !task || conversationDeleted
   const searchReady = results?.query === query
@@ -1253,59 +1278,38 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
               </span>
               <div className="kv-task-panel">
                 <div className="kv-task-panel-body space-y-3">
-                  <div className="kv-task-grid-2">
-                    <div className="kv-task-field">
-                      <span className="kv-task-field-label">
-                        {lang === 'zh' ? '单次运行模型覆盖' : 'Run Model Override'}
-                      </span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Button
-                          size="sm"
-                          variant={modelOverride ? 'ghost' : 'default'}
-                          aria-pressed={!modelOverride}
-                          onClick={() => {
-                            setProviderIdOverride(null)
-                            setModelOverride(null)
-                          }}
-                        >
-                          {!modelOverride && <Check size={12} strokeWidth={2.2} className="text-[var(--accent)]" aria-hidden="true" />}
-                          {lang === 'zh' ? '跟随对话' : 'Follow chat'}
-                        </Button>
-                        <ModelSelector
-                          portal
-                          currentProviderId={providerIdOverride ?? ''}
-                          currentModel={modelOverride ?? ''}
-                          onModelChange={(providerId, model) => {
-                            setProviderIdOverride(providerId)
-                            setModelOverride(model)
+                  {targetIsExternalCli ? (
+                    <p className="kv-task-field-hint m-0">
+                      {lang === 'zh'
+                        ? '外部 CLI 任务由所选 CLI 自身的模型与推理配置控制，内置模型/思考等级降档覆盖不适用。'
+                        : 'External CLI tasks use the CLI’s own model and effort settings; built-in downgrade overrides do not apply.'}
+                    </p>
+                  ) : (
+                    <div className="kv-task-grid-2">
+                      <div className="kv-task-field">
+                        <span className="kv-task-field-label">
+                          {lang === 'zh' ? '单次运行模型覆盖' : 'Run Model Override'}
+                        </span>
+                        <BuiltinModelSelectField
+                          providerId={providerIdOverride}
+                          model={modelOverride}
+                          defaultLabel={lang === 'zh' ? '跟随对话' : 'Follow chat'}
+                          onChange={(nextProviderId, nextModel) => {
+                            setProviderIdOverride(nextProviderId)
+                            setModelOverride(nextModel)
                           }}
                         />
                       </div>
-                    </div>
-                    <div className="kv-task-field">
-                      <span className="kv-task-field-label">
-                        {lang === 'zh' ? '思考等级覆盖' : 'Thinking Effort Override'}
-                      </span>
-                      <Select
-                        value={thinkingLevelOverride ?? ''}
-                        ariaLabel={lang === 'zh' ? '思考等级覆盖' : 'Thinking Effort Override'}
-                        onChange={value => {
-                          if (value === 'off' || value === 'low' || value === 'medium' || value === 'high') {
-                            setThinkingLevelOverride(value)
-                          } else {
-                            setThinkingLevelOverride(null)
-                          }
-                        }}
-                        options={[
-                          { value: '', label: lang === 'zh' ? '跟随对话默认' : 'Follow chat default' },
-                          { value: 'off', label: t.chatSchedulesThinkingOff },
-                          { value: 'low', label: t.chatSchedulesThinkingLow },
-                          { value: 'medium', label: t.chatSchedulesThinkingMedium },
-                          { value: 'high', label: t.chatSchedulesThinkingHigh },
-                        ]}
+                      <BuiltinThinkingSelectField
+                        label={lang === 'zh' ? '思考等级覆盖' : 'Thinking Effort Override'}
+                        defaultLabel={lang === 'zh' ? '跟随对话默认' : 'Follow chat default'}
+                        providerId={effectiveOverrideModelProviderId}
+                        model={effectiveOverrideModel}
+                        value={thinkingLevelOverride}
+                        onChange={setThinkingLevelOverride}
                       />
                     </div>
-                  </div>
+                  )}
                   <div className="flex items-start justify-between gap-3 border-t border-[color-mix(in_srgb,var(--text)_6%,transparent)] pt-2.5">
                     <div className="min-w-0 flex-1">
                       <div className="text-[12.5px] font-medium text-[var(--text)]">
@@ -1331,8 +1335,8 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
           </div>
         </fieldset>
 
+        <ErrorNotice message={error} />
         <footer className="kv-task-dialog-footer">
-          {error && <p className="mb-2.5 break-words whitespace-pre-wrap text-xs text-[var(--danger)]" role="alert">{error}</p>}
           <div className="kv-task-dialog-footer-bar">
             <div className="kv-task-enable-label">
               <Toggle checked={enabled} onChange={setEnabled} disabled={saving} ariaLabel={t.chatSchedulesEnabled} />

@@ -29,6 +29,7 @@ function assistant(id: string, name: string): ChatAssistant {
 
 const mocks = vi.hoisted(() => ({
   assistants: [] as ChatAssistant[],
+  getAssistants: vi.fn(),
   update: vi.fn(),
   create: vi.fn(),
   remove: vi.fn(),
@@ -37,7 +38,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../api', () => ({
   chatApi: {
-    getAssistants: async () => mocks.assistants,
+    getAssistants: mocks.getAssistants,
     updateAssistant: mocks.update,
     createAssistant: mocks.create,
     deleteAssistant: mocks.remove,
@@ -62,6 +63,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   resetAssistantDraftStore()
   mocks.assistants = [assistant('a1', 'Helper'), assistant('b1', 'Other')]
+  mocks.getAssistants.mockImplementation(async () => mocks.assistants)
   mocks.update.mockImplementation(async (value: ChatAssistant) => value)
   mocks.create.mockImplementation(async (value: ChatAssistant) => value)
   mocks.remove.mockResolvedValue(undefined)
@@ -92,7 +94,9 @@ it('keeps an unsaved draft across navigation without autosaving, and drops it af
   view = mount()
   expect(screen.getByLabelText('chatAssistantName')).toHaveValue('Helper draft')
   expect(mocks.update).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByRole('button', { name: 'chatAssistantBack' }))
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'chatAssistantBack' }))
+  })
   view.unmount()
   view = mount()
   await screen.findByText('Helper')
@@ -157,7 +161,9 @@ it('does not apply a late save onto a different assistant', async () => {
   const name = await editNamed('Helper')
   fireEvent.change(name, { target: { value: 'Helper draft' } })
   await save()
-  fireEvent.click(screen.getByRole('button', { name: 'chatAssistantBack' }))
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'chatAssistantBack' }))
+  })
   fireEvent.click(screen.getByRole('button', { name: 'chatAssistantBackToList' }))
   fireEvent.click(await screen.findByText('Other'))
   fireEvent.click(screen.getByRole('button', { name: 'chatAssistantEdit' }))
@@ -324,4 +330,47 @@ it('saves multiple default libraries and allows removing a default when editing 
   fireEvent.click(docs)
   await save()
   expect(mocks.update.mock.lastCall?.[0].knowledge_base_ids).toEqual(['kb_b'])
+})
+
+it('prompts confirmation before discarding unsaved edits on Back and keeps draft if cancelled', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  try {
+    mount()
+    const name = await editNamed('Helper')
+    fireEvent.change(name, { target: { value: 'Unsaved Expert' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'chatAssistantBack' }))
+    })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(screen.getByLabelText('chatAssistantName')).toHaveValue('Unsaved Expert')
+
+    confirm.mockReturnValue(true)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'chatAssistantBack' }))
+    })
+    expect(screen.queryByLabelText('chatAssistantName')).toBeNull()
+  } finally {
+    confirm.mockRestore()
+  }
+})
+
+it('ignores stale earlier getAssistants responses after a newer refresh resolves', async () => {
+  let resolveOld!: (list: ChatAssistant[]) => void
+  let resolveNew!: (list: ChatAssistant[]) => void
+  mocks.getAssistants
+    .mockImplementationOnce(() => new Promise<ChatAssistant[]>((resolve) => { resolveOld = resolve }))
+    .mockImplementationOnce(() => new Promise<ChatAssistant[]>((resolve) => { resolveNew = resolve }))
+
+  mount()
+  fireEvent.click(screen.getByRole('button', { name: 'chatAssistantRefresh' }))
+  await act(async () => {
+    resolveNew([assistant('a2', 'Fresh Expert')])
+  })
+  expect(await screen.findByText('Fresh Expert')).toBeInTheDocument()
+
+  await act(async () => {
+    resolveOld([assistant('a1', 'Stale Expert')])
+  })
+  expect(screen.getByText('Fresh Expert')).toBeInTheDocument()
+  expect(screen.queryByText('Stale Expert')).toBeNull()
 })

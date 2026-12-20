@@ -869,6 +869,9 @@ export class EnvironmentShellController {
           break
         }
         waiting = false
+        if (this.origin) {
+          this.origin = { ...this.origin, snapshotAt: receivedAtMs }
+        }
         next = {
           ...next,
           status: 'live',

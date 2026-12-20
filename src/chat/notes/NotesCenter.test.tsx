@@ -1,6 +1,7 @@
 import { act, fireEvent, screen } from '@testing-library/react'
 import { render } from '../../test/renderWithNotices'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { dismissNotice, getNotices } from '../../components/appNoticeStore'
 import { NotesCenter } from './NotesCenter'
 import type { Note, NoteEdit } from '../../api/tauri'
 import { NOTE_SAVE_DEBOUNCE_MS, resetNoteDraftStore, showNote } from './notesDraftStore'
@@ -347,4 +348,78 @@ it.each(['back', 'unmount'])('preserves unpublished editor text before %s', asyn
     await act(async () => { render(<NotesCenter />) })
   }
   expect(mocks.initialMarkdown).toBe('last keystrokes')
+})
+
+it('provides discard escape hatch on persistent save failure via button or repeated Back', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  try {
+    mocks.update.mockRejectedValue(new Error('read-only fs'))
+    await openEditor()
+    typeContent('unsaved text')
+    await back()
+    expect(screen.getByRole('alert')).toHaveTextContent('read-only fs')
+    expect(screen.getByRole('button', { name: 'chatNotesBack' })).toBeInTheDocument()
+
+    // Explicit discard button exits editing cleanly
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '放弃修改并返回' }))
+    })
+    expect(screen.queryByRole('button', { name: 'chatNotesBack' })).toBeNull()
+    expect(confirm).toHaveBeenCalledTimes(1)
+
+    // Reopen, fail save again, and press Back a second time to trigger discard escape hatch
+    await act(async () => { fireEvent.click(screen.getByText('Test note')) })
+    typeContent('second bad edit')
+    await back()
+    expect(screen.getByRole('button', { name: 'chatNotesBack' })).toBeInTheDocument()
+    await back()
+    expect(screen.queryByRole('button', { name: 'chatNotesBack' })).toBeNull()
+    expect(confirm).toHaveBeenCalledTimes(2)
+  } finally {
+    confirm.mockRestore()
+  }
+})
+
+it('notifies globally via notifyError when background note flush fails after unmount', async () => {
+  let rejectUpdate!: (error: Error) => void
+  mocks.update.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectUpdate = reject }))
+  const view = render(<NotesCenter />)
+  await act(async () => {})
+  await act(async () => { fireEvent.click(screen.getByText('Test note')) })
+  typeContent('unmounted edit')
+  await advance()
+  view.unmount()
+  await act(async () => { rejectUpdate(new Error('note disk full')) })
+  expect(getNotices().some((notice) => notice.tone === 'error' && notice.message === 'note disk full')).toBe(true)
+  getNotices().forEach((notice) => dismissNotice(notice.id))
+})
+
+it('allows overwriting a conflicted note with the local draft after rebasing onto disk version', async () => {
+  await openEditor()
+  mocks.persisted = { ...mocks.note, content: 'external disk content' }
+  mocks.update.mockRejectedValueOnce({ kind: 'conflict', message: 'conflict' })
+  typeContent('local override')
+  await advance()
+  expect(screen.getByRole('button', { name: '以当前草稿覆盖' })).toBeInTheDocument()
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '以当前草稿覆盖' }))
+  })
+  expect(mocks.persisted?.content).toBe('local override')
+  expect(mocks.update.mock.lastCall).toEqual([
+    'n1',
+    { content: { before: 'external disk content', after: 'local override' } },
+  ])
+})
+
+it('renders folder creation modal as native <dialog class="kv-modal"> and closes on Escape', async () => {
+  render(<NotesCenter />)
+  await act(async () => {})
+  fireEvent.click(screen.getByRole('button', { name: 'dockNewFolder' }))
+  const dialog = document.body.querySelector('dialog.kv-modal')
+  expect(dialog).not.toBeNull()
+  expect(dialog).toHaveAttribute('open')
+  act(() => {
+    dialog!.dispatchEvent(new Event('cancel', { bubbles: false, cancelable: true }))
+  })
+  expect(document.body.querySelector('dialog.kv-modal')).toBeNull()
 })

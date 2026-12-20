@@ -61,6 +61,10 @@ export function executionPreferenceKey(key: string): string {
   return view.primaryLocal || !view.environmentId ? key : key + ':' + view.environmentId
 }
 
+export function environmentScopeKey(target: EnvironmentView = view): string {
+  return target.primaryLocal || !target.environmentId ? 'local' : `env:${target.environmentId}`
+}
+
 export function subscribeEnvironmentView(listener: () => void): () => void {
   listeners.add(listener)
   return () => { listeners.delete(listener) }

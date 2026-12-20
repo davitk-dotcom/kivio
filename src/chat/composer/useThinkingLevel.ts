@@ -26,11 +26,30 @@ function hostVersion() {
 }
 
 const pending = new Map<string, Promise<ThinkingCapabilities>>()
-function readCapabilities(key: string, model: string, provider: string) {
-  // Only share overlapping calls. A previous visit may supply a label, never a write decision.
+const resolvedCapabilities = new Map<string, ThinkingCapabilities>()
+const MAX_RESOLVED_CAPABILITIES = 64
+
+function rememberCapabilities(key: string, capabilities: ThinkingCapabilities) {
+  resolvedCapabilities.delete(key)
+  resolvedCapabilities.set(key, capabilities)
+  if (resolvedCapabilities.size > MAX_RESOLVED_CAPABILITIES) {
+    resolvedCapabilities.delete(resolvedCapabilities.keys().next().value!)
+  }
+}
+
+function readCapabilities(key: string, model: string, provider: string, cacheable: boolean) {
+  if (cacheable) {
+    const cached = resolvedCapabilities.get(key)
+    if (cached) return Promise.resolve(cached)
+  }
   const request = pending.get(key)
   if (request) return request
-  const next = api.thinkingCapabilitiesForModel(model, provider).finally(() => pending.delete(key))
+  const next = api.thinkingCapabilitiesForModel(model, provider)
+    .then((capabilities) => {
+      if (cacheable) rememberCapabilities(key, capabilities)
+      return capabilities
+    })
+    .finally(() => pending.delete(key))
   pending.set(key, next)
   return next
 }
@@ -74,16 +93,24 @@ export function useThinkingLevel({
   const { revision } = useModelDatabase()
   const session = useSyncExternalStore(subscribeReadScope, environmentReadScope)
   const version = useSyncExternalStore(subscribeSettingsSnapshot, hostVersion)
-  const capabilityKey = JSON.stringify([session, environmentView().revision, version, currentProviderId, currentModel, revision])
+  const view = environmentView()
+  const cacheable = session > 0 || version !== null
+  const capabilityKey = cacheable
+    ? JSON.stringify([session, view.environmentId, version, currentProviderId, currentModel, revision])
+    : JSON.stringify([session, view.revision, version, currentProviderId, currentModel, revision])
   const [snapshot, setSnapshot] = useState<{ key: string; capabilities: ThinkingCapabilities } | null>(null)
   // Drop the previous answer even if the intermediate model never replies (A → B → A).
   if (snapshot && (!enabled || snapshot.key !== capabilityKey)) setSnapshot(null)
-  const cachedCapabilities = enabled && snapshot?.key === capabilityKey ? snapshot.capabilities : undefined
+  const warmCapabilities = enabled && cacheable && currentModel ? resolvedCapabilities.get(capabilityKey) : undefined
+  const cachedCapabilities = enabled
+    ? (snapshot?.key === capabilityKey ? snapshot.capabilities : warmCapabilities)
+    : undefined
   const loaded = cachedCapabilities !== undefined
   const { levels, offMode } = cachedCapabilities ?? { levels: FALLBACK_LEVELS, offMode: 'unknown' as const }
 
   useEffect(() => {
     if (!enabled) return
+    if (cacheable && currentModel && resolvedCapabilities.has(capabilityKey)) return
     let alive = true
     void (async () => {
       if (!currentModel) {
@@ -92,7 +119,7 @@ export function useThinkingLevel({
         return
       }
       try {
-        const capabilities = await readCapabilities(capabilityKey, currentModel, currentProviderId)
+        const capabilities = await readCapabilities(capabilityKey, currentModel, currentProviderId, cacheable)
         if (alive && session === environmentReadScope()) {
           setSnapshot({ key: capabilityKey, capabilities })
         }
@@ -101,7 +128,7 @@ export function useThinkingLevel({
       }
     })()
     return () => { alive = false }
-  }, [enabled, capabilityKey, currentProviderId, currentModel, session])
+  }, [enabled, cacheable, capabilityKey, currentProviderId, currentModel, session])
 
   // null（未显式设置）按默认档处理；存的档若不在当前模型的支持列表里（换模型最常见：
   // 在 gpt-5.6 选了 xhigh 再切回 gpt-5）就地收敛，UI 永远高亮一个真实存在的等级。

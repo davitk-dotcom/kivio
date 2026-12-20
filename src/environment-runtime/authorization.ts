@@ -710,6 +710,38 @@ export class EnvironmentAuthorizationService {
    * For `cloud-connect` sessions (`directConnection` undefined), re-mints through Kivio Link
    * instead of self-renewing on the host!
    */
+  async refreshDpopAuthorization(input: {
+    readonly environmentId: EnvironmentId
+    readonly directConnection?: DirectDpopConnection
+    readonly rejectedAccessToken?: string
+    readonly signal?: AbortSignal
+  }): Promise<Extract<PreparedHttpAuthorization, { kind: 'Dpop' }>> {
+    if (input.directConnection) {
+      const renewed = await this.ensureFreshDirectDpopToken(
+        input.directConnection,
+        input.environmentId,
+        input.rejectedAccessToken,
+      )
+      return {
+        kind: 'Dpop',
+        accessToken: renewed.accessToken,
+        expiresAtEpochMs: renewed.expiresAtEpochMs,
+        directConnection: input.directConnection,
+      }
+    }
+    // Cloud-connect session: NEVER self-renew on host; re-request bootstrap from Kivio Link!
+    const minted = await this.obtainOrReuseRelayToken({
+      expectedEnvironmentId: input.environmentId,
+      forceRefresh: true,
+      signal: input.signal,
+    })
+    return {
+      kind: 'Dpop',
+      accessToken: minted.token.accessToken,
+      expiresAtEpochMs: minted.token.expiresAtEpochMs,
+    }
+  }
+
   startPreExpiryRenewalLoop(input: {
     readonly environmentId: EnvironmentId
     readonly initialExpiresAtEpochMs: number
@@ -727,34 +759,14 @@ export class EnvironmentAuthorizationService {
         void (async () => {
           if (input.signal.aborted) return
           try {
-            if (input.directConnection) {
-              const renewed = await this.ensureFreshDirectDpopToken(
-                input.directConnection,
-                input.environmentId,
-              )
-              if (input.signal.aborted) return
-              nextExpiry = renewed.expiresAtEpochMs
-              input.onRenewed?.({
-                kind: 'Dpop',
-                accessToken: renewed.accessToken,
-                expiresAtEpochMs: renewed.expiresAtEpochMs,
-                directConnection: input.directConnection,
-              })
-            } else {
-              // Cloud-connect session: NEVER self-renew on host; re-request bootstrap from Kivio Link!
-              const minted = await this.obtainOrReuseRelayToken({
-                expectedEnvironmentId: input.environmentId,
-                forceRefresh: true,
-                signal: input.signal,
-              })
-              if (input.signal.aborted) return
-              nextExpiry = minted.token.expiresAtEpochMs
-              input.onRenewed?.({
-                kind: 'Dpop',
-                accessToken: minted.token.accessToken,
-                expiresAtEpochMs: minted.token.expiresAtEpochMs,
-              })
-            }
+            const renewed = await this.refreshDpopAuthorization({
+              environmentId: input.environmentId,
+              directConnection: input.directConnection,
+              signal: input.signal,
+            })
+            if (input.signal.aborted) return
+            nextExpiry = renewed.expiresAtEpochMs
+            input.onRenewed?.(renewed)
             scheduleNext()
           } catch {
             // Retry in 15s if still before expiry and not aborted

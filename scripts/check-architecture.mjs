@@ -16,6 +16,28 @@ function matchesPath(pattern, file) {
     : file === pattern
 }
 
+function matchesModule(module, rel) {
+  const paths = module.paths ?? []
+  const excludes = module.exclude ?? []
+  const exactPath = paths.some((pattern) => !pattern.endsWith('/**') && pattern === rel)
+  const wildcardPath = paths.some((pattern) => pattern.endsWith('/**') && matchesPath(pattern, rel))
+  if (!exactPath && !wildcardPath) return false
+  const exactExclude = excludes.some((pattern) => !pattern.endsWith('/**') && pattern === rel)
+  if (exactExclude) return false
+  if (exactPath) return true
+  return !excludes.some((pattern) => pattern.endsWith('/**') && matchesPath(pattern, rel))
+}
+
+function publicPrefix(module) {
+  const raw = module.public ?? `src/${module.name}/public/`
+  return raw.endsWith('/') ? raw : `${raw}/`
+}
+
+function isDirectPublicFile(rel, prefix) {
+  if (!rel.startsWith(prefix)) return false
+  return /^[^/]+\.[cm]?[jt]sx?$/.test(rel.slice(prefix.length))
+}
+
 function walk(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(directory, entry.name)
@@ -74,14 +96,14 @@ function relativeFile(root, file) {
 
 function moduleInfo(rel, config = DEFAULT_CONFIG) {
   if (!rel.startsWith('src/')) return null
-  const matches = (config.modules ?? []).filter((module) => module.paths?.some((pattern) => matchesPath(pattern, rel)) && !module.exclude?.includes(rel))
+  const matches = (config.modules ?? []).filter((module) => matchesModule(module, rel))
   if (matches.length > 1) throw new Error(`Ambiguous Module mapping for ${rel}: ${matches.map((module) => module.name).join(', ')}`)
   if (matches.length === 0) return null
   const module = matches[0]
   return {
     name: module.name,
     role: module.role,
-    public: rel.startsWith(`src/${module.name}/public/`),
+    public: isDirectPublicFile(rel, publicPrefix(module)),
     checkStaticTypeCycles: Boolean(module.checkStaticTypeCycles),
   }
 }
@@ -118,8 +140,8 @@ function scanDependencies(root) {
   }
 }
 
-function isPublicInterfaceEdge(edge) {
-  return /^src\/[^/]+\/public\/[^/]+\.[cm]?[jt]sx?$/.test(edge.target)
+function isPublicInterfaceEdge(target) {
+  return Boolean(target?.public)
 }
 
 function directViolation(owners, edge, config) {
@@ -133,7 +155,7 @@ function directViolation(owners, edge, config) {
   if (source.role === 'adapter' && targetIsFeature) return 'adapter_to_feature'
   if ((source.role === 'foundation' || source.role === 'shared-ui') && targetIsFeature) return 'shared_to_feature'
   if (source.public && targetIsFeature) return 'public_reverse_dependency'
-  if (targetIsFeature && !isPublicInterfaceEdge(edge)) return 'deep_feature_import'
+  if (targetIsFeature && !isPublicInterfaceEdge(target)) return 'deep_feature_import'
   return null
 }
 

@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   checkRemoteSession, extractRemotePolicyError, formatRemotePolicyError,
   installRemoteTauriBridge, isMutatingRpcCommand, isRemoteWebDocument, isRemoteWebSession,
-  loginRemote, logoutRemote, parseRemotePolicyError, RemoteHttpError, takeRemotePairingCode,
+  loginRemote, logoutRemote, onRemoteBridgeTeardown, parseRemotePolicyError, RemoteHttpError,
 } from './remoteBridge'
 import { environmentCapabilities } from './environmentView'
 
@@ -86,16 +86,9 @@ async function startBridge() {
 }
 
 describe('Remote Web Tauri bridge', () => {
-  it('detects the gateway document and removes a pairing code before making requests', async () => {
-    window.history.replaceState(null, '', '/?language=en#pair=code%2B123')
+  it('detects the remote gateway document from meta tag and window globals', async () => {
     expect(isRemoteWebDocument()).toBe(true)
-    expect(takeRemotePairingCode()).toBe('code+123')
-    expect(window.location.pathname + window.location.search + window.location.hash).toBe('/?language=en')
     expect(fetchMock).not.toHaveBeenCalled()
-    expect(takeRemotePairingCode()).toBeNull()
-    window.history.replaceState(null, '', '/#chat/settings?tab=remote')
-    expect(takeRemotePairingCode()).toBeNull()
-    expect(window.location.hash).toBe('#chat/settings?tab=remote')
     document.querySelector('meta[name="kivio-remote-web"]')?.remove()
     expect(isRemoteWebDocument()).toBe(false)
   })
@@ -719,6 +712,62 @@ describe('Remote Web Tauri bridge', () => {
       'save_settings',
     ]) {
       expect(isMutatingRpcCommand(cmd), cmd).toBe(true)
+    }
+  })
+
+  it('guards stop() against deleting newer __TAURI_INTERNALS__ or resetting sessionTier on overlapping remounts and notifies teardown listeners', async () => {
+    const teardowns = vi.fn()
+    const offTeardown = onRemoteBridgeTeardown(teardowns)
+    try {
+      const stopFirst = installRemoteTauriBridge({
+        onStatusChange: vi.fn(),
+        onRevoked: vi.fn(),
+      })
+      await vi.waitFor(() => expect(TestSocket.instances).toHaveLength(1))
+      const firstInternals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      const firstEventInternals = (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      expect(teardowns).toHaveBeenCalledTimes(0)
+
+      // Second bridge installs before the first bridge's deferred microtask stop() runs.
+      const stopSecond = installRemoteTauriBridge({
+        onStatusChange: vi.fn(),
+        onRevoked: vi.fn(),
+        authorizeHeaders: async () => ({ Authorization: 'DPoP tok' }),
+      })
+      await vi.waitFor(() => expect(TestSocket.instances).toHaveLength(2))
+      const secondInternals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      const secondEventInternals = (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      expect(secondInternals).not.toBe(firstInternals)
+      expect(secondEventInternals).not.toBe(firstEventInternals)
+      expect(teardowns).toHaveBeenCalledTimes(1)
+      expect(environmentCapabilities()).toEqual({
+        sessionTier: 'owner_full_device',
+        hostPhysicalTools: false,
+      })
+
+      // Late stopFirst() must NOT delete the second bridge's globals or reset its tier/dataset!
+      stopFirst()
+      expect((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__).toBe(secondInternals)
+      expect((window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__).toBe(secondEventInternals)
+      expect(document.documentElement.dataset.remoteWeb).toBe('1')
+      expect(environmentCapabilities()).toEqual({
+        sessionTier: 'owner_full_device',
+        hostPhysicalTools: false,
+      })
+      expect(teardowns).toHaveBeenCalledTimes(1)
+
+      // Stopping the active second bridge DOES clean up globals, reset capabilities, and notify teardown.
+      stopSecond()
+      expect('__TAURI_INTERNALS__' in window).toBe(false)
+      expect('__TAURI_EVENT_PLUGIN_INTERNALS__' in window).toBe(false)
+      expect(document.documentElement.dataset.remoteWeb).toBeUndefined()
+      expect(environmentCapabilities()).toEqual({
+        sessionTier: 'local_admin',
+        hostPhysicalTools: true,
+      })
+      expect(teardowns).toHaveBeenCalledTimes(2)
+    } finally {
+      offTeardown()
     }
   })
 })

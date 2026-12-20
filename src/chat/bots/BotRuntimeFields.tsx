@@ -13,7 +13,6 @@ import { Check, ChevronDown, Loader2, Search, Sparkles, X, Zap } from 'lucide-re
 import { concreteCliModelId } from '../../api/cliModelId'
 import type { BotRuntimeSelection } from '../../api/botContracts'
 import { AgentIcon } from '../../components/AgentIcon'
-import { Button } from '../../components/Button'
 import { useLang, useT } from '../../components/i18n'
 import { providerModelLabel } from '../../data/modelCatalog'
 import { DoubleZapIcon, KivioMark, type EffortStep } from '../AgentModelPicker'
@@ -24,10 +23,15 @@ import {
   formatEffortLabel,
   formatServiceTierLabel,
   isUltrafastTier,
-  useExternalAgents,
   useExternalModelCatalog,
   type ExternalModelCatalog,
 } from '../externalRuntimeCatalog'
+import { ExternalAgentDiscoveryStatus } from '../RuntimeConfigFields'
+import {
+  formatUnavailableAgentLabel,
+  useBuiltinThinkingField,
+  useRuntimeAgentCatalog,
+} from '../runtimeConfig'
 import { ModelIcon } from '../../components/ModelIcon'
 import {
   deriveDshPresetModes,
@@ -37,7 +41,6 @@ import {
 } from '../composer/permissionModes'
 import type { AgentRuntimeConfig, DetectedExternalAgent, ThinkingLevel } from '../types'
 import { usePopoverMenu } from '../usePopoverMenu'
-import { useThinkingLevel } from '../composer/useThinkingLevel'
 import type { ExternalModelServiceTier } from '../../api/externalCliSettings'
 import './bots.css'
 
@@ -521,6 +524,7 @@ function BotExternalTriggerInfo({
   agentName: string
   unavailable: boolean
 }) {
+  const lang = useLang()
   const external = useExternalModelCatalog({
     agentRuntime: runtime,
     onModelChange: () => {},
@@ -557,7 +561,7 @@ function BotExternalTriggerInfo({
     <>
       <span className="min-w-0 flex-1 truncate">
         <span className="font-medium text-[var(--text)]">
-          {unavailable ? `${agentName}（当前不可用）` : agentName}
+          {unavailable ? formatUnavailableAgentLabel(agentName, lang) : agentName}
         </span>
         {detail && <span className="text-[var(--text-muted)]"> · {detail}</span>}
       </span>
@@ -732,7 +736,6 @@ export function BotRuntimeFields({
   const t = useT()
   const lang = useLang()
   const zh = lang === 'zh'
-  const { availableAgents, agents, status, retry } = useExternalAgents()
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -748,6 +751,16 @@ export function BotRuntimeFields({
       : ''
   const usesExternal = !value.followDefault && value.agentRuntime.kind === 'external' && Boolean(externalId)
   const usesBuiltin = !value.followDefault && !usesExternal
+  const {
+    agents,
+    availableAgents,
+    entries: railAgents,
+    status,
+    retry,
+    isSelectedUnavailable,
+  } = useRuntimeAgentCatalog({
+    selectedExternalId: externalId || null,
+  })
 
   const [browsedAgent, setBrowsedAgent] = useState<string>(() => (usesExternal ? externalId : 'builtin'))
 
@@ -776,44 +789,17 @@ export function BotRuntimeFields({
     }
   }, [open])
 
-  const railAgents = useMemo(() => {
-    const items = availableAgents.map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      version: agent.version,
-      available: agent.available && !agent.disabled,
-    }))
-    if (externalId && !items.some((a) => a.id === externalId)) {
-      const known = agents.find((a) => a.id === externalId)
-      items.push({
-        id: externalId,
-        name: known?.name ?? externalId,
-        version: known?.version,
-        available: false,
-      })
-    }
-    return items
-  }, [availableAgents, agents, externalId])
-
   const builtinCatalog = useBuiltinModelCatalog(
     usesBuiltin ? (value.providerId ?? '') : '',
   )
 
-  const handleThinkingConverge = useCallback(
-    (level: ThinkingLevel) => {
-      if (!usesBuiltin || !value.thinkingLevel) return
-      onChange({ ...value, thinkingLevel: level })
-    },
-    [onChange, usesBuiltin, value],
-  )
-
-  const thinking = useThinkingLevel({
+  const thinking = useBuiltinThinkingField({
     enabled: open && browsedAgent === 'builtin',
     value: usesBuiltin ? ((value.thinkingLevel as ThinkingLevel | null) ?? null) : null,
-    currentProviderId: usesBuiltin ? (value.providerId ?? '') : '',
-    currentModel: usesBuiltin ? (value.model ?? '') : '',
-    onChange: handleThinkingConverge,
-    lang: zh ? 'zh' : 'en',
+    providerId: usesBuiltin ? (value.providerId ?? '') : '',
+    model: usesBuiltin ? (value.model ?? '') : '',
+    onChange: (level) => onChange({ ...value, thinkingLevel: level }),
+    lang,
   })
 
   const browsedRuntime = useMemo<AgentRuntimeConfig>(() => {
@@ -848,7 +834,7 @@ export function BotRuntimeFields({
     () => agents.find((a) => a.id === externalId),
     [agents, externalId],
   )
-  const currentExternalUnavailable = usesExternal && !availableAgents.some((a) => a.id === externalId)
+  const currentExternalUnavailable = usesExternal && isSelectedUnavailable
 
   const selectChatDefault = () => {
     onChange({
@@ -1007,7 +993,7 @@ export function BotRuntimeFields({
             label={agent.name}
             title={
               unavailable
-                ? `${agent.name}（${zh ? '当前不可用' : 'Unavailable'}）`
+                ? formatUnavailableAgentLabel(agent.name, lang)
                 : agent.version
                   ? `${agent.name} · ${agent.version}`
                   : agent.name
@@ -1191,12 +1177,11 @@ export function BotRuntimeFields({
       </div>
 
       {status === 'failed' && (
-        <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-          <span role="status">{t.externalAgentsDetectFailed}</span>
-          <Button size="sm" variant="ghost" onClick={retry}>
-            {t.chatRetry}
-          </Button>
-        </div>
+        <ExternalAgentDiscoveryStatus
+          status={status}
+          availableCount={availableAgents.length}
+          retry={retry}
+        />
       )}
     </div>
   )

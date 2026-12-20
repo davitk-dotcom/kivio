@@ -114,6 +114,31 @@ export function normalizeMarkdownForRender(content: string): string {
   )
 }
 
+/** Strip ASCII C0 (U+0000..U+001F) and DEL (U+007F) control characters. */
+export function stripAsciiControlChars(value: string): string {
+  let start = 0
+  let out = ''
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) {
+      out += value.slice(start, i)
+      start = i + 1
+    }
+  }
+  return start === 0 ? value : out + value.slice(start)
+}
+
+function safeDecodeForSchemeCheck(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+/** 根目录相对文件带行号引用（如 `README.md:42`、`App.tsx:10:5`），用于与未知 URI scheme（如 `javascript:123`）区分。 */
+export const ROOT_FILE_LINE_RE = /^[a-z][\w+.-]*\.[a-z0-9]+:\d+(?:[:-]\d+)?$/i
+
 /**
  * Streamdown deliberately sanitizes file:/relative destinations before custom
  * link components receive them. Keep those two app-owned link kinds intact via
@@ -125,11 +150,23 @@ export function preserveLocalMarkdownLinks(content: string): string {
   return outsideCode(content, (text) =>
     text.replace(/(!?\[[^\]]*\]\()(?:<([^<>\n]+)>|([^\s)]+))(\))/g, (match, prefix: string, angled: string | undefined, bare: string, suffix: string) => {
       const destination = angled ?? bare
-      if (/^(?:https?:|mailto:|tel:|sms:|data:|blob:|tauri:|asset:|#)/i.test(destination)) {
+      const normalized = stripAsciiControlChars(safeDecodeForSchemeCheck(destination)).trim()
+      if (!normalized) {
         return match
       }
-      if (/^file:\/\//i.test(destination)) {
+      if (/^(?:https?:|mailto:|tel:|sms:|data:|blob:|tauri:|asset:|#)/i.test(normalized)) {
+        return match
+      }
+      if (/^file:\/\//i.test(normalized)) {
         return `${prefix}https://kivio.local/__kivio-file?target=${encodeURIComponent(destination)}${suffix}`
+      }
+      if (
+        /^[a-z][\w+.-]*:/i.test(normalized)
+        && !/^[a-z]:[\\/]/i.test(normalized)
+        && !/^(?:sandbox:|artifact:|kivio-followup:)/i.test(normalized)
+        && !ROOT_FILE_LINE_RE.test(normalized)
+      ) {
+        return match
       }
       return `${prefix}https://kivio.local/__kivio-local?target=${encodeURIComponent(destination)}${suffix}`
     }),

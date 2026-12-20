@@ -261,9 +261,18 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
     const [moved] = ids.splice(fromIndex, 1)
     if (!moved) return
     ids.splice(toIndex, 0, moved)
-    setPendingOrders((prev) => ({ ...prev, [envId]: ids }))
     await runAction(async () => {
-      await registry.reorderRoutes(envId, ids)
+      setPendingOrders((prev) => ({ ...prev, [envId]: ids }))
+      try {
+        await registry.reorderRoutes(envId, ids)
+      } catch (err) {
+        setPendingOrders((prev) => {
+          const next = { ...prev }
+          delete next[envId]
+          return next
+        })
+        throw err
+      }
     })
   }
 
@@ -849,6 +858,7 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                             key={rId}
                             draggable={!isPrimary && orderedRoutes.length > 1}
                             onDragStart={() => setDraggingRoute({ envId, routeId: rId })}
+                            onDragEnd={() => setDraggingRoute(null)}
                             onDragOver={(e) => {
                               if (draggingRoute?.envId === envId) e.preventDefault()
                             }}

@@ -5,6 +5,7 @@ import type {
 import {
   classifyDirectAddress,
   isLocalLoopbackHost,
+  isTailnetHost,
   normalizeBaseUrl,
   toWebSocketBaseUrl,
 } from './hostClassification'
@@ -320,22 +321,53 @@ function tokenAllowsPlainHttp(
 }
 
 /**
- * Anti-downgrade guard: prevents a credential paired over HTTPS, Loopback, or Tailscale
- * from ever being sent over a plain `http://` LAN/public learned route.
+ * Kivio Link (`OwnerFullDevice` / `environment:full`) learned direct routes may only use
+ * encrypted TLS (`https:`) or Tailscale WireGuard (`tailnet`), never plain `http:` LAN/public
+ * endpoints or remote-reported loopback addresses.
+ */
+export function isAllowedKivioLinkLearnedEndpoint(
+  httpBaseUrl: string,
+  tailscaleHint = false,
+): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(normalizeBaseUrl(httpBaseUrl))
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  if (isLocalLoopbackHost(parsed.hostname)) return false
+  if (parsed.protocol === 'https:') return true
+  return tailscaleHint || isTailnetHost(parsed.hostname)
+}
+
+/**
+ * Anti-downgrade guard: prevents a credential paired over HTTPS, Loopback, Tailscale,
+ * or Kivio Link (`OwnerFullDevice`) from ever being sent over a plain `http://` LAN/public
+ * learned route.
  */
 export function sendsTokenInClear(
   routes: ReadonlyArray<ConnectionRoute>,
   route: ConnectionRoute,
   tailscale?: boolean,
 ): boolean {
-  if (route.profile?.kind !== 'DirectProfile' || route.profile.authorization === 'kivio-link') {
+  if (route.profile?.kind !== 'DirectProfile') {
     return false
   }
-  if (
+  const hostname = routeHostname(route)
+  const isTailscale =
     (tailscale ?? route.profile.network === 'tailscale') ||
+    (hostname !== null && isTailnetHost(hostname))
+  const isLoopback = hostname !== null && isLocalLoopbackHost(hostname)
+  if (
+    isTailscale ||
+    isLoopback ||
     !route.profile.httpBaseUrl.startsWith('http:')
   ) {
     return false
+  }
+  if (route.profile.authorization === 'kivio-link') {
+    return true
   }
   const routeId = connectionRouteId(route.target)
   const credentialId = credentialConnectionId(routeId)
@@ -448,11 +480,12 @@ export function mergeLearnedRoutes(input: {
   let next: ReadonlyArray<ConnectionRoute> = kept
   for (const [key, item] of reportedMap) {
     if (known.has(key)) continue
+    const isTailscale = tailscaleKeys.has(key) || isTailnetHost(item.url.hostname)
     if (
       item.url.protocol === 'http:' &&
-      sharedCredential !== undefined &&
-      !tailscaleKeys.has(key) &&
-      !tokenAllowsPlainHttp(saved, sharedCredential)
+      !isTailscale &&
+      (authorization === 'kivio-link' ||
+        (sharedCredential !== undefined && !tokenAllowsPlainHttp(saved, sharedCredential)))
     ) {
       continue
     }

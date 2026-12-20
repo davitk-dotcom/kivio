@@ -1,10 +1,11 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
-import { McpAppFrame, type McpAppReference } from './McpAppFrame'
+import { McpAppFrame, resetMcpAppHostVersionCacheForTest, type McpAppReference } from './McpAppFrame'
 
 vi.mock('../../api/tauri', () => ({
   api: {
+    getAppVersion: vi.fn(async () => '4.1.0'),
     loadMcpAppResource: vi.fn(),
     callMcpAppTool: vi.fn(),
     releaseHtmlPreview: vi.fn(async () => {}),
@@ -45,6 +46,8 @@ const dispatchFrom = (source: MessageEventSource | null, data: unknown) => {
 describe('McpAppFrame (SEP-1865 Host)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetMcpAppHostVersionCacheForTest()
+    vi.mocked(api.getAppVersion).mockResolvedValue('4.1.0')
     vi.mocked(api.loadMcpAppResource).mockResolvedValue({
       previewId: 'app-preview-1',
       url: 'kivio-preview://localhost/app-preview-1',
@@ -229,12 +232,26 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
     expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'ctx-1', result: {} }), '*')
   })
 
-  it('switches display mode on ui/request-display-mode and falls back cleanly on load error', async () => {
+  it('gates ui/request-display-mode fullscreen behind userActivation and falls back cleanly on load error', async () => {
     const { rerender } = render(<McpAppFrame reference={reference} {...frameIdentity} fallback={<div>Tool fallback</div>} />)
     await act(async () => { await Promise.resolve() })
     const iframe = screen.getByTitle('Weather Dashboard') as HTMLIFrameElement
     const post = vi.spyOn(iframe.contentWindow!, 'postMessage')
 
+    // Without user activation, fullscreen request must be refused and keep inline mode.
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, value: { isActive: false } })
+    dispatchFrom(iframe.contentWindow, {
+      jsonrpc: '2.0',
+      id: 'mode-denied',
+      method: 'ui/request-display-mode',
+      params: { mode: 'fullscreen' },
+    })
+    expect(post).toHaveBeenCalledWith({ jsonrpc: '2.0', id: 'mode-denied', result: { mode: 'inline' } }, '*')
+    expect(screen.getAllByTitle('Weather Dashboard')).toHaveLength(1)
+
+    // With active user activation, fullscreen switch is honored.
+    post.mockClear()
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, value: { isActive: true } })
     dispatchFrom(iframe.contentWindow, {
       jsonrpc: '2.0',
       id: 'mode-1',
@@ -266,5 +283,57 @@ describe('McpAppFrame (SEP-1865 Host)', () => {
     rerender(<McpAppFrame reference={{ ...reference, resourceUri: 'ui://weather/broken' }} {...frameIdentity} fallback={<div>Tool fallback</div>} />)
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
     expect(screen.getByText('Tool fallback')).toBeVisible()
+  })
+
+  it('severs the RPC bridge on unexpected second onLoad and rejects duplicate ui/initialize per previewId', async () => {
+    const { unmount } = render(<McpAppFrame reference={reference} {...frameIdentity} />)
+    await act(async () => { await Promise.resolve() })
+    const iframe = screen.getByTitle('Weather Dashboard') as HTMLIFrameElement
+    const post = vi.spyOn(iframe.contentWindow!, 'postMessage')
+
+    // First load + initialize succeed.
+    fireEvent.load(iframe)
+    post.mockClear()
+    dispatchFrom(iframe.contentWindow, { jsonrpc: '2.0', id: 'init-1', method: 'ui/initialize', params: {} })
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'init-1',
+      result: expect.objectContaining({ hostInfo: { name: 'Kivio', version: '4.1.0' } }),
+    }), '*')
+
+    // Duplicate ui/initialize on the same previewId is rejected and disconnects the bridge.
+    post.mockClear()
+    dispatchFrom(iframe.contentWindow, { jsonrpc: '2.0', id: 'init-2', method: 'ui/initialize', params: {} })
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'init-2',
+      error: expect.objectContaining({ code: -32600 }),
+    }), '*')
+    post.mockClear()
+    dispatchFrom(iframe.contentWindow, {
+      jsonrpc: '2.0',
+      id: 'call-after-dup',
+      method: 'tools/call',
+      params: { name: 'refresh_forecast', arguments: {} },
+    })
+    expect(api.callMcpAppTool).not.toHaveBeenCalled()
+    expect(post).not.toHaveBeenCalled()
+    unmount()
+
+    // Second frame: caches getAppVersion() at module scope and severs bridge on second onLoad.
+    render(<McpAppFrame reference={reference} {...frameIdentity} />)
+    await act(async () => { await Promise.resolve() })
+    expect(api.getAppVersion).toHaveBeenCalledTimes(1)
+    const secondIframe = screen.getByTitle('Weather Dashboard') as HTMLIFrameElement
+    const secondPost = vi.spyOn(secondIframe.contentWindow!, 'postMessage')
+    fireEvent.load(secondIframe)
+    secondPost.mockClear()
+    fireEvent.load(secondIframe)
+    dispatchFrom(secondIframe.contentWindow, {
+      jsonrpc: '2.0',
+      id: 'call-after-nav',
+      method: 'tools/call',
+      params: { name: 'refresh_forecast', arguments: {} },
+    })
+    expect(api.callMcpAppTool).not.toHaveBeenCalled()
+    expect(secondPost).not.toHaveBeenCalled()
   })
 })

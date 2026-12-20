@@ -9,6 +9,7 @@
 
 export const CLIENT_CACHE_DB_NAME = 'kivio:client-cache'
 export const CLIENT_CACHE_DB_VERSION = 1
+export const CLIENT_CACHE_OPEN_TIMEOUT_MS = 3_000
 
 export const CLIENT_CACHE_STORES = [
   'shell',
@@ -175,8 +176,53 @@ let openingPromise: Promise<IDBDatabase | null> | null = null
 let idbBlockedForFactory: IDBFactory | null = null
 
 const memoryFallback = new Map<ClientCacheStoreName, Map<string, ClientCacheEnvelope>>()
+// Tracks keys whose latest write/delete degraded to `memoryFallback` while IDB remained open,
+// preventing subsequent readonly IDB reads from returning stale rows (split-brain).
+const shadowKeys = new Map<ClientCacheStoreName, Set<string>>()
+const shadowClearedStores = new Set<ClientCacheStoreName>()
+const shadowClearedEnvs = new Map<ClientCacheStoreName, Set<string>>()
 const keyChains = new Map<string, Promise<void>>()
 const storeBarriers = new Map<ClientCacheStoreName, Promise<void>>()
+
+function markShadowKey(storeName: ClientCacheStoreName, key: string): void {
+  let set = shadowKeys.get(storeName)
+  if (!set) {
+    set = new Set()
+    shadowKeys.set(storeName, set)
+  }
+  set.add(key)
+}
+
+function clearShadowKey(storeName: ClientCacheStoreName, key: string): void {
+  const set = shadowKeys.get(storeName)
+  if (!set) return
+  set.delete(key)
+  if (set.size === 0) shadowKeys.delete(storeName)
+}
+
+function isShadowKey(storeName: ClientCacheStoreName, key: string): boolean {
+  return shadowKeys.get(storeName)?.has(key) === true
+}
+
+function markShadowClearedEnv(storeName: ClientCacheStoreName, environmentId: string): void {
+  let set = shadowClearedEnvs.get(storeName)
+  if (!set) {
+    set = new Set()
+    shadowClearedEnvs.set(storeName, set)
+  }
+  set.add(environmentId)
+}
+
+function clearShadowClearedEnv(storeName: ClientCacheStoreName, environmentId: string): void {
+  const set = shadowClearedEnvs.get(storeName)
+  if (!set) return
+  set.delete(environmentId)
+  if (set.size === 0) shadowClearedEnvs.delete(storeName)
+}
+
+function isShadowClearedEnv(storeName: ClientCacheStoreName, environmentId: unknown): boolean {
+  return typeof environmentId === 'string' && shadowClearedEnvs.get(storeName)?.has(environmentId) === true
+}
 
 function getGlobalIndexedDb(): IDBFactory | null {
   try {
@@ -236,11 +282,22 @@ function ensureObjectStores(db: IDBDatabase): void {
 function openDatabase(factory: IDBFactory): Promise<IDBDatabase | null> {
   return new Promise<IDBDatabase | null>((resolve) => {
     let settled = false
+    let openTimer: ReturnType<typeof setTimeout> | null = null
     const finish = (db: IDBDatabase | null) => {
       if (settled) return
       settled = true
+      if (openTimer !== null) {
+        clearTimeout(openTimer)
+        openTimer = null
+      }
       resolve(db)
     }
+
+    openTimer = setTimeout(() => {
+      openTimer = null
+      idbBlockedForFactory = factory
+      finish(null)
+    }, CLIENT_CACHE_OPEN_TIMEOUT_MS)
 
     try {
       const request = factory.open(CLIENT_CACHE_DB_NAME, CLIENT_CACHE_DB_VERSION)
@@ -253,6 +310,14 @@ function openDatabase(factory: IDBFactory): Promise<IDBDatabase | null> {
       })
       request.addEventListener('success', () => {
         const db = request.result
+        if (settled) {
+          try {
+            db.close()
+          } catch {
+            // Ignore close errors on late open handle.
+          }
+          return
+        }
         db.addEventListener('close', () => {
           if (activeDb === db) activeDb = null
         })
@@ -271,6 +336,7 @@ function openDatabase(factory: IDBFactory): Promise<IDBDatabase | null> {
         finish(null)
       })
       request.addEventListener('blocked', () => {
+        idbBlockedForFactory = factory
         finish(null)
       })
     } catch {
@@ -309,6 +375,14 @@ function isInvalidStateError(error: unknown): boolean {
     return true
   }
   return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'InvalidStateError'
+}
+
+function isQuotaExceededError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'QuotaExceededError') return true
+  if (error instanceof Error && (error.name === 'QuotaExceededError' || error.message.includes('QuotaExceededError'))) {
+    return true
+  }
+  return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'QuotaExceededError'
 }
 
 async function withDatabase<T>(
@@ -443,7 +517,85 @@ function idbDeleteByEnvironment(
   })
 }
 
-function idbPutAndPrune(
+function idbEvictForQuota(
+  db: IDBDatabase,
+  storeName: ClientCacheStoreName,
+  bytesNeeded: number,
+  policy: ClientCacheStorePolicy,
+  now: number,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite')
+    let evictedCount = 0
+    tx.addEventListener('complete', () => resolve(evictedCount))
+    tx.addEventListener('abort', () => reject(tx.error ?? new Error('IndexedDB quota eviction aborted')))
+
+    const targetBytes = Math.max(1, bytesNeeded)
+    const store = tx.objectStore(storeName)
+
+    if (store.indexNames.contains(UPDATED_INDEX_NAME)) {
+      let freedBytes = 0
+      const cursorReq = store.index(UPDATED_INDEX_NAME).openCursor(null, 'next')
+      cursorReq.addEventListener('error', () => {
+        reject(cursorReq.error ?? new Error('IndexedDB quota eviction cursor failed'))
+      })
+      cursorReq.addEventListener('success', () => {
+        const cursor = cursorReq.result
+        if (!cursor) return
+        const value: unknown = cursor.value
+        if (!isEnvelopeShape(value)) {
+          cursor.delete()
+          evictedCount += 1
+          cursor.continue()
+          return
+        }
+        const expired = policy.maxAgeMs >= 0 && now - value.updatedAt > policy.maxAgeMs
+        if (expired || freedBytes < targetBytes || evictedCount === 0) {
+          cursor.delete()
+          evictedCount += 1
+          freedBytes += value.byteSize
+        }
+        cursor.continue()
+      })
+    } else {
+      const entries: Array<{ key: IDBValidKey; updatedAt: number; byteSize: number; corrupt: boolean }> = []
+      const cursorReq = store.openCursor()
+      cursorReq.addEventListener('error', () => {
+        reject(cursorReq.error ?? new Error('IndexedDB fallback quota eviction cursor failed'))
+      })
+      cursorReq.addEventListener('success', () => {
+        const cursor = cursorReq.result
+        if (cursor) {
+          const value: unknown = cursor.value
+          if (!isEnvelopeShape(value)) {
+            entries.push({ key: cursor.primaryKey, updatedAt: -Infinity, byteSize: 0, corrupt: true })
+          } else {
+            entries.push({
+              key: cursor.primaryKey,
+              updatedAt: value.updatedAt,
+              byteSize: value.byteSize,
+              corrupt: false,
+            })
+          }
+          cursor.continue()
+          return
+        }
+        entries.sort((a, b) => a.updatedAt - b.updatedAt)
+        let freedBytes = 0
+        for (const item of entries) {
+          const expired = policy.maxAgeMs >= 0 && now - item.updatedAt > policy.maxAgeMs
+          if (item.corrupt || expired || freedBytes < targetBytes || evictedCount === 0) {
+            store.delete(item.key)
+            evictedCount += 1
+            freedBytes += item.byteSize
+          }
+        }
+      })
+    }
+  })
+}
+
+function idbPutAndPruneOnce(
   db: IDBDatabase,
   storeName: ClientCacheStoreName,
   key: string,
@@ -453,18 +605,38 @@ function idbPutAndPrune(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite')
-    tx.addEventListener('complete', () => resolve())
-    tx.addEventListener('abort', () => reject(tx.error ?? new Error('IndexedDB write aborted')))
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    const fail = (err: unknown) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+    tx.addEventListener('complete', done)
+    tx.addEventListener('abort', () => fail(tx.error ?? new Error('IndexedDB write aborted')))
+    tx.addEventListener('error', () => fail(tx.error ?? new Error('IndexedDB write failed')))
 
     const store = tx.objectStore(storeName)
-    store.put(envelope, key)
+    try {
+      const putReq = store.put(envelope, key) as IDBRequest | undefined
+      putReq?.addEventListener?.('error', () => {
+        fail(putReq.error ?? tx.error ?? new Error('IndexedDB put failed'))
+      })
+    } catch (error) {
+      fail(error)
+      return
+    }
 
     if (store.indexNames.contains(UPDATED_INDEX_NAME)) {
       const cursorReq = store.index(UPDATED_INDEX_NAME).openCursor(null, 'prev')
       let keptRows = 0
       let keptBytes = 0
       cursorReq.addEventListener('error', () => {
-        reject(cursorReq.error ?? new Error('IndexedDB prune cursor failed'))
+        fail(cursorReq.error ?? new Error('IndexedDB prune cursor failed'))
       })
       cursorReq.addEventListener('success', () => {
         const cursor = cursorReq.result
@@ -488,7 +660,7 @@ function idbPutAndPrune(
       const entries: Array<{ key: IDBValidKey; updatedAt: number; byteSize: number; corrupt: boolean }> = []
       const cursorReq = store.openCursor()
       cursorReq.addEventListener('error', () => {
-        reject(cursorReq.error ?? new Error('IndexedDB fallback prune cursor failed'))
+        fail(cursorReq.error ?? new Error('IndexedDB fallback prune cursor failed'))
       })
       cursorReq.addEventListener('success', () => {
         const cursor = cursorReq.result
@@ -522,6 +694,24 @@ function idbPutAndPrune(
       })
     }
   })
+}
+
+async function idbPutAndPrune(
+  db: IDBDatabase,
+  storeName: ClientCacheStoreName,
+  key: string,
+  envelope: ClientCacheEnvelope,
+  policy: ClientCacheStorePolicy,
+  now: number,
+): Promise<void> {
+  try {
+    await idbPutAndPruneOnce(db, storeName, key, envelope, policy, now)
+  } catch (error) {
+    if (!isQuotaExceededError(error)) throw error
+    // Evict expired and oldest entries in a separate committed transaction, then retry once.
+    await idbEvictForQuota(db, storeName, envelope.byteSize, policy, now)
+    await idbPutAndPruneOnce(db, storeName, key, envelope, policy, now)
+  }
 }
 
 function idbListAll(
@@ -644,9 +834,14 @@ export function readClientCache<T>(
       return valid
     }
 
+    if (isShadowKey(storeName, key) || shadowClearedStores.has(storeName)) {
+      return readFallback()
+    }
+
     return withDatabase(async (db) => {
       const raw = await idbRead(db, storeName, key)
       if (raw === undefined) return null
+      if (isRecord(raw) && isShadowClearedEnv(storeName, raw.environmentId)) return null
       const valid = validateEnvelope(raw, storeName, options)
       if (!valid) {
         try {
@@ -677,6 +872,7 @@ export function writeClientCache<T>(
     const store = getFallbackStore(storeName)
     if (byteSize === null || byteSize > policy.maxPayloadBytes || byteSize > policy.maxBytes) {
       store.delete(key)
+      markShadowKey(storeName, key)
       return Promise.resolve(false)
     }
     const envelope: ClientCacheEnvelope<T> = {
@@ -688,16 +884,21 @@ export function writeClientCache<T>(
     }
     store.set(key, envelope)
     pruneFallbackStore(store, policy, now)
+    markShadowKey(storeName, key)
     return Promise.resolve(store.has(key))
   }
 
   return enqueueKeyOp(storeName, key, async () => {
     if (byteSize === null || byteSize > policy.maxPayloadBytes || byteSize > policy.maxBytes) {
       // Do not leave a stale older entry behind when the latest value exceeds the payload cap.
+      memoryFallback.get(storeName)?.delete(key)
       await withDatabase(
-        (db) => idbDelete(db, storeName, key),
+        async (db) => {
+          await idbDelete(db, storeName, key)
+          clearShadowKey(storeName, key)
+        },
         () => {
-          memoryFallback.get(storeName)?.delete(key)
+          markShadowKey(storeName, key)
         },
       )
       return false
@@ -714,12 +915,22 @@ export function writeClientCache<T>(
     return withDatabase(
       async (db) => {
         await idbPutAndPrune(db, storeName, key, envelope, policy, now)
+        if (shadowClearedStores.has(storeName) || isShadowClearedEnv(storeName, envelope.environmentId)) {
+          const store = getFallbackStore(storeName)
+          store.set(key, envelope)
+          pruneFallbackStore(store, policy, now)
+          markShadowKey(storeName, key)
+        } else {
+          clearShadowKey(storeName, key)
+          memoryFallback.get(storeName)?.delete(key)
+        }
         return true
       },
       () => {
         const store = getFallbackStore(storeName)
         store.set(key, envelope)
         pruneFallbackStore(store, policy, now)
+        markShadowKey(storeName, key)
         return store.has(key)
       },
     )
@@ -728,12 +939,19 @@ export function writeClientCache<T>(
 
 export function deleteClientCache(storeName: ClientCacheStoreName, key: string): Promise<void> {
   memoryFallback.get(storeName)?.delete(key)
-  if (!isClientCacheIndexedDbAvailable()) return Promise.resolve()
+  if (!isClientCacheIndexedDbAvailable()) {
+    markShadowKey(storeName, key)
+    return Promise.resolve()
+  }
   return enqueueKeyOp(storeName, key, () =>
     withDatabase(
-      (db) => idbDelete(db, storeName, key),
+      async (db) => {
+        await idbDelete(db, storeName, key)
+        clearShadowKey(storeName, key)
+      },
       () => {
         memoryFallback.get(storeName)?.delete(key)
+        markShadowKey(storeName, key)
       },
     ),
   )
@@ -760,17 +978,41 @@ export function listClientCache<T>(
       return out
     }
 
+    if (shadowClearedStores.has(storeName)) {
+      return Promise.resolve(listFallback())
+    }
+
     return withDatabase(async (db) => {
       const rows = await idbListAll(db, storeName, options.environmentId)
       const validRows: Array<{ key: string; entry: ClientCacheEnvelope<T> }> = []
       const discardKeys: string[] = []
+      const shadowed = shadowKeys.get(storeName)
 
       for (const row of rows) {
+        if (shadowed?.has(row.key)) continue
+        if (isRecord(row.raw) && isShadowClearedEnv(storeName, row.raw.environmentId)) continue
         const valid = validateEnvelope(row.raw, storeName, options)
         if (valid) {
           validRows.push({ key: row.key, entry: valid })
         } else {
           discardKeys.push(row.key)
+        }
+      }
+
+      if (shadowed && shadowed.size > 0) {
+        const store = memoryFallback.get(storeName)
+        if (store) {
+          for (const key of shadowed) {
+            const raw = store.get(key)
+            if (!raw) continue
+            if (options.environmentId !== undefined && raw.environmentId !== options.environmentId) continue
+            const valid = validateEnvelope(raw, storeName, options)
+            if (!valid) {
+              store.delete(key)
+              continue
+            }
+            validRows.push({ key, entry: valid })
+          }
         }
       }
 
@@ -787,12 +1029,25 @@ export function listClientCache<T>(
 
 export function clearClientCacheStore(storeName: ClientCacheStoreName): Promise<void> {
   memoryFallback.get(storeName)?.clear()
-  if (!isClientCacheIndexedDbAvailable()) return Promise.resolve()
+  if (!isClientCacheIndexedDbAvailable()) {
+    shadowKeys.delete(storeName)
+    shadowClearedStores.add(storeName)
+    shadowClearedEnvs.delete(storeName)
+    return Promise.resolve()
+  }
   return enqueueStoreOp(storeName, () =>
     withDatabase(
-      (db) => idbClear(db, storeName),
+      async (db) => {
+        await idbClear(db, storeName)
+        shadowKeys.delete(storeName)
+        shadowClearedStores.delete(storeName)
+        shadowClearedEnvs.delete(storeName)
+      },
       () => {
         memoryFallback.get(storeName)?.clear()
+        shadowKeys.delete(storeName)
+        shadowClearedStores.add(storeName)
+        shadowClearedEnvs.delete(storeName)
       },
     ),
   )
@@ -803,21 +1058,36 @@ export function deleteClientCacheByEnvironment(
   environmentId: string,
 ): Promise<void> {
   const store = memoryFallback.get(storeName)
+  const removedFallbackKeys: string[] = []
   if (store) {
     for (const [key, entry] of [...store.entries()]) {
-      if (entry.environmentId === environmentId) store.delete(key)
+      if (entry.environmentId === environmentId) {
+        store.delete(key)
+        removedFallbackKeys.push(key)
+      }
     }
   }
-  if (!isClientCacheIndexedDbAvailable()) return Promise.resolve()
+  if (!isClientCacheIndexedDbAvailable()) {
+    markShadowClearedEnv(storeName, environmentId)
+    return Promise.resolve()
+  }
   return enqueueStoreOp(storeName, () =>
     withDatabase(
-      (db) => idbDeleteByEnvironment(db, storeName, environmentId),
+      async (db) => {
+        await idbDeleteByEnvironment(db, storeName, environmentId)
+        clearShadowClearedEnv(storeName, environmentId)
+        for (const key of removedFallbackKeys) {
+          clearShadowKey(storeName, key)
+        }
+      },
       () => {
         const fallback = memoryFallback.get(storeName)
-        if (!fallback) return
-        for (const [key, entry] of [...fallback.entries()]) {
-          if (entry.environmentId === environmentId) fallback.delete(key)
+        if (fallback) {
+          for (const [key, entry] of [...fallback.entries()]) {
+            if (entry.environmentId === environmentId) fallback.delete(key)
+          }
         }
+        markShadowClearedEnv(storeName, environmentId)
       },
     ),
   )
@@ -881,8 +1151,25 @@ export async function inspectClientCaches(): Promise<ClientCacheInspectionSummar
       enqueueStoreOp(storeName, () =>
         withDatabase(
           async (db) => {
+            if (shadowClearedStores.has(storeName)) return inspectFallbackStore(storeName)
             const rows = await idbListAll(db, storeName)
-            const { count, bytes } = summarizeRawRecords(rows.map((row) => row.raw))
+            const shadowed = shadowKeys.get(storeName)
+            const effectiveRecords: unknown[] = []
+            for (const row of rows) {
+              if (shadowed?.has(row.key)) continue
+              if (isRecord(row.raw) && isShadowClearedEnv(storeName, row.raw.environmentId)) continue
+              effectiveRecords.push(row.raw)
+            }
+            if (shadowed && shadowed.size > 0) {
+              const fallback = memoryFallback.get(storeName)
+              if (fallback) {
+                for (const key of shadowed) {
+                  const raw = fallback.get(key)
+                  if (raw) effectiveRecords.push(raw)
+                }
+              }
+            }
+            const { count, bytes } = summarizeRawRecords(effectiveRecords)
             return { store: storeName, count, bytes }
           },
           () => inspectFallbackStore(storeName),
@@ -1017,5 +1304,10 @@ export function resetClientCacheDbForTests({ clearMemory = true } = {}): void {
   idbBlockedForFactory = null
   keyChains.clear()
   storeBarriers.clear()
-  if (clearMemory) memoryFallback.clear()
+  if (clearMemory) {
+    memoryFallback.clear()
+    shadowKeys.clear()
+    shadowClearedStores.clear()
+    shadowClearedEnvs.clear()
+  }
 }

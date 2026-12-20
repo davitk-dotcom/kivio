@@ -76,9 +76,11 @@ describe('progressive SVG snapshots', () => {
     }
   })
 
-  it('does not allow scripts or event attributes in the image snapshot', () => {
-    const image = snapshot(root + '<script>alert(1)</script><rect onload="alert(2)" width="10"/><foreignObject width="10" height="10"><div xmlns="http://www.w3.org/1999/xhtml" onclick="alert(3)">label</div></foreignObject></svg>')
+  it('does not allow scripts, event attributes, embedded frames, or javascript hrefs in the image snapshot', () => {
+    const image = snapshot(root + '<script>alert(1)</script><rect onload="alert(2)" width="10"/><a href="javascript:alert(4)"><text>link</text></a><foreignObject width="10" height="10"><div xmlns="http://www.w3.org/1999/xhtml" onclick="alert(3)"><iframe src="https://evil.example"/>label</div></foreignObject></svg>')
     expect(image.document.querySelector('script')).toBeNull()
+    expect(image.document.querySelector('iframe')).toBeNull()
+    expect(image.document.querySelector('a')?.hasAttribute('href')).toBe(false)
     expect(image.document.querySelector('rect')?.hasAttribute('onload')).toBe(false)
     expect(image.document.querySelector('div')?.hasAttribute('onclick')).toBe(false)
     expect(image.document.querySelector('div')?.textContent).toBe('label')

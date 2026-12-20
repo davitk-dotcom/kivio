@@ -1,4 +1,4 @@
-import { invoke, listen } from './environmentIpc'
+import { invokeLocalHost as invoke, listen } from './environmentIpc'
 
 // The host encodes even a void RPC result as JSON null. An HTTP 200 from a
 // proxy or captive portal cannot establish that the requested action ran.
@@ -1328,13 +1328,32 @@ export const hostKivioLinkApi = {
           .catch(() => {})
       }
     }
-    const [unlistenHost, unlistenGeneral] = await Promise.all([
+    const results = await Promise.allSettled([
       listen<unknown>('kivio-link-host-changed', ({ payload }) => onPayload(payload)),
       listen<unknown>('kivio-link-changed', ({ payload }) => onPayload(payload)),
     ])
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    )
+    if (rejected) {
+      for (const result of results) {
+        if (result.status === 'fulfilled') {
+          try {
+            result.value()
+          } catch {
+            // Best-effort cleanup of partially registered listener.
+          }
+        }
+      }
+      throw rejected.reason
+    }
+    const unlisteners = results.map(
+      (result) => (result as PromiseFulfilledResult<() => void>).value,
+    )
     return () => {
-      unlistenHost()
-      unlistenGeneral()
+      for (const unlisten of unlisteners) {
+        unlisten()
+      }
     }
   },
 }

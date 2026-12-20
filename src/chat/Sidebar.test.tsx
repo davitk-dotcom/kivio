@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { StrictMode, useState } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,7 +12,13 @@ import { mockIPC } from '@tauri-apps/api/mocks'
 import { AppNoticeHost } from '../components/AppNotice'
 import { dismissNotice, getNotices } from '../components/appNoticeStore'
 import { Sidebar, type SidebarProps } from './Sidebar'
-import { getSharedEnvironmentRegistry, normalizeShellSnapshot } from '../environment-runtime/public/index'
+import {
+  getSharedEnvironmentRegistry,
+  isListScrolling,
+  normalizeShellSnapshot,
+  resetScrollIdleForTest,
+  setListScrolling,
+} from '../environment-runtime/public/index'
 import * as sidebarDevices from './devices/useSidebarDevices'
 import type { ChatProject, Conversation, ConversationListItem } from './types'
 
@@ -1272,6 +1278,122 @@ describe('Sidebar view choice', () => {
     await user.click(screen.getByRole('button', { name: '在当前归属中新建聊天' }))
     expect(props.onSelectProject).toHaveBeenCalledWith(created)
     expect(props.onNewConversation).not.toHaveBeenCalled()
+  })
+
+  it('debounces scroll idle with an isolated owner token and releases scrolling on unmount', async () => {
+    resetScrollIdleForTest()
+    const { props } = setup()
+    const view = render(<Sidebar {...props} />)
+    await screen.findByRole('button', { name: '修改导航' })
+
+    const scroller = view.container.querySelector('.kv-sidebar-groups') as HTMLElement
+    expect(scroller).toBeTruthy()
+
+    vi.useFakeTimers()
+    try {
+      const otherOwner = {}
+      setListScrolling(true, otherOwner)
+
+      fireEvent.scroll(scroller)
+      expect(isListScrolling()).toBe(true)
+
+      // Advance partway, fire another scroll: prior timer must be cleared so 100ms later it is still scrolling.
+      vi.advanceTimersByTime(100)
+      fireEvent.scroll(scroller)
+      vi.advanceTimersByTime(100)
+      // Release external owner; sidebar's refreshed timer (60ms left) should still keep scrolling active.
+      setListScrolling(false, otherOwner)
+      expect(isListScrolling()).toBe(true)
+
+      // After the refreshed timer expires, scrolling stops.
+      vi.advanceTimersByTime(65)
+      expect(isListScrolling()).toBe(false)
+
+      // Another scroller active concurrently must NOT be cleared when sidebar's timer fires.
+      setListScrolling(true, otherOwner)
+      fireEvent.scroll(scroller)
+      vi.advanceTimersByTime(200)
+      expect(isListScrolling()).toBe(true)
+      setListScrolling(false, otherOwner)
+      expect(isListScrolling()).toBe(false)
+
+      // Unmounting mid-scroll releases the sidebar owner immediately.
+      fireEvent.scroll(scroller)
+      expect(isListScrolling()).toBe(true)
+      view.unmount()
+      expect(isListScrolling()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+      resetScrollIdleForTest()
+    }
+  })
+
+  it('surfaces errors via notifyError on move/delete-set failures and reloads in finally on partial clear failure', async () => {
+    const user = userEvent.setup()
+    const { props, projectChat, setChat, set } = setup()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(dialogs, 'confirmDialog').mockResolvedValue(true)
+
+    const updateSpy = vi.spyOn(chatApi, 'updateConversation')
+      .mockRejectedValueOnce(new Error('移动项目失败'))
+      .mockRejectedValueOnce(new Error('移动到集失败'))
+    const deleteSetSpy = vi.spyOn(chatApi, 'deleteSet').mockRejectedValueOnce(new Error('删除集失败'))
+    const deleteConvSpy = vi.spyOn(chatApi, 'deleteConversation')
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('磁盘忙碌'))
+      .mockResolvedValueOnce([])
+
+    const view = render(<Sidebar {...props} selectedProject={null} />)
+    await screen.findByRole('button', { name: projectChat.title })
+
+    // 1. Move conversation to project failure surfaces notifyError.
+    const row = screen.getByRole('button', { name: projectChat.title }).closest('.kv-conv-row') as Element
+    await user.pointer({ keys: '[MouseRight>]', target: row })
+    await user.click(await screen.findByRole('menuitem', { name: '添加到项目' }))
+    const projectSubmenu = await screen.findByRole('menu', { name: '添加到项目' })
+    await user.click(within(projectSubmenu).getByRole('button', { name: project2.name }))
+    await waitFor(() => {
+      expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: '移动项目失败' }))
+    })
+    expect(updateSpy).toHaveBeenCalledWith(projectChat.id, { projectId: project2.id })
+    act(() => getNotices().forEach(n => dismissNotice(n.id)))
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
+
+    // 2. Move conversation to set failure surfaces notifyError.
+    await user.pointer({ keys: '[MouseRight>]', target: row })
+    await user.click(await screen.findByRole('menuitem', { name: '移动到集' }))
+    const setSubmenu = await screen.findByRole('menu', { name: '移动到集' })
+    await user.click(within(setSubmenu).getByRole('button', { name: set.name }))
+    await waitFor(() => {
+      expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: '移动到集失败' }))
+    })
+    expect(updateSpy).toHaveBeenCalledWith(projectChat.id, { setId: set.id })
+    act(() => getNotices().forEach(n => dismissNotice(n.id)))
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
+
+    // 3. Delete set failure surfaces notifyError.
+    await user.click(screen.getByRole('button', { name: '集', current: false }))
+    const setGroup = screen.getByText(set.name).closest('.kv-sidebar-group') as HTMLElement
+    await user.click(within(setGroup).getByRole('button', { name: '集操作' }))
+    await user.click(await screen.findByRole('menuitem', { name: '删除集' }))
+    await waitFor(() => {
+      expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: '删除集失败' }))
+    })
+    expect(deleteSetSpy).toHaveBeenCalledWith(set.id)
+    act(() => getNotices().forEach(n => dismissNotice(n.id)))
+
+    // 4. Clear all conversations with partial failure settles all deletions, notifies error, and still reloads sidebar.
+    await user.click(screen.getByRole('button', { name: '最近', current: false }))
+    const reloadCountBefore = vi.mocked(chatApi.getConversations).mock.calls.length
+    await user.click(screen.getByRole('button', { name: '对话列表操作' }))
+    await user.click(await screen.findByRole('menuitem', { name: /清空|删除全部/ }))
+    await waitFor(() => {
+      expect(deleteConvSpy).toHaveBeenCalledTimes(3)
+      expect(vi.mocked(chatApi.getConversations).mock.calls.length).toBeGreaterThan(reloadCountBefore)
+      expect(getNotices()).toContainEqual(expect.objectContaining({ tone: 'error', message: expect.stringContaining('磁盘忙碌') }))
+    })
+    expect(setChat.id).toBeTruthy()
+    view.unmount()
   })
 
 })

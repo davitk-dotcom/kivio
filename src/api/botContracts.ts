@@ -379,6 +379,7 @@ export interface BotSummary {
   needsYouCount: number
   workingCount: number
   waitingCount: number
+  runningCount?: number
   unseenItemActivity: boolean
 }
 

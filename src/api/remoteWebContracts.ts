@@ -1,4 +1,4 @@
-import { invoke, listen } from './environmentIpc'
+import { invokeLocalHost as invoke, listen } from './environmentIpc'
 
 export type RemoteWebBindMode = 'loopback' | 'lan'
 

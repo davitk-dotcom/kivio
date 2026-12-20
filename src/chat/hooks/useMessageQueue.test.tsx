@@ -3,6 +3,8 @@ import { renderHook, act } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { useMessageQueue } from './useMessageQueue'
 import { chatApi } from '../api'
+import { draftKey, getComposerDraft, resetComposerDraftsForTests, setComposerDraft } from '../composerDraft'
+import { hasActiveComposerForDraft, mergeTextIntoComposerDraft, onComposerTextInsert } from '../composerInsert'
 import type { Conversation, PendingAttachment } from '../types'
 
 vi.mock('../api', async (importOriginal) => ({
@@ -646,4 +648,49 @@ it('consumes a cancelled compact without requeuing or automatically sending late
   await act(async () => { await result.current.drain(conversation) })
   expect(onSendMessage).not.toHaveBeenCalled()
   expect(result.current.queued[conversation.id].map((m) => m.content)).toEqual(['later work'])
+})
+
+it('attaches conversationId on restoreClearedQueue and restores background conversation drafts without polluting active composer', () => {
+  resetComposerDraftsForTests()
+  const activeListener = vi.fn()
+  const unsub = onComposerTextInsert(activeListener, draftKey('conv-active'))
+  setComposerDraft(draftKey('conv-active'), { input: 'active draft', quotes: [], attachments: [] })
+  setComposerDraft(draftKey('conv-bg'), { input: 'existing bg', quotes: [], attachments: [] })
+  try {
+    let currentConversationId = 'conv-active'
+    const { result } = renderHook(() => useMessageQueue({
+      onSendMessage: vi.fn().mockResolvedValue(true),
+      onRestoreToComposer: (message) => {
+        const targetId = message.conversationId
+        if (targetId && (targetId !== currentConversationId || !hasActiveComposerForDraft(draftKey(targetId)))) {
+          mergeTextIntoComposerDraft(draftKey(targetId), message.content, message.attachments, message.botDirectReply)
+        }
+      },
+    }))
+
+    act(() => {
+      result.current.enqueue('conv-bg', 'queued follow-up', [])
+      result.current.restoreClearedQueue('conv-bg', ['queued follow-up'])
+    })
+
+    expect(result.current.queued['conv-bg']).toBeUndefined()
+    expect(activeListener).not.toHaveBeenCalled()
+    expect(getComposerDraft(draftKey('conv-active'))?.input).toBe('active draft')
+    expect(getComposerDraft(draftKey('conv-bg'))?.input).toBe('existing bg queued follow-up')
+
+    // Also verify restoreToComposer carries conversationId when restoring while viewing another conversation.
+    currentConversationId = 'conv-other'
+    let queuedId = ''
+    act(() => {
+      queuedId = result.current.enqueue('conv-bg', 'manual restore', [])!.id
+    })
+    act(() => {
+      result.current.restoreToComposer('conv-bg', queuedId)
+    })
+    expect(getComposerDraft(draftKey('conv-bg'))?.input).toBe('existing bg queued follow-up manual restore')
+    expect(getComposerDraft(draftKey('conv-other'))).toBeUndefined()
+  } finally {
+    unsub()
+    resetComposerDraftsForTests()
+  }
 })

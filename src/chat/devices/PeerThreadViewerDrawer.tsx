@@ -12,6 +12,7 @@ import {
 import { ErrorNotice } from '../../components/AppNotice'
 import { notifyError } from '../../components/appNoticeStore'
 import { Button, IconButton } from '../../components/Button'
+import { pushEscapeHandler } from '../../components/escapeStack'
 import type { Lang } from '../../components/i18n'
 import {
   getSharedEnvironmentRegistry,
@@ -158,7 +159,27 @@ export function PeerThreadViewerDrawer({
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [expandedItems, setExpandedItems] = useState<Record<string, string>>({})
   const [connectingDirect, setConnectingDirect] = useState(false)
-  const [reconnectNonce, setReconnectNonce] = useState(0)
+  const [reconnectState, setReconnectState] = useState<{ key: string | null; nonce: number }>({
+    key: null,
+    nonce: 0,
+  })
+  const reconnectNonce = reconnectState.key === targetKey ? reconnectState.nonce : 0
+  const bumpReconnect = useCallback(() => {
+    setReconnectState((prev) => ({
+      key: activeTargetKeyRef.current,
+      nonce: prev.key === activeTargetKeyRef.current ? prev.nonce + 1 : 1,
+    }))
+  }, [])
+  /** Monotonic revision of the active target's message stream to prevent stale initial history from overwriting newer subscribe/live updates. */
+  const messageStreamVersionRef = useRef(0)
+
+  useEffect(() => {
+    if (!target) return
+    return pushEscapeHandler(() => {
+      closePeerThreadViewer()
+      return true
+    })
+  }, [target])
 
   const loadHistoryPage = useCallback(
     async (cursor?: string | null) => {
@@ -166,6 +187,7 @@ export function PeerThreadViewerDrawer({
       const reqEnv = target.environmentId
       const reqThread = target.threadId
       const reqKey = `${reqEnv}\0${reqThread}`
+      const startedVersion = messageStreamVersionRef.current
       setLoadingHistory(true)
       try {
         const page = await peerThreadRelayApi.history({
@@ -175,9 +197,18 @@ export function PeerThreadViewerDrawer({
           limit: 20,
         })
         if (activeTargetKeyRef.current !== reqKey) return
+        if (!cursor && messageStreamVersionRef.current !== startedVersion) {
+          // A newer subscribe snapshot or live message already advanced this thread; do not overwrite it with older history.
+          return
+        }
+        messageStreamVersionRef.current += 1
         setLiveStateKey(reqKey)
         const nextMessages = cursor
-          ? [...page.messages, ...messagesRef.current]
+          ? (() => {
+              const existingIds = new Set(messagesRef.current.map((m) => m.id))
+              const olderUnique = page.messages.filter((m) => !existingIds.has(m.id))
+              return [...olderUnique, ...messagesRef.current]
+            })()
           : [...page.messages]
         updateMessages(nextMessages)
         setHasMoreHistory(page.hasMore)
@@ -193,6 +224,7 @@ export function PeerThreadViewerDrawer({
       } catch (error) {
         if (activeTargetKeyRef.current !== reqKey) return
         if (isPeerThreadDeletedError(error)) {
+          messageStreamVersionRef.current += 1
           void removePeerThreadSnapshot(reqEnv, reqThread)
           updateMessages([])
           setHasMoreHistory(false)
@@ -211,6 +243,8 @@ export function PeerThreadViewerDrawer({
 
   useEffect(() => {
     if (!target) {
+      messageStreamVersionRef.current += 1
+      setReconnectState((prev) => (prev.key === null && prev.nonce === 0 ? prev : { key: null, nonce: 0 }))
       updateMessages([])
       setLiveEntries([])
       setExpandedItems({})
@@ -227,7 +261,18 @@ export function PeerThreadViewerDrawer({
     let watchdogTimer: ReturnType<typeof setTimeout> | null = null
     let localSeq = 0
 
+    const cleanupStreamListener = () => {
+      const fn = unlistenStream
+      unlistenStream = null
+      try {
+        fn?.()
+      } catch {
+        // Ignore teardown errors if underlying transport already closed.
+      }
+    }
+
     const discardDeletedThread = () => {
+      messageStreamVersionRef.current += 1
       void removePeerThreadSnapshot(target.environmentId, target.threadId)
       updateMessages([])
       setHasMoreHistory(false)
@@ -240,13 +285,15 @@ export function PeerThreadViewerDrawer({
       watchdogTimer = setTimeout(() => {
         if (cancelled) return
         setStreamPhase('stale')
-        setReconnectNonce((value) => value + 1)
+        bumpReconnect()
       }, CLIENT_STREAM_WATCHDOG_MS)
     }
 
     setStreamPhase('connecting')
     setErrorMessage(null)
     if (reconnectNonce === 0) {
+      messageStreamVersionRef.current += 1
+      setReconnectState((prev) => (prev.key === null && prev.nonce === 0 ? prev : { key: null, nonce: 0 }))
       updateMessages([])
       setHasMoreHistory(false)
       setNextCursor(null)
@@ -259,7 +306,7 @@ export function PeerThreadViewerDrawer({
 
     void (async () => {
       try {
-        unlistenStream = await peerThreadRelayApi.onStreamEvent((event) => {
+        const unlisten = await peerThreadRelayApi.onStreamEvent((event) => {
           if (cancelled) return
           if (activeSubscriptionId && event.subscriptionId !== activeSubscriptionId) {
             return
@@ -280,6 +327,7 @@ export function PeerThreadViewerDrawer({
             const persistedMessages =
               snap.messages.length > 0 ? snap.messages : messagesRef.current
             if (snap.messages.length > 0) {
+              messageStreamVersionRef.current += 1
               updateMessages(snap.messages)
               setLiveStateKey(reqKey)
             }
@@ -309,6 +357,7 @@ export function PeerThreadViewerDrawer({
           }
           if (event.item.kind === 'event' && event.item.message) {
             const msg = normalizePeerRelayMessage(event.item.message)
+            messageStreamVersionRef.current += 1
             setLiveStateKey(reqKey)
             const prev = messagesRef.current
             const nextMessages = prev.some((m) => m.id === msg.id)
@@ -341,12 +390,22 @@ export function PeerThreadViewerDrawer({
             setLiveEntries((prev) => [...prev.slice(-199), entry])
           }
         })
+        if (cancelled) {
+          try {
+            unlisten()
+          } catch {
+            // Ignore cleanup error after unmount.
+          }
+          return
+        }
+        unlistenStream = unlisten
 
         const sub = await peerThreadRelayApi.subscribe({
           environmentId: target.environmentId,
           threadId: target.threadId,
         })
         if (cancelled) {
+          cleanupStreamListener()
           void peerThreadRelayApi.unsubscribe(sub.subscriptionId).catch(() => {})
           return
         }
@@ -354,6 +413,7 @@ export function PeerThreadViewerDrawer({
         const snapTitle = sub.snapshot?.title || null
         if (snapTitle) updateRemoteTitle(snapTitle)
         if (sub.snapshot?.messages?.length) {
+          messageStreamVersionRef.current += 1
           setLiveStateKey(reqKey)
           updateMessages(sub.snapshot.messages)
           setHasMoreHistory(Boolean(sub.snapshot.hasMoreHistory))
@@ -370,6 +430,7 @@ export function PeerThreadViewerDrawer({
         setStreamPhase('live')
         armWatchdog()
       } catch (error) {
+        cleanupStreamListener()
         if (cancelled) return
         if (isPeerThreadDeletedError(error)) discardDeletedThread()
         setStreamPhase('error')
@@ -380,12 +441,14 @@ export function PeerThreadViewerDrawer({
     return () => {
       cancelled = true
       if (watchdogTimer !== null) clearTimeout(watchdogTimer)
-      unlistenStream?.()
+      cleanupStreamListener()
       if (activeSubscriptionId) {
-        void peerThreadRelayApi.unsubscribe(activeSubscriptionId).catch(() => {})
+        const subId = activeSubscriptionId
+        activeSubscriptionId = null
+        void peerThreadRelayApi.unsubscribe(subId).catch(() => {})
       }
     }
-  }, [loadHistoryPage, reconnectNonce, target, updateMessages, updateRemoteTitle])
+  }, [bumpReconnect, loadHistoryPage, reconnectNonce, target, updateMessages, updateRemoteTitle])
 
   const handleInspectItem = async (itemId: string) => {
     if (!target || expandedItems[itemId]) return
@@ -441,9 +504,7 @@ export function PeerThreadViewerDrawer({
       onConnectedToInteract?.(target.environmentId, target.threadId)
       closePeerThreadViewer()
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      setErrorMessage(msg)
-      notifyError(msg)
+      notifyError(error instanceof Error ? error.message : String(error))
     } finally {
       setConnectingDirect(false)
     }
@@ -574,7 +635,7 @@ export function PeerThreadViewerDrawer({
                   size="xs"
                   variant="ghost"
                   label={zh ? '重新订阅' : 'Resubscribe'}
-                  onClick={() => setReconnectNonce((v) => v + 1)}
+                  onClick={bumpReconnect}
                 >
                   <RefreshCw size={12} aria-hidden="true" />
                 </IconButton>

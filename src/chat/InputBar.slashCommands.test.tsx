@@ -1,6 +1,7 @@
 import { render } from '../test/renderWithNotices'
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { selectEnvironmentView } from '../api/environmentView'
 import { InputBar } from './InputBar'
 import { setBotsSnapshotLocal } from './bots/botsStore'
 import { clearComposerPluginsLocal, type ComposerPluginItem } from './composer/composerPluginsStore'
@@ -541,5 +542,76 @@ describe('InputBar with real command editor', () => {
       [],
       expect.anything(),
     ))
+  })
+
+  it('reuses external CLI slash commands across same-project conversations and isolates them per device session', async () => {
+    const winSession = {}
+    const macSession = {}
+    cli.commands = [{ name: 'deploy', slash: '/deploy' }]
+    selectEnvironmentView('win', false, winSession)
+    try {
+      const props = {
+        onSend: vi.fn(),
+        usesExternalRuntime: true,
+        externalAgentName: 'claude',
+        projectId: 'proj-shared',
+      }
+      const { rerender, unmount } = render(<InputBar {...props} conversationId="conv-1" />)
+      paste('/dep')
+      expect(await screen.findByRole('option', { name: /^deploy\b/ })).toBeInTheDocument()
+      expect(cli.list).toHaveBeenCalledTimes(1)
+
+      // Another conversation in the same project on the same device reuses the cached slash catalog.
+      rerender(<InputBar {...props} conversationId="conv-2" />)
+      fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' })
+      paste('/dep')
+      expect(await screen.findByRole('option', { name: /^deploy\b/ })).toBeInTheDocument()
+      expect(cli.list).toHaveBeenCalledTimes(1)
+
+      // Switching to another device isolates the slash catalog and queries that device.
+      unmount()
+      cli.commands = [{ name: 'mac-only', slash: '/mac-only' }]
+      selectEnvironmentView('mac', false, macSession)
+      render(<InputBar {...props} conversationId="conv-mac" />)
+      paste('/mac')
+      expect(await screen.findByRole('option', { name: /^mac-only\b/ })).toBeInTheDocument()
+      expect(screen.queryByRole('option', { name: /^deploy\b/ })).toBeNull()
+      expect(cli.list).toHaveBeenCalledTimes(2)
+    } finally {
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('isolates @plugin mentions per device session and restores the previous device cache on return', async () => {
+    const winSession = {}
+    const macSession = {}
+    selectEnvironmentView('win', false, winSession)
+    cli.plugins = [{ id: 'p-win', name: 'WinPlugin', kind: 'plugin', status: 'connected', settingsTarget: 'plugins' }]
+    try {
+      const first = render(<InputBar onSend={vi.fn()} conversationId="conv-win" />)
+      paste('@Win')
+      expect(await screen.findByRole('option', { name: /WinPlugin/ })).toBeInTheDocument()
+      const winCalls = cli.listPlugins.mock.calls.length
+      first.unmount()
+
+      // Switch to mac: must not leak WinPlugin.
+      cli.plugins = [{ id: 'p-mac', name: 'MacPlugin', kind: 'plugin', status: 'connected', settingsTarget: 'plugins' }]
+      selectEnvironmentView('mac', false, macSession)
+      const second = render(<InputBar onSend={vi.fn()} conversationId="conv-mac" />)
+      paste('@')
+      expect(await screen.findByRole('option', { name: /MacPlugin/ })).toBeInTheDocument()
+      expect(screen.queryByRole('option', { name: /WinPlugin/ })).toBeNull()
+      second.unmount()
+
+      // Return to still-live win session: WinPlugin is immediately restored from its own session cache.
+      selectEnvironmentView('win', false, winSession)
+      const back = render(<InputBar onSend={vi.fn()} conversationId="conv-win-2" />)
+      paste('@Win')
+      expect(await screen.findByRole('option', { name: /WinPlugin/ })).toBeInTheDocument()
+      expect(cli.listPlugins.mock.calls.length).toBeLessThanOrEqual(winCalls + 1)
+      back.unmount()
+    } finally {
+      selectEnvironmentView('', true)
+    }
   })
 })

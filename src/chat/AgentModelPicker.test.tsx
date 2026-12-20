@@ -1220,4 +1220,90 @@ describe('AgentModelPicker · built-in models and thinking level', () => {
     act(() => { fireEvent.keyDown(window, { key: 'Escape' }) })
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
+
+  it('reuses confirmed external model catalog across conversations in the same project and previews across projects on the same host', async () => {
+    const winSession = {}
+    selectEnvironmentView('win', false, winSession)
+    detectAgents.mockResolvedValue([{ id: 'codex', name: 'Codex', available: true }])
+    detectModels.mockResolvedValueOnce({
+      models: [{ id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' }],
+      reasoningOptions: [{ id: 'high', label: 'High' }],
+      source: 'probed',
+    })
+    const codexRuntime: AgentRuntimeConfig = {
+      kind: 'external',
+      externalAgentId: 'codex',
+      externalModel: 'gpt-5.3-codex',
+      externalReasoning: 'high',
+    }
+    const view = renderPicker({
+      agentRuntime: codexRuntime,
+      conversationId: 'conv-1',
+      conversationProjectId: 'proj-shared',
+      conversationWorktreePath: null,
+    })
+    try {
+      await waitFor(() => expect(trigger()).toHaveTextContent('GPT-5.3 Codex'))
+      expect(detectModels).toHaveBeenCalledTimes(1)
+
+      // Switching to another conversation in the same project on the same host reuses the confirmed catalog without another RPC.
+      view.rerenderWith({
+        agentRuntime: codexRuntime,
+        conversationId: 'conv-2',
+        conversationProjectId: 'proj-shared',
+        conversationWorktreePath: null,
+      })
+      await act(async () => {})
+      expect(detectModels).toHaveBeenCalledTimes(1)
+      expect(trigger()).toHaveTextContent('GPT-5.3 Codex')
+
+      // Switching to a different project on the same host immediately previews the known host-agent catalog and skips snapshotOnly.
+      detectModels.mockImplementationOnce(() => new Promise(() => {}))
+      view.rerenderWith({
+        agentRuntime: codexRuntime,
+        conversationId: 'conv-3',
+        conversationProjectId: 'proj-other',
+        conversationWorktreePath: null,
+      })
+      openPicker()
+      expect(panel()).toHaveTextContent('GPT-5.3 Codex')
+      expect(detectModels).toHaveBeenCalledTimes(2)
+      expect(detectModels.mock.calls[1]?.[3]).toBeUndefined()
+    } finally {
+      view.unmount()
+      selectEnvironmentView('', true)
+    }
+  })
+
+  it('reuses cached device CLI scan and thinking capabilities across device switches and conversations', async () => {
+    const winSession = {}
+    selectEnvironmentView('win', false, winSession)
+    detectAgents.mockResolvedValue([{ id: 'claude', name: 'Windows Claude', available: true }])
+    thinkingCapabilitiesForModel.mockResolvedValue({ levels: ['low', 'medium', 'high'], offMode: 'supported' })
+    const first = renderPicker({ conversationId: 'conv-1', providerId: 'p1', model: 'm1' })
+    try {
+      await waitFor(() => expect(trigger()).toHaveTextContent('High'))
+      expect(detectAgents).toHaveBeenCalledTimes(1)
+      expect(thinkingCapabilitiesForModel).toHaveBeenCalledTimes(1)
+
+      // Same device, another conversation with the same builtin model: no duplicate RPCs.
+      first.rerenderWith({ conversationId: 'conv-2', providerId: 'p1', model: 'm1' })
+      await act(async () => {})
+      expect(detectAgents).toHaveBeenCalledTimes(1)
+      expect(thinkingCapabilitiesForModel).toHaveBeenCalledTimes(1)
+
+      // Leave win -> mac -> return to the same live win session: cached scan & thinking capabilities stay warm.
+      first.unmount()
+      selectEnvironmentView('mac', true, {})
+      selectEnvironmentView('win', false, winSession)
+      const back = renderPicker({ conversationId: 'conv-2', providerId: 'p1', model: 'm1' })
+      expect(trigger()).toHaveTextContent('High')
+      await act(async () => {})
+      expect(detectAgents).toHaveBeenCalledTimes(1)
+      expect(thinkingCapabilitiesForModel).toHaveBeenCalledTimes(1)
+      back.unmount()
+    } finally {
+      selectEnvironmentView('', true)
+    }
+  })
 })

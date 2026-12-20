@@ -8,6 +8,7 @@ beforeEach(() => {
 })
 
 const openExternal = vi.fn(() => Promise.resolve())
+const onAutomationRun = vi.fn(() => Promise.resolve(() => {}))
 vi.mock('../api/tauri', () => ({
   api: {
     get openExternal() {
@@ -16,7 +17,9 @@ vi.mock('../api/tauri', () => ({
     get openLocalFile() {
       return vi.fn(() => Promise.resolve())
     },
-    onAutomationRun: () => Promise.resolve(() => {}),
+    get onAutomationRun() {
+      return onAutomationRun
+    },
   },
   isTauriRuntime: () => true,
 }))
@@ -813,6 +816,47 @@ describe('ToolCallBlock', () => {
     expect(screen.getByText('打开工作流')).toBeInTheDocument()
     await user.click(screen.getByText('打开工作流'))
     expect(window.location.hash).toBe('#chat/automations/auto-1')
+  })
+
+  it('only subscribes onAutomationRun for running or pending automation blocks, never settled history cards', () => {
+    onAutomationRun.mockClear()
+    const { rerender } = render(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'automation_run',
+          source: 'native',
+          status: 'success',
+          arguments: { id: 'auto-1' },
+          structured_content: {
+            type: 'automation_run',
+            automationId: 'auto-1',
+            runId: 'run-history-1',
+            name: '历史工作流',
+            nodes: [{ nodeId: 'a1', nodeType: 'action.agent', status: 'success' }],
+          },
+        })}
+      />,
+    )
+    expect(onAutomationRun).not.toHaveBeenCalled()
+
+    rerender(
+      <ToolCallBlock
+        toolCall={buildToolCall({
+          toolName: 'automation_run',
+          source: 'native',
+          status: 'running',
+          arguments: { id: 'auto-1' },
+          structured_content: {
+            type: 'automation_run',
+            automationId: 'auto-1',
+            runId: 'run-live-1',
+            name: '运行中工作流',
+            nodes: [{ nodeId: 'a1', nodeType: 'action.agent', status: 'running' }],
+          },
+        })}
+      />,
+    )
+    expect(onAutomationRun).toHaveBeenCalledTimes(1)
   })
 
   it.each([

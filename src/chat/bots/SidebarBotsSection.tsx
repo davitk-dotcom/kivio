@@ -623,7 +623,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     }
   }
   const isRunning = (row: SidebarBotRow) => row.editable
-    ? (!!row.bot.homeConversationId && generatingConversationIds.has(row.bot.homeConversationId))
+    ? Boolean(row.editable.runningCount)
+      || (!!row.bot.homeConversationId && generatingConversationIds.has(row.bot.homeConversationId))
       || (topicsByBot.get(row.bot.id) ?? []).some(c => generatingConversationIds.has(c.id))
     : !!row.running
   const priority = (row: SidebarBotRow) =>

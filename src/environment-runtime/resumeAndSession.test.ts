@@ -20,7 +20,11 @@ import {
 } from './model'
 import {
   CLIENT_PING_FRAME,
+  DEFAULT_RPC_TIMEOUT_MS,
+  FRAME_PART_ASSEMBLY_TTL_MS,
   IdleOnlyClientPingController,
+  MAX_CONCURRENT_FRAME_PARTS,
+  MAX_TOTAL_FRAME_PART_BYTES,
   openEnvironmentRpcSession,
   SlidingWindowAckTracker,
   type EnvironmentRpcSession,
@@ -708,6 +712,162 @@ describe('mutation receipt recovery', () => {
       expect(ws.sent).toEqual([])
       session.sendFrame({ type: 'shell_ack', sequence: 88 })
       expect(ws.sent.map(s => JSON.parse(s))).toMatchObject([{ type: 'shell_ack', sequence: 88 }])
+    } finally {
+      session.close()
+    }
+  })
+
+  it('enforces default RPC timeout on stalled half-open fetches and aborts in-flight idempotent writes immediately on session.close()', async () => {
+    vi.useFakeTimers()
+    expect(DEFAULT_RPC_TIMEOUT_MS).toBe(30_000)
+    let capturedSignal: AbortSignal | null | undefined
+    const ws = new MockWebSocket()
+    const session = connect(async (_input, init) => {
+      capturedSignal = init?.signal
+      return new Promise<Response>(() => {})
+    }, true, ws)
+    try {
+      // 1. Read RPC hangs on half-open TCP -> times out at DEFAULT_RPC_TIMEOUT_MS (30s)
+      const stalledRead = session.invokeRpc('chat_get_conversations', {}).catch(e => e)
+      // Keep WS alive with pongs so pingTimeout does not fire first.
+      for (let t = 0; t < 6; t++) {
+        await vi.advanceTimersByTimeAsync(5_000)
+        const last = ws.sent.at(-1)
+        if (last) {
+          const parsed = JSON.parse(last) as { probeId?: string }
+          if (parsed.probeId) ws.receive({ type: 'probe_ack', probeId: parsed.probeId })
+        }
+      }
+      expect(capturedSignal?.aborted).toBe(true)
+      expect(await stalledRead).toMatchObject({ _tag: 'ConnectionTransientError', reason: 'timeout' })
+
+      // 2. Idempotent write RPC hanging on half-open TCP -> immediately aborted by session.close()
+      let writeSignal: AbortSignal | null | undefined
+      const ws2 = new MockWebSocket()
+      const session2 = connect(async (_input, init) => {
+        writeSignal = init?.signal
+        return new Promise<Response>(() => {})
+      }, true, ws2)
+      const stalledWrite = session2.invokeRpc('chat_send_message', { text: 'hi' }, { commandId: 'cmd-half-open' }).catch(e => e)
+      await vi.waitFor(() => expect(writeSignal).toBeDefined())
+      expect(writeSignal?.aborted).toBe(false)
+      session2.close()
+      expect(writeSignal?.aborted).toBe(true)
+      expect(await stalledWrite).toMatchObject({ name: 'UnconfirmedCommandError' })
+    } finally {
+      session.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('bounds FramePart buffers by max concurrent partId count (64), total buffered bytes (32 MiB), and assembly TTL', () => {
+    vi.useFakeTimers()
+    expect(MAX_CONCURRENT_FRAME_PARTS).toBe(64)
+    expect(MAX_TOTAL_FRAME_PART_BYTES).toBe(32 * 1024 * 1024)
+    expect(FRAME_PART_ASSEMBLY_TTL_MS).toBe(30_000)
+
+    let monoNow = 0
+    const ws = new MockWebSocket()
+    const received: Array<Record<string, unknown>> = []
+    const session = openEnvironmentRpcSession({
+      prepared: {
+        environmentId: 'env-parts',
+        label: 'Parts Host',
+        target: { kind: 'Direct', environmentId: 'env-parts', label: 'Parts Host', connectionId: 'c1' },
+        httpBaseUrl: 'https://host.example.com',
+        socketUrl: 'wss://host.example.com/ws/v1',
+        httpAuthorization: { kind: 'Bearer', token: 'tok' },
+      },
+      auth: new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() }),
+      createWebSocket: () => ws,
+      monotonicNow: () => monoNow,
+      maxTotalFramePartBytes: 128,
+      framePartAssemblyTtlMs: 5_000,
+    })
+    session.subscribeFrames((frame) => received.push(frame))
+    ws.open()
+    ws.receive({ type: 'hello', protocolVersion: 1, environmentId: 'env-parts' })
+    received.length = 0
+
+    try {
+      // 1. Concurrent partId limit (64): 65th incomplete partId evicts part-0 so late part-0 final is dropped,
+      //    while part-64 completes cleanly.
+      const wsCap = new MockWebSocket()
+      const capReceived: Array<Record<string, unknown>> = []
+      const capSession = openEnvironmentRpcSession({
+        prepared: session.prepared,
+        auth: new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() }),
+        createWebSocket: () => wsCap,
+        monotonicNow: () => monoNow,
+      })
+      capSession.subscribeFrames((frame) => capReceived.push(frame))
+      wsCap.open()
+      wsCap.receive({ type: 'hello', protocolVersion: 1, environmentId: 'env-parts' })
+      capReceived.length = 0
+      for (let i = 0; i <= MAX_CONCURRENT_FRAME_PARTS; i++) {
+        wsCap.receive({ _tag: 'FramePart', partId: `part-${i}`, chunk: `{"type":"shell_event","id":${i}`, final: false })
+      }
+      wsCap.receive({ _tag: 'FramePart', partId: 'part-0', chunk: '}', final: true })
+      wsCap.receive({ _tag: 'FramePart', partId: `part-${MAX_CONCURRENT_FRAME_PARTS}`, chunk: '}', final: true })
+      expect(capReceived).toEqual([{ type: 'shell_event', id: MAX_CONCURRENT_FRAME_PARTS }])
+      capSession.close()
+
+      // 2. Total buffered bytes cap (128 bytes): oversized single part is dropped, and overflowing total budget evicts oldest.
+      ws.receive({ _tag: 'FramePart', partId: 'too-big', chunk: 'x'.repeat(200), final: false })
+      ws.receive({ _tag: 'FramePart', partId: 'too-big', chunk: '}', final: true })
+      expect(received).toEqual([])
+
+      ws.receive({ _tag: 'FramePart', partId: 'old-bytes', chunk: '{"type":"shell_event","pad":"' + 'a'.repeat(50), final: false })
+      ws.receive({ _tag: 'FramePart', partId: 'new-bytes', chunk: '{"type":"shell_event","pad":"' + 'b'.repeat(50), final: false })
+      // Adding another 50 bytes to new-bytes stays <= 128 only after evicting old-bytes!
+      ws.receive({ _tag: 'FramePart', partId: 'new-bytes', chunk: '","ok":true}', final: true })
+      ws.receive({ _tag: 'FramePart', partId: 'old-bytes', chunk: '"}', final: true })
+      expect(received).toEqual([{ type: 'shell_event', pad: 'b'.repeat(50), ok: true }])
+      received.length = 0
+
+      // 3. TTL cleanup: incomplete part expires after 5_000ms and late final is dropped.
+      ws.receive({ _tag: 'FramePart', partId: 'stale-ttl', chunk: '{"type":"shell_event","v":', final: false })
+      monoNow += 5_001
+      vi.advanceTimersByTime(5_001)
+      ws.receive({ _tag: 'FramePart', partId: 'stale-ttl', chunk: '1}', final: true })
+      expect(received).toEqual([])
+    } finally {
+      session.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('anchors sliding-window shell_ack to shell_snapshot bootstrap sequence so 16-event window never deadlocks', () => {
+    const ws = new MockWebSocket()
+    const session = openEnvironmentRpcSession({
+      prepared: {
+        environmentId: 'env-ack',
+        label: 'Ack Host',
+        target: { kind: 'Direct', environmentId: 'env-ack', label: 'Ack Host', connectionId: 'c-ack' },
+        httpBaseUrl: 'https://host.example.com',
+        socketUrl: 'wss://host.example.com/ws/v1',
+        httpAuthorization: { kind: 'Bearer', token: 'tok' },
+      },
+      auth: new EnvironmentAuthorizationService({ vault: createMemoryCredentialVault() }),
+      createWebSocket: () => ws,
+    })
+    try {
+      ws.open()
+      ws.receive({ type: 'hello', protocolVersion: 1, environmentId: 'env-ack', ackWindow: 16 })
+      ws.receive({ type: 'shell_snapshot', sequence: 100, snapshot: { snapshotSequence: 100, threads: [], projects: [], sets: [], bots: [] } })
+
+      // Simulate React batching events 101..103 into one effect commit, followed by 104..116:
+      for (let seq = 101; seq <= 116; seq += 1) {
+        ws.receive({ type: 'shell_event', sequence: seq })
+      }
+      session.sendFrame({ type: 'shell_ack', sequence: 103 })
+      expect(ws.sent).toEqual([])
+
+      // At sequence 116 (116 - 100 === 16 >= ackWindow), shell_ack MUST flush immediately!
+      session.sendFrame({ type: 'shell_ack', sequence: 116 })
+      expect(ws.sent.map((raw) => JSON.parse(raw))).toEqual([
+        { type: 'shell_ack', streamId: 'shell', sequence: 116, count: 16 },
+      ])
     } finally {
       session.close()
     }

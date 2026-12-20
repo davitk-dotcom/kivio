@@ -473,4 +473,62 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     )
     expect(screen.getByText(/全权设备会话（DPoP）/)).toBeTruthy()
   })
+
+  it('rolls back pendingOrders when reorderRoutes fails and clears dragging state on dragEnd', async () => {
+    const registry = getSharedEnvironmentRegistry()
+    const entriesMap = (registry as unknown as { entries: Map<string, ConnectionCatalogEntry> }).entries
+    entriesMap.set('env-reorder', {
+      target: {
+        kind: 'KivioLink',
+        environmentId: 'env-reorder',
+        label: 'Reorder Rig',
+      },
+      profile: null,
+      enabled: true,
+      alternateRoutes: [
+        {
+          target: {
+            kind: 'Direct',
+            environmentId: 'env-reorder',
+            label: 'Reorder Rig',
+            connectionId: 'direct:env-reorder',
+          },
+          profile: {
+            kind: 'DirectProfile',
+            connectionId: 'direct:env-reorder',
+            environmentId: 'env-reorder',
+            label: 'Reorder Rig',
+            httpBaseUrl: 'https://rig.example.com',
+            wsBaseUrl: 'wss://rig.example.com',
+            learned: false,
+          },
+        },
+      ],
+    })
+    ;(registry as unknown as { notify: () => void }).notify()
+
+    const reorderSpy = vi.spyOn(registry, 'reorderRoutes').mockRejectedValueOnce(new Error('reorder failed'))
+    render(<KivioLinkEnvironmentsSection lang="en" />)
+
+    fireEvent.click(screen.getByRole('button', { name: /device details for reorder rig/i }))
+    const list = screen.getByRole('list', { name: 'Reorder Rig routes' })
+    const initialOrder = Array.from(list.querySelectorAll('li')).map((li) => li.textContent)
+    expect(initialOrder).toHaveLength(2)
+
+    // Start dragging row 0 then cancel via dragEnd — dropping on row 1 afterwards must not trigger reorder
+    const items = list.querySelectorAll('li')
+    fireEvent.dragStart(items[0])
+    fireEvent.dragEnd(items[0])
+    fireEvent.drop(items[1])
+    expect(reorderSpy).not.toHaveBeenCalled()
+
+    // Click Move route up on the second route: reorder fails and optimistic order rolls back
+    const moveUpButtons = screen.getAllByRole('button', { name: 'Move route up' })
+    fireEvent.click(moveUpButtons[1])
+    await waitFor(() => expect(reorderSpy).toHaveBeenCalledOnce())
+    await waitFor(() => {
+      const afterOrder = Array.from(list.querySelectorAll('li')).map((li) => li.textContent)
+      expect(afterOrder).toEqual(initialOrder)
+    })
+  })
 })

@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Check } from 'lucide-react'
 import { useT } from '../../components/i18n'
 import { derivePermissionModes } from './permissionModes'
@@ -8,6 +8,7 @@ import type { AgentRuntimeConfig, DetectedExternalAgent } from '../types'
 import { usePopoverMenu } from '../usePopoverMenu'
 
 interface PermissionPickerProps {
+  conversationId?: string | null
   agentRuntime: AgentRuntimeConfig
   externalAgent?: DetectedExternalAgent
   /** Built-in agent tool-approval policy. */
@@ -24,6 +25,7 @@ interface PermissionPickerProps {
  * conversation: that CLI's own sandbox/permission levels (the composer no longer has a mode pill).
  */
 function PermissionPickerBase({
+  conversationId,
   agentRuntime,
   externalAgent,
   approvalPolicy,
@@ -36,6 +38,7 @@ function PermissionPickerBase({
   const [open, setOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   usePopoverMenu(open, () => setOpen(false), menuRef)
+  useEffect(() => { setOpen(false) }, [conversationId])
   const maxH = usePopoverMaxHeight(open, menuRef, 'down', 320)
 
   const { options, current } = useMemo(

@@ -274,13 +274,41 @@ export function applySideAskStreamEvent(event: SideAskStreamEvent) {
 }
 
 let streamListenPromise: Promise<void> | null = null
+let streamUnlisten: (() => void) | null = null
+let streamListenGen = 0
+
+export function disposeSideAskStreamListener() {
+  streamListenGen += 1
+  streamListenPromise = null
+  const unlisten = streamUnlisten
+  streamUnlisten = null
+  try {
+    unlisten?.()
+  } catch {
+    // Ignore teardown errors when the underlying event channel is already closed.
+  }
+}
+
 export function ensureSideAskStreamListener(): Promise<void> {
   if (!streamListenPromise) {
+    const gen = ++streamListenGen
     streamListenPromise = chatApi.onSideAskStream(applySideAskStreamEvent)
-      .then(() => {})
+      .then((unlisten) => {
+        if (gen !== streamListenGen) {
+          try {
+            unlisten()
+          } catch {
+            // Ignore late-resolved cleanup errors.
+          }
+          return
+        }
+        streamUnlisten = unlisten
+      })
       .catch((err) => {
         console.error('[side-ask] failed to subscribe stream event:', err)
-        streamListenPromise = null
+        if (gen === streamListenGen) {
+          streamListenPromise = null
+        }
       })
   }
   return streamListenPromise
@@ -288,10 +316,10 @@ export function ensureSideAskStreamListener(): Promise<void> {
 
 export function resetSideAskSessionsForTest() {
   cancelScheduledDeltaFlush()
+  disposeSideAskStreamListener()
   pendingDeltas.clear()
   sessions.clear()
   requestToSession.clear()
-  streamListenPromise = null
   emitAllChanges()
 }
 

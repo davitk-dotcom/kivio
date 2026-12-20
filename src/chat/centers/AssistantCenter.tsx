@@ -18,13 +18,14 @@ import {
 import { api, type ModelProvider } from '../../api/tauri'
 import { getSettingsCached } from '../../api/settingsCache'
 import { Button, IconButton } from '../../components/Button'
-import { isProviderEnabled } from '../../settings/public/providers'
-import { Checkbox, Input, SearchInput, Select, TextArea } from '../../settings/public/controls'
+import { Checkbox, Input, SearchInput, TextArea } from '../../settings/public/controls'
 import { useLang, useT } from '../../components/i18n'
 import { AgentIcon } from '../../settings/public/icons'
 import { chatApi } from '../api'
+import { confirmDiscardDraftExit } from '../draftLifecycle'
+import { BuiltinProviderModelFields } from '../RuntimeConfigFields'
 import { AssistantAvatar } from './AssistantAvatar'
-import { kbListLibraries, type KnowledgeLibrary } from '../knowledge/knowledgeBase'
+import { kbListLibraries, type KnowledgeLibrary } from '../knowledge/public/api'
 import type { ChatAssistant, SkillMeta } from '../types'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useWindowStore } from '../../utils/windowStore'
@@ -108,11 +109,6 @@ function assistantMatches(assistant: ChatAssistant, query: string) {
     .join('\n')
     .toLowerCase()
   return text.includes(query)
-}
-
-function providerModels(provider?: ModelProvider): string[] {
-  if (!provider) return []
-  return provider.enabledModels.length > 0 ? provider.enabledModels : provider.availableModels
 }
 
 function suiteStats(assistant: ChatAssistant) {
@@ -254,11 +250,15 @@ export function AssistantCenter({
   const view: CenterView = session.editing ? 'edit' : localView === 'edit' ? 'list' : localView
   const bannerError = (session.editing ? session.error : '') || error
 
+  const loadSeqRef = useRef(0)
+
   const loadAssistants = useCallback(async (preferredId?: string | null) => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     setError('')
     try {
       const data = await chatApi.getAssistants()
+      if (!mounted.current || seq !== loadSeqRef.current) return
       setAssistants(data)
       const open = assistantDraftStore.getSnapshot()
       if (open.editing && open.draft) {
@@ -269,20 +269,23 @@ export function AssistantCenter({
       const selected = data.find((assistant) => assistant.id === nextSelectedId) ?? null
       setSelectedId(selected?.id ?? null)
     } catch (err) {
+      if (!mounted.current || seq !== loadSeqRef.current) return
       setError(typeof err === 'string' ? err : (err as Error).message || t.chatAssistantLoadFailed)
     } finally {
-      setLoading(false)
+      if (mounted.current && seq === loadSeqRef.current) setLoading(false)
     }
   }, [currentAssistantId, t])
 
   const loadProviders = useCallback(async () => {
     try {
       const settings = await getSettingsCached()
+      if (!mounted.current) return
       setProviders(settings.providers || [])
       setMcpServers(
         (settings.chatTools?.servers ?? []).map((server) => ({ id: server.id, name: server.name })),
       )
     } catch {
+      if (!mounted.current) return
       setProviders([])
       setMcpServers([])
     }
@@ -295,9 +298,17 @@ export function AssistantCenter({
 
   // 对话搭建落库后会发 chat-assistants-changed,刷新列表让新专家实时出现。
   useEffect(() => {
-    const unlistenPromise = api.onChatAssistantsChanged(() => void loadAssistants())
+    let cancelled = false
+    let unlisten: (() => void) | undefined
+    void api.onChatAssistantsChanged(() => {
+      if (!cancelled) void loadAssistants()
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
+    }).catch(() => {})
     return () => {
-      void unlistenPromise.then((unlisten) => unlisten())
+      cancelled = true
+      unlisten?.()
     }
   }, [loadAssistants])
 
@@ -326,13 +337,6 @@ export function AssistantCenter({
     })
   }, [assistants, query, tab])
 
-  const enabledProviders = useMemo(
-    () => providers.filter(isProviderEnabled),
-    [providers],
-  )
-
-  const selectedProvider = providers.find((provider) => provider.id === (draft?.provider_id ?? draft?.providerId))
-  const models = providerModels(selectedProvider)
   const draftMcpIds = assistantMcpIds(draft)
   const draftSkillIds = assistantSkillIds(draft)
   const draftLibraryIds = draft?.knowledge_base_ids ?? draft?.knowledgeBaseIds ?? []
@@ -354,6 +358,22 @@ export function AssistantCenter({
     beginAssistantEdit(blank, false)
     setSelectedId(blank.id)
     setError('')
+  }
+
+  const handleBackFromEdit = () => {
+    const snap = assistantDraftStore.getSnapshot()
+    const nextView: CenterView = selectedAssistant ? 'detail' : 'list'
+    if (snap.editing && snap.revision !== snap.acknowledgedRevision) {
+      void confirmDiscardDraftExit({ lang, reason: 'unsaved' }).then((confirmed) => {
+        if (!confirmed) return
+        if (assistantDraftStore.getSnapshot().session !== snap.session) return
+        abandonAssistantEdit()
+        if (mounted.current) setView(nextView)
+      })
+      return
+    }
+    abandonAssistantEdit()
+    setView(nextView)
   }
 
   const leaveEditIfSettled = (saved: ChatAssistant | null, editingSession: number) => {
@@ -763,10 +783,7 @@ export function AssistantCenter({
               <IconButton
                 size="md"
                 variant="ghost"
-                onClick={() => {
-                  abandonAssistantEdit()
-                  setView(selectedAssistant ? 'detail' : 'list')
-                }}
+                onClick={handleBackFromEdit}
                 label={t.chatAssistantBack}
               >
                 <ArrowLeft size={16} />
@@ -900,36 +917,17 @@ export function AssistantCenter({
             <div className="grid gap-4 lg:grid-cols-3">
               <section className="kv-ext-panel space-y-3">
                 <div className="kv-ext-panel-title !mb-0">{t.chatAssistantRunSettings}</div>
-                <label className="block">
-                  <span className="mb-1 block text-[11.5px] text-[var(--text-muted)]">{t.chatAssistantModelProvider}</span>
-                  <Select
-                    value={draft.provider_id ?? ''}
-                    onChange={(providerId) => {
-                      const provider = providers.find((item) => item.id === providerId)
-                      updateDraft('provider_id', providerId)
-                      updateDraft('model', providerModels(provider)[0] ?? '')
-                    }}
-                    options={[
-                      { value: '', label: t.chatAssistantFollowChatDefault },
-                      ...enabledProviders.map((provider) => ({
-                        value: provider.id,
-                        label: provider.name,
-                      })),
-                    ]}
-                  />
-                </label>
-                <label className="block">
-                  <span className="mb-1 block text-[11.5px] text-[var(--text-muted)]">{t.sectionModel}</span>
-                  <Select
-                    value={draft.model ?? ''}
-                    onChange={(model) => updateDraft('model', model)}
-                    options={
-                      draft.provider_id
-                        ? models.map((model) => ({ value: model, label: model }))
-                        : [{ value: '', label: t.chatAssistantFollowChatDefault }]
-                    }
-                  />
-                </label>
+                <BuiltinProviderModelFields
+                  providers={providers}
+                  providerId={draft.provider_id ?? ''}
+                  model={draft.model ?? ''}
+                  providerLabel={t.chatAssistantModelProvider}
+                  modelLabel={t.sectionModel}
+                  defaultLabel={t.chatAssistantFollowChatDefault}
+                  onChange={(providerId, model) => {
+                    updateAssistantDraft((prev) => ({ ...prev, provider_id: providerId, model }))
+                  }}
+                />
               </section>
 
               <section className="kv-ext-panel space-y-3">

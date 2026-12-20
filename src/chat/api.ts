@@ -1267,15 +1267,27 @@ const mockChatApi = {
   },
 }
 
+export interface SidebarPendingInteraction {
+  conversationId: string
+  runId: string
+  interactionId: string
+  kind: 'approval' | 'consent' | 'input'
+}
+
 export interface SidebarConversations {
   conversations: ConversationListItem[]
   delegatedParents: Record<string, ConversationListItem>
+  runningConversationIds?: string[]
+  pendingInteractions?: SidebarPendingInteraction[]
 }
 
 // The sidebar and project route can request the same list during one commit.
 // Only share that burst. A later invalidation (especially after a mutation)
 // must start its own read even if the first network response is still pending.
 const projectReads = new WeakMap<EnvironmentView, { session: number; promise: Promise<ChatProject[]> }>()
+// Track the originating EnvironmentView for in-flight side-ask streams so
+// cancelSideAsk binds to the originating host even if the active environment switches.
+const sideAskRequestOwners = new Map<string, EnvironmentView>()
 
 // Capture the editor lease once. Cross-device summaries use targetedCommand
 // instead. The owner comes from the authenticated endpoint, never the payload.
@@ -1307,6 +1319,12 @@ export function chatApiFor(view?: EnvironmentView) {
     return {
       conversations: result.conversations.map(owned),
       delegatedParents: Object.fromEntries(Object.entries(result.delegatedParents ?? {}).map(([id, row]) => [id, owned(row)])),
+      ...(Array.isArray(result.runningConversationIds)
+        ? { runningConversationIds: result.runningConversationIds.filter((id): id is string => typeof id === 'string') }
+        : {}),
+      ...(Array.isArray(result.pendingInteractions)
+        ? { pendingInteractions: result.pendingInteractions }
+        : {}),
     }
   },
 
@@ -2064,7 +2082,8 @@ export function chatApiFor(view?: EnvironmentView) {
 
   async optimizePrompt(text: string, conversationId?: string | null): Promise<string> {
     if (!isTauriRuntime()) return mockChatApi.optimizePrompt(text)
-    return invoke<string>('chat_optimize_prompt', {
+    const run = view ? entityInvokeFor(view) : invokeEntity
+    return run<string>('chat_optimize_prompt', {
       text,
       conversationId: conversationId ?? null,
     })
@@ -2085,12 +2104,23 @@ export function chatApiFor(view?: EnvironmentView) {
         model: request.model ?? 'preview',
       }
     }
-    return invoke<SideAskStreamResult>('chat_side_ask_stream', { request })
+    const owner = view ?? environmentView()
+    const run = entityInvokeFor(owner)
+    sideAskRequestOwners.set(request.requestId, owner)
+    try {
+      return await run<SideAskStreamResult>('chat_side_ask_stream', { request })
+    } finally {
+      if (sideAskRequestOwners.get(request.requestId) === owner) {
+        sideAskRequestOwners.delete(request.requestId)
+      }
+    }
   },
 
   async cancelSideAsk(requestId: string): Promise<boolean> {
     if (!isTauriRuntime()) return false
-    return invoke<boolean>('chat_side_ask_cancel', { requestId })
+    const owner = sideAskRequestOwners.get(requestId) ?? view
+    const run = owner ? entityInvokeFor(owner) : invokeEntity
+    return run<boolean>('chat_side_ask_cancel', { requestId })
   },
 
   async onSideAskStream(cb: (event: SideAskStreamEvent) => void): Promise<UnlistenFn> {

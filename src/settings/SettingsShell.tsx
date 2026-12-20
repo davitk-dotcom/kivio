@@ -36,7 +36,7 @@ import { useSettingsUpdateController } from './useSettingsUpdateController'
 import { useSettingsOcrDownloads } from './useSettingsOcrDownloads'
 import { useSettingsPermissions } from './useSettingsPermissions'
 import { applyProviderDraftIntent, type ProviderDraftIntent } from './providerDraftIntents'
-import { i18n, LangContext, type Lang } from '../components/i18n'
+import { LangContext, useLocale, type Lang } from '../components/i18n'
 import { KivioMarkIcon, ComputerIcon } from './NavIcons'
 import { formatHotkeyError, getPlatform } from './utils'
 import { type ProviderPreset } from './providerPresets'
@@ -69,6 +69,8 @@ import { useSettingsOnboardingController } from './useSettingsOnboardingControll
 import { ModelDetailDrawer } from './ModelDetailDrawer'
 import { ProviderModelTestModal } from './ProviderModelTestModal'
 import { Button } from '../components/Button'
+import { Modal } from '../components/Modal'
+import { hasActiveEscapeOverlay } from '../components/escapeStack'
 import { confirmDialog } from '../components/dialogQueue'
 import { ThemeTab } from './tabs/ThemeTab'
 import type { ThemeDefinition } from '../theme/types'
@@ -212,7 +214,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
   const confirmDeleteProviderId = providerModals.deleteId
   const drawerModel = providerModals.drawerModel
   const modelTestProviderId = providerModals.testId
-  const { closePicker, cancelDelete } = providerModals
   const requestWindowFocus = useWindowInteractionFocus()
   useModelDatabase()
   const updates = useSettingsUpdateController(settings ? settings.autoCheckUpdate : null)
@@ -296,7 +297,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     committed: () => onSettingsChangeRef.current(),
     navigate: () => { window.location.hash = '#chat/onboarding' },
   }, lang)
-  const t = i18n[lang]
+  const t = useLocale(lang)
   const controllerSaveError = editorView.saveError.startsWith('Settings conflict: ')
     ? `${lang === 'zh' ? '设置冲突：' : 'Settings conflict: '}${editorView.saveError.slice('Settings conflict: '.length)}`
     : editorView.saveError.startsWith('Save failed: ')
@@ -497,6 +498,26 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
         closed = true
         onClose()
       }, options)
+      if (
+        !closed
+        && options?.waitForSave !== false
+        && editorController.snapshot.conflicts.length === 0
+        && editorController.snapshot.saveError
+      ) {
+        const discard = await confirmDialog({
+          title: lang === 'zh' ? '保存设置失败' : 'Failed to save settings',
+          message: lang === 'zh'
+            ? `${editorController.snapshot.saveError}\n\n放弃未保存修改并关闭？`
+            : `${editorController.snapshot.saveError}\n\nDiscard unsaved changes and close?`,
+          confirmLabel: lang === 'zh' ? '放弃并关闭' : 'Discard & close',
+          danger: true,
+        })
+        if (discard) {
+          editorController.discardUnsavedChanges()
+          closed = true
+          onClose()
+        }
+      }
       return closed
     })()
     closeRequestRef.current = run
@@ -518,7 +539,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     })
   }, [])
 
-  // 全局键盘：Esc 关闭、Cmd/Ctrl+S 立即 flush；弹窗打开时优先处理弹窗内的 Esc
+  // 全局键盘：Esc 关闭、Cmd/Ctrl+S 立即 flush；弹窗/菜单打开时交由统一 LIFO Escape Stack / 原生 <dialog> 处理
   useEffect(() => {
     if (!active) return
     const handler = (e: KeyboardEvent) => {
@@ -527,27 +548,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       // 捕获阶段在这里先接住会把整个设置页关掉（即便焦点落在弹窗外或 body 上）。
       if (
         (e.target instanceof Element && e.target.closest('dialog[open], [data-own-escape]')) ||
-        (e.key === 'Escape' && document.querySelector('dialog[open], [data-own-escape]'))
+        (e.key === 'Escape' && (hasActiveEscapeOverlay() || document.querySelector('dialog[open], [data-own-escape]')))
       ) return
-
-      if (modelPickerProviderId) {
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          e.stopPropagation()
-          closePicker()
-        }
-        return
-      }
-
-      // 删除供应商弹窗：Esc 取消；不绑定 Enter，避免误触发破坏性删除
-      if (confirmDeleteProviderId) {
-        if (e.key === 'Escape') {
-          e.preventDefault()
-          e.stopPropagation()
-          cancelDelete()
-        }
-        return
-      }
 
       if (e.key === 'Escape') {
         void handleCloseRequest()
@@ -562,10 +564,6 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
     active,
     handleCloseRequest,
     recordingTarget,
-    confirmDeleteProviderId,
-    modelPickerProviderId,
-    closePicker,
-    cancelDelete,
     hasUnsavedChanges,
     persistSettingsNow,
   ])
@@ -1166,6 +1164,37 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             </header>
           )}
 
+          {editorView.conflicts.length > 0 && (
+            <div
+              role="alert"
+              className="mx-6 mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/30 bg-[var(--danger-soft)] px-3.5 py-2.5 text-[12px] text-[var(--text)]"
+            >
+              <div className="min-w-0 flex-1 break-words">
+                <strong className="mr-1.5 font-semibold text-danger">
+                  {lang === 'zh' ? '设置冲突' : 'Settings conflict'}
+                </strong>
+                <span>{controllerSaveError}</span>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => editorController.resolveConflictsWithRemote()}
+                  data-tauri-drag-region="false"
+                >
+                  {lang === 'zh' ? '采用最新设置' : 'Use latest settings'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => void editorController.overwriteConflictsWithLocal()}
+                  data-tauri-drag-region="false"
+                >
+                  {lang === 'zh' ? '以当前修改覆盖' : 'Overwrite with local'}
+                </Button>
+              </div>
+            </div>
+          )}
+
           <div
             className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isPluginsTab ? ' kv-scroll--fill' : ''}${isPluginsTab ? ' kv-scroll--plugins' : ''}`}
           >
@@ -1489,7 +1518,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
             })()}
           </div>
 
-          <ErrorNotice message={visibleSaveError} />
+          <ErrorNotice message={editorView.conflicts.length > 0 ? (providerCatalog.error ? visibleSaveError : null) : visibleSaveError} />
           <ErrorNotice message={visibleSaveError ? null : saveWarning} tone="warning" />
 
         </main>
@@ -1561,30 +1590,34 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       })()}
       {/* 删除提供商确认弹窗 */}
       {confirmDeleteProviderId && (
-        <div className="kv-modal-backdrop" data-tauri-drag-region="false">
-          <div className="kv-modal space-y-3">
-            <h3 className="text-[14px] font-semibold">{t.confirmDeleteProvider}</h3>
-            <p className="kv-panel-body">{t.confirmDeleteProviderDesc}</p>
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                onClick={providerModals.cancelDelete}
-                data-tauri-drag-region="false"
-              >
-                {t.cancel}
-              </Button>
-              <Button
-                variant="danger"
-                onClick={() => {
-                  if (confirmDeleteProviderId) deleteProvider(confirmDeleteProviderId)
-                  providerModals.cancelDelete()
-                }}
-                data-tauri-drag-region="false"
-              >
-                {t.deleteProvider}
-              </Button>
-            </div>
+        <Modal
+          open
+          onClose={providerModals.cancelDelete}
+          role="alertdialog"
+          className="space-y-3"
+          ariaLabel={t.confirmDeleteProvider}
+        >
+          <h3 className="text-[14px] font-semibold">{t.confirmDeleteProvider}</h3>
+          <p className="kv-panel-body">{t.confirmDeleteProviderDesc}</p>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button
+              onClick={providerModals.cancelDelete}
+              data-tauri-drag-region="false"
+            >
+              {t.cancel}
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                if (confirmDeleteProviderId) deleteProvider(confirmDeleteProviderId)
+                providerModals.cancelDelete()
+              }}
+              data-tauri-drag-region="false"
+            >
+              {t.deleteProvider}
+            </Button>
           </div>
-        </div>
+        </Modal>
       )}
     </>
   )
