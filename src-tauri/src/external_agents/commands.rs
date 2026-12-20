@@ -184,7 +184,9 @@ async fn refresh_availability(app: &AppHandle, state: &AppState) -> Vec<Detected
         .or_else(|| load_availability_snapshot(app, state))
         .unwrap_or_default();
     let scan = scan_availability(AGENT_DEFS, &previous).await;
-    if scan.complete {
+    // 只要全部 CLI 都有结果（刚探完的或维护期间沿用上次已确认结果的），就回写缓存，
+    // 避免另一个 CLI 正在安装时把已完成更新的结果整包丢弃。
+    if scan.complete || scan.agents.len() >= AGENT_DEFS.len() {
         discovery
             .set_cached_detected_agents(AVAILABILITY_CACHE_KEY.to_string(), scan.agents.clone());
         save_availability_snapshot(app, state, &scan.agents);
@@ -195,6 +197,48 @@ async fn refresh_availability(app: &AppHandle, state: &AppState) -> Vec<Detected
         serde_json::json!({ "agents": &agents }),
     );
     agents
+}
+
+/// 单个 CLI 安装/更新/取消后的精准刷新：只失效并重探该 CLI，原地合并回缓存并推送，
+/// 不清空其他正在运行或检查版本的 CLI 缓存，也不触发全量 10-CLI 重扫。
+pub(crate) async fn refresh_single_availability(
+    app: &AppHandle,
+    state: &AppState,
+    agent_id: &str,
+) -> Option<DetectedAgent> {
+    let def = get_agent_def(agent_id)?;
+    let _guard = state.external_discovery().acquire_availability_probe().await;
+    let discovery = state.external_discovery();
+    let mut list = discovery
+        .get_cached_detected_agents(AVAILABILITY_CACHE_KEY, AVAILABILITY_CACHE_TTL)
+        .or_else(|| load_availability_snapshot(app, state))
+        .unwrap_or_default();
+    if let Some(prev_path) = list
+        .iter()
+        .find(|agent| agent.id == agent_id)
+        .and_then(|agent| agent.path.as_deref())
+    {
+        crate::external_agents::spawn::invalidate_probe_cache(std::path::Path::new(prev_path));
+    }
+    let updated =
+        crate::external_agents::detection::detect_availability_single(def).await.ok()?;
+    if let Some(slot) = list.iter_mut().find(|agent| agent.id == agent_id) {
+        *slot = updated.clone();
+    } else if !list.is_empty() {
+        list.push(updated.clone());
+    }
+    if list.len() >= AGENT_DEFS.len() {
+        discovery.set_cached_detected_agents(AVAILABILITY_CACHE_KEY.to_string(), list.clone());
+        save_availability_snapshot(app, state, &list);
+    }
+    if !list.is_empty() {
+        let agents = stamp_availability(list);
+        let _ = app.emit(
+            "external-agents-updated",
+            serde_json::json!({ "agents": &agents }),
+        );
+    }
+    Some(updated)
 }
 
 /// 后台重探可用性并广播结果。single-flight 锁用 `try_lock`：已经有人在探就直接算了，

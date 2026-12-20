@@ -77,18 +77,22 @@ impl AntigravityAsset {
         http: &reqwest::Client,
         def: &RuntimeAgentDef,
         plan: &PreparedInstall,
+        cancel: &tokio_util::sync::CancellationToken,
         emit: &impl Fn(String),
-    ) -> Result<(), String> {
+    ) -> Result<super::InstallOutcome, String> {
         const MAX_BYTES: usize = 512 * 1024 * 1024;
         let parent = plan.binary.parent().ok_or("Antigravity CLI 安装路径无效")?;
         emit(format!("正在下载 Antigravity CLI {}", plan.version));
-        let mut response = http
-            .get(self.url.clone())
-            .timeout(Duration::from_secs(INSTALL_TIMEOUT_SECS))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| format!("下载 Antigravity CLI 失败：{e}"))?;
+        let mut response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(super::InstallOutcome::Cancelled),
+            res = http
+                .get(self.url.clone())
+                .timeout(Duration::from_secs(INSTALL_TIMEOUT_SECS))
+                .send() => res
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| format!("下载 Antigravity CLI 失败：{e}"))?,
+        };
         let staged = tempfile::Builder::new()
             .suffix(".exe")
             .tempfile_in(parent)
@@ -97,7 +101,15 @@ impl AntigravityAsset {
         let mut file = tokio::fs::File::from_std(file);
         let mut hasher = Sha512::new();
         let mut bytes = 0;
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(super::InstallOutcome::Cancelled),
+                chunk = response.chunk() => chunk.map_err(|e| e.to_string())?,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
             bytes += chunk.len();
             if bytes > MAX_BYTES {
                 return Err("Antigravity CLI 下载超过大小限制".into());
@@ -123,7 +135,7 @@ impl AntigravityAsset {
         staged
             .persist(&plan.binary)
             .map_err(|e| format!("无法替换 Antigravity CLI：{e}"))?;
-        Ok(())
+        Ok(super::InstallOutcome::Installed)
     }
 }
 
@@ -236,8 +248,7 @@ impl ManagedSource {
     pub fn lock_key(&self) -> Option<String> {
         match self {
             Self::Homebrew { prefix, .. } => Some(format!("brew:{}", resource_path(prefix))),
-            Self::GrokNpm { prefix, .. } => Some(format!("prefix:{}", resource_path(prefix))),
-            Self::Antigravity | Self::Claude => None,
+            Self::Antigravity | Self::Claude | Self::GrokNpm { .. } => None,
         }
     }
 

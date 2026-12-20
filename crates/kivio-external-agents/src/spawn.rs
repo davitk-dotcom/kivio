@@ -762,6 +762,12 @@ pub async fn resolve_binary(def: &RuntimeAgentDef) -> Option<PathBuf> {
     try_resolve_binary(def).await.ok().flatten()
 }
 
+pub async fn resolve_binary_with_version(
+    def: &RuntimeAgentDef,
+) -> Option<(PathBuf, Option<String>)> {
+    try_resolve_binary_with_version(def).await.ok().flatten()
+}
+
 pub async fn external_agent_available(def: &RuntimeAgentDef, local_only: bool) -> bool {
     !crate::overrides::is_disabled(def.id)
         && resolve_binary(def)
@@ -772,6 +778,14 @@ pub async fn external_agent_available(def: &RuntimeAgentDef, local_only: bool) -
 pub async fn try_resolve_binary(
     def: &RuntimeAgentDef,
 ) -> Result<Option<PathBuf>, CliSpawnInterrupted> {
+    Ok(try_resolve_binary_with_version(def)
+        .await?
+        .map(|(path, _)| path))
+}
+
+pub async fn try_resolve_binary_with_version(
+    def: &RuntimeAgentDef,
+) -> Result<Option<(PathBuf, Option<String>)>, CliSpawnInterrupted> {
     // 用户在设置页指定了路径就**只认它**：静默回退到 PATH 会让「我明明指了这个二进制」
     // 与实际跑的东西对不上，比诚实报「未安装」更难查。
     if let Some(path) = crate::overrides::custom_path(def.id) {
@@ -779,14 +793,14 @@ pub async fn try_resolve_binary(
         if !crate::wsl::is_wsl_target(&path) && !path.is_file() {
             return Ok(None);
         }
-        return Ok(probe_executable_cached(&path, def.version_args)
-            .await?
-            .then_some(path));
+        let outcome = probe_executable_cached(&path, def.version_args).await?;
+        return Ok(outcome.executable.then_some((path, outcome.version)));
     }
     for candidate in std::iter::once(def.bin).chain(def.fallback_bins.iter().copied()) {
         for path in which_all(candidate).await {
-            if probe_executable_cached(&path, def.version_args).await? {
-                return Ok(Some(path));
+            let outcome = probe_executable_cached(&path, def.version_args).await?;
+            if outcome.executable {
+                return Ok(Some((path, outcome.version)));
             }
         }
     }
@@ -798,16 +812,19 @@ pub async fn try_resolve_binary(
         };
         let native = directories::UserDirs::new().map(|dirs| dirs.home_dir().join(launcher));
         if let Some(path) = native.filter(|path| path.is_file()) {
-            if probe_executable_cached(&path, def.version_args).await? {
-                return Ok(Some(path));
+            let outcome = probe_executable_cached(&path, def.version_args).await?;
+            if outcome.executable {
+                return Ok(Some((path, outcome.version)));
             }
         }
-        // The npm install plan can succeed before its prefix appears on the desktop process's PATH.
-        if let Some(path) =
-            super::installer::find_global_npm_agent(def, &std::env::vars_os().collect()).await
-        {
-            if probe_executable_cached(&path, def.version_args).await? {
-                return Ok(Some(path));
+    }
+    // 桌面进程继承的 PATH 往往不含 npm 全局目录；所有 npm 渠道 CLI 统一回退到全局 npm prefix。
+    if def.install.npm_package.is_some() {
+        let env = super::installer::runtime_environment();
+        if let Some(path) = super::installer::find_global_npm_agent(def, &env).await {
+            let outcome = probe_executable_cached(&path, def.version_args).await?;
+            if outcome.executable {
+                return Ok(Some((path, outcome.version)));
             }
         }
     }
@@ -831,8 +848,11 @@ pub async fn try_resolve_binary(
         let relative = "DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
         for root in roots.into_iter().flatten() {
             let path = root.join(relative);
-            if path.is_file() && probe_executable_cached(&path, def.version_args).await? {
-                return Ok(Some(path));
+            if path.is_file() {
+                let outcome = probe_executable_cached(&path, def.version_args).await?;
+                if outcome.executable {
+                    return Ok(Some((path, outcome.version)));
+                }
             }
         }
     }
@@ -846,8 +866,9 @@ pub async fn try_resolve_binary(
             directories::UserDirs::new().map(|d| d.home_dir().join(".local/bin/agy"))
         };
         if let Some(path) = path.filter(|p| p.is_file()) {
-            if probe_executable_cached(&path, def.version_args).await? {
-                return Ok(Some(path));
+            let outcome = probe_executable_cached(&path, def.version_args).await?;
+            if outcome.executable {
+                return Ok(Some((path, outcome.version)));
             }
         }
     }
@@ -855,8 +876,9 @@ pub async fn try_resolve_binary(
     // 不插到 PATH 候选前面：本机已经装了 Windows 版 CLI 的人不能被 WSL 里同名二进制抢走。
     for candidate in std::iter::once(def.bin).chain(def.fallback_bins.iter().copied()) {
         if let Some(path) = crate::wsl::linux_bin_unc(candidate).await {
-            if probe_executable_cached(&path, def.version_args).await? {
-                return Ok(Some(path));
+            let outcome = probe_executable_cached(&path, def.version_args).await?;
+            if outcome.executable {
+                return Ok(Some((path, outcome.version)));
             }
         }
     }
@@ -867,24 +889,22 @@ pub async fn try_resolve_binary(
 async fn probe_executable_cached(
     path: &Path,
     version_args: &[&str],
-) -> Result<bool, CliSpawnInterrupted> {
+) -> Result<ProbeOutcome, CliSpawnInterrupted> {
     let key = probe_cache_key(path);
     if let Some(key) = key.as_deref() {
         if let Some(cached) = PROBE_CACHE.lock().ok().and_then(|c| c.get(key).cloned()) {
-            return Ok(cached.executable);
+            return Ok(cached);
         }
     }
     let (ok, version) = probe_executable(path, version_args).await?;
+    let outcome = ProbeOutcome {
+        executable: ok,
+        version,
+    };
     if let (Some(key), Ok(mut cache)) = (key, PROBE_CACHE.lock()) {
-        cache.insert(
-            key,
-            ProbeOutcome {
-                executable: ok,
-                version,
-            },
-        );
+        cache.insert(key, outcome.clone());
     }
-    Ok(ok)
+    Ok(outcome)
 }
 
 /// 探活时顺手记下的 CLI 版本号（`--version` 首行），**不起任何新进程**。
@@ -1162,7 +1182,8 @@ mod tests {
 
         assert!(probe_executable_cached(&binary, &["--version"])
             .await
-            .unwrap());
+            .unwrap()
+            .executable);
         assert_eq!(
             cached_cli_version(&binary).as_deref(),
             Some("test-cli 1.2.3")

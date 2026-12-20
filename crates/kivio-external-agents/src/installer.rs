@@ -292,6 +292,8 @@ async fn prepare_npm_install(
     binary: Option<&Path>,
     installed: Option<(&'static str, PathBuf)>,
     version: Option<&str>,
+    version_error: Option<&str>,
+    cached_manifest: Option<serde_json::Value>,
     environment: BTreeMap<OsString, OsString>,
 ) -> Result<PreparedInstall, String> {
     if super::overrides::custom_path(def.id).is_some() && binary.is_none() {
@@ -310,7 +312,12 @@ async fn prepare_npm_install(
         .ok_or("此原生安装尚无可验证的固定版本命令，请按官方文档维护")?;
     let version = version
         .filter(|value| extract_semver(value).as_deref() == Some(*value))
-        .ok_or("无法确定准确目标版本，请刷新后重试")?;
+        .ok_or_else(|| match version_error {
+            Some(reason) if !reason.is_empty() => {
+                format!("查询最新版本失败（{reason}），请刷新后重试")
+            }
+            _ => "无法确定准确目标版本，请刷新后重试".to_string(),
+        })?;
     let npm = find_npm(&environment).ok_or(if def.id == "claude" && binary.is_none() {
         "未找到 npm。可按官方文档安装 Claude Code 原生版，然后重新扫描"
     } else {
@@ -324,17 +331,22 @@ async fn prepare_npm_install(
         npm_global_prefix(&npm, &environment).await?
     };
     let command_name = if binary.is_none() {
-        let manifest: serde_json::Value = http
-            .get(format!("https://registry.npmjs.org/{package}/{version}"))
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
+        let manifest = match cached_manifest {
+            Some(manifest)
+                if manifest["name"].as_str() == Some(package)
+                    && manifest["version"].as_str() == Some(version) =>
+            {
+                manifest
+            }
+            _ => {
+                fetch_registry_json(
+                    http,
+                    &format!("{NPMJS_REGISTRY_ORIGIN}/{package}/{version}"),
+                    NPM_REGISTRY_TIMEOUT,
+                )
+                .await?
+            }
+        };
         if manifest["name"].as_str() != Some(package)
             || manifest["version"].as_str() != Some(version)
         {
@@ -400,6 +412,20 @@ fn install_spec(agent_id: &str) -> Option<&'static AgentInstallSpec> {
     get_agent_def(agent_id).map(|def| &def.install)
 }
 
+pub(crate) fn runtime_environment() -> BTreeMap<OsString, OsString> {
+    let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    let path = node_install_path();
+    if !path.is_empty() {
+        let key = environment
+            .keys()
+            .find(|name| environment_key_matches(name, std::ffi::OsStr::new("PATH")))
+            .cloned()
+            .unwrap_or_else(|| OsString::from("PATH"));
+        environment.insert(key, OsString::from(path));
+    }
+    environment
+}
+
 fn find_npm(environment: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
     let name = if cfg!(windows) { "npm.cmd" } else { "npm" };
     std::env::split_paths(environment_value(environment, "PATH")?)
@@ -407,10 +433,25 @@ fn find_npm(environment: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
         .find(|path| path.is_absolute() && path.is_file())
 }
 
+const NPM_PREFIX_CACHE_TTL: Duration = Duration::from_secs(60);
+static NPM_PREFIX_CACHE: LazyLock<Mutex<HashMap<(PathBuf, Option<OsString>), (PathBuf, Instant)>>> =
+    LazyLock::new(Default::default);
+
 async fn npm_global_prefix(
     npm: &Path,
     environment: &BTreeMap<OsString, OsString>,
 ) -> Result<PathBuf, String> {
+    let cache_key = (
+        npm.to_path_buf(),
+        environment_value(environment, "npm_config_prefix").cloned(),
+    );
+    if let Ok(cache) = NPM_PREFIX_CACHE.lock() {
+        if let Some((prefix, at)) = cache.get(&cache_key) {
+            if at.elapsed() < NPM_PREFIX_CACHE_TTL {
+                return Ok(prefix.clone());
+            }
+        }
+    }
     let mut command = super::spawn::cli_command(npm);
     command
         .env_clear()
@@ -427,6 +468,10 @@ async fn npm_global_prefix(
     let prefix = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     if !prefix.is_absolute() {
         return Err("npm 返回了非绝对安装目录".into());
+    }
+    if let Ok(mut cache) = NPM_PREFIX_CACHE.lock() {
+        cache.retain(|_, (_, at)| at.elapsed() < NPM_PREFIX_CACHE_TTL);
+        cache.insert(cache_key, (prefix.clone(), Instant::now()));
     }
     Ok(prefix)
 }
@@ -656,11 +701,45 @@ async fn pnpm_is_ready() -> bool {
     first_working_program(&["pnpm.cmd", "pnpm"]).await.is_some()
 }
 
+enum InstallStreamOutcome {
+    Succeeded,
+    Failed(String),
+    Cancelled,
+}
+
+async fn drain_install_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    acc: &mut Vec<u8>,
+    emit: &impl Fn(String),
+) {
+    let Some(ref mut pipe) = reader else {
+        return;
+    };
+    let mut buf = [0u8; 1024];
+    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            match pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    for line in take_progress_lines(acc, &buf[..n]) {
+                        emit(line);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    if let Some(line) = flush_progress_line(acc) {
+        emit(line);
+    }
+}
+
 async fn stream_install_child(
     mut child: super::spawn::AgentChild,
+    cancel: &CancellationToken,
     emit: &impl Fn(String),
     timeout_secs: u64,
-) -> bool {
+) -> InstallStreamOutcome {
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut out_acc = Vec::new();
@@ -683,16 +762,18 @@ async fn stream_install_child(
                 }
             };
             tokio::select! {
-                // 进程退了就收工。Windows 上 `npm.cmd` 经常在打印完最后一行后
-                // 仍占着 stdout/stderr（funding 提示、批处理包装），等管道 EOF
-                // 会把前端钉死在「执行中」。
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.reap()).await;
+                    return Ok::<_, std::io::Error>(None);
+                }
+                // 进程退了之后只短排空 200ms：保住尾部 `npm ERR!` 行，同时不被 Windows 上
+                // 残留占用 stdout/stderr 句柄的批处理子进程钉死在「执行中」。
                 status = child.wait() => {
-                    if let Some(line) = flush_progress_line(&mut out_acc) {
-                        emit(line);
-                    }
-                    if let Some(line) = flush_progress_line(&mut err_acc) {
-                        emit(line);
-                    }
+                    let status = status?;
+                    drain_install_pipe(stdout.take(), &mut out_acc, emit).await;
+                    drain_install_pipe(stderr.take(), &mut err_acc, emit).await;
                     break status;
                 }
                 Some(result) = out => match result {
@@ -730,20 +811,26 @@ async fn stream_install_child(
                     }
                 },
             }
-        }?;
+        };
         child.reap().await?;
-        Ok::<_, std::io::Error>(status)
+        Ok(Some(status))
     };
 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), pump).await {
-        Ok(Ok(status)) => status.success(),
+        Ok(Ok(None)) => InstallStreamOutcome::Cancelled,
+        Ok(Ok(Some(status))) if status.success() => InstallStreamOutcome::Succeeded,
+        Ok(Ok(Some(status))) => {
+            InstallStreamOutcome::Failed(format!("安装命令退出失败（{status}），请查看日志"))
+        }
         Ok(Err(e)) => {
-            emit(format!("安装命令异常结束: {e}"));
-            false
+            let msg = format!("安装命令异常结束: {e}");
+            emit(msg.clone());
+            InstallStreamOutcome::Failed(msg)
         }
         Err(_) => {
-            emit(format!("安装超时（{timeout_secs}s），已放弃"));
-            false
+            let msg = format!("安装超时（{timeout_secs}s），已中止");
+            emit(msg.clone());
+            InstallStreamOutcome::Failed(msg)
         }
     }
 }
@@ -790,59 +877,148 @@ pub struct InstallInfo {
     pub source: Option<String>,
 }
 
-/// npm registry 上的最新版。查不到（离线 / 非 npm 包）一律 `None`。
-async fn npm_latest_version(http: &reqwest::Client, package: &str) -> Option<String> {
-    let url = format!("https://registry.npmjs.org/{package}/latest");
-    let value: serde_json::Value = http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(8))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    value.get("version")?.as_str().map(str::to_string)
-}
+const NPMJS_REGISTRY_ORIGIN: &str = "https://registry.npmjs.org";
+const NPM_REGISTRY_TIMEOUT: Duration = Duration::from_secs(12);
+const NPM_REGISTRY_RETRY_DELAY: Duration = Duration::from_millis(250);
 
-async fn pypi_latest_version(http: &reqwest::Client, package: &str) -> Option<String> {
-    let url = format!("https://pypi.org/pypi/{package}/json");
-    let value: serde_json::Value = http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(8))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    value
-        .get("info")?
-        .get("version")?
-        .as_str()
-        .map(str::to_string)
-}
-
-async fn latest_version(http: &reqwest::Client, spec: &AgentInstallSpec) -> Option<String> {
-    if let Some(package) = spec.npm_package {
-        npm_latest_version(http, package).await
-    } else if let Some(package) = spec.pypi_package {
-        pypi_latest_version(http, package).await
+fn describe_http_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "请求超时".to_string()
+    } else if err.is_connect() {
+        "无法连接服务器".to_string()
     } else {
-        None
+        err.to_string()
+    }
+}
+
+async fn fetch_registry_json(
+    http: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let mut last_error = String::new();
+    for attempt in 0..2 {
+        match http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, "Kivio")
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    match response.json::<serde_json::Value>().await {
+                        Ok(value) => return Ok(value),
+                        Err(err) => last_error = format!("解析响应失败: {err}"),
+                    }
+                } else {
+                    last_error = format!("HTTP {status}");
+                    // 4xx（除 408/429 外）属于确定性失败，不再重试。
+                    if status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(err) => last_error = describe_http_error(&err),
+        }
+        if attempt == 0 {
+            tokio::time::sleep(NPM_REGISTRY_RETRY_DELAY).await;
+        }
+    }
+    Err(last_error)
+}
+
+/// 查询 npm registry 最新版。
+/// - 只需要版本号时（已安装检查更新）优先走仅几十字节的 `dist-tags`，失败再回退 `/latest`；
+/// - 全新安装需要校验 `bin` 时直接拉 `/latest` 并复用同一份 manifest，避免连续请求两次，
+///   `/latest` 异常时回退 `dist-tags`。
+async fn npm_latest_manifest_at(
+    http: &reqwest::Client,
+    registry_origin: &str,
+    package: &str,
+    need_manifest: bool,
+) -> Result<(String, Option<serde_json::Value>), String> {
+    let latest_url = format!("{registry_origin}/{package}/latest");
+    let tags_url = format!("{registry_origin}/-/package/{package}/dist-tags");
+    if need_manifest {
+        let first_err = match fetch_registry_json(http, &latest_url, NPM_REGISTRY_TIMEOUT).await {
+            Ok(manifest) => {
+                if let Some(version) = manifest.get("version").and_then(serde_json::Value::as_str) {
+                    return Ok((version.to_string(), Some(manifest)));
+                }
+                "registry 响应缺少 version 字段".to_string()
+            }
+            Err(err) => err,
+        };
+        let tags = fetch_registry_json(http, &tags_url, NPM_REGISTRY_TIMEOUT)
+            .await
+            .map_err(|_| first_err)?;
+        let version = tags
+            .get("latest")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "registry 响应缺少 latest 标签".to_string())?
+            .to_string();
+        return Ok((version, None));
+    }
+    let first_err = match fetch_registry_json(http, &tags_url, NPM_REGISTRY_TIMEOUT).await {
+        Ok(tags) => {
+            if let Some(version) = tags.get("latest").and_then(serde_json::Value::as_str) {
+                return Ok((version.to_string(), None));
+            }
+            "registry 响应缺少 latest 标签".to_string()
+        }
+        Err(err) => err,
+    };
+    let manifest = fetch_registry_json(http, &latest_url, NPM_REGISTRY_TIMEOUT)
+        .await
+        .map_err(|_| first_err)?;
+    let version = manifest
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "registry 响应缺少 version 字段".to_string())?
+        .to_string();
+    Ok((version, Some(manifest)))
+}
+
+async fn npm_latest_version(http: &reqwest::Client, package: &str) -> Result<String, String> {
+    npm_latest_manifest_at(http, NPMJS_REGISTRY_ORIGIN, package, false)
+        .await
+        .map(|(version, _)| version)
+}
+
+async fn pypi_latest_version(http: &reqwest::Client, package: &str) -> Result<String, String> {
+    let url = format!("https://pypi.org/pypi/{package}/json");
+    let value = fetch_registry_json(http, &url, NPM_REGISTRY_TIMEOUT).await?;
+    value
+        .get("info")
+        .and_then(|info| info.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "PyPI 响应缺少版本号".to_string())
+}
+
+async fn latest_version(http: &reqwest::Client, spec: &AgentInstallSpec) -> Result<Option<String>, String> {
+    if let Some(package) = spec.npm_package {
+        npm_latest_version(http, package).await.map(Some)
+    } else if let Some(package) = spec.pypi_package {
+        pypi_latest_version(http, package).await.map(Some)
+    } else {
+        Ok(None)
     }
 }
 
 async fn antigravity_latest_version(
     http: &reqwest::Client,
     binary: Option<&Path>,
-) -> Option<String> {
+) -> Result<String, String> {
     // agy's installer reads the release manifest for the target platform. A WSL
     // launcher can target a different userspace, so use the upstream release there.
     if !binary.is_some_and(super::wsl::is_wsl_target) {
         if let Some(url) = antigravity_manifest_url() {
-            if let Some(version) = release_version(http, &url, "version").await {
-                return Some(version);
+            if let Ok(version) = release_version(http, &url, "version").await {
+                return Ok(version);
             }
         }
     }
@@ -873,46 +1049,41 @@ fn antigravity_manifest_platform() -> Option<&'static str> {
     }
 }
 
-async fn release_version(http: &reqwest::Client, url: &str, field: &str) -> Option<String> {
-    let value: serde_json::Value = http
-        .get(url)
-        .header(reqwest::header::USER_AGENT, "Kivio")
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    extract_semver(value.get(field)?.as_str()?)
+async fn release_version(http: &reqwest::Client, url: &str, field: &str) -> Result<String, String> {
+    let value = fetch_registry_json(http, url, NPM_REGISTRY_TIMEOUT).await?;
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .and_then(extract_semver)
+        .ok_or_else(|| "发布响应缺少有效版本号".to_string())
 }
 
-async fn hermes_latest_version(http: &reqwest::Client) -> Option<String> {
-    let result = http
-        .get("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest")
-        .header(reqwest::header::USER_AGENT, "Kivio")
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status);
-    if let Ok(response) = result {
-        if let Ok(value) = response.json().await {
+async fn hermes_latest_version(http: &reqwest::Client) -> Result<String, String> {
+    let first_err = match fetch_registry_json(
+        http,
+        "https://api.github.com/repos/NousResearch/hermes-agent/releases/latest",
+        NPM_REGISTRY_TIMEOUT,
+    )
+    .await
+    {
+        Ok(value) => {
             if let Some(version) = hermes_version_from_release(&value) {
-                return Some(version);
+                return Ok(version);
             }
+            "GitHub 发布信息缺少版本号".to_string()
         }
-    }
+        Err(err) => err,
+    };
     let response = http
         .head("https://github.com/NousResearch/hermes-agent/releases/latest")
-        .timeout(Duration::from_secs(5))
+        .header(reqwest::header::USER_AGENT, "Kivio")
+        .timeout(NPM_REGISTRY_TIMEOUT)
         .send()
         .await
-        .ok()?
+        .map_err(|_| first_err.clone())?
         .error_for_status()
-        .ok()?;
-    hermes_version_from_redirect(response.url())
+        .map_err(|_| first_err.clone())?;
+    hermes_version_from_redirect(response.url()).ok_or(first_err)
 }
 
 fn hermes_version_from_redirect(url: &reqwest::Url) -> Option<String> {
@@ -1105,19 +1276,20 @@ pub async fn install_info(http: &reqwest::Client, agent_id: String) -> Result<In
     let spec = install_spec(&agent_id).ok_or_else(|| format!("未知外部 Agent: {agent_id}"))?;
 
     let preview_revision = super::overrides::launch_revision(def.id);
-    let resolved_path = crate::spawn::resolve_binary(def).await;
+    // 原子拿到 (resolved_path, probed_version)，不依赖事后再读可能被其他刷新清掉的全局 PROBE_CACHE。
+    let resolved = crate::spawn::resolve_binary_with_version(def).await;
+    let resolved_path = resolved.as_ref().map(|(path, _)| path.clone());
     let preview_identity = resolved_path
         .as_deref()
         .map(|binary| super::overrides::LaunchIdentity::capture(def, binary));
     if preview_revision.is_none() || preview_revision != super::overrides::launch_revision(def.id) {
         return Err("CLI 配置已变更，请刷新".into());
     }
-    let local_version = resolved_path
-        .as_deref()
-        .and_then(crate::spawn::cached_cli_version)
-        .as_deref()
+    let local_version = resolved
+        .as_ref()
+        .and_then(|(_, version)| version.as_deref())
         .and_then(extract_semver);
-    let environment = std::env::vars_os().collect();
+    let environment = runtime_environment();
     let (latest_version, prepared) = maintenance_preview(
         http,
         def,
@@ -1229,13 +1401,37 @@ async fn maintenance_preview(
 
     let spec = &def.install;
     let installed_npm = binary.and_then(|binary| installed_npm_package(def, binary));
-    let latest = match spec.latest_version {
-        LatestVersionStrategy::Registry => match &installed_npm {
-            Some((package, _)) => npm_latest_version(http, package).await,
-            None => latest_version(http, spec).await,
+    let (latest, latest_error, cached_manifest) = match spec.latest_version {
+        LatestVersionStrategy::Registry => {
+            if let Some((package, _)) = &installed_npm {
+                match npm_latest_manifest_at(http, NPMJS_REGISTRY_ORIGIN, package, false).await {
+                    Ok((version, manifest)) => (Some(version), None, manifest),
+                    Err(err) => (None, Some(err), None),
+                }
+            } else if let Some(package) = spec.npm_package {
+                match npm_latest_manifest_at(http, NPMJS_REGISTRY_ORIGIN, package, binary.is_none())
+                    .await
+                {
+                    Ok((version, manifest)) => (Some(version), None, manifest),
+                    Err(err) => (None, Some(err), None),
+                }
+            } else {
+                match latest_version(http, spec).await {
+                    Ok(version) => (version, None, None),
+                    Err(err) => (None, Some(err), None),
+                }
+            }
+        }
+        LatestVersionStrategy::AntigravityRelease => {
+            match antigravity_latest_version(http, binary).await {
+                Ok(version) => (Some(version), None, None),
+                Err(err) => (None, Some(err), None),
+            }
+        }
+        LatestVersionStrategy::HermesRelease => match hermes_latest_version(http).await {
+            Ok(version) => (Some(version), None, None),
+            Err(err) => (None, Some(err), None),
         },
-        LatestVersionStrategy::AntigravityRelease => antigravity_latest_version(http, binary).await,
-        LatestVersionStrategy::HermesRelease => hermes_latest_version(http).await,
     };
     let prepared = if local_version
         .zip(latest.as_deref())
@@ -1249,6 +1445,8 @@ async fn maintenance_preview(
             binary,
             installed_npm,
             latest.as_deref(),
+            latest_error.as_deref(),
+            cached_manifest,
             environment,
         )
         .await
@@ -1466,15 +1664,27 @@ async fn execute_install_plan(
     publish: &(impl Fn(InstallProgress<'_>) + Sync),
 ) -> Result<InstallOutcome, String> {
     let mut keys = runtime_resources(Some(def.id), &plan.binary);
-    if let InstallSource::NewNpm { prefix } = &plan.source {
-        if let Some(package) = def.install.npm_package {
-            keys.push(npm_package_resource(prefix, package));
+    let package_key = match &plan.source {
+        InstallSource::NewNpm { prefix } => def
+            .install
+            .npm_package
+            .map(|package| npm_package_resource(prefix, package)),
+        InstallSource::Npm { prefix, package } => Some(npm_package_resource(prefix, package)),
+        InstallSource::Managed(ManagedSource::GrokNpm { prefix, .. }) => {
+            Some(npm_package_resource(prefix, "@xai-official/grok"))
+        }
+        InstallSource::Managed(_) => None,
+    };
+    if let Some(key) = package_key {
+        if !keys.contains(&key) {
+            keys.push(key);
         }
     }
+    // `npm install -g`（Arborist 全局模式）不写 lockfile，仅读写目标包目录与自身命令入口；
+    // 同包/同二进制已由 `keys` 互斥，不同 CLI 共用全局 npm 目录时允许并行安装更新。
+    // 只有 Homebrew 这类带全局锁的包管理器仍按前缀串行写入。
     let writer = match &plan.source {
-        InstallSource::NewNpm { prefix } | InstallSource::Npm { prefix, .. } => {
-            Some(format!("prefix:{}", resource_path(prefix)))
-        }
+        InstallSource::NewNpm { .. } | InstallSource::Npm { .. } => None,
         InstallSource::Managed(source) => source.lock_key(),
     };
     let Some(lease) = sessions
@@ -1542,13 +1752,22 @@ async fn execute_install_plan(
                     emit(format!("$ {}", command_plan.display));
                     let child = super::spawn::AgentChild::spawn(&mut command)
                         .map_err(|e| format!("启动安装命令失败: {e}"))?;
-                    if !stream_install_child(child, emit, INSTALL_TIMEOUT_SECS).await {
-                        return Err("安装或更新失败；原路径仍保留，请按官方文档修复该安装".into());
+                    match stream_install_child(child, cancel, emit, INSTALL_TIMEOUT_SECS).await {
+                        InstallStreamOutcome::Succeeded => {}
+                        InstallStreamOutcome::Cancelled => return Ok(InstallOutcome::Cancelled),
+                        InstallStreamOutcome::Failed(reason) => return Err(reason),
                     }
                 }
                 InstallAction::Antigravity(asset) => {
-                    asset.install(http, def, plan, emit).await?;
+                    if asset.install(http, def, plan, cancel, emit).await?
+                        == InstallOutcome::Cancelled
+                    {
+                        return Ok(InstallOutcome::Cancelled);
+                    }
                 }
+            }
+            if cancel.is_cancelled() {
+                return Ok(InstallOutcome::Cancelled);
             }
             finish_cli_install(def, plan, emit).await?;
             Ok(InstallOutcome::Installed)
@@ -1777,96 +1996,377 @@ esac
             .unwrap();
     }
 
+    fn write_script(dir: &Path, stem: &str, windows: &str, unix: &str) -> PathBuf {
+        let path = dir.join(if cfg!(windows) {
+            format!("{stem}.cmd")
+        } else {
+            stem.to_string()
+        });
+        let script = if cfg!(windows) {
+            format!("@echo off\r\n{windows}\r\n")
+        } else {
+            format!("#!/bin/sh\n{unix}\n")
+        };
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
     #[tokio::test]
-    async fn queued_install_waits_for_its_turn_then_its_writer_and_can_cancel() {
+    async fn npm_installs_in_same_prefix_run_in_parallel_while_same_cli_waits_and_cancels() {
+        if !crate::in_isolated_cli_test() {
+            return;
+        }
         use super::super::session::live::ResourceLease;
         let root = tempfile::tempdir().unwrap();
-        let probe = write_version_probe(root.path(), "echo 1.2.3", "echo 1.2.3");
-        let def = RuntimeAgentDef {
-            id: "queue-fixture",
+        let probe_a = write_script(root.path(), "probe-a", "echo 1.2.3", "echo 1.2.3");
+        let probe_b = write_script(root.path(), "probe-b", "echo 2.3.4", "echo 2.3.4");
+        let marker = root.path().join("b-started");
+        let marker_str = marker.to_string_lossy();
+        let install_a = write_script(
+            root.path(),
+            "install-a",
+            &format!(
+                ":wait\r\nif exist \"{marker_str}\" exit /b 0\r\nping -n 1 127.0.0.1 >nul\r\ngoto wait"
+            ),
+            &format!("while [ ! -f \"{marker_str}\" ]; do sleep 0.05; done"),
+        );
+        let install_b = write_script(
+            root.path(),
+            "install-b",
+            &format!("echo ok>\"{marker_str}\""),
+            &format!("touch \"{marker_str}\""),
+        );
+        let def_a = RuntimeAgentDef {
+            id: "queue-fixture-a",
             ..get_agent_def("codex").unwrap().clone()
         };
-        let plan = prepare_install(
-            &def,
-            probe.clone(),
+        let def_b = RuntimeAgentDef {
+            id: "queue-fixture-b",
+            ..get_agent_def("grok").unwrap().clone()
+        };
+        let plan_a = prepare_install(
+            &def_a,
+            probe_a.clone(),
             InstallSource::NewNpm {
                 prefix: root.path().into(),
             },
             "1.2.3",
-            InstallAction::Command(CommandPlan::direct(probe.to_string_lossy(), &[])),
+            InstallAction::Command(CommandPlan::direct(install_a.to_string_lossy(), &[])),
+            std::env::vars_os().collect(),
+        );
+        let plan_b = prepare_install(
+            &def_b,
+            probe_b.clone(),
+            InstallSource::NewNpm {
+                prefix: root.path().into(),
+            },
+            "2.3.4",
+            InstallAction::Command(CommandPlan::direct(install_b.to_string_lossy(), &[])),
             std::env::vars_os().collect(),
         );
         let sessions = LiveSessionRegistry::default();
         let http = reqwest::Client::new();
-        let phases = Mutex::new(Vec::new());
-        let publish = |event: InstallProgress<'_>| {
+        let phases_a = Mutex::new(Vec::new());
+        let publish_a = |event: InstallProgress<'_>| {
             let phase = match event {
                 InstallProgress::WaitingForCli => "cli",
                 InstallProgress::WaitingForWriter => "writer",
                 InstallProgress::Running => "running",
                 InstallProgress::Output { .. } => return,
             };
-            phases.lock().unwrap().push(phase);
+            phases_a.lock().unwrap().push(phase);
         };
-        let turn = ResourceLease::pending(def.id).unwrap();
+        // Same CLI with an active turn still waits and can be cancelled.
+        let turn = ResourceLease::pending(def_a.id).unwrap();
         let cancel = CancellationToken::new();
-        let task = execute_install_plan(&http, &sessions, &def, &plan, &cancel, &publish);
-        tokio::pin!(task);
-        assert!(futures::poll!(&mut task).is_pending());
-        assert_eq!(*phases.lock().unwrap(), ["cli"]);
-        let writer = format!("prefix:{}", resource_path(root.path()));
-        let other_cancel = CancellationToken::new();
-        let other_writer = || {
-            sessions.prepare_maintenance(
-                &[],
-                vec![],
-                Some(writer.clone()),
-                Some((&other_cancel, &|_| {})),
-            )
-        };
-        let std::task::Poll::Ready(Ok(Some(other))) = futures::poll!(Box::pin(other_writer()))
-        else {
-            panic!("waiting turn held prefix");
-        };
-        drop(turn);
-        assert!(futures::poll!(&mut task).is_pending());
-        assert_eq!(*phases.lock().unwrap(), ["cli", "writer"]);
+        let blocked = execute_install_plan(&http, &sessions, &def_a, &plan_a, &cancel, &publish_a);
+        tokio::pin!(blocked);
+        assert!(futures::poll!(&mut blocked).is_pending());
+        assert_eq!(*phases_a.lock().unwrap(), ["cli"]);
         cancel.cancel();
-        assert_eq!(task.await.unwrap(), InstallOutcome::Cancelled);
-        assert_eq!(*phases.lock().unwrap(), ["cli", "writer"]);
-        let retry = CancellationToken::new();
-        let task = execute_install_plan(&http, &sessions, &def, &plan, &retry, &publish);
-        tokio::pin!(task);
-        assert!(futures::poll!(&mut task).is_pending());
-        let next_turn = ResourceLease::pending(def.id).expect("turn accepted while writer queued");
-        let next_writer = other_writer();
-        tokio::pin!(next_writer);
-        assert!(futures::poll!(&mut next_writer).is_pending());
-        drop(other);
-        assert!(futures::poll!(&mut task).is_pending());
-        assert_eq!(*phases.lock().unwrap(), ["cli", "writer", "writer", "cli"]);
-        let std::task::Poll::Ready(Ok(Some(next_writer))) = futures::poll!(&mut next_writer) else {
-            panic!("install waiting for a new turn held the writer");
+        assert_eq!(blocked.await.unwrap(), InstallOutcome::Cancelled);
+        drop(turn);
+
+        // Two different npm CLIs sharing the same prefix must run concurrently without
+        // entering WaitingForWriter (install_a blocks until install_b creates `marker`).
+        phases_a.lock().unwrap().clear();
+        let phases_b = Mutex::new(Vec::new());
+        let publish_b = |event: InstallProgress<'_>| {
+            let phase = match event {
+                InstallProgress::WaitingForCli => "cli",
+                InstallProgress::WaitingForWriter => "writer",
+                InstallProgress::Running => "running",
+                InstallProgress::Output { .. } => return,
+            };
+            phases_b.lock().unwrap().push(phase);
         };
-        retry.cancel();
-        assert_eq!(task.await.unwrap(), InstallOutcome::Cancelled);
-        drop(next_turn);
-        let retry = CancellationToken::new();
-        let task = execute_install_plan(&http, &sessions, &def, &plan, &retry, &publish);
-        tokio::pin!(task);
-        assert!(futures::poll!(&mut task).is_pending());
-        drop(next_writer);
+        let (res_a, res_b) = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures::future::join(
+                execute_install_plan(
+                    &http,
+                    &sessions,
+                    &def_a,
+                    &plan_a,
+                    &CancellationToken::new(),
+                    &publish_a,
+                ),
+                execute_install_plan(
+                    &http,
+                    &sessions,
+                    &def_b,
+                    &plan_b,
+                    &CancellationToken::new(),
+                    &publish_b,
+                ),
+            ),
+        )
+        .await
+        .expect("different npm CLIs in the same prefix must not serialize and deadlock");
+        assert_eq!(res_a.unwrap(), InstallOutcome::Installed);
+        assert_eq!(res_b.unwrap(), InstallOutcome::Installed);
+        assert_eq!(*phases_a.lock().unwrap(), ["running"]);
+        assert_eq!(*phases_b.lock().unwrap(), ["running"]);
+
+        // Two installs targeting the same npm package in the same prefix still exclude each other.
+        let same_pkg = npm_package_resource(root.path(), def_a.install.npm_package.unwrap());
+        let pkg_lease = ResourceLease::acquire(vec![same_pkg], true).unwrap();
+        let cancel_same = CancellationToken::new();
+        let phases_same = Mutex::new(Vec::new());
+        let publish_same = |event: InstallProgress<'_>| match event {
+            InstallProgress::WaitingForCli => phases_same.lock().unwrap().push("cli"),
+            InstallProgress::WaitingForWriter => phases_same.lock().unwrap().push("writer"),
+            InstallProgress::Running => phases_same.lock().unwrap().push("running"),
+            InstallProgress::Output { .. } => {}
+        };
+        let same_task = execute_install_plan(
+            &http,
+            &sessions,
+            &def_a,
+            &plan_a,
+            &cancel_same,
+            &publish_same,
+        );
+        tokio::pin!(same_task);
+        assert!(futures::poll!(&mut same_task).is_pending());
+        assert_eq!(*phases_same.lock().unwrap(), ["cli"]);
+        cancel_same.cancel();
+        assert_eq!(same_task.await.unwrap(), InstallOutcome::Cancelled);
+        drop(pkg_lease);
+    }
+
+    #[test]
+    fn managed_lock_key_only_serializes_homebrew() {
+        let prefix = PathBuf::from("/opt/homebrew");
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), task)
+            ManagedSource::Homebrew {
+                prefix: prefix.clone(),
+                kind: "--formula",
+                package: "opencode".into(),
+                installed: "1.0.0".into(),
+            }
+            .lock_key(),
+            Some(format!("brew:{}", resource_path(&prefix)))
+        );
+        assert_eq!(
+            ManagedSource::GrokNpm {
+                prefix,
+                home: PathBuf::from("/tmp/grok"),
+            }
+            .lock_key(),
+            None
+        );
+        assert_eq!(ManagedSource::Antigravity.lock_key(), None);
+        assert_eq!(ManagedSource::Claude.lock_key(), None);
+    }
+
+    #[tokio::test]
+    async fn npm_registry_lookup_retries_transient_failure_and_reuses_manifest() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let latest_hits = Arc::new(AtomicUsize::new(0));
+        let tags_hits = Arc::new(AtomicUsize::new(0));
+        let latest_counter = latest_hits.clone();
+        let tags_counter = tags_hits.clone();
+        let router = axum::Router::new()
+            .route(
+                "/@deepseek-ai/dsh/latest",
+                axum::routing::get(move || {
+                    let counter = latest_counter.clone();
+                    async move {
+                        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({"error": "transient"})),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "name": "@deepseek-ai/dsh",
+                                    "version": "0.3.0-rc.4",
+                                    "bin": { "dsh": "lib/bin.js" }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/-/package/@deepseek-ai/dsh/dist-tags",
+                axum::routing::get(move || {
+                    let counter = tags_counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "latest": "0.3.0-rc.4" }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let origin = format!("http://127.0.0.1:{port}");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Fresh install needs manifest: retries transient 503 on /latest and returns reusable manifest.
+        let (version, manifest) =
+            npm_latest_manifest_at(&http, &origin, "@deepseek-ai/dsh", true)
                 .await
-                .unwrap()
-                .unwrap(),
-            InstallOutcome::Installed
-        );
+                .expect("should recover from transient 503 on retry");
+        assert_eq!(version, "0.3.0-rc.4");
+        assert_eq!(latest_hits.load(Ordering::SeqCst), 2);
+        let manifest = manifest.expect("fresh install lookup must retain /latest manifest");
         assert_eq!(
-            *phases.lock().unwrap(),
-            ["cli", "writer", "writer", "cli", "writer", "running"]
+            npm_command_name(get_agent_def("dsh").unwrap(), &manifest).as_deref(),
+            Some("dsh")
         );
+
+        // Installed update check only needs version: uses fast dist-tags endpoint without /latest.
+        let (version_only, manifest_only) =
+            npm_latest_manifest_at(&http, &origin, "@deepseek-ai/dsh", false)
+                .await
+                .expect("dist-tags lookup should succeed");
+        assert_eq!(version_only, "0.3.0-rc.4");
+        assert!(manifest_only.is_none());
+        assert_eq!(tags_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(latest_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn running_install_can_be_cancelled_mid_execution_and_releases_lease() {
+        if !crate::in_isolated_cli_test() {
+            return;
+        }
+        use super::super::session::live::ResourceLease;
+        let root = tempfile::tempdir().unwrap();
+        let probe = write_script(root.path(), "probe-cancel", "echo 1.2.3", "echo 1.2.3");
+        let slow = write_script(
+            root.path(),
+            "install-slow",
+            "echo starting\r\n:spin\r\nping -n 2 127.0.0.1 >nul\r\ngoto spin",
+            "echo starting\nwhile :; do sleep 1; done",
+        );
+        let def = RuntimeAgentDef {
+            id: "cancel-running-fixture",
+            ..get_agent_def("codex").unwrap().clone()
+        };
+        let plan = prepare_install(
+            &def,
+            probe,
+            InstallSource::NewNpm {
+                prefix: root.path().into(),
+            },
+            "1.2.3",
+            InstallAction::Command(CommandPlan::direct(slow.to_string_lossy(), &[])),
+            std::env::vars_os().collect(),
+        );
+        let sessions = LiveSessionRegistry::default();
+        let http = reqwest::Client::new();
+        let cancel = CancellationToken::new();
+        let started = CancellationToken::new();
+        let started_signal = started.clone();
+        let publish = move |event: InstallProgress<'_>| {
+            if let InstallProgress::Output { line } = event {
+                if line.contains("starting") {
+                    started_signal.cancel();
+                }
+            }
+        };
+        let cancel_trigger = cancel.clone();
+        let trigger = tokio::spawn(async move {
+            started.cancelled().await;
+            cancel_trigger.cancel();
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            execute_install_plan(&http, &sessions, &def, &plan, &cancel, &publish),
+        )
+        .await
+        .expect("cancelling a running install must abort promptly")
+        .unwrap();
+        trigger.await.unwrap();
+        assert_eq!(outcome, InstallOutcome::Cancelled);
+        assert!(ResourceLease::pending(def.id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stream_install_child_preserves_trailing_error_lines_on_fast_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let failing = write_script(
+            root.path(),
+            "fail-fast",
+            "echo npm ERR! E404 Not Found 1>&2\r\nexit /b 1",
+            "echo 'npm ERR! E404 Not Found' >&2\nexit 1",
+        );
+        let mut command = crate::spawn::cli_command(&failing);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = crate::spawn::AgentChild::spawn(&mut command).unwrap();
+        let lines = Mutex::new(Vec::new());
+        let outcome = stream_install_child(
+            child,
+            &CancellationToken::new(),
+            &|line| lines.lock().unwrap().push(line),
+            10,
+        )
+        .await;
+        assert!(matches!(outcome, InstallStreamOutcome::Failed(_)));
+        assert!(lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("npm ERR! E404 Not Found")));
+    }
+
+    #[tokio::test]
+    async fn prepare_npm_install_surfaces_registry_failure_reason() {
+        let http = reqwest::Client::new();
+        let def = get_agent_def("codex").unwrap();
+        let err = prepare_npm_install(
+            &http,
+            def,
+            None,
+            None,
+            None,
+            Some("请求超时"),
+            None,
+            std::env::vars_os().collect(),
+        )
+        .await
+        .err()
+        .expect("missing version must error");
+        assert!(err.contains("请求超时"), "got: {err}");
     }
 
     #[tokio::test]
@@ -1890,8 +2390,8 @@ esac
             let (http, sessions, prefix) = (&http, &sessions, &prefix);
             async move {
                 let def = get_agent_def(agent).unwrap();
-                let latest = latest_version(http, &def.install).await.unwrap();
-                let plan = prepare_npm_install(http, def, None, None, Some(&latest), env)
+                let latest = latest_version(http, &def.install).await.unwrap().unwrap();
+                let plan = prepare_npm_install(http, def, None, None, Some(&latest), None, None, env)
                     .await
                     .unwrap();
                 assert!(plan.binary.starts_with(prefix));
