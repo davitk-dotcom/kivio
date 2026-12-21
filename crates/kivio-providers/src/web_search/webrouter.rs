@@ -38,6 +38,12 @@ const ENV_ALLOWLIST: &[&str] = &[
     "XDG_DATA_HOME",
     "UV_CACHE_DIR",
     "UV_PYTHON_INSTALL_DIR",
+    // uv's package index and TLS settings, for company mirrors and custom certificates.
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_NATIVE_TLS",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "HTTP_PROXY",
@@ -255,6 +261,8 @@ mod tests {
                 ("OPENAI_API_KEY", "secret"),
                 ("KEENABLE_API_KEY", "secret"),
                 ("Path", "/ignored-off-windows"),
+                ("UV_DEFAULT_INDEX", "https://mirror.example/simple"),
+                ("UV_NATIVE_TLS", "1"),
             ]),
             false,
         );
@@ -264,6 +272,8 @@ mod tests {
                 ("HOME", "/home/me"),
                 ("HTTPS_PROXY", "http://127.0.0.1:8080"),
                 ("PATH", "/usr/bin"),
+                ("UV_DEFAULT_INDEX", "https://mirror.example/simple"),
+                ("UV_NATIVE_TLS", "1"),
             ])
         );
     }
