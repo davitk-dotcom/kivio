@@ -12,7 +12,7 @@ use serde::Deserialize;
 use super::WebSearchResult;
 
 /// The WebRouter release `uvx` installs and runs.
-const WEBROUTER_PACKAGE: &str = "webrouter>=0.19,<0.20";
+const WEBROUTER_PACKAGE: &str = "webrouter==0.19.0";
 
 /// Covers the first run too, when `uvx` downloads WebRouter.
 const WEBROUTER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -233,7 +233,7 @@ mod tests {
                 "--python",
                 ">=3.11",
                 "--from",
-                "webrouter>=0.19,<0.20",
+                "webrouter==0.19.0",
                 "webrouter",
                 "search",
                 "-n",
